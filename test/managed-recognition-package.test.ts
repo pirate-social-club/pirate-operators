@@ -79,13 +79,21 @@ function resources(cwd: string, pkg: Awaited<ReturnType<typeof managedWeb2Servic
     import { StackContext } from "alchemy/StackContext";
     import app, { selectedManagedResources } from "./alchemy.run.ts";
     const stack = { name: app.stackName, stage: "fixture", resources: {}, bindings: {}, actions: {} };
+    // Resolve only the managed profile's declared configuration with offline fixture strings.
+    const values = Object.fromEntries([
+      "ACRCLOUD_ACCESS_KEY", "ACRCLOUD_ACCESS_SECRET", "ACRCLOUD_CATALOG_TOKEN",
+      "MODERATION_SIGNER_PRIVATE_KEY", "RECOGNITION_SIGNER_PRIVATE_KEY", "FILEBASE_IPFS_TOKEN",
+    ].map(name => [name, "public-profile-fixture:" + name]));
     await Effect.runPromise(selectedManagedResources.pipe(Effect.provideService(StackContext, stack),
-      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown({}))));
+      Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(values))));
     console.log(JSON.stringify(Object.fromEntries(Object.values(stack.resources).map(r =>
       [r.LogicalId, Object.keys(r.Props?.env ?? {}).sort()]))));
   `;
   return JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", driver], { cwd,
     encoding: "utf8", timeout: 30000, env: { PATH: process.env.PATH, NO_COLOR: "1",
+      SERVICE_ORIGIN: "https://managed.invalid", SERVICE_PROFILE_HASH: hashText("offline fixture service profile"),
+      PAIRINGS_JSON: "[]", DIRECTORY_PROFILES_JSON: "[]", SERVICE_BUDGET_PERIOD: "fixture", SERVICE_REQUEST_CAP: "8",
+      ACRCLOUD_HOST: "identify.invalid",
       MANAGED_SERVICE_PACKAGE_PROFILE: "managed-web2", MANAGED_WEB2_PREFIX: pkg.profile.prefix,
       MANAGED_WEB2_PLAN_ID: pkg.profile.identity.planId, MANAGED_WEB2_PACKAGE_DIGEST: pkg.profileHash },
   }).trim().split("\n").at(-1)!) as Record<string, string[]>;
