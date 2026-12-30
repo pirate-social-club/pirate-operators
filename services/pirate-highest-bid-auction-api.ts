@@ -12,7 +12,7 @@ import {
 } from "../packages/community-names/highest-bid-auction-evidence.ts";
 import {
   MAX_PENDING_TX_HASHES, type ExecutedHighestBidTerms, type HighestBidAuctionStore, type HighestBidIntentPayload,
-  type HighestBidIntentScope, type HighestBidStepKind, type StoredHighestBidIntent,
+  type HighestBidIntentScope, type HighestBidPin, type HighestBidStepKind, type StoredHighestBidIntent,
 } from "../packages/community-names/highest-bid-auction-store.ts";
 import { highestBidPage, type AuctionCursor } from "../packages/community-names/highest-bid-auction-reads.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
@@ -102,12 +102,16 @@ async function requireMutatingGuards(request: Request, options: HighestBidAuctio
   return { auth, wallet: getAddress(auth.wallet), source };
 }
 
-const makeIntentId = (scope: HighestBidIntentScope, payload: HighestBidIntentPayload, pinNumber: bigint, pinHash: Hex): Hex =>
-  `0x${createHash("sha256").update(stringify([scope, payload, pinNumber, pinHash])).digest("hex")}` as Hex;
-
-function createStoredIntent(options: HighestBidAuctionApiOptions, scope: Omit<HighestBidIntentScope, "communityId">, payload: HighestBidIntentPayload, pin: { number: bigint; hash: Hex }) {
+function createStoredIntent(
+  options: HighestBidAuctionApiOptions, scope: Omit<HighestBidIntentScope, "communityId">, payload: HighestBidIntentPayload,
+  latest: HighestBidPin, safe?: HighestBidPin,
+) {
   const fullScope: HighestBidIntentScope = { ...scope, communityId: options.communityId.toLowerCase() as Hex, namespaceId: scope.namespaceId ? (scope.namespaceId.toLowerCase() as Hex) : null };
-  return options.store.create({ intentId: makeIntentId(fullScope, payload, pin.number, pin.hash), scope: fullScope, payload, pin, createdAtMs: Date.now() });
+  const pin = { number: latest.number, hash: latest.hash, parentHash: latest.parentHash };
+  const creationSafe = safe && { number: safe.number, hash: safe.hash };
+  const identity = [fullScope, payload, pin.number, pin.hash, ...(creationSafe ? [creationSafe] : [])];
+  const intentId: Hex = `0x${createHash("sha256").update(stringify(identity)).digest("hex")}`;
+  return options.store.create({ intentId, scope: fullScope, payload, pin, creationSafe, createdAtMs: Date.now() });
 }
 
 function finalCandidateForIntent(intent: StoredHighestBidIntent): { step: HighestBidStepKind; call: UnsignedAuctionCall }[] {
@@ -291,7 +295,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       const sim = await simulateHighestBidCall(latest, call); if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tld, epoch);
-      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, { number: latest.block.number, hash: latest.block.hash });
+      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, latest.block, v.reader.block);
       return json({ status: "ready", intentId: intent.intentId, step: "createLot", paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
@@ -539,7 +543,9 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     ]);
     if (stringify(safeB) !== stringify(latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] }); }
     if (safeB.lot.status !== LOT_STATUS.None && safeB.lot.lotHash === intent.payload.expectedLotHash) {
-      const found = await findMatchingBidTxAtSafe(v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), intent.payload.lotId, intent.payload.expectedLotHash, intent.scope.signerWallet, intent.payload.amount).catch(() => ({ ok: false as const }));
+      const found = await findMatchingBidTxAtSafe(
+        v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), safeB.lot, intent.scope.signerWallet, intent.payload.amount,
+      ).catch(() => ({ ok: false as const }));
       if (!found.ok) { await v.finish(); return waitHash(); }
       if (found.txHash) {
         const disc = await verifyCanonicalHighestBidTx(v.reader, { hash: found.txHash, intent, candidates: finalCandidateForIntent(intent) });
@@ -552,12 +558,13 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       }
       if (safeB.lot.highestBidder === intent.scope.signerWallet) { await v.finish(); return waitHash(); }
     }
+    // Expiry or a different lot can end this intent without proving its payment history.
     if (safeB.lot.status === LOT_STATUS.None) {
       await v.finish();
       return v.reader.block.timestamp <= intent.payload.deadline ? json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "lot_not_confirmed", confirmedSteps: [] })
-        : staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "deadline_passed", paidNothing: true, confirmedSteps: [] });
+        : staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "deadline_passed", confirmedSteps: [] });
     }
-    if (safeB.lot.lotHash !== intent.payload.expectedLotHash) { await v.finish(); return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", paidNothing: true, confirmedSteps: [] }); }
+    if (safeB.lot.lotHash !== intent.payload.expectedLotHash) { await v.finish(); return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", confirmedSteps: [] }); }
     if (safeB.lot.status === LOT_STATUS.Cancelled || safeB.lot.status === LOT_STATUS.Settled || safeB.lot.status === LOT_STATUS.Refunded ||
       v.reader.block.timestamp > safeB.lot.endTime || v.reader.block.timestamp > intent.payload.deadline) {
       await v.finish();

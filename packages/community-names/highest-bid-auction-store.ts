@@ -2,12 +2,13 @@
 // Refuses claims, policy, or payment databases; uses atomic BEGIN IMMEDIATE versioned updates.
 import { DatabaseSync } from "node:sqlite";
 import type { Address, Hex } from "viem";
+import type { ReceiptPin } from "./receipt-pin.ts";
 
 export type HighestBidIntentKind = "create" | "cancel" | "bid" | "settle" | "refundExpired" | "claimRefund";
 export type HighestBidStepKind =
   | "createLot" | "cancelLot" | "resetAllowance" | "approveAllowance" | "bid"
   | "settle" | "settleTo" | "refundExpired" | "refundExpiredTo" | "claimRefund";
-export type HighestBidPin = { readonly number: bigint; readonly hash: Hex };
+export type HighestBidPin = ReceiptPin;
 
 export type ConfirmedHighestBidStep = {
   readonly step: HighestBidStepKind; readonly txHash: Hex; readonly blockNumber: bigint;
@@ -39,7 +40,9 @@ export type HighestBidIntentPayload =
 export type HighestBidIntentProgress = { readonly pendingTxHashes: readonly Hex[]; readonly claimedFinalTxHash: Hex | null };
 export type StoredHighestBidIntent = {
   readonly intentId: Hex; readonly scope: HighestBidIntentScope; readonly payload: HighestBidIntentPayload;
-  readonly pin: HighestBidPin; readonly createdAtMs: number; readonly progress: HighestBidIntentProgress; readonly version: number;
+  readonly pin: HighestBidPin; // Latest preview block, including on legacy rows.
+  readonly creationSafe?: HighestBidPin;
+  readonly createdAtMs: number; readonly progress: HighestBidIntentProgress; readonly version: number;
 };
 export type FinalHighestBidTxClaim = { readonly chainId: number; readonly txHash: Hex; readonly kind: string };
 export type HighestBidAdvanceResult =
