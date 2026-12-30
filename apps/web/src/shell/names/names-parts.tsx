@@ -327,6 +327,8 @@ export function SheetMessage(props: {
   line: string;
   onRetry?: () => void;
   onClose: () => void;
+  /** Waiting takes long: the member can go on meanwhile. */
+  leave?: boolean;
 }) {
   const retry = () => props.kind === "failed" && props.onRetry;
   return (
@@ -337,9 +339,9 @@ export function SheetMessage(props: {
         <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{props.title}</bdi></ModalTitle>
         <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p>
       </div>
-      <Show when={props.kind !== "waiting"}>
+      <Show when={props.kind !== "waiting" || props.leave}>
         <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>
-          {nameText(retry() ? "tryAgain" : "done")}
+          {nameText(retry() ? "tryAgain" : props.kind === "waiting" ? "next" : "done")}
         </Button>
       </Show>
     </div>

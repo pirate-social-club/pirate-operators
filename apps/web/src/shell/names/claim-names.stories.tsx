@@ -44,8 +44,9 @@ function answerFor(label: string, tld: string, used: readonly string[] = []): Na
   return length >= 8 ? { kind: used.includes(tld) ? "used" : "available" } : { kind: "priced", price: PRICES[length - 1]! };
 }
 
-function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; desktop?: boolean; used?: readonly string[]; later?: string }) {
-  const start = untrack(() => ({ label: props.label, tlds: props.tlds ?? ["harbor", "lights"], tld: props.tld ?? "harbor", desktop: props.desktop, used: props.used ?? [] }));
+function Claim(props: { phase?: "waiting" | "slow" | "done" | "failed"; answer?: NameAnswer; label: string; tld?: string; tlds?: readonly string[]; desktop?: boolean; used?: readonly string[]; later?: string }) {
+  const start = untrack(() => ({ label: props.label, tlds: props.tlds ?? ["harbor", "lights"], tld: props.tld ?? "harbor", desktop: props.desktop, used: props.used ?? [], answer: props.answer, phase: props.phase }));
+  const [phase, setPhase] = createSignal(start.phase);
   const [label, setLabel] = createSignal(start.label);
   const [tld, setTld] = createSignal(start.tld);
   const [open, setOpen] = createSignal(true);
@@ -61,7 +62,8 @@ function Claim(props: { label: string; tld?: string; tlds?: readonly string[]; d
     <>
       <CommunityPageShell community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }} />
       <ChooseHandleOnTld open={open()} forceMobile={!start.desktop} label={label()} tld={tld()} tlds={start.tlds}
-        answer={(on) => answerFor(label(), on, start.used)} renewal={() => LATER[lengthOf(label()) - 1] ?? props.later ?? "0"} onLabel={write} onTld={setTld}
+        phase={phase()} onRetry={() => setPhase(undefined)} onCheck={() => {}}
+        answer={(on) => (on === start.tlds[0] && start.answer) || answerFor(label(), on, start.used)} renewal={() => LATER[lengthOf(label()) - 1] ?? props.later ?? "0"} onLabel={write} onTld={setTld}
         onSubmit={() => setOpen(false)} onClose={() => setOpen(false)} />
     </>
   );
@@ -104,6 +106,41 @@ export const OneEmoji: Story = { name: "Later: one emoji costs the same as one l
 export const Invalid: Story = { name: "A character no name can have", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="ab!" /> };
 export const EmojiRefused: Story = { name: "An emoji joined from several", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Claim label="👨‍👩‍👧" /> };
 export const Desktop: Story = { name: "On a computer", render: () => <Claim label="nightowl" desktop /> };
+
+const phone = { viewport: { value: "phone", isRotated: false } } as const;
+export const Checking: Story = { name: "While the name is checked", globals: phone, render: () => <Claim label="nightowl" tlds={["harbor"]} answer={{ kind: "checking" }} /> };
+export const Unchecked: Story = {
+  name: "The name couldn’t be checked",
+  globals: phone,
+  render: () => <Claim label="nightowl" tlds={["harbor"]} answer={{ kind: "unchecked" }} />,
+  play: async ({ canvasElement }) => { await expect(await body(canvasElement).findByRole("button", { name: "Try again" })).toBeEnabled(); },
+};
+export const Paused: Story = {
+  name: "One TLD is paused",
+  globals: phone,
+  render: () => <Claim label="nightowl" tld="lights" answer={{ kind: "paused" }} />,
+  play: async ({ canvasElement }) => {
+    const page = body(canvasElement);
+    await expect(await page.findByRole("radio", { name: /nightowl\.harbor/u })).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Claim handle" })).toBeEnabled();
+  },
+};
+export const PausedOnly: Story = { name: "The only TLD is paused", globals: phone, render: () => <Claim label="nightowl" tlds={["harbor"]} answer={{ kind: "paused" }} /> };
+export const TooShort: Story = { name: "Short names can’t be had yet", globals: phone, render: () => <Claim label="dj" tlds={["harbor"]} answer={{ kind: "short" }} /> };
+export const Hyphens: Story = { name: "A hyphen where it can’t be", globals: phone, render: () => <Claim label="nightowl-" tlds={["harbor"]} answer={{ kind: "hyphens" }} /> };
+export const ClaimWaiting: Story = { name: "Claiming: waiting", globals: phone, render: () => <Claim label="nightowl" phase="waiting" /> };
+export const ClaimSlow: Story = { name: "Claiming: takes long", globals: phone, render: () => <Claim label="nightowl" phase="slow" /> };
+export const ClaimDone: Story = { name: "Claiming: done", globals: phone, render: () => <Claim label="nightowl" phase="done" /> };
+export const ClaimFailed: Story = {
+  name: "Claiming: failed",
+  globals: phone,
+  render: () => <Claim label="nightowl" phase="failed" />,
+  play: async ({ canvasElement }) => {
+    const page = body(canvasElement);
+    await userEvent.click(await page.findByRole("button", { name: "Try again" }));
+    await expect(page.getByRole("button", { name: "Claim handle" })).toBeEnabled();
+  },
+};
 
 const OWNED: readonly OwnedName[] = [
   { name: "nightowl.harbor", expires: "28 Dec 2027", days: 364, renewBy: "27 Jan" },
@@ -196,11 +233,36 @@ export const RenewFailed: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => <Handles renewing="nightowl.lights" phase="failed" />,
 };
+/** What the first real page shows: names can't be renewed there yet. */
+function Plain(props: { names?: readonly OwnedName[]; state?: "loading" | "failed"; notKept?: boolean; closed?: boolean }) {
+  return (
+    <NamesPage title={nameText("handles")} onBack={() => {}}>
+      <HandlesList names={props.names ?? []} shown="nightowl.harbor" onShow={() => {}} onAdd={props.closed ? undefined : () => {}}
+        market="https://opensea.io" state={props.state} onReload={() => {}} notKept={props.notKept} />
+    </NamesPage>
+  );
+}
+export const NoRenewing: Story = {
+  name: "Handles without renewing",
+  globals: phone,
+  render: () => <Plain names={OWNED} />,
+  play: async ({ canvasElement }) => { await expect(within(canvasElement).queryByRole("button", { name: /Renew/u })).toBeNull(); },
+};
+export const HandlesLoading: Story = { name: "Handles: loading", globals: phone, render: () => <Plain state="loading" /> };
+export const HandlesFailed: Story = { name: "Handles: couldn’t load", globals: phone, render: () => <Plain state="failed" /> };
+export const HandlesNone: Story = { name: "Handles: none yet", globals: phone, render: () => <Plain /> };
+export const HandlesNoneClosed: Story = { name: "Handles: none, and claiming is paused", globals: phone, render: () => <Plain closed /> };
+export const HandlesNotKept: Story = { name: "Handles: the choice wasn’t kept", globals: phone, render: () => <Plain names={OWNED} notKept /> };
 /** The same screens in Arabic. */
 const arabic = { globals: { viewport: { value: "phone", isRotated: false } }, beforeEach: inArabic } as const;
 export const ArabicClaim: Story = { ...arabic, name: "Arabic: every TLD on its own line", render: () => <Claim label="nightowls" tld="lights" tlds={["harbor", "lights", "tide"]} later="1" /> };
 export const ArabicTaken: Story = { ...arabic, name: "Arabic: taken", render: () => <Claim label="tidewater" /> };
 export const ArabicUsed: Story = { ...arabic, name: "Arabic: the free one is used", render: () => <Claim label="wavemaker" tlds={["harbor"]} used={["harbor"]} /> };
+export const ArabicPaused: Story = { ...arabic, name: "Arabic: paused", render: () => <Claim label="nightowl" tlds={["harbor"]} answer={{ kind: "paused" }} /> };
+export const ArabicHyphens: Story = { ...arabic, name: "Arabic: a hyphen where it can’t be", render: () => <Claim label="nightowl-" tlds={["harbor"]} answer={{ kind: "hyphens" }} /> };
+export const ArabicSlow: Story = { ...arabic, name: "Arabic: claiming takes long", render: () => <Claim label="nightowl" phase="slow" /> };
+export const ArabicFailed: Story = { ...arabic, name: "Arabic: couldn’t load", render: () => <Plain state="failed" /> };
+export const ArabicNotKept: Story = { ...arabic, name: "Arabic: the choice wasn’t kept", render: () => <Plain names={ARABIC_OWNED()} notKept /> };
 export const ArabicHandles: Story = { ...arabic, name: "Arabic: a member’s handles", render: () => <Handles names={ARABIC_OWNED()} /> };
 export const ArabicRenew: Story = { ...arabic, name: "Arabic: renewing", render: () => <Handles names={ARABIC_OWNED()} renewing="nightowl.lights" /> };
 export const ArabicDone: Story = { ...arabic, name: "Arabic: renewed", render: () => <Handles names={ARABIC_OWNED()} renewing="nightowl.lights" phase="done" /> };

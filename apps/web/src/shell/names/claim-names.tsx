@@ -1,8 +1,8 @@
 // Planned. Claiming a handle with more than one TLD, after Paper Names/Claim
-// (a2R3C). The choosing step of ChooseHandle with a line for each TLD; waiting,
-// done and failed stay as they are there.
+// (a2R3C). ChooseHandle with a line for each TLD, and its words for waiting and done.
 import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
-import { Button, IconArrowSquareOut, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
+import { Button, IconArrowSquareOut, IconPlus, Modal, ModalContent, ModalTitle, Spinner } from "../../design-system.ts";
+import { ErrorState } from "../../ui/error-state.tsx";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { nameText, yearsText } from "./names-locale.ts";
 import { REMIND_DAYS, dollars, expiryLine, isFree, yearly, type OwnedName } from "./names-model.ts";
@@ -12,7 +12,9 @@ const language = () => liveStatusLocaleAttrs(liveStatusLocale());
 
 export type NameAnswer =
   /** `invalid`: it has a character no name can have. `used`: the member has their one free name on this TLD already. */
-  | { readonly kind: "empty" | "available" | "taken" | "reserved" | "invalid" | "emoji" | "used" }
+  /** `hyphens`: one stands where it can't. `short`: it has a price, and only free names can be had here.
+   *  `paused`: nobody can claim on this TLD now. `unchecked`: the check got no answer. */
+  | { readonly kind: "empty" | "checking" | "unchecked" | "available" | "taken" | "reserved" | "invalid" | "hyphens" | "emoji" | "used" | "short" | "paused" }
   | { readonly kind: "priced"; readonly price: string };
 
 export function ChooseHandleOnTld(props: {
@@ -29,6 +31,12 @@ export function ChooseHandleOnTld(props: {
   onLabel: (label: string) => void;
   onTld: (tld: string) => void;
   onSubmit: () => void;
+  /** Checks the name again, after `unchecked`. */
+  onCheck?: () => void;
+  /** From the press on, one centred message. `slow` is waiting that takes long. */
+  phase?: "waiting" | "slow" | "done" | "failed";
+  /** Back to the choice after a failure. */
+  onRetry?: () => void;
   onClose: () => void;
 }) {
   const id = createUniqueId();
@@ -38,7 +46,18 @@ export function ChooseHandleOnTld(props: {
   const chosen = () => props.answer(props.tld);
   const anywhere = () => props.tlds.some(can);
   /** The name itself can't be used, or nobody can still get it. */
-  const wrong = () => chosen().kind !== "empty" && !anywhere();
+  const wrong = () => !["empty", "checking", "unchecked", "paused"].includes(chosen().kind) && !anywhere();
+  const unchecked = () => chosen().kind === "unchecked";
+  const message = () => {
+    const line = `${props.label}.${props.tld}`;
+    switch (props.phase) {
+      case "waiting": return { kind: "waiting", title: nameText("claiming"), line } as const;
+      case "slow": return { kind: "waiting", title: nameText("stillClaiming"), line } as const;
+      case "done": return { kind: "done", title: line, line: nameText("ready") } as const;
+      case "failed": return { kind: "failed", title: nameText("claimFailed"), line } as const;
+      default: return undefined;
+    }
+  };
   const line = () => {
     const answer = chosen();
     switch (answer.kind) {
@@ -47,6 +66,11 @@ export function ChooseHandleOnTld(props: {
       case "taken": return nameText("taken");
       case "reserved": return nameText("reserved");
       case "invalid": return nameText("invalid");
+      case "hyphens": return nameText("hyphens");
+      case "short": return nameText("short");
+      case "paused": return nameText("paused", { tld: `.${props.tld}` });
+      case "checking": return nameText("checking");
+      case "unchecked": return nameText("unchecked");
       case "emoji": return nameText("emoji");
       case "used": return nameText("used", { tld: `.${props.tld}` });
       default: return nameText("hint");
@@ -60,6 +84,7 @@ export function ChooseHandleOnTld(props: {
       case "taken": return nameText("markTaken");
       case "reserved": return nameText("markReserved");
       case "used": return nameText("markUsed");
+      case "paused": return nameText("markPaused");
       default: return undefined;
     }
   };
@@ -71,7 +96,8 @@ export function ChooseHandleOnTld(props: {
         hideCloseButtonOnMobile
         class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto outline-none px-5 py-[31px] max-md:max-w-none"
       >
-        <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); if (can(props.tld)) props.onSubmit(); }}>
+        <Show when={message()} fallback={
+        <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); if (unchecked()) props.onCheck?.(); else if (can(props.tld)) props.onSubmit(); }}>
           <ModalTitle class="mb-5 text-start text-xl font-semibold leading-7">{nameText("choose")}</ModalTitle>
           <NameField label={nameText("handle")} value={props.label} placeholder={several() ? "nightowl" : undefined}
             tld={several() ? undefined : props.tld} invalid={wrong()} describedBy={id} onInput={(label) => props.onLabel(label)} />
@@ -83,7 +109,7 @@ export function ChooseHandleOnTld(props: {
                     <ChoiceRow
                       compact
                       group={group}
-                      label={`${["emoji", "invalid"].includes(props.answer(tld).kind) ? "" : props.label}.${tld}`}
+                      label={`${["emoji", "invalid", "hyphens"].includes(props.answer(tld).kind) ? "" : props.label}.${tld}`}
                       checked={tld === props.tld && can(tld)}
                       disabled={!can(tld)}
                       right={<span class={can(tld) ? "shrink-0" : "shrink-0 text-muted-foreground"}>{mark(tld)}</span>}
@@ -94,13 +120,19 @@ export function ChooseHandleOnTld(props: {
               </Rows>
             </div>
           </Show>
-          <p id={id} role="status" class={`mt-2 text-start leading-6 ${wrong() ? "text-destructive-text" : "text-muted-foreground"}`}>
+          <p id={id} role="status" class={`mt-2 text-start leading-6 ${wrong() || unchecked() ? "text-destructive-text" : "text-muted-foreground"}`}>
             {line()}
           </p>
-          <Button class="mt-4 w-full" size="lg" type="submit" disabled={!can(props.tld)}>
-            {nameText(chosen().kind === "priced" ? "next" : "claim")}
+          <Button class="mt-4 w-full" size="lg" type="submit" disabled={!can(props.tld) && !unchecked()}>
+            {nameText(unchecked() ? "tryAgain" : chosen().kind === "priced" ? "next" : "claim")}
           </Button>
         </form>
+        }>
+          {(now) => (
+            <SheetMessage kind={now().kind} title={now().title} line={now().line} leave={props.phase === "slow"}
+              onRetry={() => props.onRetry?.()} onClose={() => props.onClose()} />
+          )}
+        </Show>
       </ModalContent>
     </Modal>
   );
@@ -111,15 +143,32 @@ export function HandlesList(props: {
   names: readonly OwnedName[];
   shown: string;
   onShow: (name: string) => void;
-  onRenew: (name: string) => void;
+  /** Missing where names can’t be renewed. */
+  onRenew?: (name: string) => void;
   /** Missing once the member has a free name on every TLD. */
   onAdd?: () => void;
   /** Where names are sold and sent. The app has no page for that. */
   market: string;
+  /** Before the names are there, or when they couldn't be read. */
+  state?: "loading" | "failed";
+  onReload?: () => void;
+  /** The last choice was not kept; the mark is back on the one before. */
+  notKept?: boolean;
 }) {
   const group = createUniqueId();
   return (
+    <Show when={!props.state} fallback={
+      <Show when={props.state === "failed"} fallback={
+        <div {...language()} role="status" aria-label={nameText("loading")} class="grid min-h-[50dvh] place-items-center">
+          <Spinner class="size-10 text-muted-foreground" decorative />
+        </div>
+      }>
+        <ErrorState {...language()} page="whole" error headingLevel="h2" tone="failed" title={nameText("loadFailed")}
+          primaryAction={{ label: nameText("tryAgain"), onClick: () => props.onReload?.() }} />
+      </Show>
+    }>
     <div {...language()} class="flex flex-col gap-6">
+      <Show when={props.notKept}><p role="alert" class="text-destructive-text">{nameText("showFailed")}</p></Show>
       <Rows label={nameText("handles")}>
         <For each={props.names}>
           {(owned) => (
@@ -127,19 +176,23 @@ export function HandlesList(props: {
               detailTone={owned.days <= REMIND_DAYS[0] ? "warning" : undefined}
               checked={owned.name === props.shown && owned.days >= 0} disabled={owned.days < 0}
               onChoose={() => props.onShow(owned.name)}
-              action={<Button variant="ghost" class="text-primary-text" aria-label={`${nameText("renew")} ${owned.name}`} onClick={() => props.onRenew(owned.name)}>{nameText("renew")}</Button>} />
+              action={props.onRenew ? <Button variant="ghost" class="text-primary-text" aria-label={`${nameText("renew")} ${owned.name}`} onClick={() => props.onRenew?.(owned.name)}>{nameText("renew")}</Button> : undefined} />
           )}
         </For>
+        <Show when={!props.names.length && !props.onAdd}><Row label={nameText("none")} /></Show>
         <Show when={props.onAdd}>
           {(add) => <Row label={nameText("add")} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => add()()} />}
         </Show>
       </Rows>
+      <Show when={props.names.length}>
       <a href={props.market} target="_blank" rel="noopener noreferrer"
         class="flex min-h-11 items-center gap-1.5 self-start rounded font-medium text-primary-text underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
         {nameText("sell")}
         <IconArrowSquareOut aria-hidden="true" class="size-4 shrink-0" />
       </a>
+      </Show>
     </div>
+    </Show>
   );
 }
 
