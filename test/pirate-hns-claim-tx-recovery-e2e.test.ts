@@ -54,6 +54,7 @@ interface RpcProxyController {
   blockSendRaw: boolean;
   failReceiptAndTxForHash: Hex | null;
   onGetTransactionCount?: () => Promise<void>;
+  onSendRawTransaction?: () => Promise<void>;
   resetLog: () => void;
   close: () => Promise<void>;
 }
@@ -77,6 +78,9 @@ async function startRpcProxy(upstreamUrl: string): Promise<RpcProxyController> {
       await controller.onGetTransactionCount();
     }
     if (method === "eth_sendRawTransaction") {
+      if (controller.onSendRawTransaction) {
+        await controller.onSendRawTransaction();
+      }
       const raw = typeof params[0] === "string" ? (params[0] as Hex) : undefined;
       if (controller.blockSendRaw) {
         return {
@@ -1905,6 +1909,114 @@ test(
         assert.equal(resResumeC.status, 200);
         assert.equal(((await resResumeC.json()) as PirateClaimView).state, "consumed");
         assert.equal(postCommitQuoteCalls, 0, "no slow eligibility quote may run after SQLite commits nonce custody");
+
+        // (c) Commit wins before close: close secondtld right as sendRawTransaction runs (after SQLite
+        //     committed nonce custody!) -> send STILL completes before submitBy!
+        const memberD = privateKeyToAccount(`0x${"94".repeat(32)}`);
+        failNextGrant = true;
+        const initD = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4d", memberD.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-d-0004",
+            tld: "secondtld",
+            label: "horizon94",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initD.status, 503);
+        const reqIdD = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='horizon94'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+        rpcProxy.onSendRawTransaction = async () => {
+          rpcProxy.onSendRawTransaction = undefined;
+          await server.setClaimsEnabled("secondtld", false);
+        };
+        const resResumeD = await fetch(`${server.url}/api/pirate-names/claims/${reqIdD}/resume?tld=secondtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("member-r4d", memberD.address)}` },
+        });
+        assert.equal(resResumeD.status, 200, "committed tx must still be sent even if TLD closes after SQLite commit");
+        assert.equal(((await resResumeD.json()) as PirateClaimView).state, "consumed");
+
+        // (d) Dropped committed tx + TLD closed (claimsEnabled=0) + restart -> signed-only worker STILL
+        //     resends identical committed bytes for closed testtld so open secondtld is never jammed!
+        await server.setClaimsEnabled("testtld", true);
+        await server.setClaimsEnabled("secondtld", true);
+        const memberE = privateKeyToAccount(`0x${"95".repeat(32)}`);
+        const memberF = privateKeyToAccount(`0x${"96".repeat(32)}`);
+        await stack.testClient.setAutomine(false);
+        const abortE = new AbortController();
+        const claimEPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4e", memberE.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-e-0005",
+            tld: "testtld",
+            label: "pelican95",
+            selectAsPrimary: false,
+          }),
+          signal: abortE.signal,
+        }).catch(() => null);
+        const storedE = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare(
+                `SELECT n.transaction_hash FROM pirate_v4_active_nonces n
+                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                 WHERE c.label = 'pelican95' LIMIT 1`,
+              )
+              .get() as { transaction_hash: Hex } | undefined;
+            if (!row) return null;
+            const memTx = await stack.publicClient.request({
+              method: "eth_getTransactionByHash",
+              params: [row.transaction_hash],
+            });
+            return memTx ? row : null;
+          } finally {
+            ro.close();
+          }
+        });
+        await stack.testClient.dropTransaction({ hash: storedE.transaction_hash });
+        abortE.abort();
+        // Close testtld BEFORE restart while its committed tx is dropped!
+        await server.setClaimsEnabled("testtld", false);
+        await claimEPromise;
+
+        await stack.testClient.setAutomine(true);
+        rpcProxy.resetLog();
+        const closedRecovery = await server.recoverPendingClaims();
+        assert.equal(closedRecovery.rebroadcastCount, 1, "worker must resend already-committed dropped tx even after local claimsEnabled=0");
+        assert.equal(keccak256(rpcProxy.sentRawTxs[0]!).toLowerCase(), storedE.transaction_hash.toLowerCase());
+
+        // Open secondtld on the same submitter now claims cleanly without being jammed!
+        const resF = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4f", memberF.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-f-0006",
+            tld: "secondtld",
+            label: "voyager96",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(resF.status, 200);
+        assert.equal(((await resF.json()) as PirateClaimView).state, "consumed");
 
         // (b) Seed missing-grant claim B on secondtld, then advance clock to exact now === submitBy
         //     DURING the missing-grant eligibility quote (2nd verifyScope call: beforeGrant) ->

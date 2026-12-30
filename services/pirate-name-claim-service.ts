@@ -1510,6 +1510,14 @@ export class PirateNameClaimService {
     if (isPastCutoff(beforeSignNow)) {
       return null;
     }
+    const preSignTldRow = await this.config.db
+      .prepare("SELECT claims_enabled, retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=? LIMIT 1")
+      .bind(this.namespaceId.toLowerCase())
+      .first<{ claims_enabled: number; retired: number; enrollment_epoch: number }>();
+    if (preSignTldRow && (preSignTldRow.claims_enabled !== 1 || preSignTldRow.retired !== 0)) {
+      throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
+    }
+    const expectedTldEpoch = preSignTldRow ? Number(preSignTldRow.enrollment_epoch) : null;
     if (getAddress(this.config.submitterAddress) !== getAddress(prepared.submitter)) {
       throw new PirateClaimServiceError("authority_changed", 503, "configured submitter differs from scope submitter");
     }
@@ -1703,8 +1711,26 @@ export class PirateNameClaimService {
       );
     }
 
-    // Atomic nonce CAS guard: rolls back artifact + release if active nonce did not land on this request/tx.
+    // Atomic nonce + live TLD commitment-boundary CAS guards inside the SAME SQLite BEGIN IMMEDIATE
+    // batch as `writeClaimsEnabledWithAudit`: rolls back artifact + active nonce + release if active
+    // nonce did not land on this request/tx OR if the TLD was closed, retired, or re-enrolled!
+    const gTld = guardId();
+    const nsLower = this.namespaceId.toLowerCase();
     stmts.push(
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE
+             WHEN EXISTS(SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=?) THEN
+               CASE WHEN EXISTS(
+                 SELECT 1 FROM pirate_v4_tlds
+                 WHERE lower(namespace_id)=? AND claims_enabled=1 AND retired=0
+                   AND (? IS NULL OR enrollment_epoch=?)
+               ) THEN 1 ELSE 0 END
+             ELSE 1
+           END`,
+        )
+        .bind(gTld, nsLower, nsLower, expectedTldEpoch, expectedTldEpoch),
       this.config.db
         .prepare(
           `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
@@ -1714,7 +1740,7 @@ export class PirateNameClaimService {
            ) THEN 1 ELSE 0 END`,
         )
         .bind(gNonce, prepared.source.chainId, senderLower, nonceStr, row.request_id, verified.hash, expectedNonceRev),
-      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(gNonce),
+      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?)").bind(gNonce, gTld),
     );
 
     try {
@@ -1726,6 +1752,18 @@ export class PirateNameClaimService {
         const saved = JSON.parse(winner) as StoredSignedTx;
         const validated = await this.#validateSignedTxBytes(saved.raw, prepared, grantSignature, saved.nonce, maxGasWei);
         return { signedTx: validated, created: false };
+      }
+      const latestTld = await this.config.db
+        .prepare("SELECT claims_enabled, retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=? LIMIT 1")
+        .bind(nsLower)
+        .first<{ claims_enabled: number; retired: number; enrollment_epoch: number }>();
+      if (
+        latestTld &&
+        (latestTld.claims_enabled !== 1 ||
+          latestTld.retired !== 0 ||
+          (expectedTldEpoch !== null && Number(latestTld.enrollment_epoch) !== expectedTldEpoch))
+      ) {
+        throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
       }
       throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist signed transaction artifact");
     }
@@ -2199,17 +2237,8 @@ export class PirateNameClaimService {
                   return signedTx;
                 }
               }
-              if (originalRowOnly) {
-                // Full slow eligibility quote already ran immediately before SQLite committed nonce custody;
-                // between commit and sendRawTransaction run ONLY fast live canSend + strict cutoff checks.
-                if (driveOptions?.canSend && !(await driveOptions.canSend())) {
-                  throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
-                }
-                const preBroadcastNow = await this.#currentNowSec(opts);
-                if (preBroadcastNow >= prepared.submitBy || preBroadcastNow >= prepared.claim.deadline) {
-                  throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-                }
-              }
+              // Commitment boundary already won inside #ensureSignedTx's atomic SQLite batch:
+              // send immediately before strict now < submitBy WITHOUT another quote or claimsEnabled check.
               const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts, {
                 strictCutoff: originalRowOnly,
               });
@@ -2402,9 +2431,24 @@ export class PirateNameClaimService {
         return { outcome: "expired", transactionHash: validatedTx.hash };
       }
 
-      // Never rebroadcast on chain 4326 or on a closed/retired TLD (read-only reconciliation above is allowed).
+      // Never rebroadcast on chain 4326, on a retired/re-enrolled TLD, or when canSend refuses
+      // (local claims_enabled = 0 closure is allowed for already-committed bytes so other open TLDs
+      // sharing this submitter are never jammed by a lost tx from a closed TLD).
       if (prepared.source.chainId === 4326) {
         return { outcome: "skipped", transactionHash: validatedTx.hash };
+      }
+      if (envelope.claimTimeTldEpoch !== undefined) {
+        const tldEpochRow = await this.config.db
+          .prepare("SELECT retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=? LIMIT 1")
+          .bind(this.namespaceId.toLowerCase())
+          .first<{ retired: number; enrollment_epoch: number }>();
+        if (
+          !tldEpochRow ||
+          tldEpochRow.retired !== 0 ||
+          Number(tldEpochRow.enrollment_epoch) !== envelope.claimTimeTldEpoch
+        ) {
+          return { outcome: "skipped", transactionHash: validatedTx.hash };
+        }
       }
       if (options?.canSend && !(await options.canSend())) {
         return { outcome: "skipped", transactionHash: validatedTx.hash };

@@ -1770,7 +1770,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const recoveryReceiptWaitTimeoutMs = 1_500;
     let signedCursor: { nonce: number; requestId: Hex } | null = null;
 
-    const isTldOpenForRecoverySend = async (tld: string): Promise<boolean> => {
+    const isTldOpenForNewSign = async (tld: string): Promise<boolean> => {
       if (config.source.chainId === 4326) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry || !liveEntry.claimsEnabled) return false;
@@ -1781,15 +1781,29 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return stored !== null && stored.claims_enabled === 1 && stored.retired === 0;
     };
 
-    const listEligibleOpenEntries = async (): Promise<PirateTldRouteEntry[]> => {
+    // Already-committed signed transactions MAY be rebroadcast even after local `claims_enabled = 0`
+    // closure so a dropped tx on a closed TLD never jams other open TLDs sharing the submitter;
+    // retired TLDs (`retired = 1`) and chain 4326 remain strictly blocked.
+    const isTldEligibleForSignedRebroadcast = async (tld: string): Promise<boolean> => {
+      if (config.source.chainId === 4326) return false;
+      const liveEntry = tldEntries.find((e) => e.tld === tld);
+      if (!liveEntry) return false;
+      const stored = await db
+        .prepare("SELECT retired FROM pirate_v4_tlds WHERE tld = ? LIMIT 1")
+        .bind(tld)
+        .first<{ retired: number }>();
+      return stored !== null && stored.retired === 0;
+    };
+
+    const listEligibleSignedRecoveryEntries = async (): Promise<PirateTldRouteEntry[]> => {
       if (config.source.chainId === 4326) return [];
-      const openRows = (
+      const activeRows = (
         await db
-          .prepare("SELECT tld FROM pirate_v4_tlds WHERE claims_enabled = 1 AND retired = 0")
+          .prepare("SELECT tld FROM pirate_v4_tlds WHERE retired = 0")
           .all<{ tld: string }>()
       ).results;
-      const openSet = new Set(openRows.map((r) => r.tld.toLowerCase()));
-      return [...tldEntries].filter((e) => e.claimsEnabled && openSet.has(e.tld.toLowerCase()));
+      const activeSet = new Set(activeRows.map((r) => r.tld.toLowerCase()));
+      return [...tldEntries].filter((e) => activeSet.has(e.tld.toLowerCase()));
     };
 
     let activePendingClaimRecoveryPromise: Promise<PendingClaimRecoverySummary> | null = null;
@@ -1821,7 +1835,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             return summary;
           }
 
-          const eligibleEntries = await listEligibleOpenEntries();
+          const eligibleEntries = await listEligibleSignedRecoveryEntries();
           if (eligibleEntries.length === 0) {
             return summary;
           }
@@ -1927,7 +1941,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 row.request_id,
                 nonceNum,
                 row.transaction_hash,
-                { canSend: () => isTldOpenForRecoverySend(entry.tld) },
+                { canSend: () => isTldEligibleForSignedRebroadcast(entry.tld) },
               );
               if (step.outcome === "rebroadcast") {
                 summary.rebroadcastCount += 1;
@@ -2468,7 +2482,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         pirateNameClaimApi(webRequest, {
           getTlds: () => tldEntries,
           handles: handlesPort,
-          isTldOpenForSend: (tld) => isTldOpenForRecoverySend(tld),
+          isTldOpenForSend: (tld) => isTldOpenForNewSign(tld),
           authenticate,
         }),
       ...(operatorClaimsHandler ? { operatorClaimsEnabled: operatorClaimsHandler } : {}),
