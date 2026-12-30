@@ -252,6 +252,15 @@ export function drawingSender(
   }
 
   return {
+    async drawingBudget() {
+      return chain(async () => {
+        await requireChain();
+        const latest = await client.getBlock({ blockTag: "latest" });
+        const sample = drawingTransaction(wallet, Number.MAX_SAFE_INTEGER - 1, `0x${"ff".repeat(32)}`);
+        const { balance, cost } = await budget(sample, latest.number);
+        return { balance, unitCost: 3n * cost };
+      });
+    },
     async remainingDrawings() {
       return chain(async () => {
         await requireChain();

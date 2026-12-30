@@ -64,6 +64,49 @@ const items = (withAddress = true) => [
   { kind: "phone_certificate_late", id: "6", at: Date.now() - 300_000 },
 ];
 
+test("early fee balance warnings render in English and Arabic with Copy address", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const earlyItems = [
+    { kind: "fee_balance_low", id: "posting:1", at: Date.now() - 60_000, role: "posting", remaining: 4, account: drawingAddress },
+    { kind: "fee_balance_low", id: "drawing:1", at: Date.now() - 120_000, role: "drawing", remaining: 1 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: earlyItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const rows = Array.from(host.querySelectorAll("li"));
+  const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
+  expect(texts).toEqual([
+    `The posting account has enough ETH for about 4 more posts. Add ETH to ${drawingAddress} before it runs out. 1m`,
+    "The drawing account has enough ETH for about 1 more drawing. Add ETH to it before it runs out. 2m",
+  ]);
+  const copyButton = rows[0]!.querySelector("button")!;
+  expect(copyButton.textContent?.trim()).toBe("Copy address");
+  copyButton.click();
+  await vi.waitFor(() => expect(copyButton.textContent?.trim()).toBe("Copied"));
+  expect(writeText).toHaveBeenCalledWith(drawingAddress);
+  for (const text of texts) {
+    expect(text).not.toMatch(/pirate|fee_balance_low/i);
+  }
+
+  dispose();
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  const arHost = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, arHost);
+  await vi.waitFor(() => expect(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]').length).toBe(2));
+  const arTexts = Array.from(arHost.querySelectorAll('li span[lang="ar"][dir="rtl"]')).map((el) => el.textContent!.trim());
+  expect(arTexts).toEqual([
+    `يكفي رصيد ETH في حساب النشر لحوالي 4 منشورات إضافية. أضف ETH إلى ${drawingAddress} قبل نفاده. 1m`,
+    "يكفي رصيد ETH في حساب السحب لحوالي 1 سحوبات إضافية. أضف ETH إليه قبل نفاده. 2m",
+  ]);
+  for (const text of arTexts) {
+    expect(text).not.toMatch(/pirate|fee_balance_low/i);
+  }
+});
+
 test("first-week owner bell notices render clearly in English with rewards link, copyable drawing address, and no raw codes", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });

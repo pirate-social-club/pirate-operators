@@ -66,6 +66,10 @@ import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
+import {
+  checkOwnerFeeBalances,
+  FEE_CHECK_INTERVAL_MS,
+} from "./owner-fee-watch.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins, removeWithdrawnSongPins } from "./early-pin-removal.ts";
@@ -4572,6 +4576,8 @@ async function maintainWeb2Community(
   karaokeSyncIdle = true,
   onKaraokeIdleSynced?: () => void,
   recoverLive?: LiveRecoveryScope,
+  feeBalanceCheckDue = true,
+  onFeeBalanceChecked?: () => void,
 ) {
   // A seal has a deadline, so the drawing step starts now and waits for none
   // of the work below. None of that work waits for the drawing either. Only the
@@ -4660,7 +4666,10 @@ async function maintainWeb2Community(
       ])).flat(),
     ])(),
   ]);
-  report([
+  const feeCheck = feeBalanceCheckDue
+    ? (onFeeBalanceChecked?.(), maintainWeb2FeeBalances(env, config, deployment, ports).catch(() => {}))
+    : undefined;
+  const results = [
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
@@ -4674,7 +4683,71 @@ async function maintainWeb2Community(
     ...await run("leaderboard", () => countWeb2LaunchDays(env, deployment, ports, config),
       () => ({ quick: 0, longestMs: 60_000 })),
     ...(live ? await live : []),
-  ]);
+  ];
+  await feeCheck;
+  report(results);
+}
+
+async function maintainWeb2FeeBalances(
+  env: CommunityEnv,
+  config: CommunityConfig,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+) {
+  const client = ports.publicReads?.client;
+  const posting =
+    client &&
+    typeof client.getBalance === "function" &&
+    typeof client.getGasPrice === "function" &&
+    config.publisher
+      ? {
+          account: config.publisher,
+          async readBalanceAndGasPrice() {
+            const [balance, gasPrice] = await Promise.all([
+              client.getBalance({ address: config.publisher }),
+              client.getGasPrice(),
+            ]);
+            return { balance, gasPrice };
+          },
+        }
+      : undefined;
+  let drawing:
+    | {
+        programId: string;
+        account: string;
+        readBudget(): Promise<{ balance: bigint; unitCost: bigint }>;
+      }
+    | undefined;
+  try {
+    const privatePractice = communityPrivatePractice(env, deployment);
+    if (privatePractice?.activities.rewards) {
+      const profile = requirePrivateRewards(env, privatePractice);
+      if (profile.drawingWallet && !(await heldAfterReturn(env, "drawings"))) {
+        validateWeb2RewardsPolicy(env, profile);
+        if (await quicknetProgramStarted(env, profile)) {
+          const sources = await installedQuicknet(env, config, privatePractice, profile, ports);
+          const readBudget = sources.quicknet?.drawingSender?.drawingBudget;
+          if (readBudget) {
+            drawing = {
+              programId: profile.programId,
+              account: profile.drawingWallet,
+              readBudget: () => readBudget(),
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Rewards or drawing signer unavailable: still check the publishing account.
+  }
+  if (!posting && !drawing) return;
+  await checkOwnerFeeBalances({
+    db: env.DB,
+    communityId: config.communityId,
+    now: ports.now,
+    posting,
+    drawing,
+  });
 }
 
 export async function communityScheduled(
@@ -4720,6 +4793,12 @@ export async function communityScheduled(
       lastKaraokeCheck === undefined ||
       now < lastKaraokeCheck ||
       now - lastKaraokeCheck >= IDLE_KARAOKE_REVISION_CHECK_MS;
+    const lastFeeCheck = jobs ? feeBalanceChecks.get(jobs) : undefined;
+    const feeBalanceCheckDue =
+      !jobs ||
+      lastFeeCheck === undefined ||
+      now < lastFeeCheck ||
+      now - lastFeeCheck >= FEE_CHECK_INTERVAL_MS;
     await maintainWeb2Community(
       env,
       deployment,
@@ -4731,6 +4810,8 @@ export async function communityScheduled(
       karaokeSyncIdle,
       jobs ? () => karaokeRevisionChecks.set(jobs, now) : undefined,
       recoverLive,
+      feeBalanceCheckDue,
+      jobs ? () => feeBalanceChecks.set(jobs, now) : undefined,
     );
     return;
   }
@@ -5059,6 +5140,7 @@ const scheduledJobs = new ScheduledJobs(() => Date.now());
  * external lyric revisions without a visitor. */
 const IDLE_KARAOKE_REVISION_CHECK_MS = 60 * 60_000;
 const karaokeRevisionChecks = new WeakMap<ScheduledJobs, number>();
+const feeBalanceChecks = new WeakMap<ScheduledJobs, number>();
 /** How long to pause after an opening found nothing before trying again. */
 const REOPEN_RETRY_MS = 10_000;
 const storeConfigurationHealth = new WeakMap<

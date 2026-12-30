@@ -22,6 +22,8 @@ export interface DrawingIntent {
 export type DrawingSender = {
   /** Operator estimate only. Never reserves a nonce or opens the key file. */
   remainingDrawings?(): Promise<number>;
+  /** Current balance and 3-step cost per drawing in wei. Never reserves a nonce or opens the key file. */
+  drawingBudget?(): Promise<{ balance: bigint; unitCost: bigint }>;
   /** True while the base fee is above what these signed bytes can pay. Refuses
    * when it is above the highest fee this policy may pay as well. */
   outpriced?(input: { hash: string; raw: string }): Promise<boolean>;
