@@ -1,3 +1,4 @@
+import { getAddress } from "viem";
 import { accountSession, isMemberAction, type AuthContext } from "../packages/community/accounts.ts";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
@@ -29,9 +30,25 @@ const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 /** Rows that need an action stand above newer rows that only tell something. */
 const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "claim_ready", "video_failed",
-  "prize_claimed", "site_job_failing", "dances_waiting", "posting_funds_low", "speech_refused",
+  "prize_claimed", "prize_claimed_at_site", "site_job_failing",
+  "dances_waiting", "dances_waiting_at_site", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
 ]);
+
+const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
+const SAFE_CODE = /^[a-z0-9_]+$/;
+
+function validAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || !ADDRESS.test(value)) return undefined;
+  try {
+    return getAddress(value.toLowerCase());
+  } catch {
+    return undefined;
+  }
+}
+
+const safeCode = (value: string | undefined) =>
+  value && SAFE_CODE.test(value) ? value : undefined;
 
 const earliest = (...values: (number | null)[]) => {
   const times = values.filter((value): value is number => value !== null);
@@ -146,7 +163,12 @@ export async function communityNotificationsApi(
     storageWaiting?: () => Promise<number | null>;
     /** Since when the host's certificate for phones should have been renewed. */
     phoneCertificateLate?: () => Promise<number | null>;
+    /** Controller already known without a chain call. When it returns an address
+     * other than this viewer, `controller` and owner-only checks are skipped. */
+    knownController?: () => string | undefined;
     controller?: () => Promise<string>;
+    /** The account that pays for posts now, from the running configuration. */
+    publisher?: () => Promise<string | undefined>;
     now?: () => number;
   },
 ): Promise<Response> {
@@ -162,8 +184,17 @@ export async function communityNotificationsApi(
     storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
-    ordinary = !isMemberAction(request),
-    rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
+    named = isMemberAction(request),
+    known = ports.knownController?.(),
+    maybeOwner = !session.blocked && ports.controller !== undefined &&
+      (known === undefined || known.toLowerCase() === wallet),
+    operator = maybeOwner &&
+      (await ports.controller!().catch(() => undefined))?.toLowerCase() === wallet,
+    rewardsOperator =
+      !session.blocked &&
+      ports.rewards !== null &&
+      wallet === ports.rewards.operatorWallet.toLowerCase() &&
+      (!named || operator);
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
@@ -172,15 +203,15 @@ export async function communityNotificationsApi(
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],
       media ? media.failedVideos(session.account_id, LIMIT) : [],
-      media ? media.lateRemovals(late, LIMIT) : [],
-      ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
-      songsWaitingForFunds(db, context.communityId, late),
-      media ? media.waitingForFunds(late) : null,
-      ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
-      ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
-      ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
-      songsWaitingForCheck(db, context.communityId, checkLate),
-      ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
+      operator && media ? media.lateRemovals(late, LIMIT) : [],
+      operator && ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
+      operator ? songsWaitingForFunds(db, context.communityId, late) : null,
+      operator && media ? media.waitingForFunds(late) : null,
+      operator && ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
+      operator && ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
+      operator && ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
+      operator ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
+      operator && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments
         ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
@@ -191,11 +222,11 @@ export async function communityNotificationsApi(
       ? rawStorageWaitAt
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
-    failing = ports.failing?.() ?? [],
-    operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
-      fundsAt !== null || speechAt !== null || storageFullAt !== null ||
-      storageWaitAt !== null || songCheckAt !== null || phoneLateAt !== null) &&
-      (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
+    failing = operator ? (ports.failing?.() ?? []) : [],
+    postingAccount = operator && fundsAt !== null
+      ? validAddress(await ports.publisher?.().catch(() => undefined))
+      : undefined,
+    drawingAccount = operator ? validAddress(ports.rewards?.drawingWallet) : undefined;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
     ...prizes.map((prize) => ({
@@ -206,7 +237,7 @@ export async function communityNotificationsApi(
       tokenDecimals: ports.rewards!.decimals,
     })),
     ...claimedPrizes.map((prize) => ({
-      kind: "prize_claimed" as const,
+      kind: (named ? "prize_claimed_at_site" : "prize_claimed") as "prize_claimed" | "prize_claimed_at_site",
       id: prize.credit_id,
       at: prize.ready_at,
       amountAtomic: prize.amount_atomic,
@@ -233,20 +264,26 @@ export async function communityNotificationsApi(
           } : {}),
       reason: video.returnError ?? video.error,
     })),
-    ...(operator ? failing : []).map(({ job, since, code }) => ({
-      kind: "site_job_failing" as const,
-      id: code ? `${job}:${since}:${code}` : `${job}:${since}`,
-      at: since,
-      job,
-      ...(code ? { reason: code } : {}),
-    })),
+    ...(operator ? failing : []).map(({ job, since, code }) => {
+      const reason = safeCode(code);
+      return {
+        kind: "site_job_failing" as const,
+        id: reason ? `${job}:${since}:${reason}` : `${job}:${since}`,
+        at: since,
+        job,
+        ...(reason ? { reason } : {}),
+        ...(job === "drawing" && reason === "drawing_balance_low" && drawingAccount
+          ? { account: drawingAccount }
+          : {}),
+      };
+    }),
     ...(operator ? removals : []).map(({ id, at }) => ({
       kind: "removal_unfinished" as const,
       id,
       at,
     })),
     ...(operator && waiting ? [{
-      kind: "dances_waiting" as const,
+      kind: (named ? "dances_waiting_at_site" : "dances_waiting") as "dances_waiting" | "dances_waiting_at_site",
       id: String(waiting.toldAt),
       at: waiting.newestAt,
       count: waiting.count,
@@ -256,6 +293,7 @@ export async function communityNotificationsApi(
       kind: "posting_funds_low" as const,
       id: String(fundsAt),
       at: fundsAt,
+      ...(postingAccount ? { account: postingAccount } : {}),
     }] : []),
     ...(operator && speechAt !== null ? [{
       kind: "speech_refused" as const,

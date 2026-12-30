@@ -24,7 +24,7 @@ import { CID } from "multiformats/cid";
 import { base36 } from "multiformats/bases/base36";
 import { identity } from "multiformats/hashes/identity";
 import { sha256 as multiformatsSha256 } from "multiformats/hashes/sha2";
-import { keccak256, stringToHex, type Address, type Hex } from "viem";
+import { getAddress, keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   createOriginMirrorAdmissionVerifier,
@@ -47,8 +47,10 @@ import {
 } from "../deploy/linux/community-speech-socket.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import {
+  bindMemberAction,
   loginChallenge,
   loginVerify,
+  type AccountSession,
   type AuthContext,
 } from "../packages/community/accounts.ts";
 import { CommunityError, hashJson, publicId } from "../packages/community/common.ts";
@@ -1960,4 +1962,291 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
     assert.deepEqual(await marks(), newer);
     assert.deepEqual(await read(member.cookie), []);
   });
+});
+
+test("owner and prize notices reach the owner at the .eth page by the owner-moderation check, carry live fee addresses, keep members side-channel-free, and leak nothing", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db } = runtime;
+  const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
+  const baseNow = Date.now();
+  const owner = await signIn(db, context, controllerAccount, baseNow);
+  const member = await signIn(db, context, memberAccount, baseNow);
+  const oldPublisher = privateKeyToAccount(h("owner-notices-old-publisher"));
+  const drawingAccount = privateKeyToAccount(h("owner-notices-drawing"));
+  const otherRewardsOp = privateKeyToAccount(h("owner-notices-other-rewards"));
+  const otherOp = await signIn(db, context, otherRewardsOp, baseNow);
+
+  const rewardsProfile: RewardsProfile = {
+    schema: "pirate.manual-rewards/1",
+    programId: "prog-eth",
+    mode: "quicknet-6343",
+    chainId: 6343,
+    token: "0x0000000000000000000000000000000000000020",
+    decimals: 6,
+    operatorWallet: owner.wallet,
+    payoutWallet: owner.wallet,
+    ticketWallet: owner.wallet,
+    drawingWallet: drawingAccount.address.toLowerCase(),
+    veryAppId: "fixture-very",
+    rpcUrl: "http://127.0.0.1:8545",
+    resultSourceHash: h("result-source-eth"),
+  };
+  await db
+    .prepare("INSERT INTO reward_programs(program_id,profile_hash,revision) VALUES(?,?,0)")
+    .bind(rewardsProfile.programId, h("profile-eth"))
+    .run();
+  const settledAt = baseNow - 5 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO reward_offers(
+        program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+        ticket_ids_json,input_hash,purchase_evidence,state,settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,'settled',?)`,
+    )
+    .bind(
+      rewardsProfile.programId,
+      "offer-eth",
+      "draw-eth",
+      h("song-eth"),
+      settledAt,
+      settledAt - 3_600_000,
+      h("purchase-eth"),
+      "[]",
+      h("input-eth"),
+      "{}",
+      settledAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO reward_credits(
+        credit_id,program_id,offer_id,account_id,wallet,amount_atomic,paid_atomic,claim_state,payment_id
+      ) VALUES(?,?,?,?,?,?,'0','accepted',NULL)`,
+    )
+    .bind("credit-eth", rewardsProfile.programId, "offer-eth", member.accountId, member.wallet, "7000000")
+    .run();
+
+  // An old waiting song row carries the OLD publisher in authority_json.
+  // The notice must only ever show the live publisher from ports.publisher (or none), never the old row's address.
+  const songFundsAt = baseNow - 15 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO media_submissions(
+        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+        object_key,upload_state,created_at,sealed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "sub-eth-funds",
+      member.accountId,
+      publicId(),
+      h("post-eth-funds"),
+      "idem-eth-funds",
+      h("req-eth-funds"),
+      "{}",
+      member.wallet,
+      "{}",
+      h("audio-eth-funds"),
+      1024,
+      "uploads/eth-funds.mp3",
+      "sealed",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO publication_jobs(
+        job_id,submission_id,input_hash,authority_json,phase,progress_json,
+        due_at,error_code,created_at,updated_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "job-eth-funds",
+      "sub-eth-funds",
+      h("in-eth-funds"),
+      JSON.stringify({
+        communityId: COMMUNITY_ID,
+        publisher: oldPublisher.address.toLowerCase(),
+      }),
+      "publication",
+      "{}",
+      songFundsAt,
+      "publication_publisher_balance_low",
+      songFundsAt,
+      songFundsAt,
+    )
+    .run();
+
+  const namedRequest = (
+    who: { accountId: string; wallet: Address },
+    blocked = false,
+  ) => {
+    const req = new Request(`${ORIGIN}/api/notifications`);
+    const session: AccountSession = {
+      session_hash: h(`sess-${who.accountId}-${blocked}`),
+      account_id: who.accountId,
+      author_id: publicId(),
+      binding_id: h(`bind-${who.accountId}`),
+      wallet: who.wallet,
+      csrf_token: "",
+      expires_at: baseNow + 3_600_000,
+      ...(blocked ? { blocked: true as const } : {}),
+    };
+    bindMemberAction(req, context, session);
+    return req;
+  };
+
+  const drawingSince = baseNow - 20 * MINUTE;
+  const storageFullAt = baseNow - 8 * MINUTE;
+  const readNamed = async (
+    who: { accountId: string; wallet: Address },
+    options: {
+      blocked?: boolean;
+      rewards?: RewardsProfile;
+      withPublisher?: boolean;
+      withKnownController?: boolean;
+      withWarnings?: boolean;
+      extraFailing?: { job: "drawing" | "posts"; since: number; code?: string }[];
+    } = {},
+  ) => {
+    let controllerCalls = 0;
+    let ownerPortCalls = 0;
+    const withWarnings = options.withWarnings ?? true;
+    const response = await communityNotificationsApi(namedRequest(who, options.blocked), {
+      db,
+      context,
+      rewards: options.rewards ?? rewardsProfile,
+      dance: true,
+      failing: () => {
+        ownerPortCalls++;
+        return withWarnings
+          ? [
+              { job: "drawing", since: drawingSince, code: "drawing_balance_low" },
+              ...(options.extraFailing ?? []),
+            ]
+          : [];
+      },
+      storagePlanFull: async () => {
+        ownerPortCalls++;
+        return withWarnings ? storageFullAt : null;
+      },
+      speechRefused: async () => {
+        ownerPortCalls++;
+        return withWarnings ? baseNow - 10 * MINUTE : null;
+      },
+      knownController: options.withKnownController === false ? undefined : () => owner.wallet,
+      controller: async () => {
+        controllerCalls++;
+        return owner.wallet;
+      },
+      publisher: options.withPublisher === false
+        ? undefined
+        : async () => {
+            ownerPortCalls++;
+            return publisherAccount.address.toLowerCase();
+          },
+      now: () => baseNow,
+    });
+    assert.equal(response.status, 200);
+    const raw = await response.text();
+    return {
+      raw,
+      items: (JSON.parse(raw) as CommunityNotifications).items,
+      controllerCalls,
+      ownerPortCalls,
+    };
+  };
+
+  // Owner at .eth page receives owner notices + prize_claimed_at_site (never prize_claimed,
+  // so old .eth pages 202dbf89c / 6f88ae7ac never render a dead /operator/rewards link),
+  // carries the live publisher (never the old row's publisher), and strips unsafe failure codes.
+  const ownerNamed = await readNamed(owner, {
+    extraFailing: [{ job: "posts", since: baseNow - 25 * MINUTE, code: "/etc/secrets/key.pem sk-secret" }],
+  });
+  assert.equal(ownerNamed.controllerCalls, 1, "known owner is checked freshly");
+  assert.equal(ownerNamed.raw.includes("/etc/secrets"), false);
+  assert.equal(ownerNamed.raw.includes("sk-secret"), false);
+  assert.equal(ownerNamed.raw.toLowerCase().includes(oldPublisher.address.toLowerCase()), false);
+  assert.equal(ownerNamed.raw.toLowerCase().includes(member.wallet), false);
+  assert.equal(ownerNamed.raw.includes(member.accountId), false);
+  assert.deepEqual(ownerNamed.items, [
+    { kind: "prize_claimed_at_site", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+    { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+    { kind: "speech_refused", id: String(baseNow - 10 * MINUTE), at: baseNow - 10 * MINUTE },
+    {
+      kind: "posting_funds_low",
+      id: String(songFundsAt),
+      at: songFundsAt,
+      account: getAddress(publisherAccount.address),
+    },
+    {
+      kind: "site_job_failing",
+      id: `drawing:${drawingSince}:drawing_balance_low`,
+      at: drawingSince,
+      job: "drawing",
+      reason: "drawing_balance_low",
+      account: getAddress(drawingAccount.address),
+    },
+    {
+      kind: "site_job_failing",
+      id: `posts:${baseNow - 25 * MINUTE}`,
+      at: baseNow - 25 * MINUTE,
+      job: "posts",
+    },
+  ]);
+
+  // Without ports.publisher, posting_funds_low omits account completely (never falls back to oldPublisher).
+  const ownerNoPublisher = await readNamed(owner, { withPublisher: false });
+  assert.equal(ownerNoPublisher.raw.toLowerCase().includes(oldPublisher.address.toLowerCase()), false);
+  assert.deepEqual(
+    ownerNoPublisher.items.find((item) => item.kind === "posting_funds_low"),
+    { kind: "posting_funds_low", id: String(songFundsAt), at: songFundsAt },
+  );
+
+  // Ordinary member at .eth page with knownController makes ZERO controller calls and ZERO owner-port
+  // calls, with identical calls and answers whether warnings exist or not.
+  const memberWithWarnings = await readNamed(member, { withWarnings: true });
+  const memberWithoutWarnings = await readNamed(member, { withWarnings: false });
+  assert.deepEqual(memberWithWarnings.items, []);
+  assert.deepEqual(memberWithoutWarnings.items, []);
+  assert.equal(memberWithWarnings.controllerCalls, 0);
+  assert.equal(memberWithoutWarnings.controllerCalls, 0);
+  assert.equal(memberWithWarnings.ownerPortCalls, 0);
+  assert.equal(memberWithoutWarnings.ownerPortCalls, 0);
+
+  // Even without knownController, an ordinary member makes the exact same calls with or without warnings.
+  const memberUnknownWith = await readNamed(member, { withKnownController: false, withWarnings: true });
+  const memberUnknownWithout = await readNamed(member, { withKnownController: false, withWarnings: false });
+  assert.equal(memberUnknownWith.controllerCalls, memberUnknownWithout.controllerCalls);
+  assert.equal(memberUnknownWith.ownerPortCalls, 0);
+  assert.equal(memberUnknownWithout.ownerPortCalls, 0);
+
+  // Blocked owner fails the owner-moderation check: zero controller calls, zero owner notices.
+  const blockedOwner = await readNamed(owner, { blocked: true });
+  assert.deepEqual(blockedOwner.items, []);
+  assert.equal(blockedOwner.controllerCalls, 0);
+  assert.equal(blockedOwner.ownerPortCalls, 0);
+
+  // A separate rewards operator who is NOT the controller does not receive prize_claimed_at_site at .eth,
+  // while still receiving prize_claimed on the canonical site.
+  const separateRewards: RewardsProfile = { ...rewardsProfile, operatorWallet: otherOp.wallet };
+  assert.deepEqual((await readNamed(otherOp, { rewards: separateRewards })).items, []);
+  const canonicalOther = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: otherOp.cookie } }),
+    {
+      db,
+      context,
+      rewards: separateRewards,
+      dance: true,
+      knownController: () => owner.wallet,
+      controller: async () => owner.wallet,
+      now: () => baseNow,
+    },
+  );
+  assert.deepEqual(((await canonicalOther.json()) as CommunityNotifications).items, [
+    { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+  ]);
 });

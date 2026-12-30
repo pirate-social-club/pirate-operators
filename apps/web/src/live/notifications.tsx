@@ -4,6 +4,7 @@
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
+import { buttonVariants } from "../design-system.ts";
 import { FailedRecording } from "./failed-recording.tsx";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import type { LocaleCode, MessageCatalog } from "../locale.ts";
@@ -18,6 +19,7 @@ import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
 import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { firstWeekNoticeRow } from "./first-week-notices.ts";
+import { publicService } from "./member-service.ts";
 import { matchesNotificationViewer, notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
 import { sameValues } from "./same-values.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
@@ -146,7 +148,7 @@ const videoAdvice = (reason?: string) => {
     case "media_source_too_short":
       return "It was shorter than your part of the song. Post a longer one.";
     case "media_video_invalid":
-      return "Post an MP4, MOV or WebM video.";
+      return "Post an MP4 or MOV video.";
     case "song_withdrawn":
       return "This song is no longer available.";
     default:
@@ -160,8 +162,10 @@ const ownerNotices = {
   en: {
     post_room_low:
       `Less than ${postRoomLowGiB} GiB is left for new posts. Free some disk space or use a larger disk before posting stops.`,
-    posting_funds_low:
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
+    posting_funds_low: (account?: string) =>
+      account
+        ? `The posting account is low on ETH. Add ETH to ${account}. Waiting posts go on by themselves.`
+        : "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves.",
     speech_refused:
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     ens_page:
@@ -176,8 +180,10 @@ const ownerNotices = {
   ar: {
     post_room_low:
       `بقي أقل من ${postRoomLowGiB} GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.`,
-    posting_funds_low:
-      "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
+    posting_funds_low: (account?: string) =>
+      account
+        ? `رصيد ETH في حساب النشر منخفض. أضف ETH إلى ${account}. تُستكمل المنشورات المنتظرة تلقائيًا.`
+        : "رصيد ETH في حساب النشر منخفض. أضف ETH إليه. تُستكمل المنشورات المنتظرة تلقائيًا.",
     speech_refused:
       "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     ens_page:
@@ -190,6 +196,41 @@ const ownerNotices = {
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
 } as const;
+
+const copyWords = {
+  en: { copy: "Copy address", copied: "Copied", failed: "Couldn’t copy" },
+  ar: { copy: "انسخ العنوان", copied: "تم النسخ", failed: "تعذّر النسخ" },
+} as const;
+
+function CopyAddress(props: { address: string; describedBy: string; locale: LocaleCode }) {
+  const [state, setState] = createSignal<"copy" | "copied" | "failed">("copy", { ownedWrite: true });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => { if (timer) clearTimeout(timer); });
+  const copy = async () => {
+    try {
+      const clipboard = navigator.clipboard;
+      if (!clipboard?.writeText) throw new Error("clipboard_unavailable");
+      await clipboard.writeText(props.address);
+      setState("copied");
+    } catch {
+      setState("failed");
+    }
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => setState("copy"), 2_000);
+  };
+  return (
+    <div class="ms-13 pb-3" aria-live="polite">
+      <button
+        type="button"
+        aria-describedby={props.describedBy}
+        class={buttonVariants({ variant: "secondary" })}
+        onClick={() => void copy()}
+      >
+        {copyWords[props.locale][state()]}
+      </button>
+    </div>
+  );
+}
 
 const commentNotices = {
   en: {
@@ -210,6 +251,8 @@ interface NotificationsProps {
   refreshMediaAccount?: () => Promise<void>;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
+  /** Override for tests; defaults to whether this page is served at a named .eth address. */
+  namedPage?: boolean;
 }
 
 export function LiveNotifications(props: NotificationsProps) {
@@ -241,13 +284,17 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
     rememberNotifications(communityId, authorId, pending);
     pending = undefined;
   };
+  const namedPage = props.namedPage ?? Boolean(publicService);
+  const copyAction = (address: string, describedBy: string) => () => (
+    <CopyAddress address={address} describedBy={describedBy} locale={locale} />
+  );
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
       id: mark(item),
       age: compactRelativeTime(new Date(item.at).toISOString()) ?? "",
       unread,
     };
-    const firstWeek = firstWeekNoticeRow(item, shared, liveStatusLocale());
+    const firstWeek = firstWeekNoticeRow(item, shared, liveStatusLocale(), { namedPage, copyAction });
     if (firstWeek) return firstWeek;
     if (item.kind === "claim_ready")
       return {
@@ -281,7 +328,12 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
     if (item.kind === "site_job_failing")
       return { ...shared, tone: "problem", text: siteJobNotice(locale, item.job, item.reason) };
     if (item.kind === "posting_funds_low")
-      return { ...shared, tone: "problem", text: notices.posting_funds_low };
+      return {
+        ...shared,
+        tone: "problem",
+        text: notices.posting_funds_low(item.account),
+        ...(item.account ? { action: copyAction(item.account, shared.id) } : {}),
+      };
     if (item.kind === "speech_refused")
       return { ...shared, tone: "problem", text: notices.speech_refused };
     if (item.kind === "removal_unfinished")
@@ -290,14 +342,30 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         tone: "problem",
         text: "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.",
       };
-    if (item.kind === "dances_waiting") {
-      const days = Math.floor((item.firstEndsAt - Date.now()) / 86_400_000),
-        left = days > 1 ? `in ${days} days` : days === 1 ? "in 1 day" : "today";
+    if (item.kind === "dances_waiting" || item.kind === "dances_waiting_at_site") {
+      const atSite = namedPage || item.kind === "dances_waiting_at_site";
+      const days = Math.floor((item.firstEndsAt - Date.now()) / 86_400_000);
+      if (locale === "ar") {
+        const leftAr = days > 1 ? `خلال ${days} أيام` : days === 1 ? "خلال يوم واحد" : "اليوم";
+        const baseAr = item.count === 1
+          ? `رقصة واحدة بانتظار المراجعة. تنتهي ${leftAr}.`
+          : `${item.count} رقصات بانتظار المراجعة. تنتهي الأولى ${leftAr}.`;
+        return {
+          ...shared,
+          tone: "neutral",
+          text: atSite ? `${baseAr} افتح الموقع على جهاز الكمبيوتر.` : baseAr,
+          ...(atSite ? {} : { href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href }),
+        };
+      }
+      const left = days > 1 ? `in ${days} days` : days === 1 ? "in 1 day" : "today";
+      const base = item.count === 1
+        ? `1 dance to review. It expires ${left}.`
+        : `${item.count} dances to review. The first expires ${left}.`;
       return {
         ...shared,
         tone: "neutral",
-        text: item.count === 1 ? `1 dance to review. It expires ${left}.` : `${item.count} dances to review. The first expires ${left}.`,
-        href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href,
+        text: atSite ? `${base} Open the site at your computer.` : base,
+        ...(atSite ? {} : { href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href }),
       };
     }
     if (item.kind === "video_failed") {

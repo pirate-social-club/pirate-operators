@@ -1,6 +1,8 @@
 // Ways first-week owner bell notices can fail:
-// 1. A claimed prize does not link to /operator/rewards or drops its amount.
-// 2. Low drawing ETH falls back to generic "isn't working" or raw error codes.
+// 1. A claimed prize does not link to /operator/rewards on the canonical site,
+//    leaves a dead link on the .eth page, or drops its amount.
+// 2. Low drawing ETH falls back to generic "isn't working" or raw error codes,
+//    omits the account address or Copy button, or omits that waiting drawings go on by themselves.
 // 3. Full Filebase storage plan omits "Raise the plan in the same Filebase account."
 // 4. A song waiting over an hour for its check or any other notice lacks short
 //    English and Arabic RTL wording, or mentions "Settings" or "Pirate".
@@ -11,6 +13,7 @@ import { LiveNotifications } from "../src/live/notifications.tsx";
 
 const communityId = "0x" + "1".repeat(64);
 const authorId = "0x" + "2".repeat(64);
+const drawingAddress = "0x1111111111111111111111111111111111111111";
 const originalUrl = location.href;
 let dispose: (() => void) | undefined;
 
@@ -24,7 +27,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const items = () => [
+const items = (withAddress = true) => [
   { kind: "prize_claimed", id: "credit-1", at: Date.now() - 60_000, amountAtomic: "5000000", tokenDecimals: 6 },
   {
     kind: "site_job_failing",
@@ -32,6 +35,7 @@ const items = () => [
     at: Date.now() - 120_000,
     job: "drawing",
     reason: "drawing_balance_low",
+    ...(withAddress ? { account: drawingAddress } : {}),
   },
   {
     kind: "site_job_failing",
@@ -53,7 +57,9 @@ const items = () => [
   { kind: "phone_certificate_late", id: "6", at: Date.now() - 300_000 },
 ];
 
-test("first-week owner bell notices render clearly in English with rewards link and no raw codes", async () => {
+test("first-week owner bell notices render clearly in English with rewards link, copyable drawing address, and no raw codes", async () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
@@ -63,7 +69,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
   expect(texts).toEqual([
     "A 5 test USDm prize was claimed and is waiting for payment. 1m",
-    "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds. 2m",
+    `The drawing account is low on ETH. Add ETH to ${drawingAddress}. If you add it in time, the drawing goes on by itself; if the deadline passes, that round pays nobody. 2m`,
     "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it. 2m",
     "Network fees are above 0.3 gwei, so the prize drawing is waiting to finish its on-chain step (opening, seal, or missed-round record). If a seal misses its deadline, that round pays nobody and the prize stays with the community. 2m",
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
@@ -72,13 +78,18 @@ test("first-week owner bell notices render clearly in English with rewards link 
     "The certificate for your .eth page on phones wasn’t renewed in time. When it runs out, the page stops working on phones; ask your server operator to check port 80. 5m",
   ]);
   expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
+  const copyButton = rows[1]!.querySelector("button")!;
+  expect(copyButton.textContent?.trim()).toBe("Copy address");
+  copyButton.click();
+  await vi.waitFor(() => expect(copyButton.textContent?.trim()).toBe("Copied"));
+  expect(writeText).toHaveBeenCalledWith(drawingAddress);
   for (const text of texts) {
     expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
   }
 });
 
 test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
-  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items(false) }));
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
@@ -89,7 +100,7 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
-    "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد. 2m",
+    "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. إذا أضفته في الوقت المناسب، يُستكمل السحب تلقائيًا؛ وإذا فات الموعد، لا تدفع تلك الجولة لأحد. 2m",
     "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر. 2m",
     "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر سحب الجوائز إتمام خطوته على السلسلة (الفتح أو الختم أو تسجيل الجولة الفائتة). إذا فات موعد الختم لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع. 2m",
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
@@ -101,4 +112,37 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   for (const text of texts) {
     expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
   }
+});
+
+test("at the .eth page, prize_claimed_at_site has no dead link and tells the owner to open the site at their computer", async () => {
+  const ethPrize = {
+    kind: "prize_claimed_at_site",
+    id: "credit-1",
+    at: Date.now() - 60_000,
+    amountAtomic: "5000000",
+    tokenDecimals: 6,
+  };
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: [ethPrize] }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(1));
+
+  const row = host.querySelector("li")!;
+  expect(row.querySelector("a")?.getAttribute("href")).toBeNull();
+  expect(row.querySelector("span.flex-1")!.textContent!.trim()).toBe(
+    "A 5 test USDm prize was claimed and is waiting for payment. Open the site at your computer. 1m",
+  );
+
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(1));
+
+  const arRow = host.querySelector("li")!;
+  expect(arRow.querySelector("a")?.getAttribute("href")).toBeNull();
+  expect(arRow.querySelector('span[lang="ar"][dir="rtl"]')!.textContent!.trim()).toBe(
+    "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. افتح الموقع على جهاز الكمبيوتر. 1m",
+  );
 });
