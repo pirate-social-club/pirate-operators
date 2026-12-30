@@ -337,7 +337,7 @@ export function SheetMessage(props: {
         aria-busy={props.kind === "waiting" ? "true" : undefined}>
         <StatusGlyph kind={props.kind} class={props.kind === "waiting" ? "text-primary" : undefined} />
         <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{props.title}</bdi></ModalTitle>
-        <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p>
+        <Show when={props.line}><p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p></Show>
       </div>
       <Show when={props.kind !== "waiting" || props.leave}>
         <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>
