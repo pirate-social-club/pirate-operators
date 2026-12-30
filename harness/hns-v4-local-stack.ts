@@ -97,11 +97,11 @@ function resolveAnvilBin(): string {
   return "anvil";
 }
 
-async function startAnvil(): Promise<{ child: ChildProcess; port: number; rpcUrl: string }> {
+async function startAnvil(initialTimestamp?: number): Promise<{ child: ChildProcess; port: number; rpcUrl: string }> {
   const anvilBin = resolveAnvilBin();
   const child = spawn(
     anvilBin,
-    ["--port", "0", "--accounts", "15", "--slots-in-an-epoch", "1", "--code-size-limit", "524288"],
+    ["--port", "0", "--accounts", "15", "--slots-in-an-epoch", "1", "--code-size-limit", "524288", ...(initialTimestamp !== undefined ? ["--timestamp", String(initialTimestamp)] : [])],
     { stdio: ["ignore", "pipe", "ignore"] },
   );
   let stdoutBuf = "";
@@ -173,8 +173,8 @@ export async function createClaimsD1(): Promise<{ db: D1Database; dispose: () =>
   }
 }
 
-export async function startLocalV4Stack() {
-  const { child: anvil, port, rpcUrl } = await startAnvil();
+export async function startLocalV4Stack(options?: { initialTimestamp?: number }) {
+  const { child: anvil, port, rpcUrl } = await startAnvil(options?.initialTimestamp);
   const d1 = await createClaimsD1();
   const dispose = async () => {
     await d1.dispose();
