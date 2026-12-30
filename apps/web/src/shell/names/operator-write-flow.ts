@@ -21,7 +21,6 @@ import { buildWriteReview, doesSafeSnapshotMatchRequest } from "./operator-write
 
 import {
   OperatorSaveStore,
-  sameAttempt,
   sameDelivery,
   hasPendingReceipt,
   writeStorageKey,
@@ -1002,12 +1001,15 @@ export class OperatorWriteController {
       // Confirm and Save again apply only to the exact attempt shown before the lock.
       const stored = this.store.inspect(tld).active;
       run.prior = stored;
+      const reviewedReplacement = action.kind === "again" && reviewedAttempt &&
+        reviewedAttempt.attemptId === expectedAttemptId && reviewedAttempt.planId === uncertainPlanId &&
+        reviewedAttempt.stepIndex === confirmedStep && this.store.matches(stored, reviewedAttempt);
       if (stored) {
         const sameStep = stored.attemptId === expectedAttemptId && stored.planId === uncertainPlanId &&
           stored.stepIndex === confirmedStep;
         const confirm = action.kind === "confirm" && sameStep && stored.state === "next_part";
-        const replace = action.kind === "again" && sameStep && againReview && stored.request &&
-          (stored.state === "pending_send" || stored.state === "conflict") && sameAttempt(stored, reviewedAttempt) &&
+        const replace = reviewedReplacement && againReview && stored.request &&
+          (stored.state === "pending_send" || stored.state === "conflict") &&
           sameBinding(againReview, stored.request.review) &&
           isStrictlyNewerBlock(againReview.safeBlockNumber,
             maxBlockNumber(stored.checkedBlockNumber, stored.request.review.safeBlockNumber));
@@ -1015,10 +1017,8 @@ export class OperatorWriteController {
           this.adoptCurrentAttempt(stored, { openSheet: true, keepReleaseLock: s.releaseLock });
           return;
         }
-      } else if (expectedAttemptId && (action.kind === "again" || action.kind === "confirm")) {
-        this.endSession(s);
-        this.callbacks.onStateChange();
-        this.callbacks.onSaveConflict(tld);
+      } else if (expectedAttemptId && (action.kind === "confirm" || (action.kind === "again" && !reviewedReplacement))) {
+        this.showChanged(s);
         return;
       }
 
@@ -1031,7 +1031,9 @@ export class OperatorWriteController {
         }
         s.initialRequest = { review: againReview, changes: replacement.changes };
         s.baseline = replacement.baseline;
-        s.supersededPlanId = uncertainPlanId ?? s.supersededPlanId;
+        s.activeAttemptId = stored?.attemptId ?? null;
+        s.supersededPlanId = stored?.planId ?? uncertainPlanId;
+        s.saved = stored?.stepIndex ?? s.saved;
         s.planId = null;
         await this.runPreview(s, run);
       } else if (action.kind === "confirm") {
@@ -1097,6 +1099,14 @@ export class OperatorWriteController {
     const fn = s.releaseLock;
     s.releaseLock = null;
     fn?.();
+  }
+
+  private showChanged(s: TldSaveSession): void {
+    this.clearTimers(s);
+    this.releaseSaveLock(s);
+    s.phase = "changed";
+    this.callbacks.onStateChange();
+    this.callbacks.onSaveConflict(s.tld);
   }
 
   private endSession(s: TldSaveSession): void {
@@ -1427,7 +1437,9 @@ export class OperatorWriteController {
   private adoptLatePersistedHashIfPresent(s: TldSaveSession, attemptId: string | null): boolean {
     if (!attemptId) return false;
     const current = this.store.inspect(s.tld).active;
-    if (!current || current.attemptId !== attemptId) return false;
+    if (!current) return false;
+    if (current.attemptId !== attemptId && (s.run.prior?.attemptId !== attemptId ||
+        this.store.afterDeclines(s.run.prior)?.attemptId !== current.attemptId)) return false;
     if (current.state === "pending_send" || current.state === "conflict") return false;
     this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
     return true;
@@ -1455,9 +1467,13 @@ export class OperatorWriteController {
     if (!request) return;
     this.callbacks.onSnapshot?.(s.tld, fresh);
     const check = validateReplacementSnapshot(request, fresh, s.stepCheckedBlock, s.baseline);
-    s.run.prior = this.store.inspect(s.tld).active;
-    // Legacy data may still be checked explicitly, but never authorizes a new wallet call.
-    const awaitingReceipt = s.run.prior && s.run.prior.attemptId === s.activeAttemptId && hasPendingReceipt(s.run.prior);
+    const current = this.store.inspect(s.tld).active;
+    // Keep the reviewed chain through stale previews. A fresh policy read alone
+    // cannot explain a missing attempt or an unexpected change of predecessor.
+    if (current && current.attemptId === s.activeAttemptId && s.run.prior?.attemptId !== s.activeAttemptId) {
+      s.run.prior = current;
+    }
+    const awaitingReceipt = current && current.attemptId === s.activeAttemptId && hasPendingReceipt(current);
     const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
     const eligible = check.status === "eligible" && !awaitingReceipt;
     s.replacement = eligible ? {
@@ -2130,12 +2146,9 @@ export class OperatorWriteController {
       }
       try {
         const current = this.store.inspect(s.tld).active;
-        if (!sameAttempt(current, run.prior)) {
+        if (!this.store.matches(current, run.prior)) {
           if (current) this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
-          else {
-            this.endSession(s);
-            this.callbacks.onStateChange();
-          }
+          else this.showChanged(s);
           return;
         }
         await this.wallet.switchChain(ready.call.chainId);
@@ -2265,7 +2278,7 @@ export class OperatorWriteController {
           const reserved = this.store.inspect(s.tld).active;
           if (!reserved || reserved.attemptId !== attemptId || reserved.planId !== ready.planId ||
               reserved.stepIndex !== ready.completed || reserved.state !== "pending_send" ||
-              reserved.transactionHash !== null || !sameAttempt(reserved.fallback, run.prior)) return false;
+              reserved.transactionHash !== null || !this.store.matches(reserved.fallback, run.prior)) return false;
           if (s.phase === "unsure") return false;
           if (s.walletDeadlineMonoMs !== null && this.monotonicNowMs() >= s.walletDeadlineMonoMs) {
             return false;
@@ -2320,21 +2333,12 @@ export class OperatorWriteController {
 
     const declined = sendResult.status === "rejected" || sendResult.status === "wrong-wallet" ||
       sendResult.status === "failed" || sendResult.status === "cancelled";
-    const removed = declined && this.store.apply(s.tld, { kind: "decline", id: attemptId, expected: attemptBase });
+    if (declined) this.store.apply(s.tld, {
+      kind: "decline", id: attemptId, expected: attemptBase, rejected: sendResult.status === "rejected",
+    });
 
     if (!isStillActiveRun) {
       const owner = this.sessions.get(s.tld);
-      const prior = owner?.run.prior;
-      // Save again may be awaiting preview or the adapter's final account read.
-      // Only an observed, persisted decline can advance its expected predecessor.
-      if (removed && owner?.releaseLock && !owner.run.promptCancelled &&
-          prior?.state === "pending_send" && prior.attemptId === attemptId &&
-          prior.planId === ready.planId && prior.stepIndex === ready.completed &&
-          ((owner.phase === "preparing" && owner.activeAttemptId === attemptId) ||
-           (owner.phase === "wallet" && owner.run.unissuedReservationId !== null &&
-            owner.run.unissuedReservationId === owner.activeAttemptId))) {
-        owner.run.prior = prior.fallback ?? null;
-      }
       // A newer prompt can decline first, leaving this attempt adopted by a
       // different run. Only that exact owner may dismiss its now-empty recovery.
       if (declined && owner?.phase === "unsure" && owner.activeAttemptId === attemptId &&
@@ -2381,6 +2385,7 @@ export class OperatorWriteController {
         }
         if (sendResult.status === "cancelled") {
           if (ready.completed > 0) s.phase = "next";
+          else if (isPromptAllowed()) this.showChanged(s);
           else this.endSession(s);
         } else if (sendResult.status === "rejected") {
           this.releaseSaveLock(s);

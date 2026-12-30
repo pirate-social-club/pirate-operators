@@ -29,7 +29,7 @@ interface SaveRecord {
 
 type Event =
   | { kind: "reserve"; expected: ActiveSave | null; attempt: OperatorCurrentAttemptRecord }
-  | { kind: "decline"; id: string; expected?: Pick<ActiveSave, "planId" | "stepIndex"> }
+  | { kind: "decline"; id: string; expected?: OperatorCurrentAttemptRecord; rejected?: boolean }
   | { kind: "finish"; id: string; expected?: ActiveSave | null }
   | { kind: "hash"; item: HashDelivery }
   | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
@@ -112,7 +112,8 @@ function transition(active: ActiveSave, event: Event): ActiveSave | null {
   }
   if (event.kind === "decline") {
     if (active.state !== "pending_send" || active.transactionHash !== null) return active;
-    if (event.expected && (event.expected.planId !== active.planId || event.expected.stepIndex !== active.stepIndex)) return active;
+    if (event.expected && (event.expected.planId !== active.planId || event.expected.stepIndex !== active.stepIndex ||
+        event.expected.createdAtMs !== active.createdAtMs)) return active;
     return active.fallback ?? null;
   }
   if (event.kind === "finish") {
@@ -141,11 +142,13 @@ function transition(active: ActiveSave, event: Event): ActiveSave | null {
   return null;
 }
 
-export function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave | null): boolean {
+function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave | null): boolean {
   return !active || !expected ? !active && !expected :
     active.attemptId === expected.attemptId && active.planId === expected.planId &&
     active.stepIndex === expected.stepIndex && active.state === expected.state &&
-    active.transactionHash === expected.transactionHash && !hasPendingReceipt(active);
+    active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
+    active.state !== "delivering" && active.state !== "confirming" &&
+    sameAttempt(active.fallback, expected.fallback ?? null);
 }
 
 function confirmations(active: ActiveSave | null): HashDelivery[] {
@@ -189,17 +192,40 @@ function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   return { active, unacked, receipts };
 }
 
+// Proof stays in this storage adapter's lifetime, including controller remounts.
+// Eviction can only force a fresh review, never authorize a wallet call.
+const MAX_RECENT_DECLINES = 64;
+const recentDeclines = new WeakMap<OperatorWriteStorage, Map<string, number>>();
+
+function attemptKey(item: Pick<HashDelivery, "tld" | "attemptId" | "planId" | "stepIndex">): string {
+  return JSON.stringify([item.tld, item.attemptId, item.planId, item.stepIndex]);
+}
+
 const memory = new WeakMap<OperatorWriteStorage, Map<string, { raw: string | null; record: SaveRecord }>>();
 
 /** The only writer of the per-TLD save. All transitions start from a fresh read.
  * If persistence fails after send, share the evidence with remounted controllers. */
 export class OperatorSaveStore {
   private readonly pending;
+  private readonly declines: Map<string, number>;
   private readonly storage: OperatorWriteStorage;
   constructor(storage: OperatorWriteStorage) {
     this.storage = storage;
+    this.declines = recentDeclines.get(storage) ?? new Map<string, number>();
+    recentDeclines.set(storage, this.declines);
     this.pending = memory.get(storage) ?? new Map<string, { raw: string | null; record: SaveRecord }>();
     memory.set(storage, this.pending);
+  }
+
+  afterDeclines(seen: ActiveSave | null): ActiveSave | null {
+    if (!seen || seen.state !== "pending_send" || seen.transactionHash !== null) return seen;
+    const fallback = this.afterDeclines(seen.fallback ?? null);
+    if (this.declines.get(attemptKey(seen)) === seen.createdAtMs) return fallback;
+    return fallback === (seen.fallback ?? null) ? seen : { ...seen, fallback: fallback ?? undefined };
+  }
+
+  matches(active: ActiveSave | null | undefined, seen: ActiveSave | null): boolean {
+    return sameAttempt(active, this.afterDeclines(seen));
   }
 
   private read(tld: string): { raw: string | null; record: SaveRecord; legacy: boolean } {
@@ -270,9 +296,15 @@ export class OperatorSaveStore {
     try {
       const current = this.read(tld);
       raw = current.raw;
+      if (event.kind === "hash") this.declines.delete(attemptKey(event.item));
+      if (event.kind === "reserve") event = { ...event, expected: this.afterDeclines(event.expected) };
       record = reduce(current.record, event);
       if (!record || record === current.record) return false;
       if (this.persist(tld, record, event.kind === "reserve")) {
+        if (event.kind === "decline" && event.rejected && event.expected) {
+          this.declines.set(attemptKey(event.expected), event.expected.createdAtMs);
+          if (this.declines.size > MAX_RECENT_DECLINES) this.declines.delete(this.declines.keys().next().value!);
+        }
         if (current.legacy) this.storage.removeItem(writeDeliveryQueueKey(tld));
         return true;
       }
