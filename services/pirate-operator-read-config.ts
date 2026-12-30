@@ -167,7 +167,7 @@ export function checkOperatorReadEnrollment(config: PirateClaimServerConfig, par
       communityId: config.authorization.communityId, chainId, registry, deploymentBlock: deployment.blockNumber,
     });
     const rows = db?.listTlds({ includeRetired: true }) ?? [];
-    check(bound || !rows.length, "stored enrollment has no scope");
+    check(!db || bound, "stored enrollment has no scope");
     const byTld = new Map(rows.map(row => {
       check(row.namespaceId === sharedNamespaceIdFor(row.tld), "stored namespace mismatch");
       return [row.tld, row] as const;
@@ -175,7 +175,10 @@ export function checkOperatorReadEnrollment(config: PirateClaimServerConfig, par
     for (const [tld, plan] of Object.entries(expected)) {
       const row = byTld.get(tld);
       check((row?.enrollmentEpoch ?? 1) === plan.enrollmentEpoch, "enrollment epoch mismatch");
-      if (!row) continue;
+      if (!row) {
+        check((db?.installationSequence ?? 1) === 1, "missing restored enrollment");
+        continue;
+      }
       check(!row.retired && row.authorizationJson &&
         scopeHash(config, parseAuth(row.authorizationJson)) === plan.scopeAuthorizationHash, "stored authorization mismatch");
       if (row.zonePolicyJson !== null && plan.records) checkStoredZone(row.zonePolicyJson, plan.records);

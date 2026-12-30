@@ -6,6 +6,7 @@
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import { getAddress, keccak256, stringToHex, type Address, type Hex } from "viem";
+import { assertActiveReader, inspectInstallation } from "./restore-hold.ts";
 import { parseTldLabel } from "./name-label.ts";
 import { sharedNameKeyFor, sharedNamespaceIdFor, sharedTokenIdFor, V4RegistryError } from "./v4-codec.ts";
 
@@ -759,6 +760,7 @@ export async function readHostedOwnersFromClaimsDb(db: D1Database, tld: string):
 }
 
 export interface ReadOnlyClaimsDbHandle {
+  readonly installationSequence?: number;
   assertScopeMatches(expected: ClaimsDbScopeExpectation): BoundClaimsDbScope | null;
   listTlds(options?: { includeRetired?: boolean }): StoredTldRecord[];
   readHostedOwners(tld: string): Map<string, string>;
@@ -802,6 +804,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
   const trimmed = sqlitePath.trim();
   if (!trimmed) throw new Error("invalid_config: claimsDbPath must be non-empty");
   const sqlite = new DatabaseSync(trimmed, { readOnly: true });
+  let installation: ReturnType<typeof inspectInstallation>;
   try {
     sqlite.exec("PRAGMA busy_timeout = 5000;");
     const existing = new Set<string>(
@@ -822,13 +825,17 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
         `claims_schema_missing_tables: ${trimmed} is missing required tables (${missing.join(", ")})`,
       );
     }
+    installation = inspectInstallation(sqlite);
+    if (installation && installation.state !== "active") throw new Error("restore_hold");
   } catch (err) {
     sqlite.close();
     throw err;
   }
+  const requireActive = () => assertActiveReader(sqlite, installation?.generation);
   let closed = false;
 
   const listSelectedHandlesForTldSync = (tld: string, communityId?: Hex): ActiveSelectedHandleRecord[] => {
+    requireActive();
     const normalizedTld = parseTldLabel(tld);
     if (!normalizedTld) return [];
     const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
@@ -861,7 +868,9 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
   };
 
   return {
+    installationSequence: installation?.sequence,
     assertScopeMatches(expected: ClaimsDbScopeExpectation): BoundClaimsDbScope | null {
+      requireActive();
       const scopeRow = sqlite
         .prepare("SELECT community_id, chain_id, registry, deployment_block FROM pirate_v5_db_scope WHERE id=1")
         .get() as { community_id: string; chain_id: number; registry: string; deployment_block: string } | undefined;
@@ -911,6 +920,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       };
     },
     listTlds(options: { includeRetired?: boolean } = {}): StoredTldRecord[] {
+      requireActive();
       const where = options.includeRetired ? "" : "WHERE retired = 0";
       const rows = sqlite
         .prepare(
@@ -922,6 +932,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       return rows.map((r) => mapRow(Object.assign({}, r)));
     },
     listSelectedHandlesForName(tld: string, label: string, communityId?: Hex): ActiveSelectedHandleRecord[] {
+      requireActive();
       const normalizedTld = parseTldLabel(tld);
       if (!normalizedTld) return [];
       const normalizedLabel = label.trim().toLowerCase();
@@ -955,6 +966,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
     },
     listSelectedHandlesForTld: listSelectedHandlesForTldSync,
     readSelectionRevisionDigestForTld(tld: string): string {
+      requireActive();
       const normalizedTld = parseTldLabel(tld);
       if (!normalizedTld) return "";
       const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
@@ -991,6 +1003,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       });
     },
     readIndexedLabelsForTld(tld: string) {
+      requireActive();
       const normalizedTld = parseTldLabel(tld);
       if (!normalizedTld) return { ready: false, cursorBlock: null, cursorBlockHash: null, labels: [] };
       const namespaceId = sharedNamespaceIdFor(normalizedTld).toLowerCase();
@@ -1035,6 +1048,7 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       return out;
     },
     findClaimedName(tld: string, label: string) {
+      requireActive();
       const normalizedTld = parseTldLabel(tld);
       if (!normalizedTld) return null;
       const normalizedLabel = label.trim().toLowerCase();
@@ -1072,4 +1086,23 @@ export function openReadOnlyClaimsDb(sqlitePath: string): ReadOnlyClaimsDbHandle
       }
     },
   };
+}
+
+// Only for planning emergency pauses. Never expose a general claims handle,
+// authorization, choice, DNS data or refresh capability from a held installation.
+export function readPauseOnlyTlds(path: string, expected: ClaimsDbScopeExpectation & { communityId: Hex }): string[] {
+  const sqlite = new DatabaseSync(path, { readOnly: true });
+  try {
+    sqlite.exec("BEGIN");
+    if (inspectInstallation(sqlite)?.state !== "held") throw new Error("held_installation_required");
+    const scope = sqlite.prepare("SELECT * FROM pirate_v5_db_scope WHERE id=1").get();
+    if (!scope) throw new Error("claims_scope_unbound");
+    checkScopeMatch(scope, expected, "pirate_v5_db_scope");
+    return sqlite.prepare("SELECT tld, namespace_id FROM pirate_v4_tlds WHERE retired=0 ORDER BY sort_order,tld")
+      .all().map(row => {
+        const tld = String(row.tld);
+        if (row.namespace_id !== sharedNamespaceIdFor(tld)) throw new Error("invalid_pause_namespace");
+        return tld;
+      });
+  } finally { sqlite.close(); }
 }
