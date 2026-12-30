@@ -13,7 +13,33 @@ This document summarizes the unmounted server API for `SharedNameFallingAuctionV
 
 ### `GET /api/pirate-names/auctions`
 
-Authenticated read-only listing of active and recent falling-price lots across enrolled non-retired TLDs (optional `?tld=<tld>` filter). Reconciles `LotCreated` and `LotSettled` logs with live `getLot`, `lotHash`, and `currentPrice` at pinned `safe`, exposing canonical `lotState` (`active`, `sold` with `actualBuyer`, `not_sold`, `cancelled`). Never mutates the claims database and responds with `Cache-Control: no-store`.
+Members and operators can list lots for enrolled, non-retired TLDs at a
+checked `safe` block. The community proxy accepts the same query parameters.
+Supply each at most once. Unknown keys and client-supplied wallets are rejected.
+
+- `tld` limits results to one enrolled TLD.
+- `limit` sets the number of lot IDs to examine, from 1 to 20 (default 20).
+- `cursor` continues from the previous response's `nextCursor`. Keep the same
+  filter and session. The page size may change.
+
+Read pages in descending ID order. For a relisted label, use the first match
+for that namespace and label. A page can be empty after filtering. Continue
+until `nextCursor` is null. Each lot carries the current `enrollmentEpoch`.
+Refresh from the first page on HTTP 409 `auction_pin_changed` and discard the
+old pages. The cursor checks the position, caller, source, auction, filter and
+enrollment. Each request authenticates again and checks enrollment before and
+after reading. The original `checkedBlock` must remain canonical, safe and
+within the source age limit even when the safe head advances.
+
+Pinned contract reads determine `lotState` (`active`, `sold`, `cancelled` or
+`not_sold`), `lotHash` and `currentPrice`. One log query covers only returned
+IDs and at most the last 10,000 blocks. Creation metadata and completion
+evidence require matching events, successful receipts and canonical blocks.
+`completedAt` is the settlement or cancellation block timestamp in Unix
+seconds as a decimal string. An elapsed schedule alone leaves it null.
+Missing, conflicting or older evidence leaves the corresponding fields
+(`createdBlockNumber`, `createdTxHash`, `completedAt`, `actualBuyer`) null.
+Responses use `Cache-Control: no-store` and leave the claims database unchanged.
 
 ### `POST /api/pirate-names/operator/tlds/:tld/auctions/create`
 

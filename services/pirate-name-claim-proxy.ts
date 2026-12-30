@@ -593,7 +593,11 @@ export async function pirateNamesCommunityProxyApi(
     }
     if (routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list") {
       for (const key of url.searchParams.keys()) {
-        if (key !== "tld") return reply({ error: "invalid_request" }, 400);
+        if (routeKind === "auctions_list") {
+          if (!["tld", "limit", "cursor"].includes(key) || url.searchParams.getAll(key).length !== 1) {
+            return reply({ error: "invalid_request" }, 400);
+          }
+        } else if (key !== "tld") return reply({ error: "invalid_request" }, 400);
       }
     }
     if (routeKind === "claim_resume") {
@@ -687,9 +691,9 @@ export async function pirateNamesCommunityProxyApi(
     } else if (routeKind === "member_reminders") {
       upstreamPath = "/api/pirate-names/member/reminders";
     } else if (routeKind === "auctions_list") {
-      upstreamPath = queryTld
-        ? `/api/pirate-names/auctions?tld=${encodeURIComponent(queryTld)}`
-        : "/api/pirate-names/auctions";
+      const params = new URLSearchParams(url.searchParams);
+      if (queryTld) params.set("tld", queryTld);
+      upstreamPath = "/api/pirate-names/auctions" + (params.size ? "?" + params : "");
     } else if (routeKind === "auctions_resume") {
       upstreamPath = "/api/pirate-names/auctions/resume";
     } else if (routeKind === "operator_falling_resume") {
