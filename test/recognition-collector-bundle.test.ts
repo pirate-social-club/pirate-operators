@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { build } from "esbuild";
+import { Miniflare, type Request as LocalRequest, Response as LocalResponse } from "miniflare";
 import { bytes32, canonical, hashJson, publicId } from "../packages/community/common.ts";
 import { signRecognitionRequest } from "../packages/recognition/authorization.ts";
 import { canonicalPath, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
-import { collectorPost, collectorUrl, receiptHeader } from "../packages/recognition/collector-channel.ts";
+import { collectorPost, collectorUrl, proofHeader, receiptHeader } from "../packages/recognition/collector-channel.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { collectorBundle } from "./fixtures/recognition-collector-bundle.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
@@ -61,14 +63,7 @@ test("bundled recognition asks the admitted site through its SQLite mailbox", { 
         [receiptHeader]: reply.headers.get(receiptHeader)! },
     });
   }
-  const enrollment = selected(await enroll()).then(async result => {
-    const body = await result.clone().json() as { error?: string };
-    t.diagnostic(JSON.stringify({ selectedEnrollment: result.status,
-      unavailable: body.error === "recognition_service_unavailable",
-      unverified: body.error === "recognition_publication_unverified" }));
-    return result;
-  });
-  const [result, answer] = await Promise.all([enrollment, answerLookup()]);
+  const [result, answer] = await Promise.all([selected(await enroll()), answerLookup()]);
   assert.equal(answer.status, 204);
   assert.equal(result.status, 403);
   assert.deepEqual(await result.json(), { error: "recognition_publication_unverified" });
@@ -84,4 +79,53 @@ test("bundled recognition asks the admitted site through its SQLite mailbox", { 
 
   await revoke();
   assert.equal((await poll()).status, 403);
+});
+
+test("workerd refuses redirects on both collector requests without forwarding a proof", async t => {
+  const bundle = await build({
+    stdin: { resolveDir: process.cwd(), contents: `
+      import { collectorPost } from "./packages/recognition/collector-channel.ts";
+      import { privateKeyToAccount } from "viem/accounts";
+      export default { async fetch(request) {
+        const publisher = privateKeyToAccount("0x" + "11".repeat(32));
+        const selection = await request.json();
+        try {
+          const response = await collectorPost(selection, publisher, fetch, "/collect", { signal: request.signal });
+          return Response.json({ status: response.status });
+        } catch (error) {
+          return Response.json({ error: error.code });
+        }
+      } };
+    ` },
+    bundle: true, write: false, format: "esm", platform: "browser", target: "es2024", external: ["node:*"],
+  });
+  const selection = {
+    schema: "pirate.recognition-collector/1", communityId: publicId(), installationId: publicId(),
+    configurationSha256: publicId(), publisher: web2Publisher.address.toLowerCase(), siteOrigin: "https://site.example",
+    serviceOrigin: "https://collector.example", signer: publicId().slice(0, 42),
+  } as const;
+  const challenge = collectorUrl(selection, "/challenge/collect"), signed = collectorUrl(selection, "/collect");
+  const calls: Array<[string, boolean]> = [];
+  let redirect = challenge;
+  const runtime = new Miniflare({
+    modules: true, script: bundle.outputFiles[0].text, compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    async outboundService(request: LocalRequest) {
+      calls.push([request.url, request.headers.has(proofHeader)]);
+      if (request.url === redirect) return new LocalResponse(null, {
+        status: 307, headers: { location: "https://unselected.invalid/" },
+      });
+      if (request.url === challenge) return LocalResponse.json({ nonce: publicId(), expiresAt: Date.now() + 10_000 });
+      return new LocalResponse(null, { status: 204 });
+    },
+  });
+  t.after(() => runtime.dispose());
+  const poll = async () => (await runtime.dispatchFetch(selection.siteOrigin, {
+    method: "POST", body: canonical(selection),
+  })).json();
+  assert.deepEqual(await poll(), { error: "collector_redirect_refused" });
+  assert.deepEqual(calls, [[challenge, false]]);
+  calls.length = 0;
+  redirect = signed;
+  assert.deepEqual(await poll(), { error: "collector_redirect_refused" });
+  assert.deepEqual(calls, [[challenge, false], [signed, true]]);
 });

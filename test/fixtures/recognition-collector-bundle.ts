@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -37,25 +37,6 @@ export async function collectorBundle(t: TestContext) {
       export default recognitionWorker(${canonical([provisionSigner(selection)])});
     ` },
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
-    // Diagnose only the synthetic entry. The managed fixture still checks its pinned package.
-    plugins: [{ name: "collector-open-diagnostic", setup(builder) {
-      builder.onLoad({ filter: /collector-channel\.ts$/ }, async ({ path }) => {
-        const source = await readFile(path, "utf8");
-        const contents = source.replace("const request = new Request(", "let constructing = true; try { const request = new Request(")
-          .replace("const response = await send(", "constructing = false; const response = await send(")
-          .replace("return send(request);", `return send(request);
-          } catch (error) {
-            if (path === "/open") console.error("collector open failure", JSON.stringify({
-              constructing, typeError: error instanceof TypeError,
-              redirect: error instanceof Error && /redirect/i.test(error.message),
-              mode: error instanceof Error && /error/i.test(error.message),
-              manual: error instanceof Error && /manual/i.test(error.message),
-            }));
-            throw error;
-          }`);
-        return { contents, loader: "ts" };
-      });
-    } }],
     minify: true, legalComments: "none", external: ["node:*", "cloudflare:workers"],
   });
   const script = selected.outputFiles[0].text;
