@@ -225,7 +225,10 @@ test("unlink preserves a linked choice and rolls back a partial withdrawal", asy
   await server.reconcileWalletUnlink("member", [first]);
   assert.equal(await decision(pending.requestId), "skipped");
   assert.equal(await decision(selected.requestId), "applied");
-  assert.deepEqual(await request(member(first), "primary"), current);
+  const revision = current.selectionRevision + 2;
+  assert.deepEqual(await request(member(first), "primary"), {
+    ...current, selectionRevision: revision, primary: { ...current.primary, selectionRevision: revision },
+  });
 });
 
 // Simulate only the PowerDNS transport. The runner reads the claims database and registry.
@@ -324,7 +327,7 @@ test("unlink before settlement survives restart, relink and index catch-up witho
   await server.reconcileWalletUnlink("member", [first, second]);
   await mine(subject);
   const cleared = await request(subject, "primary");
-  assert.equal(cleared.selectionRevision, selected.selectionRevision + 1);
+  assert.equal(cleared.selectionRevision, selected.selectionRevision + 2);
   assert.equal(cleared.primary, null);
   await checkPublication(false);
 });
@@ -459,8 +462,10 @@ test("withdrawal survives late authentication and restart until authoritative re
   assert.equal((await mine(stale)).claim.requestId, late.requestId);
   assert.equal((await claim(stale, "anchor18", "dock")).requestId, next.requestId);
   await restarted.syncHoldingsIndex();
-  assert.equal((await request(stale, "primary")).primary, null);
-  assert.equal((await request(stale, "primary", "PUT", choice)).primary?.name, "anchor17.reef");
+  const cleared = await request(stale, "primary");
+  assert.equal(cleared.primary, null);
+  const fresh = await request(stale, "primary", "PUT", { ...choice, expectedSelectionRevision: cleared.selectionRevision });
+  assert.equal(fresh.primary?.name, "anchor17.reef");
 });
 
 test("a PUT paused in authentication cannot restore a withdrawn choice after relink", async t => {
@@ -486,6 +491,13 @@ test("a PUT paused in authentication cannot restore a withdrawn choice after rel
   const fresh = await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: cleared.selectionRevision });
   assert.equal(fresh.primary?.name, "anchor19.reef");
   assert.equal(fresh.selectionRevision, cleared.selectionRevision + 1);
+  const holdings = await request(subject, "holdings");
+  assert.equal(holdings.selectionRevision, fresh.selectionRevision);
+  const repeated = await request(subject, "primary", "PUT", { ...choice, expectedSelectionRevision: holdings.selectionRevision });
+  assert.deepEqual(repeated, fresh);
+  const removed = await request(subject, "primary", "DELETE", { expectedSelectionRevision: fresh.selectionRevision });
+  assert.equal(removed.selectionRevision, fresh.selectionRevision + 1);
+  assert.equal((await request(subject, "primary")).primary, null);
 });
 
 test("a first PUT at revision zero cannot cross unlink and relink during the wallet check", async t => {

@@ -2547,10 +2547,13 @@ test("Part 2.6 (REVIEW-13 points 5, 6, 7, 9, 10, 11 + mutation gaps): DNS index 
       assert.equal(priAfterDirectUnlink.primary, null, "cleared choice must not return even when original wallet is still in token");
       // Deliver the complete relink before the explicit re-selection used to test retirement.
       await server.reconcileWalletUnlink("club.local:acct-a", [stack.accounts.memberA.address, stack.accounts.memberB.address]);
+      const afterRelink = (await (await fetch(`${server.url}/api/pirate-names/primary`, {
+        headers: { authorization: `Bearer ${tokA}` },
+      })).json()) as { selectionRevision: number };
       const reSelBeforeRetire = await fetch(`${server.url}/api/pirate-names/primary`, {
         method: "PUT",
         headers: { authorization: `Bearer ${tokA}`, "content-type": "application/json" },
-        body: JSON.stringify({ tld: "testtld", label: "sailor01" }),
+        body: JSON.stringify({ tld: "testtld", label: "sailor01", expectedSelectionRevision: afterRelink.selectionRevision }),
       });
       assert.equal(reSelBeforeRetire.status, 200);
 

@@ -241,6 +241,19 @@ CREATE TABLE IF NOT EXISTS pirate_v5_publication_wallets (
   PRIMARY KEY(community_id, subject_id)
 );
 -- @statement
+-- Count wallet changes that did not already advance the selection row.
+-- This keeps the claim revision and shared-wallet tie-break independent.
+CREATE TABLE IF NOT EXISTS pirate_v5_publication_revisions (
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  extra_revision INTEGER NOT NULL CHECK(extra_revision>=0),
+  PRIMARY KEY(community_id, subject_id)
+);
+-- @statement
+-- Existing snapshots without a counter must invalidate pre-update PUTs too.
+INSERT OR IGNORE INTO pirate_v5_publication_revisions(community_id, subject_id, extra_revision)
+  SELECT community_id, subject_id, 1 FROM pirate_v5_publication_wallets;
+-- @statement
 -- A quote is shared by overlapping attempts of the same primary choice.
 -- Withdrawal survives a retry or restart until reservation records the skip.
 CREATE TABLE IF NOT EXISTS pirate_v5_primary_quotes (

@@ -1314,55 +1314,30 @@ function normalizeServerWallets(recipient: Address, wallets?: readonly Address[]
   return out;
 }
 
-async function readSubjectSelectionRow(
-  db: D1Database,
-  communityId: Hex,
-  subjectId: string,
-): Promise<SelectedHandleRecord | null> {
-  const row = await db
-    .prepare(
-      `SELECT community_id, subject_id, author_id, status, tld, namespace_id, label, token_id,
-              generation, expected_record_version, chosen_wallet, selection_revision, chosen_at_ms,
-              updated_at_ms, source_request_id
-       FROM pirate_v5_selected_handles
-       WHERE community_id = ? AND subject_id = ?`,
-    )
-    .bind(communityId.toLowerCase(), subjectId)
-    .first<{
-      community_id: string;
-      subject_id: string;
-      author_id: string | null;
-      status: string;
-      tld: string | null;
-      namespace_id: string | null;
-      label: string | null;
-      token_id: string | null;
-      generation: string | null;
-      expected_record_version: string | null;
-      chosen_wallet: string | null;
-      selection_revision: number;
-      chosen_at_ms: number;
-      updated_at_ms: number;
-      source_request_id: string | null;
-    }>();
-  if (!row) return null;
-  return {
-    communityId: row.community_id.toLowerCase() as Hex,
-    subjectId: String(row.subject_id),
-    authorId: row.author_id ? (row.author_id.toLowerCase() as Hex) : null,
-    status: row.status === "selected" ? "selected" : "cleared",
-    tld: row.tld ? row.tld.toLowerCase() : null,
-    namespaceId: row.namespace_id ? (row.namespace_id.toLowerCase() as Hex) : null,
-    label: row.label ? row.label.toLowerCase() : null,
-    tokenId: row.token_id !== null ? String(row.token_id) : null,
-    generation: row.generation !== null ? String(row.generation) : null,
-    expectedRecordVersion: row.expected_record_version !== null ? String(row.expected_record_version) : null,
-    chosenWallet: row.chosen_wallet ? getAddress(row.chosen_wallet) : null,
-    selectionRevision: Number(row.selection_revision),
-    chosenAtMs: Number(row.chosen_at_ms),
-    updatedAtMs: Number(row.updated_at_ms),
-    sourceRequestId: row.source_request_id ? (row.source_request_id.toLowerCase() as Hex) : null,
-  };
+// Read both counters even before the first choice. Only the member-facing
+// revision includes changes to the wallet set. A pending claim for a wallet
+// that stayed linked still compares against the original selection row.
+const memberSelectionSql = `SELECT s.*, r.extra_revision
+  FROM (SELECT ? AS community_id, ? AS subject_id) m
+  LEFT JOIN pirate_v5_selected_handles s USING (community_id, subject_id)
+  LEFT JOIN pirate_v5_publication_revisions r USING (community_id, subject_id)`;
+
+const unchangedWalletRevision = `(SELECT extra_revision FROM pirate_v5_publication_revisions
+  WHERE community_id = ? AND subject_id = ?) IS ?`;
+
+type MemberSelectionRow = (RawSelectedHandleDbRow | { selection_revision: null }) & { extra_revision: number | null };
+
+function memberSelection(row: MemberSelectionRow) {
+  const existing = row.selection_revision === null ? null : mapRawSelectedHandle(row);
+  const walletRevision = row.extra_revision;
+  const selectionRevision = (existing?.selectionRevision ?? 0) + (walletRevision ?? 0);
+  return { existing, walletRevision, selectionRevision };
+}
+
+async function readMemberSelection(db: D1Database, communityId: Hex, subjectId: string) {
+  const row = await db.prepare(memberSelectionSql).bind(communityId.toLowerCase(), subjectId).first<MemberSelectionRow>();
+  if (!row) throw new Error("missing member selection snapshot");
+  return memberSelection(row);
 }
 
 // Bind community, subject and lowercase wallet. A request can prove a link
@@ -1388,7 +1363,7 @@ export async function reconcileMemberUnlinkedWalletsV5(
 ): Promise<boolean> {
   const community = input.communityId.toLowerCase();
   const linked = JSON.stringify(
-    input.linkedWallets.map((wallet) => requireNonzeroAddress(wallet, "invalid_wallet").toLowerCase()),
+    [...new Set(input.linkedWallets.map((wallet) => requireNonzeroAddress(wallet, "invalid_wallet").toLowerCase()))].sort(),
   );
   const now = input.nowMs ?? Date.now();
   const outstanding = `SELECT c.request_id FROM pirate_v4_claims c
@@ -1410,8 +1385,21 @@ export async function reconcileMemberUnlinkedWalletsV5(
         db.prepare(
           `INSERT INTO pirate_v5_publication_wallets(community_id, subject_id, wallets_json)
            VALUES(?, ?, ?) ON CONFLICT(community_id, subject_id)
-           DO UPDATE SET wallets_json = excluded.wallets_json`,
+           DO UPDATE SET wallets_json = excluded.wallets_json
+           WHERE wallets_json <> excluded.wallets_json`,
         ).bind(community, input.subjectId, linked),
+        // Each distinct delivery advances the member's revision exactly once.
+        // Clearing an affected selection below already accounts for that bump.
+        db.prepare(
+          `INSERT INTO pirate_v5_publication_revisions(community_id, subject_id, extra_revision)
+           SELECT ?, ?, NOT EXISTS (
+             SELECT 1 FROM pirate_v5_selected_handles
+             WHERE community_id = ? AND subject_id = ? AND status = 'selected'
+               AND chosen_wallet NOT IN (SELECT value FROM json_each(?))
+           ) WHERE changes() = 1
+           ON CONFLICT(community_id, subject_id)
+           DO UPDATE SET extra_revision = extra_revision + excluded.extra_revision`,
+        ).bind(community, input.subjectId, community, input.subjectId, linked),
         db.prepare(
           `UPDATE pirate_v5_primary_quotes SET withdrawn = 1
            WHERE community_id = ? AND subject_id = ? AND withdrawn = 0
@@ -1433,7 +1421,7 @@ export async function reconcileMemberUnlinkedWalletsV5(
            SELECT ?, 0 WHERE EXISTS (${outstanding})`,
         ).bind(guard, community, input.subjectId, linked),
       ]);
-      return results.slice(1).some((result) => (result.meta?.changes ?? 0) > 0);
+      return results.slice(2).some((result) => (result.meta?.changes ?? 0) > 0);
     } catch (err) {
       const missedWish = err instanceof Error && err.message.includes("CHECK constraint failed: valid=1");
       if (!missedWish || attempt >= 2) throw err;
@@ -1573,16 +1561,8 @@ async function readAtomicMemberHoldingsSnapshotV5(options: {
       `SELECT tld, namespace_id, backfilled_block, authorization_json
        FROM pirate_v4_tlds WHERE retired = 0 ORDER BY sort_order ASC, tld ASC`,
     ),
-    // 3: member's selection row
-    options.db
-      .prepare(
-        `SELECT community_id, subject_id, author_id, status, tld, namespace_id, label, token_id,
-                generation, expected_record_version, chosen_wallet, selection_revision, chosen_at_ms,
-                updated_at_ms, source_request_id
-         FROM pirate_v5_selected_handles
-         WHERE community_id = ? AND subject_id = ?`,
-      )
-      .bind(communityLower, options.subjectId),
+    // 3: member's selection and wallet revision
+    options.db.prepare(memberSelectionSql).bind(communityLower, options.subjectId),
     // 4: ordered active candidates for the member's chosen (namespace_id, label) on a non-retired TLD
     options.db
       .prepare(
@@ -1731,9 +1711,7 @@ async function readAtomicMemberHoldingsSnapshotV5(options: {
         ? indexedBlockTimestamp
         : wallNowSec;
 
-  const selRows = (batchResults[3]?.results ?? []) as RawSelectedHandleDbRow[];
-  const sel = selRows[0] ? mapRawSelectedHandle(selRows[0]) : null;
-  const selectionRevision = sel?.selectionRevision ?? 0;
+  const { existing: sel, selectionRevision } = memberSelection(batchResults[3]!.results[0] as MemberSelectionRow);
 
   let primary: MemberPrimarySelectionViewV5 | null = null;
   if (sel && isActiveSelectedRow(sel)) {
@@ -1765,7 +1743,7 @@ async function readAtomicMemberHoldingsSnapshotV5(options: {
             generation: winner.generation,
             expectedRecordVersion: winner.expectedRecordVersion,
             chosenWallet: winner.chosenWallet,
-            selectionRevision: winner.selectionRevision,
+            selectionRevision,
             chosenAtMs: winner.chosenAtMs,
           };
         }
@@ -2022,8 +2000,9 @@ export async function selectPrimaryHandleV5(options: {
 
   // Review-15 Point 1: Read the subject's selection_revision BEFORE asking the chain so a
   // concurrent clear or retire+re-add arriving while the chain check is in flight is never undone.
-  const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
-  const currentRev = existing?.selectionRevision ?? 0;
+  const { existing, walletRevision, selectionRevision: currentRev } =
+    await readMemberSelection(options.db, options.communityId, options.subjectId);
+  const revisionScope = [options.communityId.toLowerCase(), options.subjectId, walletRevision];
   if (options.expectedSelectionRevision !== undefined && options.expectedSelectionRevision !== currentRev) {
     throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
   }
@@ -2054,6 +2033,11 @@ export async function selectPrimaryHandleV5(options: {
   const walletScope = [communityLower, options.subjectId, holderLower];
   if (await options.db.prepare(excludedPublicationWallet).bind(...walletScope).first()) {
     throw new PrimaryHandleError("wallet_not_linked", 403, "holding wallet is no longer linked to this account");
+  }
+  // A revision-less PUT could have been waiting in authentication since
+  // before an unlink. After any delivery, require a fresh member readback.
+  if (walletRevision !== null && options.expectedSelectionRevision === undefined) {
+    throw new PrimaryHandleError("selection_conflict", 409, "read the current selection revision before choosing a primary");
   }
   const tokenIdStr = live.tokenId.toString();
   const generationStr = live.generation.toString();
@@ -2089,7 +2073,7 @@ export async function selectPrimaryHandleV5(options: {
     existing.chosenWallet?.toLowerCase() === holderLower
   ) {
     const [latestSel, latestTld] = await Promise.all([
-      readSubjectSelectionRow(options.db, options.communityId, options.subjectId),
+      readMemberSelection(options.db, options.communityId, options.subjectId),
       options.db
         .prepare("SELECT retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=?")
         .bind(namespaceLower)
@@ -2098,12 +2082,12 @@ export async function selectPrimaryHandleV5(options: {
     if (!latestTld || Number(latestTld.retired) === 1) {
       throw new PrimaryHandleError("unknown_tld", 404, `tld .${normalizedTld} is not an active community TLD`);
     }
-    if ((latestSel?.selectionRevision ?? 0) !== currentRev || Number(latestTld.enrollment_epoch) !== initialTldEpoch) {
+    if (latestSel.selectionRevision !== currentRev || Number(latestTld.enrollment_epoch) !== initialTldEpoch) {
       throw new PrimaryHandleError("selection_conflict", 409, "selection revision or tld enrollment changed concurrently");
     }
     return {
       schema: "pirate.v5-primary-handle/1",
-      selectionRevision: existing.selectionRevision,
+      selectionRevision: currentRev,
       primary: {
         tld: normalizedTld,
         label: normalizedLabel,
@@ -2113,7 +2097,7 @@ export async function selectPrimaryHandleV5(options: {
         generation: generationStr,
         expectedRecordVersion: recordVerStr,
         chosenWallet: live.holder,
-        selectionRevision: existing.selectionRevision,
+        selectionRevision: currentRev,
         chosenAtMs: existing.chosenAtMs,
       },
     };
@@ -2151,9 +2135,9 @@ export async function selectPrimaryHandleV5(options: {
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
                SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
-             ) AND NOT EXISTS (${excludedPublicationWallet}) THEN 1 ELSE 0 END`,
+             ) AND NOT EXISTS (${excludedPublicationWallet}) AND ${unchangedWalletRevision} THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope),
+          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope, ...revisionScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     } else {
@@ -2163,7 +2147,7 @@ export async function selectPrimaryHandleV5(options: {
             `UPDATE pirate_v5_selected_handles
              SET author_id=?, status='selected', tld=?, namespace_id=?, label=?,
                  token_id=?, generation=?, expected_record_version=?, chosen_wallet=?,
-                 selection_revision=?, chosen_at_ms=?, updated_at_ms=?, source_request_id=NULL
+                 selection_revision=selection_revision+1, chosen_at_ms=?, updated_at_ms=?, source_request_id=NULL
              WHERE community_id=? AND subject_id=? AND selection_revision=?`,
           )
           .bind(
@@ -2175,21 +2159,20 @@ export async function selectPrimaryHandleV5(options: {
             generationStr,
             recordVerStr,
             holderLower,
-            nextRev,
             now,
             now,
             communityLower,
             options.subjectId,
-            currentRev,
+            existing.selectionRevision,
           ),
         options.db
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
                SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
-             ) AND NOT EXISTS (${excludedPublicationWallet}) THEN 1 ELSE 0 END`,
+             ) AND NOT EXISTS (${excludedPublicationWallet}) AND ${unchangedWalletRevision} THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope),
+          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope, ...revisionScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     }
@@ -2262,8 +2245,9 @@ export async function clearPrimaryHandleV5(options: {
   requireNonzeroBytes32(options.communityId, "invalid_community_id");
   const now = (options.nowMs ?? Date.now)();
   const communityLower = options.communityId.toLowerCase();
-  const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
-  const currentRev = existing?.selectionRevision ?? 0;
+  const { existing, walletRevision, selectionRevision: currentRev } =
+    await readMemberSelection(options.db, options.communityId, options.subjectId);
+  const revisionScope = [options.communityId.toLowerCase(), options.subjectId, walletRevision];
   if (options.expectedSelectionRevision !== undefined && options.expectedSelectionRevision !== currentRev) {
     throw new PrimaryHandleError("selection_conflict", 409, "selection revision changed concurrently");
   }
@@ -2284,9 +2268,9 @@ export async function clearPrimaryHandleV5(options: {
         options.db
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
-             SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+             SELECT ?, CASE WHEN changes()=1 AND ${unchangedWalletRevision} THEN 1 ELSE 0 END`,
           )
-          .bind(guardId),
+          .bind(guardId, ...revisionScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     } else {
@@ -2296,16 +2280,16 @@ export async function clearPrimaryHandleV5(options: {
             `UPDATE pirate_v5_selected_handles
              SET status='cleared', tld=NULL, namespace_id=NULL, label=NULL, token_id=NULL,
                  generation=NULL, expected_record_version=NULL, chosen_wallet=NULL,
-                 selection_revision=?, updated_at_ms=?, source_request_id=NULL
+                 selection_revision=selection_revision+1, updated_at_ms=?, source_request_id=NULL
              WHERE community_id=? AND subject_id=? AND selection_revision=?`,
           )
-          .bind(nextRev, now, communityLower, options.subjectId, currentRev),
+          .bind(now, communityLower, options.subjectId, existing.selectionRevision),
         options.db
           .prepare(
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
-             SELECT ?, CASE WHEN changes()=1 THEN 1 ELSE 0 END`,
+             SELECT ?, CASE WHEN changes()=1 AND ${unchangedWalletRevision} THEN 1 ELSE 0 END`,
           )
-          .bind(guardId),
+          .bind(guardId, ...revisionScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     }
@@ -2329,8 +2313,8 @@ export async function readCurrentSelectionRevisionV5(
   communityId: Hex,
   subjectId: string,
 ): Promise<number> {
-  const row = await readSubjectSelectionRow(db, communityId, subjectId);
-  return row?.selectionRevision ?? 0;
+  const { existing } = await readMemberSelection(db, communityId, subjectId);
+  return existing?.selectionRevision ?? 0;
 }
 
 export { primaryChoiceDecisionDigest };
@@ -2427,7 +2411,7 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     return { outcome: "skipped", reason: "tld_retired" };
   }
 
-  const existing = await readSubjectSelectionRow(options.db, options.communityId, options.subjectId);
+  const { existing } = await readMemberSelection(options.db, options.communityId, options.subjectId);
   const currentRev = existing?.selectionRevision ?? 0;
   if (currentRev !== options.claimTimeSelectionRevision) {
     await recordClaimChoiceSkipped(options.db, reqLower, "selection_revision_changed", now);
