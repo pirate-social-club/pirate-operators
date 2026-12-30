@@ -18,6 +18,7 @@ export interface PirateNamesUnifiedRouterPorts {
   readonly operatorPolicy?: PirateNamesRouteHandler;
   readonly operatorWrite?: PirateNamesRouteHandler;
   readonly memberPayment?: PirateNamesRouteHandler;
+  readonly memberStoreRead?: PirateNamesRouteHandler;
   readonly fallingAuction?: PirateNamesRouteHandler;
   readonly highestBidAuction?: PirateNamesRouteHandler;
   readonly extensions?: readonly PirateNamesExtensionRoute[];
@@ -75,8 +76,13 @@ const MEMBER_EXACT_ROUTES: Readonly<Record<string, readonly string[]>> = {
   "/api/pirate-names/claims": ["POST"],
 };
 
+function isMemberStoreRead(pathname: string): boolean {
+  return pathname === "/api/pirate-names/member/store/listings" || pathname === "/api/pirate-names/member/store/terms";
+}
+
 export function normalizePirateNamesRoute(pathname: string): string {
   if (pathname === "/healthz") return "/healthz";
+  if (isMemberStoreRead(pathname)) return pathname;
   if (Object.prototype.hasOwnProperty.call(MEMBER_EXACT_ROUTES, pathname)) {
     return pathname;
   }
@@ -239,6 +245,13 @@ export function createPirateNamesUnifiedRouter(
     if (memberAllowed) {
       if (!memberAllowed.includes(method)) return methodNotAllowed(memberAllowed);
       return (await ports.memberClaims(request)) ?? notFound();
+    }
+
+    // Reserve Store reads even when disabled. Extensions must never serve them.
+    if (isMemberStoreRead(pathname)) {
+      if (!ports.memberStoreRead) return notFound();
+      if (method !== "GET") return methodNotAllowed(["GET"]);
+      return (await ports.memberStoreRead(request)) ?? notFound();
     }
 
     // 2. First-class mounted operator, payment, and auction routes

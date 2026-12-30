@@ -327,3 +327,19 @@ export async function readOperatorOverrides(options: PolicyOptions, row: StoredT
     db.close();
   }
 }
+
+/** Internal discovery keys only. Even a ready index cannot establish availability. */
+export function readStoreCandidates(options: PolicyOptions, row: StoredTldRecord, after: string, limit: number) {
+  requireV4(Number.isInteger(limit) && limit >= 1 && limit <= 20, "invalid_limit");
+  if (!existsSync(options.policyDbPath)) return null;
+  const db = openIndex(options, true);
+  try {
+    const tip = tipFor(db, row.namespaceId);
+    if (!tip) return null;
+    const keys = db.prepare(`SELECT label FROM policy_override
+      WHERE namespace_id=? AND label>? ORDER BY label LIMIT ?`).all(row.namespaceId, after, limit + 1);
+    return { tip, labels: keys.slice(0, limit).map(key => String(key.label)), more: keys.length > limit };
+  } finally {
+    db.close();
+  }
+}
