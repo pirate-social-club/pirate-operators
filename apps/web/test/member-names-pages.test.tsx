@@ -1385,26 +1385,40 @@ describe("HandlesPage", () => {
     "late", "selected", "empty", "pending", "sent",
     "pause-pending", "pause-switch", "pause-reopen", "pause-idle",
     "pause-type", "pause-return", "return", "idle-later", "idle-signed",
+    "unselected", "pause-late", "pause-clear", "pause-clear-explicit", "pause-stale", "expired",
   ] as const)(
     "an open handle survives TLD retirement or pause during catch-up (%s)",
     async (scenario) => {
       vi.useFakeTimers();
-      const harbor = { tld: "harbor", claimsEnabled: true, order: scenario === "selected" ? 2 : 0 };
+      const explicit = scenario === "selected" || scenario === "pause-clear-explicit";
+      const harbor = { tld: "harbor", claimsEnabled: true, order: explicit ? 2 : 0 };
       const lights = { tld: "lights", claimsEnabled: true, order: 1 };
       const pause = scenario.startsWith("pause-");
       const unrelated = scenario === "pending" || scenario === "pause-pending" || scenario === "pause-idle";
       let changed = false;
       let reopened = false;
       let laterPending = false;
+      let expired = false;
+      const signed = makeClaim({ tld: "lights", label: "wavecrest", requestId: "0x" + "78".repeat(32) });
       let release!: () => void;
       const { fetchMock, requests } = createTransport((req) => {
         const url = new URL(req.url, "https://community.example");
         const tlds = pause ? [
           { ...harbor, claimsEnabled: !changed || reopened },
           { ...lights, claimsEnabled: scenario !== "pause-switch" || changed },
-        ] : changed && !reopened ? (scenario === "empty" ? [] : [lights]) : [harbor, lights];
+        ] : !changed || reopened ? [harbor, lights]
+          : scenario === "unselected" ? [harbor] : scenario === "empty" ? [] : [lights];
         if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (url.pathname.endsWith("/mine")) {
+          if (scenario === "expired" || (scenario === "pause-stale" && changed)) {
+            const first = reopened ? makeClaim({ transactionHash: null })
+              : scenario === "pause-stale" ? makeClaim({ state: "superseded" })
+              : expired ? makeClaim({ state: "expired-unconsumed" }) : makeClaim();
+            return jsonResponse({
+              schema: "pirate.v4-name-mine/1", tld: "harbor", claim: first,
+              tlds: [{ ...tlds[0], claim: first }, { ...lights, claim: reopened ? signed : null }],
+            });
+          }
           const claim = (changed && unrelated) || laterPending
             ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: scenario === "idle-signed" ? TX_HASH : null })
             : null;
@@ -1417,13 +1431,18 @@ describe("HandlesPage", () => {
         if (url.pathname.endsWith("/quote")) {
           const tld = url.searchParams.get("tld")!;
           const quote = makeQuote({ tld, royaltyBps: reopened ? 700 : changed ? 600 : 500 });
-          if (scenario === "late" && tld === "lights" && !changed) {
+          if (tld === "lights" && ((scenario === "late" && !changed) || (scenario === "pause-late" && !reopened))) {
             return new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(quote)); });
           }
           return jsonResponse(quote);
         }
         if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
+        if (url.pathname.endsWith(signed.requestId)) return jsonResponse(signed);
         if (url.pathname.endsWith(REQUEST_ID)) {
+          if (scenario === "expired") {
+            expired = true;
+            return jsonResponse(makeClaim({ state: "expired-unconsumed" }));
+          }
           return jsonResponse(scenario === "idle-signed" ? makeClaim({ tld: "lights", label: "wavecrest" }) : makeClaim());
         }
         return jsonResponse({ error: "not_found" }, 404);
@@ -1444,23 +1463,51 @@ describe("HandlesPage", () => {
       const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
       const posts = () => requests.filter((req) => req.method === "POST");
       await advance();
-      buttonByText(host, nameText("add", {}, "en"))!.click();
-      await advance();
+      if (scenario !== "expired") {
+        buttonByText(host, nameText("add", {}, "en"))!.click();
+        await advance();
+      }
+      if (scenario === "pause-stale" || scenario === "expired") {
+        changed = scenario === "pause-stale";
+        await advance(1100);
+        if (scenario === "expired") expect(expired).toBe(true);
+        else expect(input()?.value).toBe("");
+        reopened = true;
+        await advance(3100);
+        expect(posts()).toHaveLength(0);
+        expect(requests.some((req) => req.url.includes(signed.requestId))).toBe(true);
+        return;
+      }
       const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
-      if (scenario === "pause-type") {
+      if (scenario === "pause-type" || scenario === "pause-late") {
         changed = true;
         await advance(1100);
         setInputValue(input()!, "nightowl");
         await advance();
         expect(quotes("lights")).toHaveLength(1);
-        reopened = laterPending = true;
+        reopened = true;
+        laterPending = scenario === "pause-type";
         await advance(2100);
+        if (scenario === "pause-late") {
+          release();
+          await advance();
+          expect(radios()[1].checked).toBe(false);
+        }
         expect(input()?.value).toBe("nightowl");
         expect(posts()).toHaveLength(0);
         expect(quotes("harbor")).toHaveLength(1);
         expect(radios()[0].disabled).toBe(false);
         expect(radios()[0].checked).toBe(false);
         expect(submit()?.disabled).toBe(true);
+        if (scenario === "pause-late") {
+          radios()[1].click();
+          await advance();
+          expect(posts()).toHaveLength(0);
+          submit()!.click();
+          await advance();
+          expect(posts()).toHaveLength(1);
+          expect(posts()[0].body).toMatchObject({ tld: "lights", maxRoyaltyBps: 700 });
+        }
         return;
       }
       if (scenario === "pause-idle" || scenario === "idle-later" || scenario === "idle-signed") {
@@ -1483,17 +1530,32 @@ describe("HandlesPage", () => {
       }
       setInputValue(input()!, "nightowl");
       await advance();
-      if (scenario === "selected") {
+      if (explicit) {
         radios()[1].click();
         flush();
       }
-      const chosen = radios()[scenario === "selected" ? 1 : 0];
+      const chosen = radios()[explicit ? 1 : 0];
       expect(chosen.checked).toBe(true);
       expect(chosen.closest("label")?.textContent).toContain("nightowl.harbor");
       expect(submit()?.disabled).toBe(false);
       if (scenario === "sent") submit()!.click();
       changed = true;
       await advance(2100);
+      if (scenario === "unselected") {
+        expect(submit()?.disabled).toBe(false);
+        reopened = true;
+        await advance(2100);
+        expect(radios()[0].checked).toBe(true);
+        radios()[1].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ tld: "lights", maxRoyaltyBps: 700 });
+        expect(quotes("lights")).toHaveLength(2);
+        return;
+      }
       if (scenario === "sent") {
         expect(document.body.textContent).toContain("nightowl.harbor");
         expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(true);
@@ -1508,6 +1570,19 @@ describe("HandlesPage", () => {
       expect(posts()).toHaveLength(0);
       expect(radios()).toHaveLength(pause ? 2 : scenario === "empty" ? 0 : 1);
       if (scenario === "empty") return;
+      if (scenario === "pause-clear" || scenario === "pause-clear-explicit") {
+        setInputValue(input()!, "");
+        laterPending = true;
+        await advance(2100);
+        if (explicit) {
+          expect(posts()).toHaveLength(0);
+          expect(input()?.value).toBe("");
+        } else {
+          expect(posts()).toHaveLength(1);
+          expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+        }
+        return;
+      }
       const alternative = radios()[pause ? 1 : 0];
       expect(alternative.checked).toBe(false);
       if (unrelated) {
