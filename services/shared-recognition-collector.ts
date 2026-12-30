@@ -1,6 +1,6 @@
 import { bytes32, canonical, CommunityError, exact, hashJson, insist, integer, MAX_AUDIO_BYTES, object } from "../packages/community/common.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/record-verification.ts";
-import { checkCollector, verifyCollectorProof, receiptHeader, type CollectorSelection } from "../packages/recognition/collector-channel.ts";
+import { checkCollector, verifyCollectorProof, proofHeader, receiptHeader, type CollectorSelection } from "../packages/recognition/collector-channel.ts";
 import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import type { CanonicalClientInputs } from "../packages/recognition/canonical-transport.ts";
 import type { RecognitionProfile } from "../packages/recognition/intent.ts";
@@ -114,6 +114,16 @@ async function answer(request: Request, config: CommunityConfig, box: Box, id: s
   return empty(await box.offer(id, generation, 0, { status, mime, receipt, bytes, last: true }));
 }
 
+// Untrusted lookup only. Keep the verifier responsible for all proof checks.
+function challengeHint(headers: Headers) {
+  const value = headers.get(proofHeader);
+  if (!value || value.length > 512) return null;
+  try {
+    const hint = object(JSON.parse(value));
+    return { nonce: bytes32(hint.nonce), expiresAt: integer(hint.expiresAt, 1, Number.MAX_SAFE_INTEGER) };
+  } catch { return null; }
+}
+
 export async function collectorFetch(request: Request, namespace: DurableObjectNamespace<Mailbox>,
   selected: ReadonlyMap<string, CollectorSelection>, current: (id: string) => Promise<CommunityConfig>) {
   try {
@@ -124,13 +134,16 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
     const selection = selected.get(communityId);
     if (!selection || url.origin !== selection.serviceOrigin) return empty(403);
     const key = hashJson(selection), target = hashJson({ key, path });
+    const [, verb, id, version] = path.split("/");
     const box = namespace.getByName(key);
     if (challenge) {
-      const issued = await box.challenge(target);
+      const issued = await box.challenge(target, verb);
       return issued ? Response.json(issued, { headers: { "cache-control": "no-store" } }) : empty(429);
     }
+    const hint = challengeHint(request.headers);
+    if (!hint || !await box.beginProof(target, hint.nonce, hint.expiresAt)) return empty(403);
     const proof = await verifyCollectorProof(selection, path, request.headers);
-    if (!proof) return empty(403);
+    if (!proof || proof.nonce !== hint.nonce || proof.expiresAt !== hint.expiresAt) return empty(403);
     const admitted = await box.consume(target, proof.nonce, proof.expiresAt);
     if (admitted === null) return empty(429);
     if (!admitted) return empty(403);
@@ -160,7 +173,6 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
     // Only a consumed, authenticated poll can time out here. Invalid
     // proofs, configuration changes and unrelated conflicts remain fatal.
     if (proof.expiresAt <= Date.now()) return empty(path === "/collect" ? 408 : 403);
-    const [, verb, id, version] = path.split("/");
     if (verb === "open" && id === undefined) return await open(request, config, box);
     if (verb === "collect" && id === undefined) {
       request.signal.throwIfAborted();

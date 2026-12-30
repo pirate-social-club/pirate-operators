@@ -1,7 +1,8 @@
 /** Installed server-only adapters. No browser JSON, raw-key output, arbitrary
  * signing payload or provisioning/rotation side effect enters these ports. */
 import { canonical, CommunityError, exact, hashJson, hashText, insist, object, text } from "../../packages/community/common.ts";
-import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
+import { collectorSelector, type CollectorRevisions } from "../../packages/recognition/collector-selection.ts";
+import { parsePlan, parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { authenticatedManagedRegistration, managedDigest, selectionFor, type ManagedPublishingRegistration } from "../../packages/release/managed-publishing-admission.ts";
 import {
   isValidGrantWindowOrder,
@@ -24,12 +25,15 @@ export interface InstalledWeb2ManagedServiceInputs {
   serviceTrust: TrustAnchor;
   registration: SignedRecord<ManagedPublishingRegistration>;
   publisherPolicy: unknown;
+  collector?: CollectorRevisions;
   /** Exact managed service profile hash, when provisioning carries it. */
   managedProfileHash?: string;
   managedProfileGeneration?: number;
 }
-function installedBody(input: InstalledWeb2ManagedServiceInputs) {
+type CollectorRoute = Pick<Parameters<typeof collectorSelector>[0], "selected" | "expectedLearningRecords">;
+function installedBody(input: InstalledWeb2ManagedServiceInputs, route?: CollectorRoute) {
   const body = structuredClone(input); exact(object(body), ["schema", "installationId", "serviceTrust", "registration", "publisherPolicy",
+    ...(Object.hasOwn(body, "collector") ? ["collector"] : []),
     ...(Object.hasOwn(body, "managedProfileHash") ? ["managedProfileHash"] : []),
     ...(Object.hasOwn(body, "managedProfileGeneration") ? ["managedProfileGeneration"] : [])]);
   if (Object.hasOwn(body, "managedProfileHash"))
@@ -46,6 +50,27 @@ function installedBody(input: InstalledWeb2ManagedServiceInputs) {
     policy.deployment.sourceCommit === r.deployment.directoryProfile.sourceCommit &&
     String(policy.deployment.deploymentBlock) === r.deployment.directoryProfile.deploymentBlock,
     "managed_installed_binding_changed", 409);
+  const { collector, registration, serviceTrust: trust } = body;
+  if (Object.hasOwn(body, "collector")) insist(collector && body.managedProfileGeneration, "managed_installed_binding_changed", 409);
+  if (route) {
+    collectorSelector({ selected: route.selected, expectedLearningRecords: route.expectedLearningRecords,
+      registration, trust, collector })(parsePlan(r.registrationOriginal.plan).config);
+  } else if (collector) {
+    const hasPractice = Object.hasOwn(collector, "practice");
+    exact(object(collector), hasPractice ? ["original", "practice"] : ["original"]);
+    const config = parsePlan(r.registrationOriginal.plan).config;
+    collectorSelector({ selected: true, registration, trust, collector: { original: collector.original } })(config);
+    // Generic grant readers have no independent practice target. Authenticate
+    // the second signature and its entire scope without authorizing that route.
+    if (hasPractice) {
+      const record = collector.practice!;
+      exact(object(record), ["schema", "keyId", "body", "signature"]);
+      const practice = verifyRecord(record, trust), digest = managedDigest(practice.configurationSha256);
+      insist(digest !== r.configurationSha256 && canonical(practice) === canonical({
+        ...collector.original.body, configurationSha256: digest,
+      }), "managed_installed_binding_changed", 409);
+    }
+  }
   return { body, r, policy };
 }
 /** Pure authentication helper for installed managed service inputs. Verifies
@@ -55,8 +80,9 @@ export function authenticateInstalledWeb2ManagedServiceInputs(
   record: SignedRecord<InstalledWeb2ManagedServiceInputs>,
   trust: TrustAnchor,
   expectedInstallationId: string,
+  route?: CollectorRoute,
 ) {
-  const verified = installedBody(verifyRecord(structuredClone(record), structuredClone(trust)));
+  const verified = installedBody(verifyRecord(structuredClone(record), structuredClone(trust)), route);
   insist(
     verified.body.installationId === expectedInstallationId,
     "managed_installed_binding_changed",
@@ -212,6 +238,7 @@ function renewalClient(input: RenewalInput, action: RenewalAction) {
   const previous = selectionFor(a.r), successor = selectionFor(b.r);
   insist(canonical(a.body.serviceTrust) === canonical(b.body.serviceTrust) &&
     canonical(a.body.publisherPolicy) === canonical(b.body.publisherPolicy) &&
+    canonical(a.body.collector ?? null) === canonical(b.body.collector ?? null) &&
     a.r.serviceOrigin === b.r.serviceOrigin && canonical(a.r.scope) === canonical(b.r.scope) &&
     canonical(a.r.custody) === canonical(b.r.custody) && a.r.configurationSha256 === b.r.configurationSha256 &&
     canonical(a.r.registrationOriginal) === canonical(b.r.registrationOriginal) &&

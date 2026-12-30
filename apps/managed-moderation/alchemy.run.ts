@@ -36,6 +36,20 @@ const selectedPackage = fresh || helperOnly || hosted ? (() => {
     i.planId !== process.env.MANAGED_WEB2_PLAN_ID || !/^0x[0-9a-f]{64}(?![\s\S])/.test(i.planId) ||
     i.state.store !== "pirate-encrypted-local" || i.state.stack !== prefix) throw new Error("managed_package_stack_changed");
   if (hosted && (p.schema !== "pirate.hosted-community-package/1" || p.operatorSigning || p.configuration?.schema !== "pirate.hosted-community-runtime/1")) throw new Error("hosted_package_profile_required");
+  if (fresh) {
+    const policy = p.recognitionPolicy, collector = p.recognition?.body?.collector;
+    if (policy === undefined) {
+      if (collector !== undefined) throw new Error("managed_mailbox_selection_changed");
+    } else {
+      const registration = p.publishing?.registrations?.[0];
+      const target = p.publishing?.privatePracticeTargets?.[registration?.body?.scope?.communityId];
+      if (policy?.kind !== "hns-primary" || !collector?.original || !!collector.practice !== (target !== undefined) ||
+        !registration || p.publishing.registrations.length !== 1 || p.recognition.body.communities?.length !== 1 ||
+        JSON.stringify(registration) !== JSON.stringify(p.recognition.body.communities[0]) ||
+        policy.registrationDigest !== "0x" + createHash("sha256").update(JSON.stringify(registration)).digest("hex"))
+        throw new Error("managed_mailbox_selection_changed");
+    }
+  }
   return p;
 })() : undefined;
 const signingAssets = selectedPackage?.operatorSigning ? {
@@ -180,6 +194,11 @@ export const selectedManagedResources = Effect.gen(function* () {
         observability: { enabled: true, redactQueryString: true, logs: { enabled: true, invocationLogs: true },
           traces: { enabled: true, headSamplingRate: 0.1 } },
         env: { DB: recognitionDB, ADMISSION_DB: DB, JOBS: recognitionJOBS,
+          ...(selectedPackage.recognitionPolicy ? {
+            RECOGNITION_MAILBOX: Cloudflare.DurableObject("RECOGNITION_MAILBOX", {
+              className: "Mailbox", storage: "sqlite",
+            }),
+          } : {}),
           MANAGED_CONFIGURATION_DIGEST: selectedPackage.configurationDelivery.recognition,
           SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(selectedPackage.trust),
           RECOGNITION_SIGNER_PRIVATE_KEY: Config.Redacted("RECOGNITION_SIGNER_PRIVATE_KEY"),

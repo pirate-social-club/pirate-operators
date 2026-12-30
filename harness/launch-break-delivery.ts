@@ -1,13 +1,17 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { bytes32, exact, hashJson, object } from "../packages/community/common.ts";
+import type { CollectorRevisions } from "../packages/recognition/collector-selection.ts";
+import { authenticateInstalledWeb2ManagedServiceInputs as authenticate } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { createJSON } from "../deploy/linux/backend-state.ts";
 import { check, evidence, looks, read, remember, type Context } from "./launch-break-inputs.ts";
 import { ensureApprovals, machinePolicy } from "./launch-break-approvals.ts";
-import { bindings, comparisons, windowOpen } from "./launch-break-rules.ts";
+import { bindings, comparisons, windowOpen, type reviewedCollector } from "./launch-break-rules.ts";
 import { dispatch, type Records } from "./launch-break-dispatch.ts";
 
-export async function deliver(ctx: Context, records: Records) {
+export async function deliver(ctx: Context, records: Records, route: ReturnType<typeof reviewedCollector>,
+  collector: CollectorRevisions | undefined) {
+  check(route.selected === (collector !== undefined));
   const { plan: p, path, dir, source, step, io } = ctx;
   const { site: installationId, prefix, accountId, projectId, automationProject, cloudTokenId } = p;
   const { proof, install, reference, tx } = records;
@@ -63,7 +67,8 @@ export async function deliver(ctx: Context, records: Records) {
     for (const [i, kind] of (["publishing", "recognition"] as const).entries()) {
       const worker = object(receipt[kind + "Worker"]);
       audit.compare(kind, "release-contract+checked-package", { name: i ? prefix + "-recognition" : prefix,
-        bindings: bindings[kind], bundleSha256: bundles[i] }, "deployment-readback",
+        bindings: kind === "recognition" && route.selected ? [...bindings[kind], "RECOGNITION_MAILBOX"].sort() : bindings[kind],
+        bundleSha256: bundles[i] }, "deployment-readback",
         { name: worker.name, bindings: worker.bindings, bundleSha256: worker.bundleSha256 });
     }
     await remember(dir, "deployed-comparisons", { rows: audit.rows });
@@ -72,6 +77,7 @@ export async function deliver(ctx: Context, records: Records) {
   const guard = await approvals("initial");
   const exists = (file: string) => lstat(file).then(() => true, e => { if (e.code !== "ENOENT") throw e; return false; });
   const sealedAlready = () => exists(state("sealed"));
+  let verifiedSeal: string | undefined;
   await step("seal", "recover", async () => {
     windowOpen(await source("terms"));
     // Everything before the seal continues where it stopped. The seal is saved
@@ -82,21 +88,26 @@ export async function deliver(ctx: Context, records: Records) {
       await machine("init-seal");
     }
     else io.notice("Already sealed. Verifying the saved packet.");
+  }, async () => {
     const sealed = await read(state("sealed"));
     exact(sealed, ["commitment", "initialized", "record"]);
     check(sealed.commitment === commitment && sealed.initialized === hashJson(await read(state("initialized"))));
     const record = object(sealed.record), verified = io.packet(record, inputsTrust, p.site);
+    authenticate(record as unknown as Parameters<typeof authenticate>[0],
+      inputsTrust as unknown as Parameters<typeof authenticate>[1], installationId, route);
     check(hashJson(verified) === hashJson({ profileHash, generation: 1, credential: reference, transaction: tx }));
     check(hashJson(record.body) === hashJson({ schema: "pirate.linux-web2-managed-service-inputs/1", installationId,
       serviceTrust: await source("serviceTrust"), publisherPolicy: await source("policy"), registration: await read(path("signed-registration")),
-      managedProfileHash: profileHash, managedProfileGeneration: 1 }));
-  }, evidence(state("initialized"), state("sealed")), async () => {
+      managedProfileHash: profileHash, managedProfileGeneration: 1, ...(collector ? { collector } : {}) }));
+    verifiedSeal = hashJson(sealed);
+    return evidence(state("initialized"), state("sealed"))();
+  }, async () => {
     // A finished seal needs no approval any more, however late the program goes on.
     if (await sealedAlready()) return;
     await guard("init", "seal");
   });
   const packet = await read(state("sealed")), sealDigest = hashJson(packet);
-  check(packet.commitment === commitment);
+  check(packet.commitment === commitment && sealDigest === verifiedSeal);
   const receiver = { schema: "pirate.attended-managed-import/1", installationId,
     managedInputsFile: p.state + "/service/service-secrets/managed-inputs.json",
     inputsTrust: { keyId: inputsTrust.keyId, spki: inputsTrust.spki }, planDigest: install.planDigest,
@@ -134,7 +145,7 @@ export async function deliver(ctx: Context, records: Records) {
       return;
     }
   }, evidence(state("delivery")));
-  const active = "web2-publishing-activation", learning = Object.hasOwn(await source("services"), "learning");
+  const active = "web2-publishing-activation", learning = route.expectedLearningRecords !== undefined;
   await step("activation", "repeat", async () => {
     io.notice("Receipt saved. " + (learning
       ? "Do approval 4 as soon as its batch is compared. Its restart also starts publishing, and this program goes on after it."
@@ -147,6 +158,7 @@ export async function deliver(ctx: Context, records: Records) {
       }
       await remember(stateDir, active, object(records.activation));
       await remember(stateDir, active + "-applied", object(records.applied));
+      check(hashJson(packet) === sealDigest);
       await io.activation(await read(cfg), packet, sealDigest);
       return;
     }

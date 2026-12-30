@@ -3,9 +3,10 @@ import { readdir } from "node:fs/promises";
 import type { Hex } from "viem";
 import { rawDigest } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, type TrustAnchor } from "../deploy/linux/installed-records.ts";
-import { bytes32, canonical, hashJson, insist } from "../packages/community/common.ts";
+import { bytes32, canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { parsePlan, parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
-import { managedDigest, ManagedPublishingJournal, selectionFor } from "../packages/release/managed-publishing-admission.ts";
+import { collectorSelector, type CollectorRevisions } from "../packages/recognition/collector-selection.ts";
+import { managedPrivatePracticeTarget, managedDigest, ManagedPublishingJournal, selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import { ownerBudgetCeiling, ownerBudgetKey, ownerLimitsDigest, requireOwnerGrantTime } from "../packages/release/owner-grant.ts";
 import { loadManagedWeb2Package, originalReadback, requireSameDeployment, withInstallationState,
   validateManagedWeb2Plan, verifyManagedWeb2DeploymentReadback, verifyManagedWeb2ProvisionedReadiness,
@@ -85,11 +86,28 @@ function qualify(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
     hashJson(recognition.binding) === recognition.profile.providerBindingSha256 &&
     custody.bindingDigest === recognition.profile.providerBindingSha256 &&
     canonical(custody.writers) === canonical([profile.prefix + "-recognition"]), "install_catalog_custody_changed", 409);
+  // The original profile hash pins the verified projection. An entry path
+  // alone cannot authorize collection.
+  const selected = Object.hasOwn(profile, "recognitionPolicy");
+  insist(selected === Object.hasOwn(profile.sourceHashes, "services/managed-recognition-entry.ts"),
+    "install_recognition_entry_changed", 409);
+  if (selected) {
+    const route = object(object(profile).recognitionPolicy);
+    exact(route, ["kind", "issuerHash", "hostPolicyHash", "registrationDigest"]);
+    managedDigest(route.hostPolicyHash);
+    insist(route.kind === "hns-primary" && route.issuerHash === hashJson(config.hostTrust) &&
+      route.registrationDigest === config.registrationDigest, "install_recognition_policy_changed", 409);
+    managedDigest(profile.sourceHashes["services/managed-recognition-entry.ts"]);
+    managedDigest(profile.sourceHashes["services/recognition-mailbox.ts"]);
+  }
+  const collector = (recognition as typeof recognition & { collector?: CollectorRevisions }).collector;
+  collectorSelector({ selected, collector, registration: signed, trust: config.serviceTrust,
+    expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId) })(original.config);
   requireOwnerGrantTime(r.grant);
   // A grant that replaces an active one is not a first installation.
   insist(config.confirmation === undefined || (config.confirmation === "included" && !r.grant.earlySupersession),
     "install_confirmation_invalid", 409);
-  return signed;
+  return { signed, collector };
 }
 
 async function custodyProof(config: InstallConfig, loaded: LoadedManagedWeb2Package) {
@@ -210,7 +228,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
   const path = (key: string) => join(stateDir, key + ".json");
   return withInstallationState(stateDir, async journal => {
     const loaded = await loadManagedWeb2Package(packageDir, managedDigest(profileHash));
-    const signed = qualify(config, loaded), r = signed.body;
+    const { signed, collector } = qualify(config, loaded), r = signed.body;
     const soleWriterVerified = await custodyProof(config, loaded);
     const plan = freshPlan(loaded.profile.prefix);
     const { planDigest } = validateManagedWeb2Plan(loaded, plan);
@@ -299,7 +317,7 @@ export async function runInstallation(action: string, config: InstallConfig, exp
     const sealDigest = await seal(config, hashJson(binding), {
       schema: "pirate.linux-web2-managed-service-inputs/1", installationId: config.installationId,
       serviceTrust: config.serviceTrust, registration: signed, publisherPolicy: config.publisherPolicy,
-      managedProfileHash: profileHash, managedProfileGeneration: 1,
+      managedProfileHash: profileHash, managedProfileGeneration: 1, ...(collector ? { collector } : {}),
     }, sealing && !has("sealed") ? signer : undefined);
     if (sealing) return { ...result, sealDigest };
     const evidence = await observeApproval(config, r, sealDigest);

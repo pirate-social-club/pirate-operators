@@ -7,7 +7,7 @@ import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile } from "../packages/recognition/intent.ts";
 import { authenticatedManagedRegistration, managedDigest, type ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
-import { trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
+import { checkRecognitionRecords, trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
 
 export type SignedConfiguration = SignedRecord<SharedRecognitionConfiguration>;
 
@@ -61,7 +61,7 @@ export async function signRecognitionConfiguration(
   const { body, profile } = await step("recognition_sign_body_refused", () => {
     const value = selected.body as SharedRecognitionConfiguration;
     insist(canonicalDigest(value) === pin.bodyDigest, "changed");
-    exact(object(value), ["schema", "profile", "binding", "journal", "quotas", "communities", ...(Object.hasOwn(value, "dailySongs") ? ["dailySongs"] : [])]);
+    checkRecognitionRecords(value, trust);
     exact(object(value.journal), ["epoch", "restoreAnchorSha256"]);
     exact(object(value.quotas), ["service", "community"]);
     managedDigest(value.journal.epoch);

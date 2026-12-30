@@ -22,6 +22,11 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
     super(ctx, env);
     this.leaseMs = integer(Number(env.LEASE_MS ?? 5_000), 1, 30_000);
     this.sql.exec("CREATE TABLE IF NOT EXISTS challenges (nonce TEXT PRIMARY KEY, target TEXT, expiry INTEGER)");
+    // Keep the original three-column insert usable on rollback. Older
+    // challenges retain their expiry and count against the global limit.
+    this.sql.exec("CREATE TABLE IF NOT EXISTS challenge_budget (nonce TEXT PRIMARY KEY, verb TEXT, checks INTEGER DEFAULT 0)");
+    this.sql.exec("DELETE FROM challenge_budget WHERE nonce NOT IN (SELECT nonce FROM challenges)");
+    this.sql.exec("INSERT OR IGNORE INTO challenge_budget(nonce) SELECT nonce FROM challenges");
     this.sql.exec("CREATE TABLE IF NOT EXISTS admissions (nonce TEXT PRIMARY KEY, expiry INTEGER)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS questions (
       id TEXT PRIMARY KEY, wire TEXT, audioBytes INTEGER, expiry INTEGER, deadline INTEGER,
@@ -30,15 +35,32 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
     this.sql.exec("UPDATE questions SET wire = NULL WHERE wire IS NOT NULL");
   }
 
-  // No await between checking and consuming. Persist consumption across
-  // reconstruction, and bound even unauthenticated challenge traffic.
-  challenge(target: string) {
+  // Partition the 64 pending slots by operation, never by question ID or
+  // generation. A backlog of polls cannot crowd out answers or cancellations.
+  challenge(target: string, verb: string) {
     const now = Date.now();
     this.sql.exec("DELETE FROM challenges WHERE expiry <= ?", now);
-    if (this.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM challenges").one().n >= 64) return null;
+    this.sql.exec("DELETE FROM challenge_budget WHERE nonce NOT IN (SELECT nonce FROM challenges)");
+    const limit = verb === "collect" ? 24 : verb === "open" ? 16 : 8;
+    const { total, pending } = this.sql.exec<{ total: number; pending: number }>(
+      `SELECT COUNT(*) AS total, COUNT(CASE WHEN verb = ? THEN 1 END) AS pending
+       FROM challenges LEFT JOIN challenge_budget USING(nonce)`, verb,
+    ).one();
+    if (total >= 64 || pending >= limit) return null;
     const nonce = publicId(), expiresAt = now + 10_000;
     this.sql.exec("INSERT INTO challenges VALUES(?,?,?)", nonce, target, expiresAt);
+    this.sql.exec("INSERT INTO challenge_budget(nonce,verb) VALUES(?,?)", nonce, verb);
     return { nonce, expiresAt };
+  }
+
+  // Charge before signature recovery, even for concurrent attempts. Only a
+  // verified proof may consume the nonce and acquire an admission slot.
+  beginProof(target: string, nonce: string, expiresAt: number) {
+    return this.sql.exec(`UPDATE challenge_budget SET checks = checks + 1
+      WHERE checks < 3 AND nonce IN (
+        SELECT nonce FROM challenges WHERE nonce = ? AND target = ? AND expiry = ? AND expiry > ?
+      )`,
+      nonce, target, expiresAt, Date.now()).rowsWritten === 1;
   }
 
   consume(target: string, nonce: string, expiresAt: number) {
@@ -106,10 +128,13 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
     const deadline = Math.min(expiry, Date.now() + limit);
     if (deadline <= Date.now()) return 504;
     if (this.sql.exec("SELECT id FROM questions WHERE id = ?", id).toArray().length) return 409;
-    const { total, streams } = this.sql.exec<{ total: number; streams: number }>(
-      "SELECT COUNT(*) AS total, COUNT(NULLIF(audioBytes, 0)) AS streams FROM questions WHERE wire IS NOT NULL",
+    // Keep every replay marker until signed expiry. Refuse new work at
+    // capacity without displacing either live requests or completed IDs.
+    const { retained, total, streams } = this.sql.exec<{ retained: number; total: number; streams: number }>(
+      `SELECT COUNT(*) AS retained, COUNT(wire) AS total,
+       COUNT(CASE WHEN wire IS NOT NULL AND audioBytes > 0 THEN 1 END) AS streams FROM questions`,
     ).one();
-    if (total >= 8 || (audioBytes && streams >= 2)) return 503;
+    if (retained >= 256 || total >= 8 || (audioBytes && streams >= 2)) return 503;
     this.sql.exec("INSERT INTO questions(id, wire, audioBytes, expiry, deadline) VALUES(?,?,?,?,?)",
       id, body, audioBytes, expiry, deadline);
     for (const wake of this.waits.values()) wake(true);

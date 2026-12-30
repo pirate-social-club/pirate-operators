@@ -4,7 +4,7 @@ import { readFile, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
 import { hash, privateDirectory } from "../deploy/linux/backend-state.ts";
-import { canonical, hashText, insist } from "../packages/community/common.ts";
+import { canonical, hashText, insist, object } from "../packages/community/common.ts";
 import { parsePlan } from "../packages/community/hosted-enrollment.ts";
 import { requireDedicatedManagedSigner, managedDigest } from "../packages/release/managed-publishing-admission.ts";
 import { validateProviderBinding } from "../packages/recognition/provider-binding.ts";
@@ -20,7 +20,37 @@ export function required(name: string) {
 export interface Stack {
   database: string; recognitionDatabase: string;
   queue: string; recognitionQueue: string;
-  workers: { name: string; workerId: string; versionId: string }[];
+  workers: { name: string; workerId: string; versionId: string; mailboxNamespaceId?: string }[];
+}
+
+// Alchemy persists the resolved rows without their plan actions. Check both
+// forms, then bind the namespace from encrypted state to the version read.
+export function verifyMailboxStack(selected: boolean, source: { plan: unknown } | { bindings: unknown; namespaces: unknown }):
+  { mailboxNamespaceId?: string } {
+  const error = "install_mailbox_stack_changed";
+  const rows = "plan" in source ? source.plan : source.bindings;
+  insist(Array.isArray(rows), error, 409);
+  const matches = rows.flatMap(row => {
+    // The provider collects containers independently, including rows with no bindings.
+    const { bindings = [], containers = [] } = row.data;
+    insist(Array.isArray(containers) && !containers.length && Array.isArray(bindings), error, 409);
+    const found = bindings.filter(item => item.name === "RECOGNITION_MAILBOX" || item.type === "durable_object_namespace");
+    if (found.length) insist(row.action === ("plan" in source ? "create" : undefined), error, 409);
+    return found;
+  });
+  insist(matches.length === Number(selected), error, 409);
+  const binding = matches[0];
+  if (selected) insist(binding.name === "RECOGNITION_MAILBOX" && binding.type === "durable_object_namespace" &&
+    binding.className === "Mailbox" && binding.storage === "sqlite" &&
+    Object.entries(binding).every(([key, value]) => value === undefined || ["name", "type", "className", "storage"].includes(key)),
+    error, 409);
+  if ("plan" in source) return {};
+  const namespaces = object(source.namespaces);
+  insist(Object.keys(namespaces).length === Number(selected), error, 409);
+  if (!selected) return {};
+  const id = namespaces.Mailbox;
+  insist(typeof id === "string" && id.length > 0 && id.trim() === id, error, 409);
+  return { mailboxNamespaceId: id };
 }
 
 const types: Record<string, string> = {
@@ -112,6 +142,7 @@ export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Pack
   bootstrap?: {plan: ManagedWeb2PlanSummary; active(): void}): Promise<Stack> {
   const create = bootstrap?.plan;
   const { profile, packageDir } = loaded;
+  const selected = profile.recognitionPolicy !== undefined;
   const root = await packageFiles(loaded);
   const prior = process.env, cwd = process.cwd();
   const runtime = { PATH: prior.PATH, TMPDIR: prior.TMPDIR, HOME: join(packageDir, ".alchemy"),
@@ -150,6 +181,8 @@ export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Pack
             (entry.id !== "Media" || p.publicAccess === false) &&
             (!entry.id.endsWith("App") || (p.bundle === false && p.main === (entry.id === "App" ? "./worker/worker.mjs" : "./worker/recognition.mjs"))),
             "install_fresh_stack_required", 409);
+          if (entry.id.endsWith("App"))
+            verifyMailboxStack(selected && entry.id === "RecognitionApp", { plan: node.bindings });
         }
         bootstrap!.active();
         yield* A.apply(plan);
@@ -179,7 +212,8 @@ export async function stack(config: InstallConfig, loaded: LoadedManagedWeb2Pack
           insist(a.workerName === name && a.url === (rec ? out.recognitionOrigin : out.origin) &&
             a.hash.bundle === hashText(JSON.stringify([{hash: bundle.sha256.slice(2), path: rec ? "recognition.mjs" : "worker.mjs"}])).slice(2),
             "install_stack_worker_changed", 409);
-          workers.push({ name, workerId: a.workerId, versionId: a.versionId });
+          workers.push({ name, workerId: a.workerId, versionId: a.versionId,
+            ...verifyMailboxStack(selected && rec, { bindings: row.bindings, namespaces: a.durableObjectNamespaces }) });
         }
       }
       return { database: out.database, recognitionDatabase: out.recognitionDatabase, queue: out.queue, recognitionQueue: out.recognitionQueue, workers };

@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { constants } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createJSON, hash, privateDirectory, rawDigest, safeId, syncDirectory } from "../deploy/linux/backend-state.ts";
-import { readPrivateText } from "../deploy/linux/installed-records.ts";
+import { collectorSelector, type CollectorRevisions } from "../packages/recognition/collector-selection.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { readPrivateBytes, readPrivateText } from "../deploy/linux/installed-records.ts";
 import { insist } from "../packages/community/common.ts";
 
 // Keep the lock on the directory descriptor until the last operation returns.
@@ -13,6 +15,25 @@ export type Step = (
   name: string, policy: Policy, act: (recovering: boolean) => Promise<void>,
   evidence?: () => Promise<string>, before?: () => Promise<void>,
 ) => Promise<void>;
+
+// A lost issuer reply may leave a complete, immutable set. Verify the very
+// bytes used as journal evidence even when replay skips the signing action.
+export async function journalCollector(step: Step, path: string,
+  input: Omit<Parameters<typeof collectorSelector>[0], "collector">, config: CommunityConfig, issue: () => Promise<void>) {
+  let saved: CollectorRevisions | undefined;
+  await step("sign-collector", "recover", async () => {
+    const exists = await lstat(path).catch(error => { if (error.code !== "ENOENT") throw error; });
+    if (!exists) await issue();
+  }, async () => {
+    const bytes = await readPrivateBytes(path, 65536);
+    const collector: CollectorRevisions = JSON.parse(bytes.toString("utf8"));
+    insist(collectorSelector({ ...input, collector })(config), "collector_selection_required", 409);
+    saved = collector;
+    return hash(bytes);
+  });
+  insist(saved, "collector_selection_required", 409);
+  return saved;
+}
 
 export async function withBreakJournal(directory: string, pin: string, run: (step: Step) => Promise<void>) {
   await privateDirectory(directory);
