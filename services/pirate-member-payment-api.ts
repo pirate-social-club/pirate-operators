@@ -282,8 +282,9 @@ function simulationFailureToError(
   return new PaymentApiError(409, "simulation_reverted", { ...base, reason: f.errorName });
 }
 
-const appendConfirmedStep = (existing: readonly ConfirmedPaymentStepProof[], proof: ConfirmedPaymentStepProof) =>
-  existing.some((i) => i.txHash.toLowerCase() === proof.txHash.toLowerCase()) ? [...existing] : [...existing, proof];
+// The same transaction can revert on one fork and succeed on its replacement.
+const recordStepProof = (existing: readonly ConfirmedPaymentStepProof[], proof: ConfirmedPaymentStepProof) =>
+  [...existing.filter(i => i.txHash.toLowerCase() !== proof.txHash.toLowerCase()), proof];
 
 const headsOrdered = (s: { number: bigint; hash: Hex; timestamp: bigint }, l: { number: bigint; hash: Hex; timestamp: bigint }) =>
   l.number >= s.number && l.timestamp >= s.timestamp && (l.number !== s.number || l.hash.toLowerCase() === s.hash.toLowerCase());
@@ -477,6 +478,13 @@ async function handleQuote(
   });
 }
 
+function unresolvedPayment(intent: MemberPaymentIntentRecord, error: string): PaymentApiError {
+  return new PaymentApiError(409, error, {
+    historical: true, enrollmentEpoch: intent.enrollmentEpoch, quoteId: intent.quoteId,
+    outcome: "unresolved", confirmedSteps: [],
+  });
+}
+
 // A pending hash can appear on several identical quotes. Only the permanent
 // settlement claim made during the original enrollment identifies its owner.
 async function readHistoricalPayment(
@@ -484,9 +492,6 @@ async function readHistoricalPayment(
 ): Promise<Response> {
   const { intent, progress } = record;
   const history = { historical: true, enrollmentEpoch: intent.enrollmentEpoch } as const;
-  const unresolved = (error: string) => new PaymentApiError(409, error, {
-    ...history, quoteId: intent.quoteId, outcome: "unresolved", confirmedSteps: [],
-  });
   const hash = progress.claimedPaymentTxHash;
   const kind = intent.action === "buy" ? "register" : "renew";
   if (row.enrollmentEpoch <= intent.enrollmentEpoch || !intent.latestPin ||
@@ -494,15 +499,15 @@ async function readHistoricalPayment(
       intent.latestPin.number < intent.pinnedBlockNumber || !hash || progress.status !== "settled" ||
       !progress.confirmedSteps.some(proof =>
         proof.stepKind === kind && !proof.reverted && proof.txHash.toLowerCase() === hash && proof.tokenId === intent.tokenId)) {
-    throw unresolved(row.retired ? "tld_retired" : "enrollment_changed");
+    throw unresolvedPayment(intent, row.retired ? "tld_retired" : "enrollment_changed");
   }
-  if (submitted && submitted !== hash) throw unresolved("transaction_mismatch");
+  if (submitted && submitted !== hash) throw unresolvedPayment(intent, "transaction_mismatch");
 
   const step = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
   const v = await verifySharedSourceV4(options.sourceOptions);
   try {
     const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, step, hash);
-    if (outcome.state === "mismatch") throw unresolved(outcome.reason);
+    if (outcome.state === "mismatch") throw unresolvedPayment(intent, outcome.reason);
     if (outcome.state === "waiting") return json({ ...history, quoteId: intent.quoteId, status: "waiting", reason: outcome.reason, confirmedSteps: [] });
 
     const [paymentTokenDecimals, allowance] = await Promise.all([
@@ -555,8 +560,9 @@ async function handleResume(
       await finish();
       // Retirement can race the RPC reads. Do not claim a hash or issue a step across epochs.
       const current = readScopedTld(options, intent.tld);
-      if (current.retired) throw new PaymentApiError(409, "tld_retired");
-      if (current.enrollmentEpoch !== intent.enrollmentEpoch) throw new PaymentApiError(409, "enrollment_changed");
+      if (current.retired || current.enrollmentEpoch !== intent.enrollmentEpoch) {
+        throw unresolvedPayment(intent, current.retired ? "tld_retired" : "enrollment_changed");
+      }
     };
     const paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, intent.usdmAsset);
     const finalStep = intent.action === "buy" ? encodeRegisterStep(intent) : encodeRenewStep(intent);
@@ -675,7 +681,7 @@ async function handleResume(
           const advanced = options.store.advance(record!, {
             handedOutStep: null, claimedPaymentTxHash: entry.hash,
             pendingTxHashes: scan.keptWaiting.filter((h) => h !== entry.hash),
-            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
+            confirmedSteps: recordStepProof(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
           if (advanced.ok) return formatSettledJson(advanced.record, entry.proof, allowance, paymentTokenDecimals, currentState);
           if (advanced.reason === "settlement_tx_already_claimed") sawClaimConflict = true;
@@ -695,7 +701,7 @@ async function handleResume(
         if (scan.reverted) {
           const saved = options.store.advance(record!, {
             handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
-            confirmedSteps: appendConfirmedStep(record!.progress.confirmedSteps, scan.reverted),
+            confirmedSteps: recordStepProof(record!.progress.confirmedSteps, scan.reverted),
             status: "reverted", conflictReason: "transaction_reverted",
           });
           if (!saved.ok) throw new PaymentApiError(409, "progress_changed");

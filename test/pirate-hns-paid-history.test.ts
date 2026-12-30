@@ -97,8 +97,23 @@ test("paid history follows only the original account, wallet, enrollment and can
   assert.equal(sibling.call.data, renewal.call.data);
   assert.notEqual(sibling.quoteId, renewal.quoteId);
 
+  // Replay the same signed transaction after removing a competing registration.
+  const serializedTransaction = await memberA.signTransaction({
+    type: "legacy", chainId: testClient.chain.id, gasPrice: 3_000_000_000n, gas: 1_500_000n,
+    nonce: await publicClient.getTransactionCount({ address: memberA.address }), to: sale.call.to, data: sale.call.data,
+  });
+  const submitSale = () => wallet(memberA).sendRawTransaction({ serializedTransaction });
+  const losingFork = await testClient.snapshot();
+  await stack.writeReg(0, "gift", [namespaceId, "harbor", memberB.address]);
+  const revertedHash = await submitSale();
+  await stack.settle();
+  assert.equal((await resume(sale.quoteId, revertedHash)).error, "transaction_reverted");
+  assert.equal(payments().get(sale.quoteId)!.progress.confirmedSteps[0]!.reverted, true);
+  await testClient.revert({ id: losingFork });
+
   const fork = await testClient.snapshot();
-  const saleHash = await mined(await send(memberA, sale.call));
+  const saleHash = await mined(await submitSale());
+  assert.equal(saleHash, revertedHash);
   await testClient.setAutomine(false);
   const renewHash = await send(memberB, renewal.call);
   assert.equal((await resume(sibling.quoteId, renewHash)).status, "waiting");
@@ -111,6 +126,10 @@ test("paid history follows only the original account, wallet, enrollment and can
     { quote: renewal, hash: renewHash, other: memberA.address },
   ];
   for (const { quote, hash } of cases) assert.equal((await resume(quote.quoteId, hash)).status, "settled");
+
+  const storedSale = payments().get(sale.quoteId)!.progress;
+  assert.equal(storedSale.claimedPaymentTxHash, saleHash);
+  assert.deepEqual(storedSale.confirmedSteps.map(p => [p.txHash, p.reverted]), [[saleHash, false]]);
 
   function assertUnresolved(answer: Record<string, unknown>, error: string) {
     assert.equal(answer.error, error);
@@ -130,6 +149,7 @@ test("paid history follows only the original account, wallet, enrollment and can
       assert.equal(answer.enrollmentEpoch, 1);
       assert.equal(answer.executedTokenId, quote.tokenId);
       assert.equal(answer.confirmedSteps[0].txHash, hash);
+      assert.equal(answer.confirmedSteps[0].reverted, false);
       assert.equal(answer.call, undefined);
       assert.equal(answer.currentOnChainState, undefined);
       assert.equal((await resume(quote.quoteId, hash, { authenticate: session([quote.signerWallet]) })).status, "settled");
@@ -197,5 +217,25 @@ test("paid history follows only the original account, wallet, enrollment and can
   assert.deepEqual(payments().get(fresh.quoteId), beforeOld);
   assert.deepEqual(payments().get(next.quoteId), beforeNew);
   assert.equal((await resume(next.quoteId, nextHash)).status, "settled");
+
+  // Change enrollment after the initial scope check while presenting a mined receipt for the first time.
+  for (const phase of ["tld_retired", "enrollment_changed"]) {
+    const candidate = await renew();
+    assert.equal(candidate.call.kind, "renew");
+    const before = payments().get(candidate.quoteId);
+    const checkpoint = await testClient.snapshot();
+    const hash = await mined(await send(memberB, candidate.call));
+    await stack.settle();
+    const raced = await resume(candidate.quoteId, hash, { entranceLabel: () => {
+      retire();
+      if (phase === "enrollment_changed") enroll();
+      return "club";
+    } });
+    assertUnresolved(raced, phase);
+    assert.deepEqual(await resume(candidate.quoteId, hash), raced);
+    assert.deepEqual(payments().get(candidate.quoteId), before);
+    if (phase === "tld_retired") enroll();
+    await testClient.revert({ id: checkpoint });
+  }
   t.diagnostic("Both original receipts remained exclusive across retirement, re-enrollment and a fork rollback.");
 });
