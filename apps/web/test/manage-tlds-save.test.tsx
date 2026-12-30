@@ -42,8 +42,10 @@ import {
 import {
   createMemoryWriteLock,
   createMemoryWriteStorage,
+  writeDeliveryQueueKey,
   writeStorageKey,
-  type OperatorWriteAttemptRecord,
+  type OperatorCurrentAttemptRecord,
+  type OperatorPendingHashDelivery,
   type OperatorWriteStorage,
 } from "../src/shell/names/operator-write-flow.ts";
 
@@ -248,10 +250,36 @@ function makeReady(overrides: Record<string, unknown> = {}) {
     expectedSigner: OPERATOR_ADDR,
     ownerApprovalRequired: false,
     paymentTokenDecimals: 18,
+    expiresInSeconds: 60,
     effects: [{ method: "setRoyaltyBps" }],
     completed: 0,
     confirmed: [],
     call: makeCall(),
+    ...overrides,
+  };
+}
+
+function makeStoredAttempt(
+  overrides: Partial<OperatorCurrentAttemptRecord> = {},
+): OperatorCurrentAttemptRecord {
+  return {
+    attemptId: "att-stored-1",
+    tld: "harbor",
+    planId: PLAN_ID,
+    stepIndex: 0,
+    totalSteps: 1,
+    binding: { operator: OPERATOR_ADDR, enrollmentEpoch: 1 },
+    request: {
+      review: {
+        operator: OPERATOR_ADDR,
+        enrollmentEpoch: 1,
+        safeBlockNumber: "100",
+        safeBlockHash: BLOCK_HASH,
+      },
+      changes: { royaltyBps: 500 },
+    },
+    createdAtMs: Date.now(),
+    transactionHash: null,
     ...overrides,
   };
 }
@@ -510,10 +538,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
     // Hash was persisted BEFORE first write-resume call!
     expect(persistedBeforeFirstResume).not.toBeNull();
-    const savedAttempts = JSON.parse(persistedBeforeFirstResume!) as OperatorWriteAttemptRecord[];
-    expect(savedAttempts).toHaveLength(1);
-    expect(savedAttempts[0]?.planId).toBe(PLAN_ID);
-    expect(savedAttempts[0]?.transactionHash).toBe(TX_HASH_1);
+    const savedAttempt = JSON.parse(persistedBeforeFirstResume!) as OperatorCurrentAttemptRecord;
+    expect(savedAttempt.planId).toBe(PLAN_ID);
+    expect(savedAttempt.transactionHash).toBe(TX_HASH_1);
 
     // Currently polling `waiting` -> SaveSheet shows "Saving…"
     expect(document.body.textContent).toContain("Saving…");
@@ -620,19 +647,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
   test("3. reload with persisted { planId, transactionHash } automatically replays hash to write-resume without re-opening wallet", async () => {
     const storage = createMemoryWriteStorage();
-    const persisted: OperatorWriteAttemptRecord[] = [
-      {
-        attemptId: "att-reload-1",
-        tld: "harbor",
-        planId: PLAN_ID,
-        transactionHash: TX_HASH_1,
-        stepIndex: 0,
-        totalSteps: 1,
-        createdAtMs: Date.now(),
-        status: "active",
-      },
-    ];
-    storage.setItem(writeStorageKey("harbor"), JSON.stringify(persisted));
+    storage.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-reload-1", transactionHash: TX_HASH_1 })),
+    );
 
     const resumeBodies: OperatorWriteResumeRequest[] = [];
     let resolveResume!: (res: Response) => void;
@@ -1393,18 +1411,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     const setSpy = vi.spyOn(storageLoop, "setItem");
     storageLoop.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify([
-        {
-          attemptId: "att-loop-1",
-          tld: "harbor",
-          planId: PLAN_ID,
-          transactionHash: null,
-          stepIndex: 0,
-          totalSteps: 1,
-          createdAtMs: Date.now(),
-          status: "active",
-        },
-      ] satisfies OperatorWriteAttemptRecord[]),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-loop-1", transactionHash: null })),
     );
     setSpy.mockClear();
 
@@ -1496,18 +1503,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     const listStorage = createMemoryWriteStorage();
     listStorage.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify([
-        {
-          attemptId: "att-list-1",
-          tld: "harbor",
-          planId: PLAN_ID,
-          transactionHash: TX_HASH_1,
-          stepIndex: 0,
-          totalSteps: 1,
-          createdAtMs: Date.now(),
-          status: "active",
-        },
-      ] satisfies OperatorWriteAttemptRecord[]),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-list-1", transactionHash: TX_HASH_1 })),
     );
     const replayed: OperatorWriteResumeRequest[] = [];
     const fetchListReload = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1932,11 +1928,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
+    // Advance to a strictly newer safe block (101) so Rule 4 Save again proceeds with a distinct planId!
+    serverSafeBlock = "101";
+    serverSafeHash = TX_HASH_1;
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(2);
 
-    // Late hash arrives from Attempt 1 -> lands on Attempt 1's own `PLAN_ID` and is sent to write-resume!
+    // Late hash arrives from Attempt 1 -> Rule 6: lands in delivery-only list on Attempt 1's own `PLAN_ID` and is sent to write-resume!
     resolveFirstWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle();
     expect(resumeBodies).toContainEqual({ planId: PLAN_ID, transactionHash: TX_HASH_1 });
@@ -1973,9 +1972,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(host409, /^Save$/u).click();
     await settle();
-    expect(document.body.textContent).toContain("Something changed");
-    // Submitted hash record MUST STILL be preserved in storage!
-    expect(storagePreserve.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    // Submitted hash record MUST STILL be preserved in delivery queue as conflict=true!
+    expect(storagePreserve.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
 
     // Same for 404 tld_not_found!
     for (const d of disposers) d();
@@ -2075,10 +2074,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    // Wallet resolves with hash AFTER unmount -> MUST still persist AND submit to write-resume!
+    // Wallet resolves with hash AFTER unmount -> MUST still persist in delivery queue AND submit to write-resume!
     resolveUnmountWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle();
-    expect(unmountStorage.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    expect(unmountStorage.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_1);
     expect(deliveredAfterUnmount).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
 
     // Post-unmount definite 4001 refusal -> MUST clear owned wallet lease!
@@ -2397,55 +2396,64 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(wB.sendSpy).not.toHaveBeenCalled();
     expect(storage1.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
 
-    // B. R3 #2/#3/#4: Save again keeps live Web Lock across Attempt 1 late 4001 refusal (even with SAME planId!),
-    // Attempt 1 late refusal does NOT delete Attempt 2's hash, and completing Attempt 2 does NOT erase an unrelated stored hash!
+    // B. Rules 1, 4, 5, 6: Save again holds ONE save Web Lock across Attempt 1 late refusal, requires strictly newer safe block
+    // (stays on `unsure` with ZERO preview on same block 100!) and distinct planId, late refusal does NOT disturb Attempt 2,
+    // and completing Attempt 2 does NOT erase an unrelated delivery-queue hash!
     vi.useFakeTimers();
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
     const storage2 = createMemoryWriteStorage();
     const lock2 = createMemoryWriteLock();
+    const PLAN_ID_2 = "0x2222222222222222222222222222222222222222222222222222222222222222";
     const TX_HASH_2 = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
     const TX_HASH_UNRELATED = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    // Pre-seed an unrelated conflict hash that MUST NOT be wiped when Attempt 2 completes!
+    // Pre-seed an unrelated conflict hash in delivery queue that MUST NOT be wiped when Attempt 2 completes!
     storage2.setItem(
-      writeStorageKey("harbor"),
+      writeDeliveryQueueKey("harbor"),
       JSON.stringify([
         {
           attemptId: "unrelated-attempt",
           tld: "harbor",
           planId: "0x9999999999999999999999999999999999999999999999999999999999999999",
           stepIndex: 0,
-          totalSteps: 1,
-          createdAtMs: 1,
           transactionHash: TX_HASH_UNRELATED,
-          status: "conflict",
+          conflict: true,
         },
-      ] satisfies OperatorWriteAttemptRecord[]),
+      ] satisfies OperatorPendingHashDelivery[]),
     );
     let resolveAtt1!: (res: OperatorWalletSendResult) => void;
     let resolveAtt2!: (res: OperatorWalletSendResult) => void;
     let attCalls = 0;
+    let previewCount2 = 0;
+    let serverBlock2 = "100";
+    let serverHash2 = BLOCK_HASH;
     let resumeComplete = false;
     const fetchSamePlan = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
-      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
-      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
-      // BOTH attempts return the EXACT SAME PLAN_ID!
-      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady({ planId: PLAN_ID }));
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: serverBlock2, safeBlockHash: serverHash2 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: serverBlock2, safeBlockHash: serverHash2 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewCount2 += 1;
+        return jsonResponse(makeReady({ planId: previewCount2 === 1 ? PLAN_ID : PLAN_ID_2 }));
+      }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         if (resumeComplete) {
           return jsonResponse({
             status: "complete",
-            planId: PLAN_ID,
+            planId: PLAN_ID_2,
             completed: 1,
             effects: [{ method: "setRoyaltyBps" }],
             confirmed: [{ hashTx: TX_HASH_2 }],
           });
         }
-        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+        return jsonResponse({ status: "waiting", planId: PLAN_ID_2, reason: "receipt_unconfirmed" }, 200);
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
@@ -2463,7 +2471,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: wSame.wallet,
       writeStorage: storage2,
       writeLock: lock2,
-      writePollBaseMs: 60_000,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
       unsureAfterMs: 120_000,
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -2475,23 +2484,32 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Click Save again -> attaches Attempt 2 to live Web Lock!
+    // Rule 4: Click Save again while still on block 100 -> stays on `unsure`, ZERO new preview yet!
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
+    expect(previewCount2).toBe(1);
+    expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // Safe block advances to 101 -> Save again retries read, gets distinct PLAN_ID_2, opens Attempt 2!
+    serverBlock2 = "101";
+    serverHash2 = TX_HASH_1;
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(previewCount2).toBe(2);
     expect(attCalls).toBe(2);
-    // Attempt 1 now returns late 4001 refusal -> lock MUST STAY HELD for Attempt 2!
+
+    // Rule 6: Attempt 1 late 4001 refusal changes NOTHING -> save's ONE Web Lock stays held for Attempt 2!
     resolveAtt1({ status: "rejected" });
     await settle();
     expect(await lock2.isHeld(writeStorageKey("harbor"))).toBe(true);
 
-    // Attempt 2 returns TX_HASH_2 -> stored under Attempt 2's unique attemptId, and on complete retires ONLY Attempt 2!
+    // Attempt 2 returns TX_HASH_2 -> completes -> unrelated delivery-queue hash stays intact!
     resumeComplete = true;
     resolveAtt2({ status: "sent", transactionHash: TX_HASH_2 });
     await settle();
     expect(document.body.textContent).toContain("Saved");
-    // Unrelated stored hash is STILL intact in storage!
-    expect(storage2.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_UNRELATED);
-    expect(storage2.getItem(writeStorageKey("harbor"))).not.toContain(TX_HASH_2);
+    expect(storage2.getItem(writeDeliveryQueueKey("harbor"))).toContain(TX_HASH_UNRELATED);
+    expect(storage2.getItem(writeStorageKey("harbor"))).toBeNull();
     vi.useRealTimers();
   });
 
@@ -2523,9 +2541,13 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(host5, /^Save$/u).click();
     await settle(60);
     // Bounded to EXACTLY 1 write-resume call (zero auto-replay loop after conflict refresh)!
+    // Rule 5: permanent conflict marked in delivery queue as conflict=true and shown as `unsure`!
     expect(resumeCalls5).toBe(1);
-    const storedConflict = JSON.parse(storage5.getItem(writeStorageKey("harbor"))!) as OperatorWriteAttemptRecord[];
-    expect(storedConflict[0]?.status).toBe("conflict");
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    const storedConflict = JSON.parse(
+      storage5.getItem(writeDeliveryQueueKey("harbor"))!,
+    ) as OperatorPendingHashDelivery[];
+    expect(storedConflict[0]?.conflict).toBe(true);
     expect(storedConflict[0]?.transactionHash).toBe(TX_HASH_1);
 
     // B. R3 #6 + Fail B: Monotonic 45s freshness crossing during eth_accounts/eth_chainId aborts before eth_sendTransaction (and refreshes ready)!
@@ -2723,27 +2745,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     // Seed an unsure attempt from epoch 1, block 100
     storage.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify([
-        {
-          attemptId: "att-epoch1",
-          tld: "harbor",
-          planId: PLAN_ID,
-          stepIndex: 0,
-          totalSteps: 1,
-          createdAtMs: Date.now(),
-          transactionHash: null,
-          status: "active",
-          request: {
-            review: {
-              operator: OPERATOR_ADDR,
-              enrollmentEpoch: 1,
-              safeBlockNumber: "100",
-              safeBlockHash: BLOCK_HASH,
-            },
-            changes: { royaltyBps: 500 },
-          },
-        },
-      ] satisfies OperatorWriteAttemptRecord[]),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-epoch1", transactionHash: null })),
     );
 
     const host = await mountPage({
@@ -2786,27 +2788,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     document.body.replaceChildren();
     storage.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify([
-        {
-          attemptId: "att-epoch1-b",
-          tld: "harbor",
-          planId: PLAN_ID,
-          stepIndex: 0,
-          totalSteps: 1,
-          createdAtMs: Date.now(),
-          transactionHash: null,
-          status: "active",
-          request: {
-            review: {
-              operator: OPERATOR_ADDR,
-              enrollmentEpoch: 1,
-              safeBlockNumber: "100",
-              safeBlockHash: BLOCK_HASH,
-            },
-            changes: { royaltyBps: 500 },
-          },
-        },
-      ] satisfies OperatorWriteAttemptRecord[]),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-epoch1-b", transactionHash: null })),
     );
     policyEpoch = 2;
     const hostEpoch = await mountPage({
@@ -2822,5 +2804,59 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(previewCalls).toBe(0);
     expect(document.body.textContent).toContain("Something changed");
     vi.useRealTimers();
+  });
+
+  test("21. Rule 9: server expiresInSeconds caps monotonic window below 45s and unknown expiresInSeconds triggers refresh", async () => {
+    let monoMs = 1_000;
+    let resumeCalls = 0;
+    const freshCall = makeCall({ data: "0x77777777" });
+    const fetchRule9 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        // Missing expiresInSeconds -> unknown -> MUST refresh via write-resume!
+        return jsonResponse(makeReady({ expiresInSeconds: undefined, call: makeCall({ data: "0x11111111" }) }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          // Server says only 10 seconds left -> bounded to 10s (smaller than 45s)!
+          // Simulate 11s transit delay before response returns -> MUST refresh again!
+          monoMs += 11_000;
+          return jsonResponse(makeReady({ expiresInSeconds: 10, call: makeCall({ data: "0x22222222" }) }));
+        }
+        if (resumeCalls === 2) {
+          return jsonResponse(makeReady({ expiresInSeconds: 60, call: freshCall }));
+        }
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const w9 = makeWallet();
+    const host9 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRule9 }),
+      wallet: w9.wallet,
+      monotonicNowMs: () => monoMs,
+      writeStorage: createMemoryWriteStorage(),
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(host9.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host9, /^Save$/u).click();
+    await settle(60);
+
+    expect(w9.sendSpy).toHaveBeenCalledTimes(1);
+    expect(w9.sendSpy.mock.calls[0]?.[0]).toEqual(freshCall);
+    expect(document.body.textContent).toContain("Saved");
   });
 });

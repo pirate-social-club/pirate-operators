@@ -200,6 +200,7 @@ export type OperatorWriteResponse =
       readonly drift?: boolean | null;
       readonly reason?: string;
       readonly expiresAt?: string | number;
+      readonly expiresInSeconds?: number;
     }
   | {
       readonly status: "blocked";
@@ -692,6 +693,9 @@ function parseWriteResponse(value: unknown, httpStatus: number): OperatorWriteRe
       ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
       ...(typeof value.expiresAt === "string" || typeof value.expiresAt === "number"
         ? { expiresAt: value.expiresAt }
+        : {}),
+      ...(typeof value.expiresInSeconds === "number" && Number.isFinite(value.expiresInSeconds)
+        ? { expiresInSeconds: value.expiresInSeconds }
         : {}),
     };
   }

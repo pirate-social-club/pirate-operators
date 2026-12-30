@@ -553,7 +553,23 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     await stack.writeReg(1, "refreshNamespace", [refresh, await stack.signAttestation(refresh)]);
     await stack.settle();
     await preview(gift("anchor"), 409);
-    assert.equal((await preview(gift("other"))).status, "ready");
+    const normalReady = await preview(gift("other"));
+    assert.equal(normalReady.status, "ready");
+    assert.equal(normalReady.expiresInSeconds, 60);
+    const shortFork = await stack.testClient.snapshot();
+    try {
+      const nearNow = await stack.currentNow();
+      const shortAuth = { ...refresh, expectedRevision: 2n, observedAt: nearNow,
+        submitBy: nearNow + 3600n, validUntil: nearNow + 25n };
+      await stack.writeReg(1, "refreshNamespace", [shortAuth, await stack.signAttestation(shortAuth)]);
+      await stack.settle();
+      const capped = await preview(royalty);
+      assert.equal(capped.status, "ready");
+      assert.equal(typeof capped.expiresInSeconds, "number");
+      assert.ok(capped.expiresInSeconds > 0 && capped.expiresInSeconds <= 25);
+    } finally {
+      await stack.testClient.revert({ id: shortFork });
+    }
     await stack.testClient.increaseTime({ seconds: 31 * 86400 });
     await stack.settle();
     const renewedAt = await stack.currentNow();

@@ -1,5 +1,7 @@
-// C2 write + wallet flow controller: per-TLD refcounted Web Locks (no stored wallet lease)
-// and unique attemptId records with conflict isolation and `unsure` recovery (Track Q2c-1).
+// C2 write + wallet flow controller implementing Q2C1-SAVE-RULES-FINAL.md (Track Q2c-1).
+// One visible save per TLD, one Web Lock owned by the save (no fallback), one current attempt
+// record per TLD, a small separate delivery-only queue for unacked hashes, and monotonic
+// performance.now() freshness bounded by min(45s, floor(server expiresInSeconds)).
 import type { SavePhase } from "./manage-names.tsx";
 import {
   OperatorNamesError,
@@ -15,16 +17,25 @@ import {
 import { isWalletUserRejectedError, type OperatorWalletSigner } from "./operator-wallet.ts";
 import { buildWriteReview, doesSafeSnapshotMatchRequest } from "./operator-write-codec.ts";
 
-export interface OperatorWriteAttemptRecord {
+export interface OperatorCurrentAttemptRecord {
   readonly attemptId: string;
   readonly tld: string;
   readonly planId: string;
   readonly stepIndex: number;
   readonly totalSteps: number;
+  readonly binding: { readonly operator: string; readonly enrollmentEpoch: number };
+  readonly request: OperatorWritePreviewRequest;
   readonly createdAtMs: number;
   readonly transactionHash: string | null;
-  readonly status: "active" | "conflict";
-  readonly request?: OperatorWritePreviewRequest;
+}
+
+export interface OperatorPendingHashDelivery {
+  readonly attemptId: string;
+  readonly tld: string;
+  readonly planId: string;
+  readonly stepIndex: number;
+  readonly transactionHash: string;
+  readonly conflict: boolean;
 }
 
 export interface OperatorWriteStorage {
@@ -63,7 +74,6 @@ export interface OperatorWriteControllerOptions {
   readonly pollBaseMs?: number;
   readonly maxPollMs?: number;
   readonly unsureAfterMs?: number;
-  /** Monotonic clock for 45s ready-response freshness (defaults to `performance.now`). */
   readonly monotonicNowMs?: () => number;
   readonly readyFreshnessMs?: number;
   readonly canPromptWallet?: (tld: string) => boolean;
@@ -81,7 +91,8 @@ export interface OperatorWriteControllerOptions {
   readonly onTldGone: (tld: string) => void;
 }
 
-const ATTEMPTS_PREFIX = "pirate:operator-names:attempts:";
+const ATTEMPT_PREFIX = "pirate:operator-names:attempt:";
+const DELIVERIES_PREFIX = "pirate:operator-names:deliveries:";
 const DEFAULT_POLL_BASE_MS = 2_000;
 const DEFAULT_MAX_POLL_MS = 15_000;
 const DEFAULT_UNSURE_AFTER_MS = 120_000;
@@ -91,28 +102,26 @@ const MAX_EXPIRY_REFRESHES = 2;
 const FULL_HASH_PLACEHOLDER = `0x${"f".repeat(64)}`;
 
 export function writeStorageKey(tld: string): string {
-  return `${ATTEMPTS_PREFIX}${tld}`;
+  return `${ATTEMPT_PREFIX}${tld}`;
+}
+
+export function writeDeliveryQueueKey(tld: string): string {
+  return `${DELIVERIES_PREFIX}${tld}`;
 }
 
 export function createBrowserWriteStorage(): OperatorWriteStorage {
   return {
     getItem(key) {
-      if (typeof globalThis.localStorage === "undefined") {
-        throw new Error("storage_unavailable");
-      }
+      if (typeof globalThis.localStorage === "undefined") throw new Error("storage_unavailable");
       return globalThis.localStorage.getItem(key);
     },
     setItem(key, value) {
-      if (typeof globalThis.localStorage === "undefined") {
-        throw new Error("storage_unavailable");
-      }
+      if (typeof globalThis.localStorage === "undefined") throw new Error("storage_unavailable");
       globalThis.localStorage.setItem(key, value);
     },
     removeItem(key) {
       try {
-        if (typeof globalThis.localStorage !== "undefined") {
-          globalThis.localStorage.removeItem(key);
-        }
+        if (typeof globalThis.localStorage !== "undefined") globalThis.localStorage.removeItem(key);
       } catch {
         // Ignore removal errors when storage is unavailable.
       }
@@ -125,37 +134,24 @@ export function createMemoryWriteStorage(): OperatorWriteStorage & {
 } {
   const map = new Map<string, string>();
   return {
-    getItem(key) {
-      return map.get(key) ?? null;
-    },
-    setItem(key, value) {
-      map.set(key, value);
-    },
-    removeItem(key) {
-      map.delete(key);
-    },
-    dump() {
-      return new Map(map);
-    },
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => void map.set(key, value),
+    removeItem: (key) => void map.delete(key),
+    dump: () => new Map(map),
   };
 }
 
-/** Injectable FIFO Web Lock stand-in for unit/component tests. */
 export function createMemoryWriteLock(): OperatorWriteLock {
   const held = new Set<string>();
   const queues = new Map<string, Array<() => void>>();
-
   const release = (key: string) => {
-    const queue = queues.get(key);
-    const next = queue?.shift();
-    if (next) {
-      next();
-    } else {
+    const next = queues.get(key)?.shift();
+    if (next) next();
+    else {
       queues.delete(key);
       held.delete(key);
     }
   };
-
   return {
     async tryAcquire(key, fn) {
       if (held.has(key)) return "busy";
@@ -170,9 +166,9 @@ export function createMemoryWriteLock(): OperatorWriteLock {
     async acquire(key, fn) {
       if (held.has(key)) {
         await new Promise<void>((resolve) => {
-          const queue = queues.get(key) ?? [];
-          queue.push(resolve);
-          queues.set(key, queue);
+          const q = queues.get(key) ?? [];
+          q.push(resolve);
+          queues.set(key, q);
         });
       } else {
         held.add(key);
@@ -183,22 +179,16 @@ export function createMemoryWriteLock(): OperatorWriteLock {
         release(key);
       }
     },
-    async isHeld(key) {
-      return held.has(key);
-    },
+    isHeld: async (key) => held.has(key),
   };
 }
 
-/** Browser cross-tab exclusive lock backed by Web Locks API (`navigator.locks`).
- * Returns null when Web Locks is unavailable so the caller fails closed (no fallback). */
 export function createWebWriteLock(): OperatorWriteLock | null {
   const locks =
     typeof globalThis.navigator !== "undefined" && "locks" in globalThis.navigator
       ? globalThis.navigator.locks
       : undefined;
-  if (!locks || typeof locks.request !== "function") {
-    return null;
-  }
+  if (!locks || typeof locks.request !== "function") return null;
   return {
     async tryAcquire(key, fn) {
       let acquired = false;
@@ -224,45 +214,67 @@ export function createWebWriteLock(): OperatorWriteLock | null {
   };
 }
 
-function parseAttemptList(raw: string | null): OperatorWriteAttemptRecord[] {
+function parseCurrentAttempt(raw: string | null): OperatorCurrentAttemptRecord | null {
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw) as Record<string, unknown>;
+    if (!r || typeof r !== "object" || Array.isArray(r)) return null;
+    const b = r.binding as Record<string, unknown> | undefined;
+    if (
+      typeof r.attemptId !== "string" ||
+      typeof r.tld !== "string" ||
+      typeof r.planId !== "string" ||
+      typeof r.stepIndex !== "number" ||
+      typeof r.totalSteps !== "number" ||
+      typeof r.createdAtMs !== "number" ||
+      (r.transactionHash !== null && typeof r.transactionHash !== "string") ||
+      !b ||
+      typeof b.operator !== "string" ||
+      typeof b.enrollmentEpoch !== "number" ||
+      !r.request ||
+      typeof r.request !== "object"
+    ) {
+      return null;
+    }
+    return {
+      attemptId: r.attemptId,
+      tld: r.tld,
+      planId: r.planId,
+      stepIndex: r.stepIndex,
+      totalSteps: r.totalSteps,
+      binding: { operator: b.operator, enrollmentEpoch: b.enrollmentEpoch },
+      request: r.request as OperatorWritePreviewRequest,
+      createdAtMs: r.createdAtMs,
+      transactionHash: r.transactionHash,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseDeliveryList(raw: string | null): OperatorPendingHashDelivery[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    const out: OperatorWriteAttemptRecord[] = [];
-    for (let idx = 0; idx < parsed.length; idx += 1) {
-      const item = parsed[idx];
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr)) return [];
+    const out: OperatorPendingHashDelivery[] = [];
+    for (const item of arr) {
       if (!item || typeof item !== "object" || Array.isArray(item)) continue;
       const r = item as Record<string, unknown>;
       if (
+        typeof r.attemptId === "string" &&
         typeof r.tld === "string" &&
         typeof r.planId === "string" &&
         typeof r.stepIndex === "number" &&
-        Number.isSafeInteger(r.stepIndex) &&
-        r.stepIndex >= 0 &&
-        typeof r.totalSteps === "number" &&
-        Number.isSafeInteger(r.totalSteps) &&
-        r.totalSteps >= 1 &&
-        typeof r.createdAtMs === "number" &&
-        (r.transactionHash === null || typeof r.transactionHash === "string")
+        typeof r.transactionHash === "string"
       ) {
-        const attemptId =
-          typeof r.attemptId === "string" && r.attemptId
-            ? r.attemptId
-            : `${r.planId}:${r.stepIndex}:${r.createdAtMs}:${idx}`;
-        const status: "active" | "conflict" = r.status === "conflict" ? "conflict" : "active";
         out.push({
-          attemptId,
+          attemptId: r.attemptId,
           tld: r.tld,
           planId: r.planId,
           stepIndex: r.stepIndex,
-          totalSteps: r.totalSteps,
-          createdAtMs: r.createdAtMs,
           transactionHash: r.transactionHash,
-          status,
-          ...(r.request && typeof r.request === "object"
-            ? { request: r.request as OperatorWritePreviewRequest }
-            : {}),
+          conflict: r.conflict === true,
         });
       }
     }
@@ -273,9 +285,7 @@ function parseAttemptList(raw: string | null): OperatorWriteAttemptRecord[] {
 }
 
 function defaultMonotonicNowMs(): number {
-  return typeof globalThis.performance?.now === "function"
-    ? globalThis.performance.now()
-    : Date.now();
+  return typeof globalThis.performance?.now === "function" ? globalThis.performance.now() : Date.now();
 }
 
 function isTldGoneError(error: unknown): boolean {
@@ -286,22 +296,19 @@ function isTldGoneError(error: unknown): boolean {
   );
 }
 
-interface TabLockHandle {
-  readonly owners: Set<string>;
-  readonly release: () => void;
-}
-
 interface PromptCancelToken {
   cancelled: boolean;
 }
 
-interface TldWriteSession {
+interface TldSaveSession {
   readonly tld: string;
   gen: number;
   phase: SavePhase;
   sheetOpen: boolean;
   planId: string | null;
   activeAttemptId: string | null;
+  /** Plan ID that Save again must NOT reuse (Rule 4). */
+  supersededPlanId: string | null;
   steps: number;
   saved: number;
   expectedSigner: string | null;
@@ -314,10 +321,12 @@ interface TldWriteSession {
   pollAttempt: number;
   pollTimer: ReturnType<typeof setTimeout> | undefined;
   unsureTimer: ReturnType<typeof setTimeout> | undefined;
+  saveAgainRetryTimer: ReturnType<typeof setTimeout> | undefined;
   controller: AbortController | undefined;
+  /** One Web Lock handle owned by this save from Save press until the save ends (Rule 1). */
+  releaseLock: (() => void) | null;
   hasInvokedSendTransaction: boolean;
   activePromptCancel: PromptCancelToken | null;
-  explicitSaveAgain: boolean;
   preSendWaiting: boolean;
   promptWithdrawn: boolean;
 }
@@ -333,11 +342,11 @@ export class OperatorWriteController {
   private readonly monotonicNowMs: () => number;
   private readonly readyFreshnessMs: number;
   private readonly callbacks: OperatorWriteControllerOptions;
-  private readonly sessions = new Map<string, TldWriteSession>();
-  /** Per-TLD refcounted live Web Lock handles held by this tab (shared across Save again & switches). */
-  private readonly activeLocks = new Map<string, TabLockHandle>();
-  /** In-memory fallback for submitted hashes if storage writes fail (never dropped). */
-  private readonly memoryFallback = new Map<string, OperatorWriteAttemptRecord>();
+  private readonly sessions = new Map<string, TldSaveSession>();
+  /** In-memory mirror of delivery-only hashes when storage fails (Rule 7). */
+  private readonly memoryDeliveries = new Map<string, OperatorPendingHashDelivery>();
+  private readonly deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly deliveryAttempts = new Map<string, number>();
   private nextGen = 0;
   private nextAttemptSeq = 0;
   private disposed = false;
@@ -358,83 +367,70 @@ export class OperatorWriteController {
 
   getViewState(tld: string | null): OperatorWriteViewState | null {
     if (!tld) return null;
-    const session = this.sessions.get(tld);
-    if (!session) return null;
+    const s = this.sessions.get(tld);
+    if (!s) return null;
     const banner: "saving" | "next" | undefined =
-      session.phase === "next"
+      s.phase === "next"
         ? "next"
-        : session.phase === "saving" ||
-            session.phase === "unsure" ||
-            session.phase === "preparing" ||
-            session.phase === "wallet"
+        : s.phase === "saving" || s.phase === "unsure" || s.phase === "preparing" || s.phase === "wallet"
           ? "saving"
           : undefined;
-    return {
-      tld: session.tld,
-      open: session.sheetOpen,
-      phase: session.phase,
-      steps: session.steps,
-      saved: session.saved,
-      wallet: session.walletLabel,
-      banner,
-    };
+    return { tld: s.tld, open: s.sheetOpen, phase: s.phase, steps: s.steps, saved: s.saved, wallet: s.walletLabel, banner };
   }
 
   openSheet(tld: string): void {
-    const session = this.sessions.get(tld);
-    if (!session) return;
-    session.sheetOpen = true;
+    const s = this.sessions.get(tld);
+    if (!s) return;
+    s.sheetOpen = true;
     this.callbacks.onStateChange();
   }
 
   closeSheet(tld: string): void {
-    const session = this.sessions.get(tld);
-    if (!session) return;
-    session.sheetOpen = false;
-    if (session.activePromptCancel) {
-      session.activePromptCancel.cancelled = true;
-    }
-    // Closing during pre-send (preparing, switch, or pre-sendTransaction wallet reads) permanently cancels that prompt!
-    if (!this.hasPostSendActivity(session)) {
+    const s = this.sessions.get(tld);
+    if (!s) return;
+    s.sheetOpen = false;
+    if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
+    if (!this.hasPostSendActivity(s)) {
       this.withdrawPreSendPrompt(tld);
       return;
     }
     if (
-      session.phase === "done" ||
-      session.phase === "changed" ||
-      session.phase === "rejected" ||
-      session.phase === "failed" ||
-      session.phase === "owner" ||
-      (session.phase === "wrong-wallet" && session.saved === 0)
+      s.phase === "done" ||
+      s.phase === "changed" ||
+      s.phase === "rejected" ||
+      s.phase === "failed" ||
+      s.phase === "owner" ||
+      (s.phase === "wrong-wallet" && s.saved === 0)
     ) {
-      this.clearSessionTimers(session);
-      this.sessions.delete(tld);
+      this.endSession(s);
     }
     this.callbacks.onStateChange();
   }
 
   withdrawPreSendPrompt(tld: string): void {
-    const session = this.sessions.get(tld);
-    if (!session) return;
-    session.promptWithdrawn = true;
-    if (session.activePromptCancel) {
-      session.activePromptCancel.cancelled = true;
-    }
-    if (this.hasPostSendActivity(session)) return;
-    if (session.phase === "preparing" || session.phase === "wallet") {
-      this.clearSessionTimers(session);
-      if (session.saved > 0) {
-        session.phase = "next";
+    const s = this.sessions.get(tld);
+    if (!s) return;
+    s.promptWithdrawn = true;
+    if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
+    if (this.hasPostSendActivity(s)) return;
+    if (s.phase === "preparing" || s.phase === "wallet") {
+      this.clearTimers(s);
+      if (s.saved > 0) {
+        s.phase = "next";
       } else {
-        this.sessions.delete(tld);
+        this.endSession(s);
       }
       this.callbacks.onStateChange();
     }
   }
 
-  /** Restore active (non-conflict) stored attempts for `tld` without ever auto-sending. */
+  /** Restore persisted state for `tld` on load/list without ever auto-sending. */
   restorePendingForTld(tld: string): void {
     if (this.disposed || this.forbidden) return;
+    // Drain any unacked delivery-only hashes first (Rule 5).
+    if (this.readDeliveries(tld).some((d) => !d.conflict)) {
+      void this.drainDeliveries(tld);
+    }
     const existing = this.sessions.get(tld);
     if (
       existing &&
@@ -446,22 +442,18 @@ export class OperatorWriteController {
     ) {
       return;
     }
-    const activeAttempts = this.readActiveAttempts(tld);
-    if (activeAttempts.length === 0) return;
-
-    const withHash = [...activeAttempts].reverse().find((a) => a.transactionHash !== null);
-    if (withHash) {
-      this.adoptAttempt(withHash, { openSheet: false, phase: "saving" });
+    const current = this.readCurrentAttempt(tld);
+    if (!current) return;
+    if (current.transactionHash !== null) {
+      this.adoptCurrentAttempt(current, { openSheet: false, phase: "saving" });
       return;
     }
-
-    const latestNull = activeAttempts.at(-1)!;
-    void this.restoreNullHashAttempt(tld, latestNull);
+    void this.restoreNullHashAttempt(tld, current);
   }
 
+  /** Rule 1 & 2: Acquire the per-TLD Web Lock on Save press BEFORE preview; read storage first under lock. */
   startSave(tld: string, request: OperatorWritePreviewRequest): void {
     if (this.disposed || this.forbidden) return;
-
     const existing = this.sessions.get(tld);
     if (
       existing &&
@@ -476,170 +468,143 @@ export class OperatorWriteController {
       return;
     }
 
-    const activeAttempts = this.readActiveAttempts(tld);
-    const withHash = [...activeAttempts].reverse().find((a) => a.transactionHash !== null);
-    if (withHash) {
-      this.adoptAttempt(withHash, { openSheet: true, phase: "saving" });
+    const session = this.createSession(tld, request);
+    const gen = session.gen;
+    if (!this.lock) {
+      // No Web Locks -> fail closed (Rule 1).
+      session.phase = "failed";
+      this.callbacks.onStateChange();
       return;
     }
-    const latestNull = activeAttempts.at(-1);
-    if (latestNull && !this.activeLocks.has(tld)) {
-      this.adoptAttempt(latestNull, { openSheet: true, phase: "unsure" });
-      return;
-    }
-
-    const session = this.createOrResetSession(tld, request);
     this.callbacks.onStateChange();
-    void this.runPreview(session, session.gen);
+
+    void (async () => {
+      const release = await this.tryAcquireSaveLock(tld);
+      if (!this.isCurrent(session, gen)) {
+        release?.();
+        return;
+      }
+      if (!release) {
+        // Another tab holds the lock: show "Confirm in your wallet", wait, re-read, NEVER auto-send (Rule 2).
+        this.waitForLockThenInspect(session, gen);
+        return;
+      }
+      session.releaseLock = release;
+
+      // First step under the lock: read storage (Rule 2).
+      const stored = this.readCurrentAttempt(tld);
+      if (stored) {
+        if (stored.transactionHash !== null) {
+          this.adoptCurrentAttempt(stored, { openSheet: true, phase: "saving", keepReleaseLock: release });
+        } else {
+          this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: release });
+        }
+        return;
+      }
+
+      // Only empty storage goes on to preview!
+      await this.runPreview(session, gen);
+    })();
   }
 
   confirmNext(tld: string): void {
     if (this.disposed || this.forbidden) return;
-    const session = this.sessions.get(tld);
-    if (!session || session.phase !== "next" || !session.planId) return;
-    this.clearSessionTimers(session);
-    session.promptWithdrawn = false;
-    session.activePromptCancel = null;
-    session.phase = "preparing";
-    session.sheetOpen = true;
+    const s = this.sessions.get(tld);
+    if (!s || s.phase !== "next" || !s.planId) return;
+    this.clearTimers(s);
+    s.promptWithdrawn = false;
+    s.activePromptCancel = null;
+    s.phase = "preparing";
+    s.sheetOpen = true;
     this.callbacks.onStateChange();
-    void this.runResume(session, session.gen, {
-      userTriggeredNext: true,
-      switchCount: 0,
-      expiryRefreshCount: 0,
-    });
+    void this.runResume(s, s.gen, { userTriggeredNext: true, switchCount: 0, expiryRefreshCount: 0 });
   }
 
   checkUnsure(tld: string): void {
     if (this.disposed || this.forbidden) return;
-    const session = this.sessions.get(tld);
-    if (!session || session.phase !== "unsure") return;
-    void this.runUnsureCheck(session, session.gen);
+    const s = this.sessions.get(tld);
+    if (!s || s.phase !== "unsure") return;
+    void this.runUnsureCheck(s, s.gen);
   }
 
-  /** Explicit operator confirmation that nothing was sent/pending in their wallet.
-   * Requires a fresh snapshot of the EXACT same binding (`operator` + `enrollmentEpoch`),
-   * never falls back to a stale request, and keeps the live per-TLD Web Lock handle alive. */
+  /** Rule 4: Save again needs moderator press + same operator & enrollment + STRICTLY newer safe block
+   * + distinct planId. Until newer safe block arrives, stays on `unsure` and keeps reading (no preview). */
   startAgainFromUnsure(tld: string): void {
     if (this.disposed || this.forbidden || !this.lock) return;
-    const session = this.sessions.get(tld);
-    if (!session || session.phase !== "unsure") return;
-    const originalRequest = session.initialRequest;
-    if (!originalRequest) {
-      session.phase = "changed";
+    const s = this.sessions.get(tld);
+    if (!s || s.phase !== "unsure") return;
+    const uncertainReq = s.initialRequest;
+    const uncertainPlanId = s.planId;
+    if (!uncertainReq) {
+      this.releaseSaveLock(s);
+      s.phase = "changed";
       this.callbacks.onStateChange();
       return;
     }
 
-    // Reserve a refcount on this tab's live Web Lock handle (if already held) BEFORE async reads
-    // so an earlier attempt's late refusal cannot release the real browser lock underneath us!
-    const retryAttemptId = this.createAttemptId();
-    const hadLiveLock = this.activeLocks.has(tld);
-    if (hadLiveLock) {
-      this.activeLocks.get(tld)!.owners.add(retryAttemptId);
-    }
-
+    const gen = s.gen;
     void (async () => {
-      if (!hadLiveLock && (await this.lock!.isHeld(writeStorageKey(tld)))) {
-        this.waitForLockThenInspect(session, session.gen);
-        return;
-      }
-      if (this.disposed || this.forbidden) {
-        if (hadLiveLock) this.releaseForAttempt(tld, retryAttemptId);
-        return;
-      }
-
-      if (!this.callbacks.readFreshSnapshot) {
-        if (hadLiveLock) this.releaseForAttempt(tld, retryAttemptId);
-        session.phase = "changed";
-        this.callbacks.onStateChange();
-        return;
-      }
-
-      let fresh: FreshTldSnapshot;
-      try {
-        fresh = await this.callbacks.readFreshSnapshot(tld);
-      } catch {
-        if (hadLiveLock) this.releaseForAttempt(tld, retryAttemptId);
-        if (!this.disposed && !this.forbidden) {
-          session.phase = "failed";
-          this.callbacks.onStateChange();
+      // Ensure this save owns the per-TLD Web Lock (keeps existing lock if already held!).
+      if (!s.releaseLock) {
+        const release = await this.tryAcquireSaveLock(tld);
+        if (!this.isCurrent(s, gen)) {
+          release?.();
+          return;
         }
-        return;
+        if (!release) {
+          this.waitForLockThenInspect(s, gen);
+          return;
+        }
+        s.releaseLock = release;
       }
-      if (this.disposed || this.forbidden) {
-        if (hadLiveLock) this.releaseForAttempt(tld, retryAttemptId);
-        return;
-      }
-
-      const freshReview = buildWriteReview(fresh.policy);
-      if (
-        !freshReview ||
-        freshReview.operator.toLowerCase() !== originalRequest.review.operator.toLowerCase() ||
-        freshReview.enrollmentEpoch !== originalRequest.review.enrollmentEpoch
-      ) {
-        // Binding changed (e.g. retire + re-add or operator change): refuse to apply old edits!
-        if (hadLiveLock) this.releaseForAttempt(tld, retryAttemptId);
-        session.phase = "changed";
-        this.callbacks.onStateChange();
-        this.callbacks.onSaveConflict(tld);
-        return;
-      }
-
-      this.clearSessionTimers(session);
-      const nextRequest: OperatorWritePreviewRequest = {
-        review: freshReview,
-        changes: originalRequest.changes,
-      };
-      const nextSession = this.createOrResetSession(tld, nextRequest);
-      nextSession.activeAttemptId = retryAttemptId;
-      nextSession.explicitSaveAgain = true;
-      const gen = nextSession.gen;
-      this.callbacks.onStateChange();
-
-      await this.runPreview(nextSession, gen);
-      // If runPreview did not consume the pre-attached lock owner (e.g. error/conflict/noop), release it.
-      if (
-        hadLiveLock &&
-        (!this.isCurrent(nextSession, gen) ||
-          (nextSession.phase !== "wallet" && nextSession.phase !== "preparing"))
-      ) {
-        this.releaseForAttempt(tld, retryAttemptId);
-      }
+      await this.trySaveAgainOnNewerBlock(s, gen, uncertainReq, uncertainPlanId, 0);
     })();
   }
 
   retry(tld: string): void {
     if (this.disposed || this.forbidden) return;
-    const session = this.sessions.get(tld);
-    if (!session || this.hasPostSendActivity(session)) return;
-    this.clearSessionTimers(session);
-    session.pollAttempt = 0;
-    session.promptWithdrawn = false;
-    session.activePromptCancel = null;
-    session.phase = "preparing";
-    session.sheetOpen = true;
-    this.callbacks.onStateChange();
-    if (session.planId !== null) {
-      void this.runResume(session, session.gen, {
-        userTriggeredNext: true,
-        switchCount: 0,
-        expiryRefreshCount: 0,
-      });
-    } else if (session.initialRequest !== null) {
-      void this.runPreview(session, session.gen);
+    const s = this.sessions.get(tld);
+    if (!s || this.hasPostSendActivity(s)) return;
+    if (!this.lock) {
+      s.phase = s.saved > 0 ? "part" : "failed";
+      this.callbacks.onStateChange();
+      return;
     }
+    this.clearTimers(s);
+    s.pollAttempt = 0;
+    s.promptWithdrawn = false;
+    s.activePromptCancel = null;
+    s.phase = "preparing";
+    s.sheetOpen = true;
+    const gen = s.gen;
+    this.callbacks.onStateChange();
+
+    void (async () => {
+      if (!s.releaseLock) {
+        const release = await this.tryAcquireSaveLock(tld);
+        if (!this.isCurrent(s, gen)) {
+          release?.();
+          return;
+        }
+        if (!release) {
+          this.waitForLockThenInspect(s, gen);
+          return;
+        }
+        s.releaseLock = release;
+      }
+      if (s.planId !== null) {
+        await this.runResume(s, gen, { userTriggeredNext: true, switchCount: 0, expiryRefreshCount: 0 });
+      } else if (s.initialRequest !== null) {
+        await this.runPreview(s, gen);
+      }
+    })();
   }
 
-  /** Clear in-memory UI state for a TLD (e.g. retirement / 404 tld_not_found).
-   * NEVER deletes stored attempt records (especially submitted hashes). */
   clearForTld(tld: string): void {
-    const session = this.sessions.get(tld);
-    if (session) {
-      session.gen = ++this.nextGen;
-      if (session.activePromptCancel) session.activePromptCancel.cancelled = true;
-      this.clearSessionTimers(session);
-      this.sessions.delete(tld);
+    const s = this.sessions.get(tld);
+    if (s) {
+      if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
+      this.endSession(s);
     }
     this.callbacks.onStateChange();
   }
@@ -647,106 +612,94 @@ export class OperatorWriteController {
   enterForbidden(): void {
     if (this.forbidden) return;
     this.forbidden = true;
-    for (const session of this.sessions.values()) {
-      session.gen = ++this.nextGen;
-      if (session.activePromptCancel) session.activePromptCancel.cancelled = true;
-      this.clearSessionTimers(session);
+    for (const s of [...this.sessions.values()]) {
+      if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
+      this.endSession(s);
     }
-    this.sessions.clear();
+    for (const t of this.deliveryTimers.values()) clearTimeout(t);
+    this.deliveryTimers.clear();
     this.callbacks.onStateChange();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    for (const session of this.sessions.values()) {
-      session.gen = ++this.nextGen;
-      if (session.activePromptCancel) session.activePromptCancel.cancelled = true;
-      this.clearSessionTimers(session);
+    for (const s of [...this.sessions.values()]) {
+      if (s.activePromptCancel) s.activePromptCancel.cancelled = true;
+      this.endSession(s);
     }
-    this.sessions.clear();
+    for (const t of this.deliveryTimers.values()) clearTimeout(t);
+    this.deliveryTimers.clear();
   }
+
+  // --- Private helpers ---
 
   private createAttemptId(): string {
-    if (typeof globalThis.crypto?.randomUUID === "function") {
-      return globalThis.crypto.randomUUID();
-    }
-    return `att-${++this.nextAttemptSeq}-${this.client.nowMs()}`;
+    if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+    return `att-${++this.nextAttemptSeq}-${this.monotonicNowMs()}`;
   }
 
-  /** Acquire (or attach to this tab's live) per-TLD Web Lock handle for `attemptId`. */
-  private async tryAcquireForAttempt(
-    tld: string,
-    attemptId: string,
-  ): Promise<"acquired" | "busy"> {
-    const existing = this.activeLocks.get(tld);
-    if (existing) {
-      existing.owners.add(attemptId);
-      return "acquired";
-    }
-    if (!this.lock) return "busy";
-
-    return new Promise<"acquired" | "busy">((resolveOuter) => {
+  private tryAcquireSaveLock(tld: string): Promise<(() => void) | null> {
+    if (!this.lock) return Promise.resolve(null);
+    return new Promise<(() => void) | null>((resolveOuter) => {
       let settled = false;
       void this.lock!.tryAcquire(writeStorageKey(tld), () => {
-        return new Promise<void>((releaseLock) => {
-          const handle: TabLockHandle = {
-            owners: new Set([attemptId]),
-            release: releaseLock,
-          };
-          this.activeLocks.set(tld, handle);
+        return new Promise<void>((release) => {
           if (!settled) {
             settled = true;
-            resolveOuter("acquired");
+            resolveOuter(release);
+          } else {
+            release();
           }
         });
       }).then((outcome) => {
         if (!settled) {
           settled = true;
-          resolveOuter(outcome === "acquired" ? "acquired" : "busy");
+          resolveOuter(outcome === "acquired" ? () => {} : null);
         }
       });
     });
   }
 
-  private releaseForAttempt(tld: string, attemptId: string): void {
-    const handle = this.activeLocks.get(tld);
-    if (!handle) return;
-    handle.owners.delete(attemptId);
-    if (handle.owners.size === 0) {
-      this.activeLocks.delete(tld);
-      handle.release();
-    }
+  private releaseSaveLock(s: TldSaveSession): void {
+    const fn = s.releaseLock;
+    s.releaseLock = null;
+    fn?.();
   }
 
-  private hasPostSendActivity(session: TldWriteSession): boolean {
+  private endSession(s: TldSaveSession): void {
+    s.gen = ++this.nextGen;
+    this.clearTimers(s);
+    this.releaseSaveLock(s);
+    if (this.sessions.get(s.tld) === s) this.sessions.delete(s.tld);
+  }
+
+  private hasPostSendActivity(s: TldSaveSession): boolean {
     return (
-      session.pendingHash !== null ||
-      session.unsureStepIndex !== null ||
-      session.hasInvokedSendTransaction ||
-      session.phase === "saving" ||
-      session.phase === "unsure"
+      s.pendingHash !== null ||
+      s.unsureStepIndex !== null ||
+      s.hasInvokedSendTransaction ||
+      s.phase === "saving" ||
+      s.phase === "unsure"
     );
   }
 
-  private canPromptNow(session: TldWriteSession): boolean {
-    if (session.promptWithdrawn || !session.sheetOpen) return false;
-    return this.callbacks.canPromptWallet ? this.callbacks.canPromptWallet(session.tld) : true;
+  private canPromptNow(s: TldSaveSession): boolean {
+    if (s.promptWithdrawn || !s.sheetOpen) return false;
+    return this.callbacks.canPromptWallet ? this.callbacks.canPromptWallet(s.tld) : true;
   }
 
-  private createOrResetSession(
-    tld: string,
-    request: OperatorWritePreviewRequest | null,
-  ): TldWriteSession {
-    const existing = this.sessions.get(tld);
-    if (existing) this.clearSessionTimers(existing);
-    const session: TldWriteSession = {
+  private createSession(tld: string, request: OperatorWritePreviewRequest | null): TldSaveSession {
+    const prev = this.sessions.get(tld);
+    if (prev) this.endSession(prev);
+    const s: TldSaveSession = {
       tld,
       gen: ++this.nextGen,
       phase: "preparing",
       sheetOpen: true,
       planId: null,
       activeAttemptId: null,
+      supersededPlanId: null,
       steps: 1,
       saved: 0,
       expectedSigner: null,
@@ -759,66 +712,52 @@ export class OperatorWriteController {
       pollAttempt: 0,
       pollTimer: undefined,
       unsureTimer: undefined,
+      saveAgainRetryTimer: undefined,
       controller: undefined,
+      releaseLock: null,
       hasInvokedSendTransaction: false,
       activePromptCancel: null,
-      explicitSaveAgain: false,
       preSendWaiting: false,
       promptWithdrawn: false,
     };
-    this.sessions.set(tld, session);
-    return session;
+    this.sessions.set(tld, s);
+    return s;
   }
 
-  private clearSessionTimers(session: TldWriteSession): void {
-    if (session.pollTimer !== undefined) {
-      clearTimeout(session.pollTimer);
-      session.pollTimer = undefined;
+  private clearTimers(s: TldSaveSession): void {
+    if (s.pollTimer !== undefined) {
+      clearTimeout(s.pollTimer);
+      s.pollTimer = undefined;
     }
-    if (session.unsureTimer !== undefined) {
-      clearTimeout(session.unsureTimer);
-      session.unsureTimer = undefined;
+    if (s.unsureTimer !== undefined) {
+      clearTimeout(s.unsureTimer);
+      s.unsureTimer = undefined;
     }
-    session.controller?.abort();
-    session.controller = undefined;
+    if (s.saveAgainRetryTimer !== undefined) {
+      clearTimeout(s.saveAgainRetryTimer);
+      s.saveAgainRetryTimer = undefined;
+    }
+    s.controller?.abort();
+    s.controller = undefined;
   }
 
-  private readAllAttempts(tld: string): OperatorWriteAttemptRecord[] {
-    let stored: OperatorWriteAttemptRecord[] = [];
+  private isCurrent(s: TldSaveSession, gen: number): boolean {
+    return !this.disposed && !this.forbidden && s.gen === gen && this.sessions.get(s.tld) === s;
+  }
+
+  // --- Storage: one current attempt per TLD + separate delivery-only queue ---
+
+  private readCurrentAttempt(tld: string): OperatorCurrentAttemptRecord | null {
     try {
-      stored = parseAttemptList(this.storage.getItem(writeStorageKey(tld)));
+      return parseCurrentAttempt(this.storage.getItem(writeStorageKey(tld)));
     } catch {
-      stored = [];
+      return null;
     }
-    const byId = new Map<string, OperatorWriteAttemptRecord>();
-    for (const item of stored) {
-      byId.set(item.attemptId, item);
-    }
-    for (const item of this.memoryFallback.values()) {
-      if (item.tld !== tld) continue;
-      const prev = byId.get(item.attemptId);
-      if (!prev || (item.transactionHash !== null && prev.transactionHash === null) || item.status === "conflict") {
-        byId.set(item.attemptId, item);
-      }
-    }
-    return [...byId.values()];
   }
 
-  private readActiveAttempts(tld: string): OperatorWriteAttemptRecord[] {
-    return this.readAllAttempts(tld).filter((a) => a.status === "active");
-  }
-
-  private writeAttemptsDurable(tld: string, attempts: readonly OperatorWriteAttemptRecord[]): boolean {
-    const key = writeStorageKey(tld);
-    if (attempts.length === 0) {
-      try {
-        this.storage.removeItem(key);
-      } catch {
-        // Ignore removal errors.
-      }
-      return true;
-    }
-    const serialized = JSON.stringify(attempts);
+  private writeCurrentAttemptDurable(record: OperatorCurrentAttemptRecord): boolean {
+    const key = writeStorageKey(record.tld);
+    const serialized = JSON.stringify(record);
     try {
       this.storage.setItem(key, serialized);
       return this.storage.getItem(key) === serialized;
@@ -827,215 +766,333 @@ export class OperatorWriteController {
     }
   }
 
-  private upsertAttempt(attempt: OperatorWriteAttemptRecord): boolean {
-    const current = this.readAllAttempts(attempt.tld);
-    const idx = current.findIndex((a) => a.attemptId === attempt.attemptId);
-    const next = idx >= 0 ? current.map((a, i) => (i === idx ? attempt : a)) : [...current, attempt];
-    const ok = this.writeAttemptsDurable(attempt.tld, next);
-    if (!ok && attempt.transactionHash !== null) {
-      // Never lose a submitted hash if storage write fails!
-      this.memoryFallback.set(attempt.attemptId, attempt);
-    } else if (ok) {
-      this.memoryFallback.delete(attempt.attemptId);
-    }
-    return ok;
-  }
-
-  private markAttemptConflict(tld: string, attemptId: string | null, fallback?: OperatorWriteAttemptRecord): void {
-    const current = this.readAllAttempts(tld);
-    const existing = attemptId ? current.find((a) => a.attemptId === attemptId) : undefined;
-    const target = existing ?? fallback;
-    if (!target) return;
-    const updated: OperatorWriteAttemptRecord = { ...target, status: "conflict" };
-    const next = existing
-      ? current.map((a) => (a.attemptId === updated.attemptId ? updated : a))
-      : [...current, updated];
-    const ok = this.writeAttemptsDurable(tld, next);
-    if (!ok && updated.transactionHash !== null) {
-      this.memoryFallback.set(updated.attemptId, updated);
-    } else if (ok) {
-      this.memoryFallback.delete(updated.attemptId);
-    }
-  }
-
-  /** Write full-sized placeholder (66-char hash size) before signing so full storage fails early,
-   * then store the `{ transactionHash: null }` attempt entry under its unique `attemptId`. */
-  private reserveAttemptBeforeWallet(attempt: OperatorWriteAttemptRecord): boolean {
-    const probe: OperatorWriteAttemptRecord = {
-      ...attempt,
-      transactionHash: FULL_HASH_PLACEHOLDER,
-    };
-    const current = this.readAllAttempts(attempt.tld);
-    const withProbe = [...current.filter((a) => a.attemptId !== attempt.attemptId), probe];
-    if (!this.writeAttemptsDurable(attempt.tld, withProbe)) {
-      return false;
-    }
-    const withNull = [...current.filter((a) => a.attemptId !== attempt.attemptId), attempt];
-    if (!this.writeAttemptsDurable(attempt.tld, withNull)) {
-      this.writeAttemptsDurable(attempt.tld, current);
+  private reserveCurrentAttemptBeforeWallet(record: OperatorCurrentAttemptRecord): boolean {
+    const probe: OperatorCurrentAttemptRecord = { ...record, transactionHash: FULL_HASH_PLACEHOLDER };
+    if (!this.writeCurrentAttemptDurable(probe)) return false;
+    if (!this.writeCurrentAttemptDurable(record)) {
+      this.removeCurrentAttempt(record.tld, record.attemptId);
       return false;
     }
     return true;
   }
 
-  /** Remove ONLY the specified `attemptId` — NEVER wipe unrelated attempts/hashes! */
-  private removeAttemptById(tld: string, attemptId: string | null): void {
-    if (!attemptId) return;
-    this.memoryFallback.delete(attemptId);
-    const current = this.readAllAttempts(tld);
-    const filtered = current.filter((a) => a.attemptId !== attemptId);
-    if (filtered.length !== current.length) {
-      this.writeAttemptsDurable(tld, filtered);
+  private removeCurrentAttempt(tld: string, expectedAttemptId?: string | null): void {
+    const current = this.readCurrentAttempt(tld);
+    if (!current) return;
+    if (expectedAttemptId && current.attemptId !== expectedAttemptId) return;
+    try {
+      this.storage.removeItem(writeStorageKey(tld));
+    } catch {
+      // Ignore removal errors.
     }
   }
 
-  private async restoreNullHashAttempt(tld: string, attempt: OperatorWriteAttemptRecord): Promise<void> {
+  private readDeliveries(tld: string): OperatorPendingHashDelivery[] {
+    let stored: OperatorPendingHashDelivery[] = [];
+    try {
+      stored = parseDeliveryList(this.storage.getItem(writeDeliveryQueueKey(tld)));
+    } catch {
+      stored = [];
+    }
+    const byId = new Map<string, OperatorPendingHashDelivery>();
+    for (const d of stored) byId.set(d.attemptId, d);
+    for (const d of this.memoryDeliveries.values()) {
+      if (d.tld === tld) byId.set(d.attemptId, d);
+    }
+    return [...byId.values()];
+  }
+
+  private saveDeliveries(tld: string, list: readonly OperatorPendingHashDelivery[]): boolean {
+    const key = writeDeliveryQueueKey(tld);
+    if (list.length === 0) {
+      try {
+        this.storage.removeItem(key);
+      } catch {
+        // Ignore removal errors.
+      }
+      return true;
+    }
+    const serialized = JSON.stringify(list);
+    try {
+      this.storage.setItem(key, serialized);
+      return this.storage.getItem(key) === serialized;
+    } catch {
+      return false;
+    }
+  }
+
+  private enqueueDelivery(entry: OperatorPendingHashDelivery): void {
+    const list = this.readDeliveries(entry.tld);
+    const next = [...list.filter((d) => d.attemptId !== entry.attemptId), entry];
+    const ok = this.saveDeliveries(entry.tld, next);
+    if (!ok) {
+      // Rule 7: storage failed -> keep in memory in the same delivery list and deliver at once!
+      this.memoryDeliveries.set(entry.attemptId, entry);
+    } else {
+      this.memoryDeliveries.delete(entry.attemptId);
+    }
+    if (!entry.conflict) {
+      void this.drainDeliveries(entry.tld);
+    }
+  }
+
+  private removeDelivery(tld: string, attemptId: string): void {
+    this.memoryDeliveries.delete(attemptId);
+    const list = this.readDeliveries(tld);
+    const next = list.filter((d) => d.attemptId !== attemptId);
+    if (next.length !== list.length) this.saveDeliveries(tld, next);
+  }
+
+  /** Rule 5: Delivery-only worker for unacked hashes (with pauses, never triggers a wallet call). */
+  private async drainDeliveries(tld: string): Promise<void> {
+    if (this.disposed || this.forbidden) return;
+    const pending = this.readDeliveries(tld).filter((d) => !d.conflict);
+    if (pending.length === 0) return;
+
+    let needsRetry = false;
+    for (const item of pending) {
+      if (this.disposed || this.forbidden) return;
+      try {
+        const res = await this.client.writeResume(tld, {
+          planId: item.planId,
+          transactionHash: item.transactionHash,
+        });
+        if (this.disposed || this.forbidden) return;
+        if (res.status === "conflict") {
+          this.enqueueDelivery({ ...item, conflict: true });
+          const active = this.sessions.get(tld);
+          if (active && active.activeAttemptId === item.attemptId) {
+            this.clearTimers(active);
+            active.pendingHash = null;
+            active.phase = "unsure";
+            this.callbacks.onStateChange();
+          }
+          continue;
+        }
+        if (
+          res.status === "complete" ||
+          res.status === "noop" ||
+          (res.status === "waiting" && res.reason !== "source_unavailable") ||
+          (res.status === "ready" && res.completed > item.stepIndex)
+        ) {
+          this.removeDelivery(tld, item.attemptId);
+          this.deliveryAttempts.delete(tld);
+        } else {
+          needsRetry = true;
+        }
+      } catch (error: unknown) {
+        if (error instanceof OperatorNamesError && error.status === 403) {
+          this.enterForbidden();
+          this.callbacks.onForbidden();
+          return;
+        }
+        needsRetry = true;
+      }
+    }
+
+    if (needsRetry && !this.disposed && !this.forbidden) {
+      const attempt = this.deliveryAttempts.get(tld) ?? 0;
+      const delayMs = Math.min(this.pollBaseMs * 2 ** Math.min(attempt, 3), this.maxPollMs);
+      this.deliveryAttempts.set(tld, attempt + 1);
+      const prev = this.deliveryTimers.get(tld);
+      if (prev !== undefined) clearTimeout(prev);
+      this.deliveryTimers.set(
+        tld,
+        setTimeout(() => {
+          this.deliveryTimers.delete(tld);
+          void this.drainDeliveries(tld);
+        }, delayMs),
+      );
+    }
+  }
+
+  // --- Adoption, waiting tab, Save again, Check again ---
+
+  private async restoreNullHashAttempt(tld: string, record: OperatorCurrentAttemptRecord): Promise<void> {
     if (!this.lock) {
-      this.adoptAttempt(attempt, { openSheet: false, phase: "unsure" });
+      this.adoptCurrentAttempt(record, { openSheet: false, phase: "unsure" });
       return;
     }
     const held = await this.lock.isHeld(writeStorageKey(tld));
     if (this.disposed || this.forbidden) return;
     if (!held) {
-      this.adoptAttempt(attempt, { openSheet: false, phase: "unsure" });
+      this.adoptCurrentAttempt(record, { openSheet: false, phase: "unsure" });
     } else {
-      const session = this.adoptAttempt(attempt, { openSheet: false, phase: "wallet" });
-      this.waitForLockThenInspect(session, session.gen);
+      const s = this.adoptCurrentAttempt(record, { openSheet: false, phase: "wallet" });
+      this.waitForLockThenInspect(s, s.gen);
     }
   }
 
-  private adoptAttempt(
-    attempt: OperatorWriteAttemptRecord,
-    options: { readonly openSheet: boolean; readonly phase: "saving" | "unsure" | "wallet" },
-  ): TldWriteSession {
-    const existing = this.sessions.get(attempt.tld);
-    if (existing) this.clearSessionTimers(existing);
-    const session: TldWriteSession = {
-      tld: attempt.tld,
+  private adoptCurrentAttempt(
+    record: OperatorCurrentAttemptRecord,
+    opts: { readonly openSheet: boolean; readonly phase: "saving" | "unsure" | "wallet"; readonly keepReleaseLock?: (() => void) | null },
+  ): TldSaveSession {
+    const prev = this.sessions.get(record.tld);
+    if (prev) {
+      prev.gen = ++this.nextGen;
+      this.clearTimers(prev);
+      if (prev.releaseLock && prev.releaseLock !== opts.keepReleaseLock) {
+        this.releaseSaveLock(prev);
+      }
+    }
+    const s: TldSaveSession = {
+      tld: record.tld,
       gen: ++this.nextGen,
-      phase: options.phase,
-      sheetOpen: options.openSheet,
-      planId: attempt.planId,
-      activeAttemptId: attempt.attemptId,
-      steps: Math.max(attempt.totalSteps, 1),
-      saved: attempt.stepIndex,
-      expectedSigner: existing?.expectedSigner ?? null,
-      walletLabel: existing?.walletLabel,
-      pendingHash: attempt.transactionHash,
-      pendingStepIndex: attempt.transactionHash ? attempt.stepIndex : null,
-      unsureStepIndex: attempt.transactionHash === null ? attempt.stepIndex : null,
-      initialRequest: attempt.request ?? existing?.initialRequest ?? null,
-      submittedTiers: attempt.request?.changes.tiers ?? existing?.submittedTiers ?? null,
+      phase: opts.phase,
+      sheetOpen: opts.openSheet,
+      planId: record.planId,
+      activeAttemptId: record.attemptId,
+      supersededPlanId: null,
+      steps: Math.max(record.totalSteps, 1),
+      saved: record.stepIndex,
+      expectedSigner: prev?.expectedSigner ?? null,
+      walletLabel: prev?.walletLabel,
+      pendingHash: record.transactionHash,
+      pendingStepIndex: record.transactionHash ? record.stepIndex : null,
+      unsureStepIndex: record.transactionHash === null ? record.stepIndex : null,
+      initialRequest: record.request,
+      submittedTiers: record.request.changes.tiers ?? null,
       pollAttempt: 0,
       pollTimer: undefined,
       unsureTimer: undefined,
+      saveAgainRetryTimer: undefined,
       controller: undefined,
+      releaseLock: opts.keepReleaseLock ?? null,
       hasInvokedSendTransaction: false,
       activePromptCancel: null,
-      explicitSaveAgain: false,
       preSendWaiting: false,
       promptWithdrawn: false,
     };
-    this.sessions.set(attempt.tld, session);
+    this.sessions.set(record.tld, s);
     this.callbacks.onStateChange();
-    if (options.phase === "saving") {
-      void this.runResume(session, session.gen, {
-        userTriggeredNext: false,
-        switchCount: 0,
-        expiryRefreshCount: 0,
-      });
+    if (opts.phase === "saving") {
+      void this.runResume(s, s.gen, { userTriggeredNext: false, switchCount: 0, expiryRefreshCount: 0 });
     }
-    return session;
+    return s;
   }
 
-  /** Waiting tab: shows "Confirm in your wallet", waits for the per-TLD Web Lock, then re-reads
-   * active stored attempts under the lock and NEVER auto-sends. */
-  private waitForLockThenInspect(session: TldWriteSession, gen: number): void {
-    if (!this.lock || !this.isCurrent(session, gen)) return;
-    session.phase = "wallet";
+  /** Rule 2: A waiting tab shows "Confirm in your wallet", waits for the lock, re-reads storage,
+   * and NEVER opens the wallet by itself (empty storage -> idle). */
+  private waitForLockThenInspect(s: TldSaveSession, gen: number): void {
+    if (!this.lock || !this.isCurrent(s, gen)) return;
+    s.phase = "wallet";
     this.callbacks.onStateChange();
-    void this.lock.acquire(writeStorageKey(session.tld), async () => {
-      if (!this.isCurrent(session, gen)) return;
-      const activeAttempts = this.readActiveAttempts(session.tld);
-      const withHash = [...activeAttempts].reverse().find((a) => a.transactionHash !== null);
-      if (withHash) {
-        this.adoptAttempt(withHash, { openSheet: session.sheetOpen, phase: "saving" });
+    void this.lock.acquire(writeStorageKey(s.tld), async () => {
+      if (!this.isCurrent(s, gen)) return;
+      const stored = this.readCurrentAttempt(s.tld);
+      if (stored) {
+        if (stored.transactionHash !== null) {
+          this.adoptCurrentAttempt(stored, { openSheet: s.sheetOpen, phase: "saving" });
+        } else {
+          this.adoptCurrentAttempt(stored, { openSheet: s.sheetOpen, phase: "unsure" });
+        }
         return;
       }
-      const latestNull = activeAttempts.at(-1);
-      if (latestNull) {
-        this.adoptAttempt(latestNull, { openSheet: session.sheetOpen, phase: "unsure" });
-        return;
-      }
-      // No active stored record -> idle (close sheet, form as before).
-      this.clearSessionTimers(session);
-      this.sessions.delete(session.tld);
+      // Empty storage -> idle (close sheet, form as before).
+      this.endSession(s);
       this.callbacks.onStateChange();
     });
   }
 
-  private isCurrent(session: TldWriteSession, gen: number): boolean {
-    return (
-      !this.disposed &&
-      !this.forbidden &&
-      session.gen === gen &&
-      this.sessions.get(session.tld) === session
-    );
-  }
-
-  private scheduleUnsureTimer(session: TldWriteSession, gen: number): void {
-    if (session.unsureTimer !== undefined) {
-      clearTimeout(session.unsureTimer);
+  private async trySaveAgainOnNewerBlock(
+    s: TldSaveSession,
+    gen: number,
+    uncertainReq: OperatorWritePreviewRequest,
+    uncertainPlanId: string | null,
+    attempt: number,
+  ): Promise<void> {
+    if (!this.isCurrent(s, gen)) return;
+    if (!this.callbacks.readFreshSnapshot) {
+      this.releaseSaveLock(s);
+      s.phase = "failed";
+      this.callbacks.onStateChange();
+      return;
     }
-    session.unsureTimer = setTimeout(() => {
-      session.unsureTimer = undefined;
-      if (!this.isCurrent(session, gen)) return;
-      if (session.pendingHash !== null) return;
-      if (session.phase === "wallet" || session.phase === "saving" || session.phase === "preparing") {
-        session.unsureStepIndex ??= session.saved;
-        session.phase = "unsure";
-        this.callbacks.onStateChange();
-      }
-    }, this.unsureAfterMs);
+
+    let fresh: FreshTldSnapshot;
+    try {
+      fresh = await this.callbacks.readFreshSnapshot(s.tld);
+    } catch {
+      if (!this.isCurrent(s, gen)) return;
+      this.releaseSaveLock(s);
+      s.phase = "failed";
+      this.callbacks.onStateChange();
+      return;
+    }
+    if (!this.isCurrent(s, gen)) return;
+
+    const freshReview = buildWriteReview(fresh.policy);
+    if (!freshReview) {
+      this.releaseSaveLock(s);
+      s.phase = "failed";
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    // Rule 4: Require EXACT same operator & enrollmentEpoch.
+    if (
+      freshReview.operator.toLowerCase() !== uncertainReq.review.operator.toLowerCase() ||
+      freshReview.enrollmentEpoch !== uncertainReq.review.enrollmentEpoch
+    ) {
+      this.releaseSaveLock(s);
+      s.phase = "changed";
+      this.callbacks.onStateChange();
+      this.callbacks.onSaveConflict(s.tld);
+      return;
+    }
+
+    // Rule 4: Require STRICTLY newer safeBlockNumber before asking C2 for a preview!
+    let isStrictlyNewer = false;
+    try {
+      isStrictlyNewer = BigInt(freshReview.safeBlockNumber) > BigInt(uncertainReq.review.safeBlockNumber);
+    } catch {
+      isStrictlyNewer = false;
+    }
+    if (!isStrictlyNewer) {
+      // Stay on `unsure` and keep reading with pauses; do NOT ask server for a plan yet!
+      const delayMs = Math.min(this.pollBaseMs * 2 ** Math.min(attempt, 3), this.maxPollMs);
+      s.saveAgainRetryTimer = setTimeout(() => {
+        s.saveAgainRetryTimer = undefined;
+        void this.trySaveAgainOnNewerBlock(s, gen, uncertainReq, uncertainPlanId, attempt + 1);
+      }, delayMs);
+      return;
+    }
+
+    // Strictly newer safe block arrived -> prepare new preview (preserving the save's ONE Web Lock!).
+    this.clearTimers(s);
+    s.initialRequest = { review: freshReview, changes: uncertainReq.changes };
+    s.supersededPlanId = uncertainPlanId;
+    s.activeAttemptId = null;
+    s.planId = null;
+    s.pendingHash = null;
+    s.pendingStepIndex = null;
+    s.unsureStepIndex = null;
+    s.hasInvokedSendTransaction = false;
+    s.activePromptCancel = null;
+    s.promptWithdrawn = false;
+    s.phase = "preparing";
+    this.callbacks.onStateChange();
+    await this.runPreview(s, gen);
   }
 
-  private schedulePoll(session: TldWriteSession, gen: number, mode: "resume" | "preview"): void {
-    if (!this.isCurrent(session, gen)) return;
-    if (session.pollTimer !== undefined) clearTimeout(session.pollTimer);
-    const delayMs = Math.min(this.pollBaseMs * 2 ** Math.min(session.pollAttempt, 3), this.maxPollMs);
-    session.pollAttempt += 1;
-    session.pollTimer = setTimeout(() => {
-      session.pollTimer = undefined;
-      if (!this.isCurrent(session, gen)) return;
-      if (mode === "resume" && session.planId) {
-        void this.runResume(session, gen, {
-          userTriggeredNext: false,
-          switchCount: 0,
-          expiryRefreshCount: 0,
-        });
-      } else if (mode === "preview" && session.initialRequest) {
-        void this.runPreview(session, gen);
-      }
-    }, delayMs);
-  }
-
-  private async runUnsureCheck(session: TldWriteSession, gen: number): Promise<void> {
-    if (!this.isCurrent(session, gen)) return;
-    if (session.planId) {
+  private async runUnsureCheck(s: TldSaveSession, gen: number): Promise<void> {
+    if (!this.isCurrent(s, gen)) return;
+    if (s.planId) {
       try {
-        const res = await this.client.writeResume(session.tld, { planId: session.planId });
-        if (!this.isCurrent(session, gen)) return;
+        const res = await this.client.writeResume(s.tld, { planId: s.planId });
+        if (!this.isCurrent(s, gen)) return;
         if (res.status === "complete" || res.status === "noop") {
-          await this.handleServerResponse(session, gen, res, {
+          await this.handleServerResponse(s, gen, res, {
             allowImmediateWallet: false,
             userTriggeredNext: false,
             switchCount: 0,
             expiryRefreshCount: 0,
+            requestStartedAtMonoMs: this.monotonicNowMs(),
           });
           return;
         }
       } catch (error: unknown) {
-        if (!this.isCurrent(session, gen)) return;
+        if (!this.isCurrent(s, gen)) return;
         if (error instanceof OperatorNamesError && error.status === 403) {
           this.enterForbidden();
           this.callbacks.onForbidden();
@@ -1044,31 +1101,21 @@ export class OperatorWriteController {
       }
     }
 
-    if (session.initialRequest && this.callbacks.readFreshSnapshot) {
+    if (s.initialRequest && this.callbacks.readFreshSnapshot) {
       try {
-        const fresh = await this.callbacks.readFreshSnapshot(session.tld);
-        if (!this.isCurrent(session, gen)) return;
-        if (doesSafeSnapshotMatchRequest(session.initialRequest, fresh.policy, fresh.overrides)) {
-          this.clearSessionTimers(session);
-          // Retire ONLY this attempt (and any null-hash attempts satisfied by the snapshot),
-          // NEVER wiping unrelated unreconciled submitted hashes!
-          const satisfiedIds = new Set<string>();
-          if (session.activeAttemptId) satisfiedIds.add(session.activeAttemptId);
-          for (const a of this.readActiveAttempts(session.tld)) {
-            if (a.transactionHash === null && a.request && doesSafeSnapshotMatchRequest(a.request, fresh.policy, fresh.overrides)) {
-              satisfiedIds.add(a.attemptId);
-            }
-          }
-          for (const id of satisfiedIds) {
-            this.removeAttemptById(session.tld, id);
-          }
-          session.pendingHash = null;
-          session.pendingStepIndex = null;
-          session.unsureStepIndex = null;
-          session.hasInvokedSendTransaction = false;
-          session.phase = "done";
+        const fresh = await this.callbacks.readFreshSnapshot(s.tld);
+        if (!this.isCurrent(s, gen)) return;
+        if (doesSafeSnapshotMatchRequest(s.initialRequest, fresh.policy, fresh.overrides)) {
+          this.clearTimers(s);
+          this.removeCurrentAttempt(s.tld, s.activeAttemptId);
+          this.releaseSaveLock(s);
+          s.pendingHash = null;
+          s.pendingStepIndex = null;
+          s.unsureStepIndex = null;
+          s.hasInvokedSendTransaction = false;
+          s.phase = "done";
           this.callbacks.onStateChange();
-          this.callbacks.onSaveCompleted(session.tld);
+          this.callbacks.onSaveCompleted(s.tld);
         }
       } catch {
         // Stay in unsure on transient read failure.
@@ -1076,122 +1123,141 @@ export class OperatorWriteController {
     }
   }
 
-  private async runPreview(session: TldWriteSession, gen: number): Promise<void> {
-    if (!this.isCurrent(session, gen) || !session.initialRequest) return;
-    session.controller?.abort();
+  // --- Network & state machine ---
+
+  private scheduleUnsureTimer(s: TldSaveSession, gen: number): void {
+    if (s.unsureTimer !== undefined) clearTimeout(s.unsureTimer);
+    s.unsureTimer = setTimeout(() => {
+      s.unsureTimer = undefined;
+      if (!this.isCurrent(s, gen) || s.pendingHash !== null) return;
+      if (s.phase === "wallet" || s.phase === "saving" || s.phase === "preparing") {
+        s.unsureStepIndex ??= s.saved;
+        s.phase = "unsure";
+        this.callbacks.onStateChange();
+      }
+    }, this.unsureAfterMs);
+  }
+
+  private schedulePoll(s: TldSaveSession, gen: number, mode: "resume" | "preview"): void {
+    if (!this.isCurrent(s, gen)) return;
+    if (s.pollTimer !== undefined) clearTimeout(s.pollTimer);
+    const delayMs = Math.min(this.pollBaseMs * 2 ** Math.min(s.pollAttempt, 3), this.maxPollMs);
+    s.pollAttempt += 1;
+    s.pollTimer = setTimeout(() => {
+      s.pollTimer = undefined;
+      if (!this.isCurrent(s, gen)) return;
+      if (mode === "resume" && s.planId) {
+        void this.runResume(s, gen, { userTriggeredNext: false, switchCount: 0, expiryRefreshCount: 0 });
+      } else if (mode === "preview" && s.initialRequest) {
+        void this.runPreview(s, gen);
+      }
+    }, delayMs);
+  }
+
+  private async runPreview(s: TldSaveSession, gen: number): Promise<void> {
+    if (!this.isCurrent(s, gen) || !s.initialRequest) return;
+    s.controller?.abort();
     const controller = new AbortController();
-    session.controller = controller;
+    s.controller = controller;
+    // Rule 9: capture monotonic timestamp at REQUEST START!
+    const requestStartedAtMonoMs = this.monotonicNowMs();
     try {
-      const response = await this.client.writePreview(
-        session.tld,
-        session.initialRequest,
-        controller.signal,
-      );
-      if (!this.isCurrent(session, gen)) return;
-      await this.handleServerResponse(session, gen, response, {
+      const response = await this.client.writePreview(s.tld, s.initialRequest, controller.signal);
+      if (!this.isCurrent(s, gen)) return;
+      await this.handleServerResponse(s, gen, response, {
         allowImmediateWallet: true,
         userTriggeredNext: false,
         switchCount: 0,
         expiryRefreshCount: 0,
+        requestStartedAtMonoMs,
       });
     } catch (error: unknown) {
-      if (!this.isCurrent(session, gen)) return;
-      this.handleTransportError(session, gen, error, "preview");
+      if (!this.isCurrent(s, gen)) return;
+      this.handleTransportError(s, gen, error, "preview");
     } finally {
-      if (session.controller === controller) session.controller = undefined;
+      if (s.controller === controller) s.controller = undefined;
     }
   }
 
   private async runResume(
-    session: TldWriteSession,
+    s: TldSaveSession,
     gen: number,
-    opts: {
-      readonly userTriggeredNext: boolean;
-      readonly switchCount: number;
-      readonly expiryRefreshCount: number;
-    },
+    opts: { readonly userTriggeredNext: boolean; readonly switchCount: number; readonly expiryRefreshCount: number },
   ): Promise<void> {
-    if (!this.isCurrent(session, gen) || !session.planId) return;
-    session.controller?.abort();
+    if (!this.isCurrent(s, gen) || !s.planId) return;
+    s.controller?.abort();
     const controller = new AbortController();
-    session.controller = controller;
+    s.controller = controller;
+    const requestStartedAtMonoMs = this.monotonicNowMs();
     const body =
-      session.pendingHash !== null
-        ? { planId: session.planId, transactionHash: session.pendingHash }
-        : { planId: session.planId };
+      s.pendingHash !== null
+        ? { planId: s.planId, transactionHash: s.pendingHash }
+        : { planId: s.planId };
     try {
-      const response = await this.client.writeResume(session.tld, body, controller.signal);
-      if (!this.isCurrent(session, gen)) return;
-      await this.handleServerResponse(session, gen, response, {
+      const response = await this.client.writeResume(s.tld, body, controller.signal);
+      if (!this.isCurrent(s, gen)) return;
+      await this.handleServerResponse(s, gen, response, {
         allowImmediateWallet: opts.userTriggeredNext,
         userTriggeredNext: opts.userTriggeredNext,
         switchCount: opts.switchCount,
         expiryRefreshCount: opts.expiryRefreshCount,
+        requestStartedAtMonoMs,
       });
     } catch (error: unknown) {
-      if (!this.isCurrent(session, gen)) return;
-      this.handleTransportError(session, gen, error, "resume");
+      if (!this.isCurrent(s, gen)) return;
+      this.handleTransportError(s, gen, error, "resume");
     } finally {
-      if (session.controller === controller) session.controller = undefined;
+      if (s.controller === controller) s.controller = undefined;
     }
   }
 
-  private handleTransportError(
-    session: TldWriteSession,
-    gen: number,
-    error: unknown,
-    mode: "preview" | "resume",
-  ): void {
+  private handleTransportError(s: TldSaveSession, gen: number, error: unknown, mode: "preview" | "resume"): void {
     if (error instanceof OperatorNamesError && error.status === 403) {
       this.enterForbidden();
       this.callbacks.onForbidden();
       return;
     }
     if (isTldGoneError(error)) {
-      this.clearForTld(session.tld);
-      this.callbacks.onTldGone(session.tld);
+      this.clearForTld(s.tld);
+      this.callbacks.onTldGone(s.tld);
       return;
     }
-
-    // Once a transaction was submitted (or is uncertain), NEVER remove stored attempts
-    // and NEVER claim "Nothing was changed." on 404 plan_not_found or non-transient errors.
-    if (session.pendingHash !== null || session.unsureStepIndex !== null) {
+    if (s.pendingHash !== null || s.unsureStepIndex !== null) {
       if (error instanceof OperatorNamesError && error.status === 401) {
-        if (session.phase !== "unsure") session.phase = "saving";
+        if (s.phase !== "unsure") s.phase = "saving";
         this.callbacks.onStateChange();
         return;
       }
-      if (session.phase !== "unsure") session.phase = "saving";
+      if (s.phase !== "unsure") s.phase = "saving";
       this.callbacks.onStateChange();
-      this.schedulePoll(session, gen, "resume");
+      this.schedulePoll(s, gen, "resume");
       return;
     }
-
     if (error instanceof OperatorNamesError && error.status === 404 && error.code === "plan_not_found") {
-      session.planId = null;
-      session.phase = session.saved > 0 ? "changed" : "failed";
+      this.releaseSaveLock(s);
+      s.planId = null;
+      s.phase = s.saved > 0 ? "changed" : "failed";
       this.callbacks.onStateChange();
-      if (session.phase === "changed") this.callbacks.onSaveConflict(session.tld);
+      if (s.phase === "changed") this.callbacks.onSaveConflict(s.tld);
       return;
     }
-
     if (mode === "preview" && error instanceof OperatorNamesError && error.status === 503) {
-      if (!this.canPromptNow(session)) {
-        this.withdrawPreSendPrompt(session.tld);
+      if (!this.canPromptNow(s)) {
+        this.withdrawPreSendPrompt(s.tld);
         return;
       }
-      session.phase = "preparing";
+      s.phase = "preparing";
       this.callbacks.onStateChange();
-      this.schedulePoll(session, gen, "preview");
+      this.schedulePoll(s, gen, "preview");
       return;
     }
-
-    session.phase = session.saved > 0 ? "part" : "failed";
+    this.releaseSaveLock(s);
+    s.phase = s.saved > 0 ? "part" : "failed";
     this.callbacks.onStateChange();
   }
 
   private async handleServerResponse(
-    session: TldWriteSession,
+    s: TldSaveSession,
     gen: number,
     response: OperatorWriteResponse,
     opts: {
@@ -1199,507 +1265,509 @@ export class OperatorWriteController {
       readonly userTriggeredNext: boolean;
       readonly switchCount: number;
       readonly expiryRefreshCount: number;
+      readonly requestStartedAtMonoMs: number;
     },
   ): Promise<void> {
-    if (!this.isCurrent(session, gen)) return;
+    if (!this.isCurrent(s, gen)) return;
 
     if (response.status === "complete" || response.status === "noop") {
-      this.clearSessionTimers(session);
-      // Retire ONLY the confirmed attemptId — NEVER wipe unrelated stored/late hashes!
-      this.removeAttemptById(session.tld, session.activeAttemptId);
-      session.planId = response.planId;
-      session.saved = response.completed;
-      session.steps = Math.max(response.effects?.length ?? response.completed, 1);
-      session.pendingHash = null;
-      session.pendingStepIndex = null;
-      session.unsureStepIndex = null;
-      session.hasInvokedSendTransaction = false;
-      session.preSendWaiting = false;
-      session.phase = "done";
+      this.clearTimers(s);
+      this.removeCurrentAttempt(s.tld, s.activeAttemptId);
+      if (s.activeAttemptId) this.removeDelivery(s.tld, s.activeAttemptId);
+      this.releaseSaveLock(s);
+      s.planId = response.planId;
+      s.saved = response.completed;
+      s.steps = Math.max(response.effects?.length ?? response.completed, 1);
+      s.pendingHash = null;
+      s.pendingStepIndex = null;
+      s.unsureStepIndex = null;
+      s.hasInvokedSendTransaction = false;
+      s.preSendWaiting = false;
+      s.phase = "done";
       this.callbacks.onStateChange();
-      this.callbacks.onSaveCompleted(session.tld);
+      this.callbacks.onSaveCompleted(s.tld);
       return;
     }
 
     if (response.status === "blocked") {
-      this.clearSessionTimers(session);
-      session.planId = response.planId;
-      session.saved = response.completed;
-      session.steps = Math.max(response.effects?.length ?? 1, 1);
-      session.preSendWaiting = false;
-      session.phase = "owner";
+      this.clearTimers(s);
+      this.releaseSaveLock(s);
+      s.planId = response.planId;
+      s.saved = response.completed;
+      s.steps = Math.max(response.effects?.length ?? 1, 1);
+      s.preSendWaiting = false;
+      s.phase = "owner";
       this.callbacks.onStateChange();
       return;
     }
 
     if (response.status === "conflict") {
-      this.clearSessionTimers(session);
-      // Mark any submitted hash attempt as `status: "conflict"` so it is preserved WITHOUT auto-replaying!
-      if (session.pendingHash !== null || session.activeAttemptId !== null) {
-        const fallbackRecord: OperatorWriteAttemptRecord | undefined =
-          session.pendingHash !== null && session.planId !== null
-            ? {
-                attemptId: session.activeAttemptId ?? this.createAttemptId(),
-                tld: session.tld,
-                planId: session.planId,
-                stepIndex: session.pendingStepIndex ?? session.saved,
-                totalSteps: session.steps,
-                createdAtMs: this.client.nowMs(),
-                transactionHash: session.pendingHash,
-                status: "conflict",
-                ...(session.initialRequest ? { request: session.initialRequest } : {}),
-              }
-            : undefined;
-        this.markAttemptConflict(session.tld, session.activeAttemptId, fallbackRecord);
+      this.clearTimers(s);
+      const hadSubmittedHash = s.pendingHash !== null;
+      if (hadSubmittedHash && s.planId && s.activeAttemptId) {
+        // Rule 5: permanent conflict on a stored hash -> move to delivery list as conflict=true,
+        // clear current attempt so it doesn't auto-replay, and show `unsure`!
+        this.enqueueDelivery({
+          attemptId: s.activeAttemptId,
+          tld: s.tld,
+          planId: s.planId,
+          stepIndex: s.pendingStepIndex ?? s.saved,
+          transactionHash: s.pendingHash!,
+          conflict: true,
+        });
+        this.removeCurrentAttempt(s.tld, s.activeAttemptId);
       }
-      session.pendingHash = null;
-      session.pendingStepIndex = null;
-      session.unsureStepIndex = null;
-      session.hasInvokedSendTransaction = false;
-      session.preSendWaiting = false;
+      this.releaseSaveLock(s);
+      s.pendingHash = null;
+      s.pendingStepIndex = null;
+      s.unsureStepIndex = null;
+      s.hasInvokedSendTransaction = false;
+      s.preSendWaiting = false;
       if (response.blockedPrice) {
-        session.sheetOpen = false;
-        session.phase = "changed";
+        s.sheetOpen = false;
+        s.phase = "changed";
         this.callbacks.onBlockedPrice(
-          session.tld,
+          s.tld,
           response.blockedPrice,
           response.paymentTokenDecimals ?? null,
-          session.submittedTiers,
+          s.submittedTiers,
         );
       } else {
-        session.phase = "changed";
+        s.phase = hadSubmittedHash ? "unsure" : "changed";
       }
       this.callbacks.onStateChange();
-      this.callbacks.onSaveConflict(session.tld);
+      this.callbacks.onSaveConflict(s.tld);
       return;
     }
 
     if (response.status === "waiting") {
-      if (response.planId) session.planId = response.planId;
-      const isMissingHash =
-        response.reason === "missing_transaction_hash" || response.httpStatus === 202;
+      if (response.planId) s.planId = response.planId;
+      if (s.activeAttemptId && s.pendingHash !== null && response.reason !== "source_unavailable") {
+        this.removeDelivery(s.tld, s.activeAttemptId);
+      }
+      const isMissingHash = response.reason === "missing_transaction_hash" || response.httpStatus === 202;
       if (isMissingHash) {
-        session.unsureStepIndex = session.saved;
-        if (session.phase !== "unsure") session.phase = "saving";
-        if (session.pendingHash === null && session.unsureTimer === undefined) {
-          this.scheduleUnsureTimer(session, gen);
-        }
-      } else if (session.pendingHash !== null || session.unsureStepIndex !== null || session.saved > 0) {
-        if (session.phase !== "unsure") session.phase = "saving";
+        s.unsureStepIndex = s.saved;
+        if (s.phase !== "unsure") s.phase = "saving";
+        if (s.pendingHash === null && s.unsureTimer === undefined) this.scheduleUnsureTimer(s, gen);
+      } else if (s.pendingHash !== null || s.unsureStepIndex !== null || s.saved > 0) {
+        if (s.phase !== "unsure") s.phase = "saving";
       } else {
-        if (!this.canPromptNow(session)) {
-          this.withdrawPreSendPrompt(session.tld);
+        if (!this.canPromptNow(s)) {
+          this.withdrawPreSendPrompt(s.tld);
           return;
         }
-        session.preSendWaiting = true;
-        session.phase = "preparing";
+        s.preSendWaiting = true;
+        s.phase = "preparing";
       }
       this.callbacks.onStateChange();
-      this.schedulePoll(session, gen, session.planId !== null ? "resume" : "preview");
+      this.schedulePoll(s, gen, s.planId !== null ? "resume" : "preview");
       return;
     }
 
     // response.status === "ready"
-    session.planId = response.planId;
-    session.expectedSigner = response.expectedSigner;
-    session.steps = Math.max(response.effects.length, response.completed + 1, 1);
-    session.saved = response.completed;
-    session.pollAttempt = 0;
+    // Rule 4: Save again MUST produce a planId different from the uncertain attempt's planId!
+    if (s.supersededPlanId !== null && response.planId === s.supersededPlanId) {
+      s.phase = "unsure";
+      this.callbacks.onStateChange();
+      return;
+    }
+    s.supersededPlanId = null;
+
+    s.planId = response.planId;
+    s.expectedSigner = response.expectedSigner;
+    s.steps = Math.max(response.effects.length, response.completed + 1, 1);
+    s.saved = response.completed;
+    s.pollAttempt = 0;
 
     if (response.ownerApprovalRequired) {
-      this.clearSessionTimers(session);
-      session.phase = "owner";
+      this.clearTimers(s);
+      this.releaseSaveLock(s);
+      s.phase = "owner";
       this.callbacks.onStateChange();
       return;
     }
 
-    if (session.pendingStepIndex !== null && response.completed > session.pendingStepIndex) {
-      this.removeAttemptById(session.tld, session.activeAttemptId);
-      session.activeAttemptId = null;
-      session.pendingHash = null;
-      session.pendingStepIndex = null;
-      session.hasInvokedSendTransaction = false;
+    if (s.pendingStepIndex !== null && response.completed > s.pendingStepIndex) {
+      this.removeCurrentAttempt(s.tld, s.activeAttemptId);
+      if (s.activeAttemptId) this.removeDelivery(s.tld, s.activeAttemptId);
+      s.activeAttemptId = null;
+      s.pendingHash = null;
+      s.pendingStepIndex = null;
+      s.hasInvokedSendTransaction = false;
     }
-    if (session.unsureStepIndex !== null && response.completed > session.unsureStepIndex) {
-      this.removeAttemptById(session.tld, session.activeAttemptId);
-      session.activeAttemptId = null;
-      session.unsureStepIndex = null;
-      session.hasInvokedSendTransaction = false;
-      if (session.unsureTimer !== undefined) {
-        clearTimeout(session.unsureTimer);
-        session.unsureTimer = undefined;
+    if (s.unsureStepIndex !== null && response.completed > s.unsureStepIndex) {
+      this.removeCurrentAttempt(s.tld, s.activeAttemptId);
+      s.activeAttemptId = null;
+      s.unsureStepIndex = null;
+      s.hasInvokedSendTransaction = false;
+      if (s.unsureTimer !== undefined) {
+        clearTimeout(s.unsureTimer);
+        s.unsureTimer = undefined;
       }
     }
 
-    if (session.unsureStepIndex === response.completed) {
-      if (session.phase !== "unsure") session.phase = "saving";
+    if (s.unsureStepIndex === response.completed) {
+      if (s.phase !== "unsure") s.phase = "saving";
       this.callbacks.onStateChange();
-      this.schedulePoll(session, gen, "resume");
+      this.schedulePoll(s, gen, "resume");
       return;
     }
 
     if (response.completed > 0 && !opts.userTriggeredNext) {
-      session.preSendWaiting = false;
-      session.phase = "next";
+      s.preSendWaiting = false;
+      s.phase = "next";
       this.callbacks.onStateChange();
       return;
     }
 
     if (response.completed === 0 && !opts.allowImmediateWallet && !opts.userTriggeredNext) {
-      if (session.preSendWaiting) {
-        session.preSendWaiting = false;
-        if (!this.canPromptNow(session)) {
-          this.clearSessionTimers(session);
-          this.sessions.delete(session.tld);
+      if (s.preSendWaiting) {
+        s.preSendWaiting = false;
+        if (!this.canPromptNow(s)) {
+          this.endSession(s);
           this.callbacks.onStateChange();
           return;
         }
       } else {
-        session.phase = "saving";
+        s.phase = "saving";
         this.callbacks.onStateChange();
         return;
       }
     }
 
-    session.preSendWaiting = false;
-    const readyArrivedAtMonoMs = this.monotonicNowMs();
-    await this.executeWalletCall(session, gen, response, {
+    s.preSendWaiting = false;
+    await this.executeWalletCall(s, gen, response, {
       switchCount: opts.switchCount,
       expiryRefreshCount: opts.expiryRefreshCount,
-      readyArrivedAtMonoMs,
+      requestStartedAtMonoMs: opts.requestStartedAtMonoMs,
     });
   }
 
   private async executeWalletCall(
-    session: TldWriteSession,
+    s: TldSaveSession,
     gen: number,
     ready: Extract<OperatorWriteResponse, { readonly status: "ready" }>,
     opts: {
       readonly switchCount: number;
       readonly expiryRefreshCount: number;
-      readonly readyArrivedAtMonoMs: number;
+      readonly requestStartedAtMonoMs: number;
     },
   ): Promise<void> {
-    if (!this.isCurrent(session, gen)) return;
-
-    if (!this.canPromptNow(session)) {
-      if (ready.completed > 0) {
-        session.phase = "next";
-      } else {
-        this.clearSessionTimers(session);
-        this.sessions.delete(session.tld);
-      }
+    if (!this.isCurrent(s, gen)) return;
+    if (!this.canPromptNow(s)) {
+      if (ready.completed > 0) s.phase = "next";
+      else this.endSession(s);
       this.callbacks.onStateChange();
       return;
     }
 
-    if (!this.lock) {
-      session.phase = ready.completed > 0 ? "part" : "failed";
-      this.callbacks.onStateChange();
-      return;
-    }
+    // Rule 9: monotonic performance.now() from REQUEST START, bounded by min(45s, floor(server expiresInSeconds)).
+    // Unknown/missing expiresInSeconds -> refresh!
+    const serverSec = ready.expiresInSeconds;
+    const hasKnownLifetime =
+      typeof serverSec === "number" && Number.isFinite(serverSec) && Math.floor(serverSec) > 0;
+    const budgetMs = hasKnownLifetime
+      ? Math.min(this.readyFreshnessMs, Math.floor(serverSec) * 1000)
+      : 0;
+    const isExpired = () =>
+      !hasKnownLifetime || this.monotonicNowMs() - opts.requestStartedAtMonoMs >= budgetMs;
 
-    const attemptId = session.activeAttemptId ?? this.createAttemptId();
-    session.activeAttemptId = attemptId;
-
-    const lockOutcome = await this.tryAcquireForAttempt(session.tld, attemptId);
-    if (lockOutcome === "busy") {
-      if (this.isCurrent(session, gen)) {
-        this.waitForLockThenInspect(session, gen);
-      }
-      return;
-    }
-
-    // Create a persistent cancellation token for this pre-send attempt.
-    const promptToken: PromptCancelToken = { cancelled: false };
-    session.activePromptCancel = promptToken;
-    const isPromptStillAllowed = () =>
-      !promptToken.cancelled && this.isCurrent(session, gen) && this.canPromptNow(session);
-
-    let keepLockForRefresh = false;
-    let needPostSwitchResume = false;
-    let needExpiryResume = false;
-
-    try {
-      if (!isPromptStillAllowed()) return;
-
-      // 1. ALWAYS reconcile stored active attempts INSIDE the acquired Web Lock before ANY prompt!
-      const activeAttempts = this.readActiveAttempts(session.tld).filter(
-        (a) => a.attemptId !== attemptId,
-      );
-      const existingWithHash = [...activeAttempts].reverse().find((a) => a.transactionHash !== null);
-      if (existingWithHash) {
-        this.adoptAttempt(existingWithHash, { openSheet: session.sheetOpen, phase: "saving" });
-        return;
-      }
-      const existingNull = activeAttempts.at(-1);
-      if (existingNull && !session.explicitSaveAgain) {
-        this.adoptAttempt(existingNull, { openSheet: session.sheetOpen, phase: "unsure" });
-        return;
-      }
-
-      // 2. Verify connected account matches expectedSigner.
-      let connectedAccount: string | null = null;
-      try {
-        connectedAccount = await this.wallet.getAccount();
-      } catch {
-        connectedAccount = null;
-      }
-      if (!isPromptStillAllowed()) return;
-      if (!connectedAccount || connectedAccount.toLowerCase() !== ready.expectedSigner.toLowerCase()) {
-        session.walletLabel = formatShortAddress(ready.expectedSigner);
-        session.phase = "wrong-wallet";
+    if (isExpired()) {
+      if (opts.expiryRefreshCount >= MAX_EXPIRY_REFRESHES) {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
         this.callbacks.onStateChange();
         return;
       }
-
-      // 3. Require verified chain match; cover switchChain with the 2m unsure timer & re-fetch fresh ready!
-      let currentChain: number | null = null;
-      try {
-        currentChain = await this.wallet.getChainId();
-      } catch {
-        currentChain = null;
-      }
-      if (!isPromptStillAllowed()) return;
-      if (currentChain === null) {
-        session.phase = ready.completed > 0 ? "part" : "failed";
-        this.callbacks.onStateChange();
-        return;
-      }
-
-      if (currentChain !== ready.call.chainId) {
-        if (!this.wallet.switchChain || opts.switchCount >= MAX_SWITCH_RECHECKS) {
-          session.phase = ready.completed > 0 ? "part" : "failed";
-          this.callbacks.onStateChange();
-          return;
-        }
-        // Start 2m unanswered-wallet timer BEFORE switchChain so a stalled switch shows `unsure`!
-        this.scheduleUnsureTimer(session, gen);
-        try {
-          await this.wallet.switchChain(ready.call.chainId);
-        } catch (error: unknown) {
-          if (!this.isCurrent(session, gen) || promptToken.cancelled) return;
-          if (session.unsureTimer !== undefined) {
-            clearTimeout(session.unsureTimer);
-            session.unsureTimer = undefined;
-          }
-          session.unsureStepIndex = null;
-          session.phase =
-            ready.completed > 0
-              ? "part"
-              : isWalletUserRejectedError(error)
-                ? "rejected"
-                : "failed";
-          this.callbacks.onStateChange();
-          return;
-        }
-        if (!isPromptStillAllowed()) return;
-
-        let switchedChain: number | null = null;
-        let switchedAccount: string | null = null;
-        try {
-          [switchedChain, switchedAccount] = await Promise.all([
-            this.wallet.getChainId(),
-            this.wallet.getAccount(),
-          ]);
-        } catch {
-          switchedChain = null;
-          switchedAccount = null;
-        }
-        if (!isPromptStillAllowed()) return;
-        if (!switchedAccount || switchedAccount.toLowerCase() !== ready.expectedSigner.toLowerCase()) {
-          session.walletLabel = formatShortAddress(ready.expectedSigner);
-          session.phase = "wrong-wallet";
-          this.callbacks.onStateChange();
-          return;
-        }
-        if (switchedChain === null || switchedChain !== ready.call.chainId) {
-          session.phase = ready.completed > 0 ? "part" : "failed";
-          this.callbacks.onStateChange();
-          return;
-        }
-        keepLockForRefresh = true;
-        needPostSwitchResume = true;
-        return;
-      }
-
-      // 4. Revalidate monotonic 45s freshness (never compare server expiresAt with wall clock Date.now()).
-      const isExpired = () =>
-        this.monotonicNowMs() - opts.readyArrivedAtMonoMs >= this.readyFreshnessMs;
-      if (isExpired()) {
-        if (opts.expiryRefreshCount >= MAX_EXPIRY_REFRESHES) {
-          session.phase = ready.completed > 0 ? "part" : "failed";
-          this.callbacks.onStateChange();
-          return;
-        }
-        keepLockForRefresh = true;
-        needExpiryResume = true;
-        return;
-      }
-
-      // 5. Write full-sized attempt placeholder under unique `attemptId` before opening wallet.
-      const attemptBase: OperatorWriteAttemptRecord = {
-        attemptId,
-        tld: session.tld,
-        planId: ready.planId,
-        stepIndex: ready.completed,
-        totalSteps: session.steps,
-        createdAtMs: this.client.nowMs(),
-        transactionHash: null,
-        status: "active",
-        ...(session.initialRequest ? { request: session.initialRequest } : {}),
-      };
-      if (!this.reserveAttemptBeforeWallet(attemptBase)) {
-        session.phase = ready.completed > 0 ? "part" : "failed";
-        this.callbacks.onStateChange();
-        return;
-      }
-
-      session.phase = "wallet";
-      session.hasInvokedSendTransaction = true;
-      this.scheduleUnsureTimer(session, gen);
+      s.phase = "preparing";
       this.callbacks.onStateChange();
-
-      let expiredDuringWalletReads = false;
-      let sendResult: Awaited<ReturnType<OperatorWalletSigner["sendCall"]>>;
-      try {
-        sendResult = await this.wallet.sendCall(ready.call, {
-          canStillPrompt: () => {
-            if (!isPromptStillAllowed()) return false;
-            if (isExpired()) {
-              expiredDuringWalletReads = true;
-              return false;
-            }
-            return true;
-          },
-        });
-      } catch (error: unknown) {
-        sendResult = isWalletUserRejectedError(error)
-          ? { status: "rejected" }
-          : { status: "ambiguous", reason: error instanceof Error ? error.message : "wallet_error" };
-      }
-
-      if (sendResult.status === "sent") {
-        const sentRecord: OperatorWriteAttemptRecord = {
-          ...attemptBase,
-          transactionHash: sendResult.transactionHash,
-        };
-        // Persist (or retain in memoryFallback if storage fails!) — NEVER drop a returned hash!
-        this.upsertAttempt(sentRecord);
-        if (!this.isCurrent(session, gen)) {
-          void this.client
-            .writeResume(session.tld, {
-              planId: ready.planId,
-              transactionHash: sendResult.transactionHash,
-            })
-            .catch(() => {});
-          return;
-        }
-        if (session.unsureTimer !== undefined) {
-          clearTimeout(session.unsureTimer);
-          session.unsureTimer = undefined;
-        }
-        session.pendingHash = sendResult.transactionHash;
-        session.pendingStepIndex = ready.completed;
-        session.unsureStepIndex = null;
-        session.pollAttempt = 0;
-        session.phase = "saving";
-        this.callbacks.onStateChange();
-        void this.runResume(session, gen, {
-          userTriggeredNext: false,
-          switchCount: 0,
-          expiryRefreshCount: 0,
-        });
-        return;
-      }
-
-      // Definite pre-send refusal/failure/cancel: remove ONLY THIS attemptId even if unmounted!
-      if (
-        sendResult.status === "rejected" ||
-        sendResult.status === "wrong-wallet" ||
-        sendResult.status === "failed" ||
-        sendResult.status === "cancelled"
-      ) {
-        this.removeAttemptById(session.tld, attemptId);
-        if (!this.isCurrent(session, gen)) return;
-        session.hasInvokedSendTransaction = false;
-        session.unsureStepIndex = null;
-        if (session.unsureTimer !== undefined) {
-          clearTimeout(session.unsureTimer);
-          session.unsureTimer = undefined;
-        }
-        if (sendResult.status === "cancelled" && expiredDuringWalletReads && isPromptStillAllowed()) {
-          if (opts.expiryRefreshCount < MAX_EXPIRY_REFRESHES) {
-            keepLockForRefresh = true;
-            needExpiryResume = true;
-            return;
-          }
-          session.phase = ready.completed > 0 ? "part" : "failed";
-        } else if (sendResult.status === "cancelled") {
-          if (ready.completed > 0) {
-            session.phase = "next";
-          } else {
-            this.clearSessionTimers(session);
-            this.sessions.delete(session.tld);
-          }
-        } else if (sendResult.status === "rejected") {
-          session.phase = ready.completed > 0 ? "part" : "rejected";
-        } else if (sendResult.status === "wrong-wallet") {
-          session.walletLabel = formatShortAddress(ready.expectedSigner);
-          session.phase = "wrong-wallet";
-        } else {
-          session.phase = ready.completed > 0 ? "part" : "failed";
-        }
-        this.callbacks.onStateChange();
-        return;
-      }
-
-      // Ambiguous send (closed wallet without answer, timeout): keep { transactionHash: null } entry!
-      if (!this.isCurrent(session, gen)) return;
-      session.unsureStepIndex = ready.completed;
-      session.pollAttempt = 0;
-      if ((session.phase as SavePhase) !== "unsure") session.phase = "saving";
-      this.callbacks.onStateChange();
-      this.schedulePoll(session, gen, "resume");
-    } finally {
-      if (session.activePromptCancel === promptToken) {
-        session.activePromptCancel = null;
-      }
-      if (!keepLockForRefresh) {
-        this.releaseForAttempt(session.tld, attemptId);
-      }
-    }
-
-    if (needPostSwitchResume && this.isCurrent(session, gen) && isPromptStillAllowed()) {
-      session.phase = "preparing";
-      this.callbacks.onStateChange();
-      await this.runResume(session, gen, {
-        userTriggeredNext: true,
-        switchCount: opts.switchCount + 1,
-        expiryRefreshCount: opts.expiryRefreshCount,
-      });
-      if (!this.isCurrent(session, gen) || (session.phase !== "wallet" && session.phase !== "preparing")) {
-        this.releaseForAttempt(session.tld, attemptId);
-      }
-      return;
-    }
-
-    if (needExpiryResume && this.isCurrent(session, gen) && isPromptStillAllowed()) {
-      session.phase = "preparing";
-      this.callbacks.onStateChange();
-      await this.runResume(session, gen, {
+      await this.runResume(s, gen, {
         userTriggeredNext: true,
         switchCount: opts.switchCount,
         expiryRefreshCount: opts.expiryRefreshCount + 1,
       });
-      if (!this.isCurrent(session, gen) || (session.phase !== "wallet" && session.phase !== "preparing")) {
-        this.releaseForAttempt(session.tld, attemptId);
+      return;
+    }
+
+    const promptToken: PromptCancelToken = { cancelled: false };
+    s.activePromptCancel = promptToken;
+    const isPromptStillAllowed = () => !promptToken.cancelled && this.isCurrent(s, gen) && this.canPromptNow(s);
+
+    // 1. Verify connected account matches expectedSigner.
+    let connectedAccount: string | null = null;
+    try {
+      connectedAccount = await this.wallet.getAccount();
+    } catch {
+      connectedAccount = null;
+    }
+    if (!isPromptStillAllowed()) return;
+    if (!connectedAccount || connectedAccount.toLowerCase() !== ready.expectedSigner.toLowerCase()) {
+      this.releaseSaveLock(s);
+      s.walletLabel = formatShortAddress(ready.expectedSigner);
+      s.phase = "wrong-wallet";
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    // 2. Verify chain match; Rule 8: start 2m timer BEFORE switchChain!
+    let currentChain: number | null = null;
+    try {
+      currentChain = await this.wallet.getChainId();
+    } catch {
+      currentChain = null;
+    }
+    if (!isPromptStillAllowed()) return;
+    if (currentChain === null) {
+      this.releaseSaveLock(s);
+      s.phase = ready.completed > 0 ? "part" : "failed";
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    if (currentChain !== ready.call.chainId) {
+      if (!this.wallet.switchChain || opts.switchCount >= MAX_SWITCH_RECHECKS) {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
+        this.callbacks.onStateChange();
+        return;
+      }
+      this.scheduleUnsureTimer(s, gen);
+      try {
+        await this.wallet.switchChain(ready.call.chainId);
+      } catch (error: unknown) {
+        if (!this.isCurrent(s, gen) || promptToken.cancelled) return;
+        if (s.unsureTimer !== undefined) {
+          clearTimeout(s.unsureTimer);
+          s.unsureTimer = undefined;
+        }
+        s.unsureStepIndex = null;
+        this.releaseSaveLock(s);
+        s.phase =
+          ready.completed > 0 ? "part" : isWalletUserRejectedError(error) ? "rejected" : "failed";
+        this.callbacks.onStateChange();
+        return;
+      }
+      if (!isPromptStillAllowed()) return;
+
+      let switchedChain: number | null = null;
+      let switchedAccount: string | null = null;
+      try {
+        [switchedChain, switchedAccount] = await Promise.all([
+          this.wallet.getChainId(),
+          this.wallet.getAccount(),
+        ]);
+      } catch {
+        switchedChain = null;
+        switchedAccount = null;
+      }
+      if (!isPromptStillAllowed()) return;
+      if (!switchedAccount || switchedAccount.toLowerCase() !== ready.expectedSigner.toLowerCase()) {
+        this.releaseSaveLock(s);
+        s.walletLabel = formatShortAddress(ready.expectedSigner);
+        s.phase = "wrong-wallet";
+        this.callbacks.onStateChange();
+        return;
+      }
+      if (switchedChain === null || switchedChain !== ready.call.chainId) {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
+        this.callbacks.onStateChange();
+        return;
+      }
+      // Always fetch a fresh ready after EVERY switch (still holding the save's ONE Web Lock!).
+      s.phase = "preparing";
+      this.callbacks.onStateChange();
+      await this.runResume(s, gen, {
+        userTriggeredNext: true,
+        switchCount: opts.switchCount + 1,
+        expiryRefreshCount: opts.expiryRefreshCount,
+      });
+      return;
+    }
+
+    // 3. Recheck monotonic budget before reserving storage.
+    if (isExpired()) {
+      if (opts.expiryRefreshCount >= MAX_EXPIRY_REFRESHES) {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
+        this.callbacks.onStateChange();
+        return;
+      }
+      s.phase = "preparing";
+      this.callbacks.onStateChange();
+      await this.runResume(s, gen, {
+        userTriggeredNext: true,
+        switchCount: opts.switchCount,
+        expiryRefreshCount: opts.expiryRefreshCount + 1,
+      });
+      return;
+    }
+
+    // 4. Write the single current attempt record with full-hash placeholder probe before wallet (Rule 3).
+    const attemptId = this.createAttemptId();
+    const request = s.initialRequest ?? {
+      review: { operator: ready.expectedSigner, enrollmentEpoch: 0, safeBlockNumber: "0", safeBlockHash: `0x${"0".repeat(64)}` },
+      changes: {},
+    };
+    const attemptBase: OperatorCurrentAttemptRecord = {
+      attemptId,
+      tld: s.tld,
+      planId: ready.planId,
+      stepIndex: ready.completed,
+      totalSteps: s.steps,
+      binding: { operator: request.review.operator, enrollmentEpoch: request.review.enrollmentEpoch },
+      request,
+      createdAtMs: this.client.nowMs(),
+      transactionHash: null,
+    };
+    if (!this.reserveCurrentAttemptBeforeWallet(attemptBase)) {
+      this.releaseSaveLock(s);
+      s.phase = ready.completed > 0 ? "part" : "failed";
+      this.callbacks.onStateChange();
+      return;
+    }
+
+    s.activeAttemptId = attemptId;
+    s.phase = "wallet";
+    s.hasInvokedSendTransaction = true;
+    this.scheduleUnsureTimer(s, gen);
+    this.callbacks.onStateChange();
+
+    let expiredDuringWalletReads = false;
+    let sendResult: Awaited<ReturnType<OperatorWalletSigner["sendCall"]>>;
+    try {
+      sendResult = await this.wallet.sendCall(ready.call, {
+        canStillPrompt: () => {
+          if (!isPromptStillAllowed()) return false;
+          if (isExpired()) {
+            expiredDuringWalletReads = true;
+            return false;
+          }
+          return true;
+        },
+      });
+    } catch (error: unknown) {
+      sendResult = isWalletUserRejectedError(error)
+        ? { status: "rejected" }
+        : { status: "ambiguous", reason: error instanceof Error ? error.message : "wallet_error" };
+    } finally {
+      if (s.activePromptCancel === promptToken) s.activePromptCancel = null;
+    }
+
+    const isStillActiveAttempt = this.isCurrent(s, gen) && s.activeAttemptId === attemptId;
+
+    if (sendResult.status === "sent") {
+      // Rule 6: Late hash of an older/unmounted attempt goes to the delivery-only list ONLY!
+      if (!isStillActiveAttempt) {
+        this.enqueueDelivery({
+          attemptId,
+          tld: s.tld,
+          planId: ready.planId,
+          stepIndex: ready.completed,
+          transactionHash: sendResult.transactionHash,
+          conflict: false,
+        });
+        if (this.disposed && !this.forbidden) {
+          void this.client
+            .writeResume(s.tld, { planId: ready.planId, transactionHash: sendResult.transactionHash })
+            .catch(() => {});
+        }
+        return;
+      }
+
+      // Update current attempt record; Rule 7: if storage fails, keep in delivery list in memory & deliver at once!
+      const storedOk = this.writeCurrentAttemptDurable({
+        ...attemptBase,
+        transactionHash: sendResult.transactionHash,
+      });
+      if (!storedOk) {
+        this.enqueueDelivery({
+          attemptId,
+          tld: s.tld,
+          planId: ready.planId,
+          stepIndex: ready.completed,
+          transactionHash: sendResult.transactionHash,
+          conflict: false,
+        });
+      }
+      if (s.unsureTimer !== undefined) {
+        clearTimeout(s.unsureTimer);
+        s.unsureTimer = undefined;
+      }
+      s.pendingHash = sendResult.transactionHash;
+      s.pendingStepIndex = ready.completed;
+      s.unsureStepIndex = null;
+      s.pollAttempt = 0;
+      s.phase = "saving";
+      this.callbacks.onStateChange();
+      void this.runResume(s, gen, { userTriggeredNext: false, switchCount: 0, expiryRefreshCount: 0 });
+      return;
+    }
+
+    // Rule 6: Late refusal of an older attempt changes NOTHING!
+    if (!isStillActiveAttempt) {
+      if (
+        (sendResult.status === "rejected" ||
+          sendResult.status === "wrong-wallet" ||
+          sendResult.status === "failed" ||
+          sendResult.status === "cancelled") &&
+        this.disposed
+      ) {
+        this.removeCurrentAttempt(s.tld, attemptId);
       }
       return;
     }
 
-    if (keepLockForRefresh) {
-      this.releaseForAttempt(session.tld, attemptId);
+    if (
+      sendResult.status === "rejected" ||
+      sendResult.status === "wrong-wallet" ||
+      sendResult.status === "failed" ||
+      sendResult.status === "cancelled"
+    ) {
+      this.removeCurrentAttempt(s.tld, attemptId);
+      s.hasInvokedSendTransaction = false;
+      s.unsureStepIndex = null;
+      if (s.unsureTimer !== undefined) {
+        clearTimeout(s.unsureTimer);
+        s.unsureTimer = undefined;
+      }
+      if (sendResult.status === "cancelled" && expiredDuringWalletReads && isPromptStillAllowed()) {
+        if (opts.expiryRefreshCount < MAX_EXPIRY_REFRESHES) {
+          s.phase = "preparing";
+          this.callbacks.onStateChange();
+          await this.runResume(s, gen, {
+            userTriggeredNext: true,
+            switchCount: opts.switchCount,
+            expiryRefreshCount: opts.expiryRefreshCount + 1,
+          });
+          return;
+        }
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
+      } else if (sendResult.status === "cancelled") {
+        if (ready.completed > 0) s.phase = "next";
+        else this.endSession(s);
+      } else if (sendResult.status === "rejected") {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "rejected";
+      } else if (sendResult.status === "wrong-wallet") {
+        this.releaseSaveLock(s);
+        s.walletLabel = formatShortAddress(ready.expectedSigner);
+        s.phase = "wrong-wallet";
+      } else {
+        this.releaseSaveLock(s);
+        s.phase = ready.completed > 0 ? "part" : "failed";
+      }
+      this.callbacks.onStateChange();
+      return;
     }
+
+    // Ambiguous send: keep { transactionHash: null } record and stay on saving/unsure (holding the save's lock!).
+    s.unsureStepIndex = ready.completed;
+    s.pollAttempt = 0;
+    if ((s.phase as SavePhase) !== "unsure") s.phase = "saving";
+    this.callbacks.onStateChange();
+    this.schedulePoll(s, gen, "resume");
   }
 }
