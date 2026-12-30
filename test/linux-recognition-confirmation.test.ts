@@ -14,7 +14,7 @@ import { collectorPost, proofHeader, recognitionMailboxTransport, type Collector
 import { collectorClient, collectorRpcFetch, type CollectorCheck } from "../services/collector-operations.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import { ownerSongRuntime, publicPostsProfile } from "../services/first-song-runtime.ts";
-import { linuxRecognitionConfirmation } from "../services/linux-recognition-confirmation.ts";
+import { linuxRecognitionConfirmation, linuxSiteConfirmation } from "../services/linux-recognition-confirmation.ts";
 import { configuredPublishingAdmission } from "../services/managed-publishing-admission.ts";
 import { applyCatalogObligations, communityRuntime } from "./community-runtime.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
@@ -403,6 +403,64 @@ test("one serving lease waits for the installed successor and answers through it
       await done;
     }
     assert.equal(owner.start(lease.signal), done);
+
+    // Repeat through the local site path. Only the mailbox has the signed
+    // slot. A lagging safe read must not cause a poll or duplicate the owner.
+    const local = { configurationSha256: hashJson(second), ports: catalog, delayMs: 5, maxWaits: 1 };
+    const mixed = { ...local, send, selection: { ...selection, collector: { original, practice: original } } };
+    assert.throws(() => linuxRecognitionConfirmation(mixed), /collector_installation_changed/);
+    assert.throws(() => linuxSiteConfirmation(mixed), /collector_selection_unexpected/);
+    await chain.holdSafe(held);
+    const serving = new AbortController(), ready = Promise.withResolvers<void>();
+    let localWaits = 0, localTraffic = 0, localAnswers = 0;
+    const siteOwner = linuxSiteConfirmation({ ...local,
+      onConfirming() {
+        assert.equal(localTraffic, 0);
+        localWaits++;
+        chain.releaseSafe();
+      },
+      async send(request) {
+        localTraffic++;
+        assert.equal(request.headers.get("x-pirate-collector-selection"), hashJson(practice.body));
+        const path = new URL(request.url).pathname;
+        if (path.endsWith("/collect") && !path.includes("/challenge/")) ready.resolve();
+        if (path.includes("/answer/") && request.body) localAnswers++;
+        return send(request);
+      },
+    });
+    const running = siteOwner.start(serving.signal);
+    const watchSite = <T>(work: Promise<T>) => Promise.race([work, running.then(() => assert.fail("site stopped early"))]);
+    try {
+      assert.equal(siteOwner.start(serving.signal), running);
+      await watchSite(ready.promise);
+      const prior = reads;
+      const client = canonicalCommunityClient({ signer: reservationSigner, currentConfiguration: admitted,
+        chain: { client: chain.client, posts: publicPostsProfile(chain.deployment) },
+        transport: recognitionMailboxTransport(practice.body, reservationSigner, send) });
+      assert.equal(await watchSite(client.findPublication(publicId(), 1)), null);
+      assert.ok(reads > prior);
+      assert.deepEqual([localWaits, localAnswers, f.attachCalls(), (await f.rows()).length], [1, 1, 1, 1]);
+    } finally {
+      serving.abort();
+      await running;
+    }
+    // The first read matches, but a second independent view is behind.
+    // Never fall back to the other valid slot or retry a terminal refusal.
+    const priorTraffic = localTraffic;
+    let fresh = 0;
+    const staleOwner = linuxSiteConfirmation({ ...local,
+      ports: { ...catalog, async currentConfiguration() {
+        if (++fresh === 2) await chain.holdSafe(held);
+        return admitted();
+      } },
+      async send() { localTraffic++; return new Response(null, { status: 403 }); },
+      onConfirming: () => assert.fail("retried stale configuration"),
+    });
+    const staleLease = new AbortController(), staleRun = staleOwner.start(staleLease.signal);
+    await assert.rejects(staleRun, { code: "collector_installation_changed", status: 403 });
+    assert.equal(staleOwner.start(staleLease.signal), staleRun);
+    assert.deepEqual([fresh, localTraffic], [2, priorTraffic]);
+    chain.releaseSafe();
 
     // Stop within the first backoff. Even a now healthy read must not run.
     const cancelled = new AbortController(), entered = Promise.withResolvers<void>();

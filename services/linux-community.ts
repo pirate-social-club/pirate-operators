@@ -1,3 +1,4 @@
+import { loadedProof, loadedQuery, loadedTexts } from "./linux-collector-loaded.ts";
 import {
   hasInstalledLiveAuthor, installedLiveAuthor, installedLiveRead, installedLiveRecovery, withoutLiveHandles,
 } from "./linux-live-writer.ts";
@@ -31,6 +32,39 @@ export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
   COMMUNITY_LIVE_AUTHOR_SERVICE?: Pick<Fetcher, "fetch">;
   NATIVE_LIVE_WRITER_JSON?: string;
 }
+// Named workerd service only. The default handler, background events and
+// Telegram object never receive this boot binding in their application env.
+type LoadedEnv = LinuxCommunityEnv & { NATIVE_COLLECTOR_JSON?: string };
+function withoutCollector(env: LoadedEnv): LinuxCommunityEnv {
+  if (!("NATIVE_COLLECTOR_JSON" in env)) return env;
+  const { NATIVE_COLLECTOR_JSON: _, ...clean } = env;
+  return clean;
+}
+
+export const collectorLoaded = {
+  async fetch(request: Request, env: LoadedEnv) {
+    if (!loadedQuery(request) || request.url !== "http://private/loaded") return new Response(null, { status: 404 });
+    try {
+      const raw = env.NATIVE_COLLECTOR_JSON;
+      if (!raw || typeof raw !== "string" || raw.length > 192) throw Error();
+      const { bootId, practiceActivationDigest } = JSON.parse(raw);
+      if (typeof bootId !== "string" || !/^[0-9a-f]{64}$/.test(bootId) ||
+          raw !== JSON.stringify({ bootId, practiceActivationDigest })) throw Error();
+      const texts = loadedTexts({
+        original: env.NATIVE_APPLICATION_ORIGINAL_JSON, upgrade: env.NATIVE_APPLICATION_UPGRADE_JSON ?? null,
+        deployment: env.COMMUNITY_DEPLOYMENT_PROFILE_JSON, activation: env.WEB2_PUBLISHING_ACTIVATION_JSON,
+        recognition: env.RECOGNITION_PROFILE_JSON, practiceActivationDigest,
+        practiceProfile: env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON ?? null,
+        danceExpiry: env.WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT ?? null,
+      });
+      const { original, generation } = await web2ApplicationRelease(env);
+      return new Response(await loadedProof(bootId, original.record.body.generation, generation, texts), {
+        headers: { "content-type": "application/json", "cache-control": "no-store" },
+      });
+    } catch { return new Response(null, { status: 503 }); }
+  },
+};
+
 function applicationBindings(env: LinuxCommunityEnv): LinuxCommunityEnv {
   const clean = withoutLiveHandles(env);
   if (!("NATIVE_DISCUSSION_JSON" in clean) && !("DISCUSSION_LAUNCH" in clean)) return clean;
@@ -69,6 +103,7 @@ const besideOpening = warmBesideOpening();
 export function createLinuxCommunity(boot?: LinuxSongBoot) {
   const discussion = linuxDiscussion(boot);
   async function fetch(request:Request, env:LinuxCommunityEnv, ctx?: ExecutionContext) {
+    env = withoutCollector(env);
     discussion.observe(env);
     let deployment: CommunityDeploymentProfile;
     try {
@@ -125,12 +160,14 @@ export function createLinuxCommunity(boot?: LinuxSongBoot) {
 
 const background = {
   async queue(batch, env) {
+    env = withoutCollector(env);
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
     const clean = applicationBindings(env);
     const bound=isWeb2Deployment(deployment)?await installedOriginal(clean,deployment):clean;
     await communityQueue(batch, bound);
   },
   async scheduled(_event, env) {
+    env = withoutCollector(env);
     const deployment = readCommunityDeploymentProfile(env.COMMUNITY_DEPLOYMENT_PROFILE_JSON);
     const clean = applicationBindings(env);
     const release = isWeb2Deployment(deployment) ? await web2ApplicationRelease(clean) : undefined;
@@ -300,6 +337,7 @@ function installedDiscussion(env: LinuxCommunityEnv): LinuxSongBoot | undefined 
 export function createInstalledLinuxCommunity() {
   let entry: ReturnType<typeof createLinuxCommunity> | undefined;
   return { ...background, fetch(request: Request, env: LinuxCommunityEnv, ctx?: ExecutionContext) {
+    env = withoutCollector(env);
     if (!entry) {
       let boot: LinuxSongBoot | undefined;
       try { boot = installedDiscussion(env); } catch { /* malformed bindings stay off */ }
@@ -319,7 +357,7 @@ export class TelegramSignupFreeState {
   private implementation?: TelegramSignupFreeStateImplementation;
   constructor(ctx: DurableObjectState, env: LinuxCommunityEnv) {
     this.ctx = ctx;
-    this.env = applicationBindings(env);
+    this.env = applicationBindings(withoutCollector(env));
   }
   private async ready() {
     const deployment = readCommunityDeploymentProfile(

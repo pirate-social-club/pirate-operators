@@ -11,6 +11,10 @@ import { song } from "./fixtures/recognition-songs.ts";
 
 const gate = () => Promise.withResolvers<void>();
 
+function isResponseDomain(domain: unknown) {
+  return typeof domain === "object" && domain !== null && "name" in domain && domain.name === responseDomain.name;
+}
+
 for (const phase of ["late response", "locked relay", "consumer cancel", "EOF"]) {
   test("collector drain during canonical " + phase, { timeout: 30_000 }, async t => {
     const { host, service, inputs } = await song(t, { named: true });
@@ -55,7 +59,7 @@ for (const phase of ["late response", "locked relay", "consumer cancel", "EOF"])
               ...ports.publisher,
               async signTypedData(data) {
                 const result = await ports.publisher.signTypedData(data);
-                if (data.domain?.name === responseDomain.name) {
+                if (isResponseDomain(data.domain)) {
                   signatures++;
                   if (phase === "late response") {
                     held.resolve();
@@ -181,7 +185,7 @@ for (const phase of ["cancel", "rejected cancel", "read"]) {
           publisher: {
             ...ports.publisher,
             async signTypedData(data) {
-              if (data.domain?.name === responseDomain.name) signatures++;
+              if (isResponseDomain(data.domain)) signatures++;
               return ports.publisher.signTypedData(data);
             },
           },

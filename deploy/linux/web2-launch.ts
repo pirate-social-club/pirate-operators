@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Installed Web2 process owner. No default profile, HNS adapter or shell. */
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, get, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { chmod, lstat, open, readdir, readFile, realpath, rename } from "node:fs/promises";
@@ -71,7 +71,9 @@ import {
   verifyUnopenedRestoreReceipt,
   type RenewalExpectation,
 } from "../../services/linux-discussion-policy.ts";
-import { discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch } from "./full-native-config.ts";
+import { loadedProof, loadedTexts } from "../../services/linux-collector-loaded.ts";
+import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
+import { collectorInputs, discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch, type NativeGraph } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
@@ -86,7 +88,7 @@ import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import { READ_RETRY_DELAYS_MS, RETRYABLE_READ_METHODS, readBatchingFetch } from "../../packages/community/chain.ts";
 import { normalizeBatchRpcResponse } from "../../packages/community/chain-batch-limits.ts";
-import { CommunityError, object } from "../../packages/community/common.ts";
+import { CommunityError, exact, object } from "../../packages/community/common.ts";
 import { readBounded } from "../../packages/community/ipfs.ts";
 import {
   approvalAcceptedAt,
@@ -1428,6 +1430,60 @@ async function publishingRestartApproved(planDirectory: string) {
   return false;
 }
 
+// Snapshot before spawn. The installed release and native records were
+// verified above the render call. Never take inputs from the child's reply.
+export async function expectedCollectorLoaded(
+  graph: NativeGraph, mode: "initialize" | "serve", bootId: string,
+  release: { original: string; upgrade: string | null; generation: number; upgradeDigest: string | undefined },
+  practiceActivationDigest: string | null, admissionFile: string,
+) {
+  try {
+    const inputs = collectorInputs(graph, mode, practiceActivationDigest);
+    if (!inputs) return;
+    const { original, upgrade, generation, upgradeDigest } = release;
+    const { file, ...profile } = inputs;
+    if (file !== join(dirname(admissionFile), "web2-publishing-activation.json")) throw Error();
+    const activation = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readPrivateBytes(file));
+    const texts = loadedTexts({ original, upgrade, deployment: graph.directoryRuntimeBinding, activation, ...profile });
+    const upgraded = upgrade === null ? undefined : await web2NativeUpgrade(upgrade, original);
+    const installed = upgraded?.original ?? await web2NativeOriginal(original);
+    if (upgradeDigest !== upgraded?.upgradeDigest || generation !== (upgraded?.upgrade ?? installed).record.body.generation)
+      throw Error();
+    const signed = object(JSON.parse(activation));
+    exact(signed, ["schema", "keyId", "body", "signature"]);
+    web2PublishingActivationBody(verifyRecord(signed as unknown as SignedRecord<unknown>, installed.trust), installed.record.body);
+    return await loadedProof(bootId, installed.record.body.generation, generation, texts);
+  } catch { throw Error("collector_loaded_invalid"); }
+}
+
+export async function checkCollectorLoaded(socketPath: string, expected: string, exited: Promise<unknown>) {
+  const ended = new AbortController();
+  const abort = () => ended.abort();
+  void exited.then(abort, abort);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const req = get({ socketPath, path: "/loaded", agent: false, maxHeaderSize: 4096,
+        signal: AbortSignal.any([ended.signal, AbortSignal.timeout(5000)]) }, res => {
+        res.once("error", reject);
+        if (res.statusCode !== 200) { res.destroy(); reject(); return; }
+        let body = "";
+        res.on("data", (chunk: Buffer) => {
+          if (body.length + chunk.length > 192) { res.destroy(); reject(); return; }
+          body += chunk.toString("latin1");
+        });
+        res.once("end", () => res.complete && body === expected && !ended.signal.aborted ? resolve() : reject());
+      });
+      req.once("error", reject);
+      req.once("upgrade", (_response, socket) => { socket.destroy(); reject(); });
+    });
+  } catch { throw Error("collector_loaded_mismatch"); }
+}
+
+// This comparison has no authority over site availability or collection.
+function collectorUnavailable() {
+  try { console.warn("collector_loaded_unavailable"); } catch { /* keep serving */ }
+}
+
 async function launch(
   configPath: string,
   progress: ReturnType<typeof launchDiagnostics>,
@@ -1815,11 +1871,12 @@ async function launch(
   progress.step = "boot-directory";
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
-  await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
+  const originalText = JSON.stringify(original) + "\n", upgradeText = upgradeRaw ? upgradeRaw + "\n" : null;
+  await writeExclusive(nativeOriginalFile, originalText);
   let nativeUpgradeFile: string | undefined;
-  if (upgradeRaw) {
+  if (upgradeText) {
     nativeUpgradeFile = join(scratch, "web2-upgrade.json");
-    await writeExclusive(nativeUpgradeFile, upgradeRaw + "\n");
+    await writeExclusive(nativeUpgradeFile, upgradeText);
   }
   await syncDirectory(scratch);
   progress.step = "native-binary";
@@ -1919,6 +1976,17 @@ async function launch(
       ) &&
         existsSync(communitySpeechSocket(graph.readbackKeyFile)));
     const communityTelegram = web2TelegramIsWizardManaged(graph);
+    let loaded: { expected: string; practiceDigest: string | null } | undefined;
+    if (mode === "serve" && Object.hasOwn(graph, "recognitionCollector") &&
+        graph.applicationBindings.some(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON")) {
+      try {
+        const practiceDigest = activePrivatePractice ? nativeDigest(activePrivatePractice) : null;
+        const expected = await expectedCollectorLoaded(graph, mode, bootId, {
+          original: originalText, upgrade: upgradeText, generation: plan.generation, upgradeDigest: config.upgradeDigest,
+        }, practiceDigest, config.currentAdmissionFile);
+        if (expected !== undefined) loaded = { expected, practiceDigest };
+      } catch { collectorUnavailable(); }
+    }
     await writeExclusive(
       file,
       renderFullNativeConfig(
@@ -1935,6 +2003,7 @@ async function launch(
         graph.stateRoots.configuration!,
         privateLive && { ...privateLive, bootLocal: true, author: true },
         discussion,
+        loaded?.practiceDigest,
       ),
     );
     await syncDirectory(scratch);
@@ -2138,6 +2207,9 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
+      // Do not delay readback or stop an otherwise healthy site on a failed
+      // comparison. Child exit cancels this one bounded private request.
+      if (loaded) void checkCollectorLoaded(socket, loaded.expected, terminal).catch(collectorUnavailable);
       // The site's own records decide its start, never an absent author.
       await liveCustody?.();
       progress.step = "readback";

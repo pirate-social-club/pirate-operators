@@ -1,10 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { CommunityError, insist, integer } from "../packages/community/common.ts";
-import type { CollectorSend } from "../packages/recognition/collector-channel.ts";
+import { CommunityError, hashJson, insist, integer } from "../packages/community/common.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { canonicalAuthority } from "../packages/recognition/canonical-protocol.ts";
+import { checkCollector, type CollectorSelection, type CollectorSend } from "../packages/recognition/collector-channel.ts";
 import { collectorSelector } from "../packages/recognition/collector-selection.ts";
 import type { CollectorPorts } from "./collector-operations.ts";
 import { readCollectorOpening } from "./community-recognition-collector.ts";
 import { linuxRecognitionCollector } from "./linux-recognition-collector.ts";
+import { collectorRevisionSend } from "./recognition-revision-route.ts";
 
 interface Installation {
   selection: Parameters<typeof collectorSelector>[0];
@@ -24,8 +27,39 @@ interface Installation {
  * lease. Abort it on hold or loss of writer authority. A terminal failure is
  * retained for that lease, including every ambiguous peer refusal. */
 export function linuxRecognitionConfirmation(input: Installation) {
-  const { ports, configurationSha256, send, onConfirming } = input;
   const collectorFor = collectorSelector(input.selection);
+  const { send } = input;
+  return confirmation(input, config => ({ selection: collectorFor(config)?.body, send }));
+}
+
+export function siteCollectorSelection(config: CommunityConfig): CollectorSelection {
+  insist(config.schema === "pirate.community-config/4", "collector_installation_changed", 403);
+  const profile = canonicalAuthority(config);
+  const selection: CollectorSelection = {
+    schema: "pirate.recognition-collector/1", communityId: config.communityId,
+    installationId: config.installationId, configurationSha256: hashJson(config),
+    publisher: config.publisher, siteOrigin: config.app.origin, serviceOrigin: profile.origin, signer: profile.signer,
+  };
+  checkCollector(selection, config);
+  return selection;
+}
+
+// Local admission supplies an independent pin. Never infer this mode from
+// missing or malformed service records on the signed installation path.
+type Site = Omit<Installation, "selection">;
+export function linuxSiteConfirmation(input: Site) {
+  insist(!("selection" in input), "collector_selection_unexpected", 409);
+  const { send } = input;
+  return confirmation(input, config => {
+    const selection = siteCollectorSelection(config);
+    return { selection, send: collectorRevisionSend(selection, send) };
+  });
+}
+
+function confirmation(input: Site, route: (config: CommunityConfig) => {
+  selection: CollectorSelection | undefined; send: CollectorSend;
+}) {
+  const { ports, configurationSha256, onConfirming } = input;
   const delayMs = integer(input.delayMs ?? 30_000, 1, 30_000);
   const maxWaits = integer(input.maxWaits ?? 24, 0, 60);
   const owner = linuxRecognitionCollector();
@@ -51,7 +85,7 @@ export function linuxRecognitionConfirmation(input: Installation) {
       try {
         const config = await readCollectorOpening(opening, attempt);
         attempt.throwIfAborted();
-        const selection = collectorFor(config)?.body;
+        const { selection, send } = route(config);
         insist(selection && selection.configurationSha256 === configurationSha256,
           "collector_selection_stale", 409);
         await owner.start(attempt, {

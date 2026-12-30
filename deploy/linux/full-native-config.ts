@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { Web2CollectorGraph } from "./web2-runtime-binding.ts";
 import { discussionPolicy } from "../../services/linux-discussion-policy.ts";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { basename, dirname, join } from "node:path";
@@ -110,13 +111,39 @@ export function discussionBinding(g: NativeGraph, bootId: string, launch: Discus
     generation, originalDigest, launchDigest, upgradeDigest, policyDigest: nativeDigest([profile, rewards ?? null]) });
 }
 
+// Only the installed launcher supplies a practice digest (or explicit
+// absence). Graph validation and ordinary render callers supply neither.
+export function collectorInputs(g: NativeGraph, mode: string, practiceActivationDigest?: string | null) {
+  if (mode !== "serve" || practiceActivationDigest === undefined ||
+      !Object.hasOwn(g, "recognitionCollector")) return;
+  const publishing = g.applicationBindings.filter(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON");
+  if (!publishing.length) return; // Publishing was withheld for this boot.
+  const refusal = "collector_loaded_invalid";
+  assert((g as Web2CollectorGraph).recognitionCollector && publishing.length === 1 &&
+    ![...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)].some(b =>
+      b.service === "startup" || b.durable?.service === "startup") &&
+    publishing[0]!.file && Object.keys(publishing[0]!).length === 2 &&
+    !g.secretBindings.some(b => ["DB", "WEB2_PUBLISHING_ACTIVATION_JSON", "COMMUNITY_DEPLOYMENT_PROFILE_JSON"].includes(b.name)),
+    refusal);
+  const recognition = setting(g, "RECOGNITION_PROFILE_JSON");
+  const practiceProfile = setting(g, "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON") ?? null;
+  const danceExpiry = setting(g, "WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT") ?? null;
+  assert(recognition && (practiceActivationDigest === null ? practiceProfile === null && danceExpiry === null :
+    typeof practiceActivationDigest === "string" && /^[a-f0-9]{64}$/.test(practiceActivationDigest) && practiceProfile), refusal);
+  return { file: publishing[0]!.file, recognition, practiceProfile, danceExpiry, practiceActivationDigest };
+}
+
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch,practiceActivationDigest?:string|null) {
   validateMaintenanceGraph(g);
   const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
   const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
+  // Never let the graph supply either side of the private service.
+  assert(![...declared, ...g.secretBindings].some(b => ["NATIVE_COLLECTOR_JSON", "COLLECTOR_LAUNCH"].includes(b.name)) &&
+    !declared.some(b => b.service === "collector-launch" || b.durable?.service === "collector-launch") &&
+    !g.actors.some(a => a.service === "collector-launch"), "reserved_collector_binding");
   const authority = ["NATIVE_DISCUSSION_JSON", "DISCUSSION_LAUNCH", "UPGRADE_HOLD", "SONG_ENGAGEMENT", "SONG_ENGAGEMENT_VERY"];
   assert(![...declared, ...g.secretBindings].some(b => authority.includes(b.name)) &&
     !declared.some(b => b.service === "discussion-launch" || b.durable?.service === "discussion-launch") &&
@@ -245,6 +272,8 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
   if(nativeOriginalFile)assert(nativeOriginalFile.startsWith("/"));
   if(nativeUpgradeFile)assert(nativeOriginalFile && nativeUpgradeFile.startsWith("/"),"native_upgrade_requires_original");
+  const collector = collectorInputs(g, mode, practiceActivationDigest);
+  if (collector) assert(nativeOriginalFile, "collector_loaded_invalid");
   services.push(worker("application","application.mjs",
     '(name="DB",wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")])),'
     +'(name="MEDIA",r2Bucket="media-entry"),(name="JOBS",queue=(name="queue")),(name="ASSETS",service="assets"),'
@@ -256,6 +285,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
+    +(collector ? binding({ name: "NATIVE_COLLECTOR_JSON", text: q({ bootId, practiceActivationDigest }) }) + "," : "")
     +(discussion ? binding({ name: "NATIVE_DISCUSSION_JSON", text: discussionBinding(g, bootId!, discussion) }) +
       ',(name="DISCUSSION_LAUNCH",service="discussion-launch"),' : '')
     +[...hold,...(privateLive ? privateLiveBindings(g, privateLive, bootId!, bootLocal) : g.applicationBindings.filter(b =>
@@ -271,6 +301,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     ns("readiness","HandlerReadbackAudit","readback-v1-"+scope),"readback-storage"));
   services.push(worker("startup","full-startup.worker.mjs",
     '(name="QUEUE",service="queue"),(name="SCHEDULER",service="scheduler"),(name="BOOT_ID",text='+q(bootId??"")+'),'
+    +(collector ? '(name="COLLECTOR_LAUNCH",service=(name="application",entrypoint="collectorLoaded")),' : "")
     +doBinding("BOOT_STATE","startup","BootAdmission"),ns("startup","BootAdmission","boot-admission-v1-"+scope),"readback-storage"));
   services.push(worker("gateway","full-gateway.worker.mjs",'(name="APPLICATION",service="application"),(name="STARTUP",service="startup"),(name="OBSERVER",service="readiness"),'
     +'(name="READBACK_KEY",text=embed '+q(g.readbackKeyFile)+')'));

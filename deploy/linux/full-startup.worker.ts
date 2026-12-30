@@ -1,6 +1,8 @@
 import {DurableObject} from "cloudflare:workers";
 import {linuxCollectorPeer,type CollectorAdmission} from "../../services/linux-collector-peer.ts";
+import {loadedQuery} from "../../services/linux-collector-loaded.ts";
 interface Env {
+ COLLECTOR_LAUNCH?:Fetcher;
  QUEUE:Fetcher;SCHEDULER:Fetcher;BOOT_ID:string;
  BOOT_STATE:DurableObjectNamespace<BootAdmission>;
 }
@@ -14,6 +16,28 @@ export class BootAdmission extends DurableObject<Env> {
  async fetch(request:Request){
   if(!/^[a-f0-9]{64}$/.test(this.env.BOOT_ID))throw Error("actual_boot_identity_required");
   const path=new URL(request.url).pathname;
+  if(path==="/loaded"){
+   const app=this.env.COLLECTOR_LAUNCH;
+   if(!app || !loadedQuery(request))return new Response(null,{status:404});
+   try{
+    const ready=await this.ctx.storage.get<{initialized:boolean;bootId:string}>("actual-component-initialization");
+    if(ready?.initialized!==true || ready.bootId!==this.env.BOOT_ID)throw Error();
+    const reply=await app.fetch("http://private/loaded",{redirect:"manual",signal:AbortSignal.timeout(5000)});
+    if(reply.status!==200 || !reply.body)throw Error();
+    const reader=reply.body.getReader();
+    let body="";
+    for(;;){
+     const part=await reader.read();
+     if(part.done)break;
+     if(body.length+part.value.length>192){void reader.cancel().catch(()=>{});throw Error();}
+     body+=String.fromCharCode(...part.value);
+    }
+    const proof=JSON.parse(body);
+    if(proof.bootId!==this.env.BOOT_ID || typeof proof.digest!=="string" || !/^[a-f0-9]{64}$/.test(proof.digest) ||
+       body!==JSON.stringify({bootId:this.env.BOOT_ID,digest:proof.digest}))throw Error();
+    return new Response(body,{headers:{"content-type":"application/json","cache-control":"no-store"}});
+   }catch{return new Response(null,{status:503});}
+  }
   if(path==="/collector")return this.collector(request,this.env.BOOT_ID,
    ()=>this.ctx.storage.get<{initialized:boolean;bootId:string}>("actual-component-initialization"),
    this.admitCollector,job=>this.ctx.waitUntil(job));

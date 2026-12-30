@@ -499,7 +499,7 @@ export interface Web2CollectorGraph extends NativeGraph {
   };
 }
 
-function collectorForPolicy(policy: Web2RuntimeBindingPolicy): Web2CollectorGraph["recognitionCollector"] {
+export function collectorForPolicy(policy: Web2RuntimeBindingPolicy): Web2CollectorGraph["recognitionCollector"] {
   assert(!Object.hasOwn(policy, "recognitionCollector") &&
     !Object.hasOwn(policy.graph, "recognitionCollector"), "web2_collector_direct_selection");
   if (!policyPrimary(policy)) return;

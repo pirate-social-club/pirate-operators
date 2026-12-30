@@ -5,7 +5,8 @@ import { collectorSelector } from "../packages/recognition/collector-selection.t
 import type { CollectorCheck, CollectorPorts } from "./collector-operations.ts";
 import { settledCollectorCatalog, type CommunityEnv } from "./community-application.ts";
 import type { CollectorAdmission } from "./linux-collector-peer.ts";
-import { linuxRecognitionConfirmation } from "./linux-recognition-confirmation.ts";
+import { linuxCollectorChoice, type SiteInstallation } from "./linux-collector-choice.ts";
+import { linuxRecognitionConfirmation, linuxSiteConfirmation } from "./linux-recognition-confirmation.ts";
 import { collectorRevisionSend } from "./recognition-revision-route.ts";
 
 type Run = Awaited<ReturnType<CollectorAdmission>>["run"];
@@ -132,20 +133,37 @@ export function linuxCollectorSession(input: {
     const slot = collectorSelector(selection)(target)?.body;
     insist(slot, "collector_selection_required", 409);
     insist(slot.configurationSha256 === configurationSha256, "collector_selection_stale", 409);
-    const catalog = settledCollectorCatalog(activatedEnv, target, configurationSha256, session.enter);
-    const refused = Promise.withResolvers<never>();
-    const owner = linuxRecognitionConfirmation({
-      onRefusal: refused.reject,
-      selection, configurationSha256,
-      ports: enteredCatalog(session, catalog),
-      send: enteredSend(session, collectorRevisionSend(slot, pinnedSend)),
-    });
-    // A refusal starts the peer's drain deadline even if a later stop
-    // interrupts confirmation. Keep the full owner lifetime in that drain.
-    const lifetime = session.enter(async () => {
-      try { await owner.start(session.signal); }
-      finally { await owner.stop(); }
-    });
-    await Promise.race([lifetime, refused.promise]);
+    return serve(session, activatedEnv, target, configurationSha256, collectorRevisionSend(slot, pinnedSend),
+      options => linuxRecognitionConfirmation({ ...options, selection }));
   };
+}
+
+/** In-process only. A fresh grant must supply the pins for this boot. */
+export function linuxSiteCollectorSession({ pinnedSend, ...installation }: SiteInstallation & {
+  pinnedSend: CollectorSend;
+}): Run {
+  return async session => {
+    session.check();
+    const { activatedEnv, target, selection } = await session.enter(() => linuxCollectorChoice(installation));
+    session.check();
+    return serve(session, activatedEnv, target, selection.configurationSha256, pinnedSend, linuxSiteConfirmation);
+  };
+}
+
+async function serve(session: Session, env: CommunityEnv, target: CommunityConfig, configurationSha256: string,
+  send: CollectorSend, confirm: typeof linuxSiteConfirmation) {
+  const catalog = settledCollectorCatalog(env, target, configurationSha256, session.enter);
+  const refused = Promise.withResolvers<never>();
+  const owner = confirm({
+    onRefusal: refused.reject, configurationSha256,
+    ports: enteredCatalog(session, catalog),
+    send: enteredSend(session, send),
+  });
+  // A refusal starts the peer's drain deadline even if a later stop
+  // interrupts confirmation. Keep the full owner lifetime in that drain.
+  const lifetime = session.enter(async () => {
+    try { await owner.start(session.signal); }
+    finally { await owner.stop(); }
+  });
+  await Promise.race([lifetime, refused.promise]);
 }
