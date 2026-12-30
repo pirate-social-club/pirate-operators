@@ -1964,7 +1964,7 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
   });
 });
 
-test("owner and prize notices reach the owner at the .eth page by the owner-moderation check, carry fee account addresses, and leak nothing", async (t) => {
+test("owner and prize notices reach the owner at the .eth page by the owner-moderation check, carry live fee addresses, keep members side-channel-free, and leak nothing", async (t) => {
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db } = runtime;
@@ -1972,6 +1972,7 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
   const baseNow = Date.now();
   const owner = await signIn(db, context, controllerAccount, baseNow);
   const member = await signIn(db, context, memberAccount, baseNow);
+  const oldPublisher = privateKeyToAccount(h("owner-notices-old-publisher"));
   const drawingAccount = privateKeyToAccount(h("owner-notices-drawing"));
   const otherRewardsOp = privateKeyToAccount(h("owner-notices-other-rewards"));
   const otherOp = await signIn(db, context, otherRewardsOp, baseNow);
@@ -2026,6 +2027,8 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
     .bind("credit-eth", rewardsProfile.programId, "offer-eth", member.accountId, member.wallet, "7000000")
     .run();
 
+  // An old waiting song row carries the OLD publisher in authority_json.
+  // The notice must only ever show the live publisher from ports.publisher (or none), never the old row's address.
   const songFundsAt = baseNow - 15 * MINUTE;
   await db
     .prepare(
@@ -2066,7 +2069,7 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
       h("in-eth-funds"),
       JSON.stringify({
         communityId: COMMUNITY_ID,
-        publisher: publisherAccount.address.toLowerCase(),
+        publisher: oldPublisher.address.toLowerCase(),
       }),
       "publication",
       "{}",
@@ -2100,38 +2103,79 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
   const storageFullAt = baseNow - 8 * MINUTE;
   const readNamed = async (
     who: { accountId: string; wallet: Address },
-    options: { blocked?: boolean; rewards?: RewardsProfile; extraFailing?: { job: "drawing" | "posts"; since: number; code?: string }[] } = {},
+    options: {
+      blocked?: boolean;
+      rewards?: RewardsProfile;
+      withPublisher?: boolean;
+      withKnownController?: boolean;
+      withWarnings?: boolean;
+      extraFailing?: { job: "drawing" | "posts"; since: number; code?: string }[];
+    } = {},
   ) => {
+    let controllerCalls = 0;
+    let ownerPortCalls = 0;
+    const withWarnings = options.withWarnings ?? true;
     const response = await communityNotificationsApi(namedRequest(who, options.blocked), {
       db,
       context,
       rewards: options.rewards ?? rewardsProfile,
       dance: true,
-      failing: () => [
-        { job: "drawing", since: drawingSince, code: "drawing_balance_low" },
-        ...(options.extraFailing ?? []),
-      ],
-      storagePlanFull: async () => storageFullAt,
-      controller: async () => owner.wallet,
+      failing: () => {
+        ownerPortCalls++;
+        return withWarnings
+          ? [
+              { job: "drawing", since: drawingSince, code: "drawing_balance_low" },
+              ...(options.extraFailing ?? []),
+            ]
+          : [];
+      },
+      storagePlanFull: async () => {
+        ownerPortCalls++;
+        return withWarnings ? storageFullAt : null;
+      },
+      speechRefused: async () => {
+        ownerPortCalls++;
+        return withWarnings ? baseNow - 10 * MINUTE : null;
+      },
+      knownController: options.withKnownController === false ? undefined : () => owner.wallet,
+      controller: async () => {
+        controllerCalls++;
+        return owner.wallet;
+      },
+      publisher: options.withPublisher === false
+        ? undefined
+        : async () => {
+            ownerPortCalls++;
+            return publisherAccount.address.toLowerCase();
+          },
       now: () => baseNow,
     });
     assert.equal(response.status, 200);
     const raw = await response.text();
-    return { raw, items: (JSON.parse(raw) as CommunityNotifications).items };
+    return {
+      raw,
+      items: (JSON.parse(raw) as CommunityNotifications).items,
+      controllerCalls,
+      ownerPortCalls,
+    };
   };
 
-  // Owner at .eth page receives owner notices + prize_claimed, with checksummed fee accounts,
-  // and unsafe failure codes (paths/secrets) are stripped.
+  // Owner at .eth page receives owner notices + prize_claimed_at_site (never prize_claimed,
+  // so old .eth pages 202dbf89c / 6f88ae7ac never render a dead /operator/rewards link),
+  // carries the live publisher (never the old row's publisher), and strips unsafe failure codes.
   const ownerNamed = await readNamed(owner, {
     extraFailing: [{ job: "posts", since: baseNow - 25 * MINUTE, code: "/etc/secrets/key.pem sk-secret" }],
   });
+  assert.equal(ownerNamed.controllerCalls, 1, "known owner is checked freshly");
   assert.equal(ownerNamed.raw.includes("/etc/secrets"), false);
   assert.equal(ownerNamed.raw.includes("sk-secret"), false);
+  assert.equal(ownerNamed.raw.toLowerCase().includes(oldPublisher.address.toLowerCase()), false);
   assert.equal(ownerNamed.raw.toLowerCase().includes(member.wallet), false);
   assert.equal(ownerNamed.raw.includes(member.accountId), false);
   assert.deepEqual(ownerNamed.items, [
-    { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
+    { kind: "prize_claimed_at_site", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
     { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+    { kind: "speech_refused", id: String(baseNow - 10 * MINUTE), at: baseNow - 10 * MINUTE },
     {
       kind: "posting_funds_low",
       id: String(songFundsAt),
@@ -2154,14 +2198,40 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
     },
   ]);
 
-  // Non-owner member at .eth page receives none of the owner or prize_claimed notices.
-  assert.deepEqual((await readNamed(member)).items, []);
+  // Without ports.publisher, posting_funds_low omits account completely (never falls back to oldPublisher).
+  const ownerNoPublisher = await readNamed(owner, { withPublisher: false });
+  assert.equal(ownerNoPublisher.raw.toLowerCase().includes(oldPublisher.address.toLowerCase()), false);
+  assert.deepEqual(
+    ownerNoPublisher.items.find((item) => item.kind === "posting_funds_low"),
+    { kind: "posting_funds_low", id: String(songFundsAt), at: songFundsAt },
+  );
 
-  // Blocked owner fails the owner-moderation check and receives none of the owner or prize_claimed notices.
-  assert.deepEqual((await readNamed(owner, { blocked: true })).items, []);
+  // Ordinary member at .eth page with knownController makes ZERO controller calls and ZERO owner-port
+  // calls, with identical calls and answers whether warnings exist or not.
+  const memberWithWarnings = await readNamed(member, { withWarnings: true });
+  const memberWithoutWarnings = await readNamed(member, { withWarnings: false });
+  assert.deepEqual(memberWithWarnings.items, []);
+  assert.deepEqual(memberWithoutWarnings.items, []);
+  assert.equal(memberWithWarnings.controllerCalls, 0);
+  assert.equal(memberWithoutWarnings.controllerCalls, 0);
+  assert.equal(memberWithWarnings.ownerPortCalls, 0);
+  assert.equal(memberWithoutWarnings.ownerPortCalls, 0);
 
-  // A separate rewards operator who is NOT the controller does not receive prize_claimed at .eth,
-  // while still receiving it on the canonical site.
+  // Even without knownController, an ordinary member makes the exact same calls with or without warnings.
+  const memberUnknownWith = await readNamed(member, { withKnownController: false, withWarnings: true });
+  const memberUnknownWithout = await readNamed(member, { withKnownController: false, withWarnings: false });
+  assert.equal(memberUnknownWith.controllerCalls, memberUnknownWithout.controllerCalls);
+  assert.equal(memberUnknownWith.ownerPortCalls, 0);
+  assert.equal(memberUnknownWithout.ownerPortCalls, 0);
+
+  // Blocked owner fails the owner-moderation check: zero controller calls, zero owner notices.
+  const blockedOwner = await readNamed(owner, { blocked: true });
+  assert.deepEqual(blockedOwner.items, []);
+  assert.equal(blockedOwner.controllerCalls, 0);
+  assert.equal(blockedOwner.ownerPortCalls, 0);
+
+  // A separate rewards operator who is NOT the controller does not receive prize_claimed_at_site at .eth,
+  // while still receiving prize_claimed on the canonical site.
   const separateRewards: RewardsProfile = { ...rewardsProfile, operatorWallet: otherOp.wallet };
   assert.deepEqual((await readNamed(otherOp, { rewards: separateRewards })).items, []);
   const canonicalOther = await communityNotificationsApi(
@@ -2171,6 +2241,7 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
       context,
       rewards: separateRewards,
       dance: true,
+      knownController: () => owner.wallet,
       controller: async () => owner.wallet,
       now: () => baseNow,
     },
@@ -2178,44 +2249,4 @@ test("owner and prize notices reach the owner at the .eth page by the owner-mode
   assert.deepEqual(((await canonicalOther.json()) as CommunityNotifications).items, [
     { kind: "prize_claimed", id: "credit-eth", at: settledAt, amountAtomic: "7000000", tokenDecimals: 6 },
   ]);
-
-  // When only a video waits on publisher ETH (song already published), posting_funds_low
-  // still resolves the posting account address from the community's publication job.
-  await db
-    .prepare("UPDATE publication_jobs SET phase='published',error_code=NULL WHERE job_id='job-eth-funds'")
-    .run();
-  const videoFundsAt = baseNow - 12 * MINUTE;
-  await db
-    .prepare(
-      `INSERT INTO community_media(
-        id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body
-      ) VALUES(?,?,?,?,1,'publishing','public-feed',?,?,?)`,
-    )
-    .bind(
-      "video-eth-funds",
-      COMMUNITY_ID,
-      member.accountId,
-      "req-video-eth-funds",
-      baseNow + 86_400_000,
-      videoFundsAt,
-      JSON.stringify({
-        id: "video-eth-funds",
-        communityId: COMMUNITY_ID,
-        accountId: member.accountId,
-        state: "publishing",
-        purpose: "public-feed",
-        createdAt: videoFundsAt,
-        readyAt: videoFundsAt,
-        error: "publication_publisher_balance_low",
-      }),
-    )
-    .run();
-  const videoOwner = await readNamed(owner);
-  const postingNotice = videoOwner.items.find((item) => item.kind === "posting_funds_low");
-  assert.deepEqual(postingNotice, {
-    kind: "posting_funds_low",
-    id: String(videoFundsAt),
-    at: videoFundsAt,
-    account: getAddress(publisherAccount.address),
-  });
 });

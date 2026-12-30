@@ -69,7 +69,7 @@ test("first-week owner bell notices render clearly in English with rewards link,
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
   expect(texts).toEqual([
     "A 5 test USDm prize was claimed and is waiting for payment. 1m",
-    `The drawing account is low on ETH. Add ETH to ${drawingAddress}. Waiting drawings go on by themselves. 2m`,
+    `The drawing account is low on ETH. Add ETH to ${drawingAddress}. If you add it in time, the drawing goes on by itself; if the deadline passes, that round pays nobody. 2m`,
     "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it. 2m",
     "Network fees are above 0.3 gwei, so the prize drawing is waiting to finish its on-chain step (opening, seal, or missed-round record). If a seal misses its deadline, that round pays nobody and the prize stays with the community. 2m",
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
@@ -100,7 +100,7 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
-    "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. تُستكمل السحوبات المنتظرة تلقائيًا. 2m",
+    "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. إذا أضفته في الوقت المناسب، يُستكمل السحب تلقائيًا؛ وإذا فات الموعد، لا تدفع تلك الجولة لأحد. 2m",
     "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر. 2m",
     "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر سحب الجوائز إتمام خطوته على السلسلة (الفتح أو الختم أو تسجيل الجولة الفائتة). إذا فات موعد الختم لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع. 2m",
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
@@ -114,8 +114,15 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   }
 });
 
-test("at the .eth page, prize_claimed has no dead link and tells the owner to open the site at their computer", async () => {
-  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: [items()[0]!] }));
+test("at the .eth page, prize_claimed_at_site has no dead link and tells the owner to open the site at their computer", async () => {
+  const ethPrize = {
+    kind: "prize_claimed_at_site",
+    id: "credit-1",
+    at: Date.now() - 60_000,
+    amountAtomic: "5000000",
+    tokenDecimals: 6,
+  };
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: [ethPrize] }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(1));

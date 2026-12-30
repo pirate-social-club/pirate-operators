@@ -13,8 +13,8 @@ const copy = {
         : `A ${amount} test USDm prize was claimed and is waiting for payment.`,
     drawing_balance_low: (account?: string) =>
       account
-        ? `The drawing account is low on ETH. Add ETH to ${account}. Waiting drawings go on by themselves.`
-        : "The drawing account is low on ETH. Add ETH to it. Waiting drawings go on by themselves.",
+        ? `The drawing account is low on ETH. Add ETH to ${account}. If you add it in time, the drawing goes on by itself; if the deadline passes, that round pays nobody.`
+        : "The drawing account is low on ETH. Add ETH to it. If you add it in time, the drawing goes on by itself; if the deadline passes, that round pays nobody.",
     reward_seal_found_on_chain:
       "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it.",
     drawing_fee_ceiling:
@@ -35,8 +35,8 @@ const copy = {
         : `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع.`,
     drawing_balance_low: (account?: string) =>
       account
-        ? `رصيد ETH في حساب السحب منخفض. أضف ETH إلى ${account}. تُستكمل السحوبات المنتظرة تلقائيًا.`
-        : "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. تُستكمل السحوبات المنتظرة تلقائيًا.",
+        ? `رصيد ETH في حساب السحب منخفض. أضف ETH إلى ${account}. إذا أضفته في الوقت المناسب، يُستكمل السحب تلقائيًا؛ وإذا فات الموعد، لا تدفع تلك الجولة لأحد.`
+        : "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. إذا أضفته في الوقت المناسب، يُستكمل السحب تلقائيًا؛ وإذا فات الموعد، لا تدفع تلك الجولة لأحد.",
     reward_seal_found_on_chain:
       "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر.",
     drawing_fee_ceiling:
@@ -63,13 +63,14 @@ export function firstWeekNoticeRow(
 ): NotificationResult | null {
   const text = copy[locale];
   const namedPage = options?.namedPage === true;
-  if (item.kind === "prize_claimed") {
+  if (item.kind === "prize_claimed" || item.kind === "prize_claimed_at_site") {
+    const atSite = namedPage || item.kind === "prize_claimed_at_site";
     const amount = formatUnits(BigInt(item.amountAtomic), item.tokenDecimals);
     return {
       ...shared,
       tone: "neutral",
-      text: text.prize_claimed(amount, namedPage),
-      ...(namedPage ? {} : { href: "/operator/rewards" }),
+      text: text.prize_claimed(amount, atSite),
+      ...(atSite ? {} : { href: "/operator/rewards" }),
     };
   }
   if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "drawing_balance_low")

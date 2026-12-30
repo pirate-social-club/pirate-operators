@@ -342,16 +342,19 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
         tone: "problem",
         text: "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.",
       };
-    if (item.kind === "dances_waiting") {
+    if (item.kind === "dances_waiting" || item.kind === "dances_waiting_at_site") {
+      const atSite = namedPage || item.kind === "dances_waiting_at_site";
       const days = Math.floor((item.firstEndsAt - Date.now()) / 86_400_000);
-      if (namedPage && locale === "ar") {
+      if (locale === "ar") {
         const leftAr = days > 1 ? `خلال ${days} أيام` : days === 1 ? "خلال يوم واحد" : "اليوم";
+        const baseAr = item.count === 1
+          ? `رقصة واحدة بانتظار المراجعة. تنتهي ${leftAr}.`
+          : `${item.count} رقصات بانتظار المراجعة. تنتهي الأولى ${leftAr}.`;
         return {
           ...shared,
           tone: "neutral",
-          text: item.count === 1
-            ? `رقصة واحدة بانتظار المراجعة. تنتهي ${leftAr}. افتح الموقع على جهاز الكمبيوتر.`
-            : `${item.count} رقصات بانتظار المراجعة. تنتهي الأولى ${leftAr}. افتح الموقع على جهاز الكمبيوتر.`,
+          text: atSite ? `${baseAr} افتح الموقع على جهاز الكمبيوتر.` : baseAr,
+          ...(atSite ? {} : { href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href }),
         };
       }
       const left = days > 1 ? `in ${days} days` : days === 1 ? "in 1 day" : "today";
@@ -361,8 +364,8 @@ function notificationList(props: NotificationsProps, { communityId, authorId }: 
       return {
         ...shared,
         tone: "neutral",
-        text: namedPage ? `${base} Open the site at your computer.` : base,
-        ...(namedPage ? {} : { href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href }),
+        text: atSite ? `${base} Open the site at your computer.` : base,
+        ...(atSite ? {} : { href: danceUrl(new URL(location.href), communityId, { kind: "queue" }).href }),
       };
     }
     if (item.kind === "video_failed") {

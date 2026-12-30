@@ -133,13 +133,13 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
 });
 
-test("posting_funds_low shows the posting account address with a Copy button, dances_waiting drops its dead link on .eth, and invalid video omits WebM", async () => {
+test("posting_funds_low shows the posting account address with a Copy button, dances_waiting works in Arabic and drops its dead link on .eth, and invalid video omits WebM", async () => {
   const postingAddress = "0x2222222222222222222222222222222222222222";
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
   const ethItems: CommunityNotification[] = [
     { kind: "posting_funds_low", id: "1", at: Date.now() - 60_000, account: postingAddress },
-    { kind: "dances_waiting", id: "2", at: Date.now() - 120_000, count: 1, firstEndsAt: Date.now() + 2 * 86_400_000 },
+    { kind: "dances_waiting_at_site", id: "2", at: Date.now() - 120_000, count: 1, firstEndsAt: Date.now() + 2 * 86_400_000 },
     { kind: "video_failed", id: "v1", at: Date.now() - 180_000, reason: "media_video_invalid" },
   ];
   vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: ethItems }));
@@ -163,6 +163,23 @@ test("posting_funds_low shows the posting account address with a Copy button, da
   const videoText = noticeText(rows[2]!.querySelector("span.flex-1")!);
   expect(videoText).toContain("Post an MP4 or MOV video.");
   expect(videoText).not.toMatch(/webm/i);
+
+  // At the own address in Arabic, dances_waiting renders in Arabic RTL and keeps its /dance/.../queue link.
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  const canonicalDance: CommunityNotification[] = [
+    { kind: "dances_waiting", id: "3", at: Date.now() - 60_000, count: 2, firstEndsAt: Date.now() + 3.5 * 86_400_000 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: canonicalDance }));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(1));
+  const arDance = host.querySelector("li")!;
+  expect(arDance.querySelector("a")?.getAttribute("href")).toContain(`/dance/${communityId}/queue`);
+  expect(noticeText(arDance.querySelector('span[lang="ar"][dir="rtl"]')!)).toBe(
+    "2 رقصات بانتظار المراجعة. تنتهي الأولى خلال 3 أيام.",
+  );
 });
 
 test("owner bell shows words for known job failure reasons and keeps raw code for unknown ones in English and Arabic", async () => {

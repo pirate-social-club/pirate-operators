@@ -30,7 +30,8 @@ const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 /** Rows that need an action stand above newer rows that only tell something. */
 const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "claim_ready", "video_failed",
-  "prize_claimed", "site_job_failing", "dances_waiting", "posting_funds_low", "speech_refused",
+  "prize_claimed", "prize_claimed_at_site", "site_job_failing",
+  "dances_waiting", "dances_waiting_at_site", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
 ]);
 
@@ -48,37 +49,6 @@ function validAddress(value: unknown): string | undefined {
 
 const safeCode = (value: string | undefined) =>
   value && SAFE_CODE.test(value) ? value : undefined;
-
-async function postingAccountAddress(
-  db: D1Database,
-  communityId: string,
-  port?: () => Promise<string | undefined>,
-): Promise<string | undefined> {
-  const fromPort = validAddress(await port?.().catch(() => undefined));
-  if (fromPort) return fromPort;
-  const waiting = await db
-    .prepare(
-      `SELECT json_extract(authority_json,'$.publisher') AS publisher FROM publication_jobs
-       WHERE phase='publication'
-         AND error_code='publication_publisher_balance_low'
-         AND lower(json_extract(authority_json,'$.communityId'))=?
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .bind(communityId.toLowerCase())
-    .first<{ publisher: string | null }>();
-  const fromWaiting = validAddress(waiting?.publisher);
-  if (fromWaiting) return fromWaiting;
-  const latest = await db
-    .prepare(
-      `SELECT json_extract(authority_json,'$.publisher') AS publisher FROM publication_jobs
-       WHERE lower(json_extract(authority_json,'$.communityId'))=?
-         AND json_extract(authority_json,'$.publisher') IS NOT NULL
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .bind(communityId.toLowerCase())
-    .first<{ publisher: string | null }>();
-  return validAddress(latest?.publisher);
-}
 
 const earliest = (...values: (number | null)[]) => {
   const times = values.filter((value): value is number => value !== null);
@@ -193,7 +163,11 @@ export async function communityNotificationsApi(
     storageWaiting?: () => Promise<number | null>;
     /** Since when the host's certificate for phones should have been renewed. */
     phoneCertificateLate?: () => Promise<number | null>;
+    /** Controller already known without a chain call. When it returns an address
+     * other than this viewer, `controller` and owner-only checks are skipped. */
+    knownController?: () => string | undefined;
     controller?: () => Promise<string>;
+    /** The account that pays for posts now, from the running configuration. */
     publisher?: () => Promise<string | undefined>;
     now?: () => number;
   },
@@ -210,18 +184,17 @@ export async function communityNotificationsApi(
     storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
-    named = isMemberAction(request);
-  let controllerPromise: Promise<string | undefined> | undefined;
-  const isOwner = () => {
-    if (session.blocked || !ports.controller) return Promise.resolve(false);
-    controllerPromise ??= ports.controller().catch(() => undefined);
-    return controllerPromise.then((value) => value?.toLowerCase() === wallet);
-  };
-  const rewardsOperator =
-    !session.blocked &&
-    ports.rewards !== null &&
-    wallet === ports.rewards.operatorWallet.toLowerCase() &&
-    (!named || await isOwner());
+    named = isMemberAction(request),
+    known = ports.knownController?.(),
+    maybeOwner = !session.blocked && ports.controller !== undefined &&
+      (known === undefined || known.toLowerCase() === wallet),
+    operator = maybeOwner &&
+      (await ports.controller!().catch(() => undefined))?.toLowerCase() === wallet,
+    rewardsOperator =
+      !session.blocked &&
+      ports.rewards !== null &&
+      wallet === ports.rewards.operatorWallet.toLowerCase() &&
+      (!named || operator);
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
@@ -230,15 +203,15 @@ export async function communityNotificationsApi(
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],
       media ? media.failedVideos(session.account_id, LIMIT) : [],
-      media ? media.lateRemovals(late, LIMIT) : [],
-      ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
-      songsWaitingForFunds(db, context.communityId, late),
-      media ? media.waitingForFunds(late) : null,
-      ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
-      ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
-      ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
-      songsWaitingForCheck(db, context.communityId, checkLate),
-      ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
+      operator && media ? media.lateRemovals(late, LIMIT) : [],
+      operator && ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
+      operator ? songsWaitingForFunds(db, context.communityId, late) : null,
+      operator && media ? media.waitingForFunds(late) : null,
+      operator && ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
+      operator && ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
+      operator && ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
+      operator ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
+      operator && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments
         ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
@@ -249,15 +222,11 @@ export async function communityNotificationsApi(
       ? rawStorageWaitAt
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
-    failing = ports.failing?.() ?? [],
-    operator = (failing.length + removals.length > 0 || waiting !== null ||
-      fundsAt !== null || speechAt !== null || storageFullAt !== null ||
-      storageWaitAt !== null || songCheckAt !== null || phoneLateAt !== null) &&
-      await isOwner(),
+    failing = operator ? (ports.failing?.() ?? []) : [],
     postingAccount = operator && fundsAt !== null
-      ? await postingAccountAddress(db, context.communityId, ports.publisher)
+      ? validAddress(await ports.publisher?.().catch(() => undefined))
       : undefined,
-    drawingAccount = validAddress(ports.rewards?.drawingWallet);
+    drawingAccount = operator ? validAddress(ports.rewards?.drawingWallet) : undefined;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
     ...prizes.map((prize) => ({
@@ -268,7 +237,7 @@ export async function communityNotificationsApi(
       tokenDecimals: ports.rewards!.decimals,
     })),
     ...claimedPrizes.map((prize) => ({
-      kind: "prize_claimed" as const,
+      kind: (named ? "prize_claimed_at_site" : "prize_claimed") as "prize_claimed" | "prize_claimed_at_site",
       id: prize.credit_id,
       at: prize.ready_at,
       amountAtomic: prize.amount_atomic,
@@ -314,7 +283,7 @@ export async function communityNotificationsApi(
       at,
     })),
     ...(operator && waiting ? [{
-      kind: "dances_waiting" as const,
+      kind: (named ? "dances_waiting_at_site" : "dances_waiting") as "dances_waiting" | "dances_waiting_at_site",
       id: String(waiting.toldAt),
       at: waiting.newestAt,
       count: waiting.count,
