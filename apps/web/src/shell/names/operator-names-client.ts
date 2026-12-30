@@ -320,16 +320,36 @@ function parseSetClaimsEnabledResponse(value: unknown): OperatorSetClaimsEnabled
   };
 }
 
-async function readErrorCode(response: Response): Promise<string> {
+function readErrorCodeFromText(text: string, status: number): string {
   try {
-    const body = (await response.json()) as unknown;
+    const body = JSON.parse(text) as unknown;
     if (isRecord(body) && typeof body.error === "string" && body.error.trim()) {
       return body.error;
     }
   } catch {
     // Fall back to HTTP status code below.
   }
-  return `http_${response.status}`;
+  return `http_${status}`;
+}
+
+async function readTextWithAbort(response: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    throw new Error("aborted");
+  }
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    response.text().then(
+      (text) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(text);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 export function createOperatorNamesClient(options: OperatorNamesClientOptions = {}): OperatorNamesClient {
@@ -371,6 +391,7 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
     }
 
     let response: Response;
+    let bodyText: string;
     try {
       response = await fetchFn(path, {
         method: init.method,
@@ -379,6 +400,7 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         signal: controller.signal,
       });
+      bodyText = await readTextWithAbort(response, controller.signal);
     } catch {
       if (timedOut) throw new OperatorNamesError("timeout", 0);
       if (init.signal?.aborted) throw new OperatorNamesError("aborted", 0);
@@ -389,7 +411,7 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
     }
 
     if (response.status === 401) {
-      const code = await readErrorCode(response);
+      const code = readErrorCodeFromText(bodyText, 401);
       try {
         await onUnauthorized();
       } catch {
@@ -399,13 +421,13 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
     }
 
     if (!response.ok) {
-      const code = await readErrorCode(response);
+      const code = readErrorCodeFromText(bodyText, response.status);
       throw new OperatorNamesError(code, response.status);
     }
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = JSON.parse(bodyText);
     } catch {
       throw new OperatorNamesError("invalid_response", response.status);
     }
@@ -453,25 +475,19 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
   };
 }
 
-/** Derive TLD health strictly separately from the claims switch.
+/** Derive TLD Handshake health strictly separately from the claims switch and issuance status.
  * Unknown records or a failed chain read map to "unknown", never "not-working". */
 export function deriveOperatorTldState(
   summary: Pick<OperatorTldSummary, "recordsStatus" | "authorityStatus" | "confirmations">,
   minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
 ): TldState {
-  if (summary.recordsStatus === "wrong" || summary.recordsStatus === "missing") {
-    return "not-working";
-  }
   if (summary.recordsStatus === "unknown" || summary.authorityStatus === "unknown") {
     return "unknown";
   }
-  if (summary.authorityStatus === "paused" || summary.authorityStatus === "expired") {
+  if (summary.recordsStatus === "wrong" || summary.recordsStatus === "missing") {
     return "not-working";
   }
-  if (
-    summary.authorityStatus === "unopened" ||
-    (summary.confirmations !== null && summary.confirmations < minConfirmations)
-  ) {
+  if (summary.confirmations !== null && summary.confirmations < minConfirmations) {
     return "confirming";
   }
   return "working";
@@ -494,15 +510,20 @@ export function mapOperatorTldToUsernameTld(
 }
 
 /** Map server record checks to RecordsPage rows.
- * `value` comes from `expected`, `found` only when it differs; an unexpected DS has no `value`. */
+ * `value` comes from `expected`, `found` only when it differs; an unexpected DS with no `value`
+ * ("Remove this one") is reserved strictly for confirmed extras (`status === "wrong"`), never `"unknown"`. */
 export function mapOperatorRecordsToTldRecords(response: OperatorTldRecordsResponse): readonly TldRecord[] {
   return response.records.map((row): TldRecord => {
     const expected = row.expected ?? undefined;
     const joinedFound = row.found && row.found.length > 0 ? row.found.join(", ") : undefined;
     const found =
-      joinedFound !== undefined && (expected === undefined || joinedFound !== expected)
-        ? joinedFound
-        : undefined;
+      expected === undefined
+        ? row.status === "wrong"
+          ? joinedFound
+          : undefined
+        : joinedFound !== undefined && joinedFound !== expected
+          ? joinedFound
+          : undefined;
     return {
       type: row.type,
       ...(expected !== undefined ? { value: expected } : {}),

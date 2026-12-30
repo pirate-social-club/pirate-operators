@@ -2,8 +2,9 @@
 // Architecture: one serialized refresh() reader & writer, one readOwed backoff invariant,
 // plain `applied` variable for all non-render control flow, and action-scoped claim-switch responses.
 import { Match, Show, Switch as SolidSwitch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
-import { IconCheckCircle, Switch } from "../../design-system.ts";
+import { Button, IconCheckCircle, Switch } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { PageActions } from "../management/page-actions.tsx";
 import { NoTld, RecordsPage, TldList, type TldRecord } from "./manage-names.tsx";
 import type { TldState, UsernameTld } from "./names-model.ts";
 import { Row, Rows } from "./names-parts.tsx";
@@ -38,6 +39,8 @@ export interface OperatorNamesSnapshot {
 
 export interface ManageTldsPageProps {
   readonly client: OperatorNamesClient;
+  readonly view?: ManageTldsView;
+  readonly initialTld?: string;
   readonly initialView?: ManageTldsView;
   readonly onAddTld?: () => void;
   readonly onNotFound?: () => void;
@@ -73,8 +76,34 @@ const STATE_WORDS: Partial<Record<TldState, string>> = {
   unknown: "Couldn’t check",
 };
 
+function firstForbiddenOrError(results: readonly PromiseSettledResult<unknown>[]): unknown | null {
+  let firstError: unknown = null;
+  for (const result of results) {
+    if (result.status !== "rejected") continue;
+    if (result.reason instanceof OperatorNamesError && result.reason.status === 403) {
+      return result.reason;
+    }
+    firstError ??= result.reason;
+  }
+  return firstError;
+}
+
+function viewsEqual(a: ManageTldsView, b: ManageTldsView): boolean {
+  if (a.page !== b.page) return false;
+  if (a.page === "list" || b.page === "list") return true;
+  return a.tld === b.tld;
+}
+
 export function ManageTldsPage(props: ManageTldsPageProps) {
-  const startView = untrack(() => props.initialView ?? ({ page: "list" } as const));
+  const startView: ManageTldsView = untrack(
+    () =>
+      props.view ??
+      props.initialView ??
+      (props.initialTld ? ({ page: "tld", tld: props.initialTld } as const) : ({ page: "list" } as const)),
+  );
+  // Scoped detail/records entry (e.g. tld_delegate with initialTld or non-list initialView)
+  // reads GET /tlds/:tld directly instead of admin-only GET /tlds.
+  const scopedSingleTld = untrack(() => props.initialTld !== undefined || startView.page !== "list");
   const minConfirmations = () => props.minConfirmations ?? DEFAULT_MIN_CONFIRMATIONS;
 
   // Render-only Solid 2 signals. All control-flow decisions read from the plain variables below.
@@ -82,7 +111,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const [viewSignal, setViewSignal] = createSignal<ManageTldsView>(startView);
   const [tldsSignal, setTldsSignal] = createSignal<readonly OperatorTldSummary[]>([]);
   const [detailSignal, setDetailSignal] = createSignal<OperatorTldDetailSnapshot | null>(null);
-  const [claimsPending, setClaimsPending] = createSignal(false);
+  const [recordsPhase, setRecordsPhase] = createSignal<"loading" | "ready" | "failed">("loading");
+  const [recordsChecking, setRecordsChecking] = createSignal(false);
+  const [claimsPendingTld, setClaimsPendingTld] = createSignal<string | null>(null);
   const [optimisticClaims, setOptimisticClaims] = createSignal<{ readonly tld: string; readonly value: boolean } | null>(
     null,
   );
@@ -101,7 +132,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   let toggleController: AbortController | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let toggleSequence = 0;
-  let activeToggle: { readonly id: number; readonly tld: string; readonly target: boolean } | null = null;
+  let actionGen = 0;
+  let activeToggle: { readonly id: number; readonly gen: number; readonly tld: string; readonly target: boolean } | null = null;
 
   const clearRetryTimer = () => {
     if (retryTimer !== undefined) {
@@ -117,6 +149,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     setTldsSignal(snapshot.tlds);
     setDetailSignal(snapshot.detail);
     setLoadPhase("ready");
+    if (snapshot.detail?.records) {
+      setRecordsPhase("ready");
+    }
     if (activeToggle === null) {
       setOptimisticClaims(null);
     }
@@ -130,9 +165,10 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     activeToggle = null;
     toggleController?.abort();
     toggleController = undefined;
-    setClaimsPending(false);
+    setClaimsPendingTld(null);
     setOptimisticClaims(null);
     setClaimsError(null);
+    setRecordsChecking(false);
     setTldsSignal([]);
     setDetailSignal(null);
     setLoadPhase("not-found");
@@ -163,44 +199,90 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const execute = async (): Promise<OperatorNamesSnapshot> => {
       let appliedSnapshot: OperatorNamesSnapshot | null = null;
       let runError: unknown = null;
+      const checkingRecords = currentView.page === "records";
+      if (checkingRecords) {
+        setRecordsChecking(true);
+      }
 
       try {
         const snapshotView = currentView;
-        const listResponse = await props.client.listTlds(controller.signal);
-        if (disposed) throw new OperatorNamesError("aborted", 0);
-
-        const activeTlds = listResponse.tlds.filter((item) => !item.retired);
-        let selectedTld: string | null = snapshotView.page === "list" ? null : snapshotView.tld;
+        const requestedTld = snapshotView.page === "list" ? null : snapshotView.tld;
+        let activeTlds: readonly OperatorTldSummary[];
+        let selectedTld: string | null = requestedTld;
         let detail: OperatorTldDetailSnapshot | null = null;
+        let returnedToList = false;
 
-        if (selectedTld !== null) {
-          const matchedSummary = activeTlds.find((item) => item.tld === selectedTld) ?? null;
-          if (!matchedSummary) {
+        if (scopedSingleTld && requestedTld !== null) {
+          // Scoped TLD view: read GET /tlds/:tld, /claims-enabled, and (if on records) /records
+          // without calling admin-only GET /tlds. Use allSettled so any 403 always wins over 503.
+          const settled = await Promise.allSettled([
+            props.client.getTld(requestedTld, controller.signal),
+            props.client.getClaimsEnabled(requestedTld, controller.signal),
+            snapshotView.page === "records"
+              ? props.client.getRecords(requestedTld, controller.signal)
+              : Promise.resolve(
+                  applied?.detail?.summary.tld === requestedTld ? applied.detail.records : null,
+                ),
+          ]);
+          const err = firstForbiddenOrError(settled);
+          if (err !== null) throw err;
+          if (disposed) throw new OperatorNamesError("aborted", 0);
+
+          const summary = (settled[0] as PromiseFulfilledResult<OperatorTldSummary>).value;
+          const claims = (settled[1] as PromiseFulfilledResult<OperatorClaimsEnabledResponse>).value;
+          const records = (settled[2] as PromiseFulfilledResult<OperatorTldRecordsResponse | null>).value;
+
+          if (summary.retired) {
+            activeTlds = [];
             selectedTld = null;
-            if (!run.invalidated && currentView.page !== "list" && currentView.tld === selectedTld) {
-              currentView = { page: "list" };
-              setViewSignal(currentView);
-              props.onViewChange?.(currentView);
-            }
+            detail = null;
           } else {
-            const claimsPromise = props.client.getClaimsEnabled(selectedTld, controller.signal);
-            const recordsPromise =
-              snapshotView.page === "records"
-                ? props.client.getRecords(selectedTld, controller.signal)
-                : Promise.resolve(
-                    applied?.detail?.summary.tld === selectedTld ? applied.detail.records : null,
-                  );
-            const [claims, records] = await Promise.all([claimsPromise, recordsPromise]);
-            if (disposed) throw new OperatorNamesError("aborted", 0);
-            detail = {
-              summary: { ...matchedSummary, claimsEnabled: claims.claimsEnabled },
-              claims,
-              records,
-            };
+            const syncedSummary: OperatorTldSummary = { ...summary, claimsEnabled: claims.claimsEnabled };
+            activeTlds = [syncedSummary];
+            detail = { summary: syncedSummary, claims, records };
+          }
+        } else {
+          const listResponse = await props.client.listTlds(controller.signal);
+          if (disposed) throw new OperatorNamesError("aborted", 0);
+
+          activeTlds = listResponse.tlds.filter((item) => !item.retired);
+
+          if (requestedTld !== null) {
+            const matchedSummary = activeTlds.find((item) => item.tld === requestedTld) ?? null;
+            if (!matchedSummary) {
+              selectedTld = null;
+              detail = null;
+              returnedToList = true;
+            } else {
+              const settled = await Promise.allSettled([
+                props.client.getClaimsEnabled(requestedTld, controller.signal),
+                snapshotView.page === "records"
+                  ? props.client.getRecords(requestedTld, controller.signal)
+                  : Promise.resolve(
+                      applied?.detail?.summary.tld === requestedTld ? applied.detail.records : null,
+                    ),
+              ]);
+              const err = firstForbiddenOrError(settled);
+              if (err !== null) throw err;
+              if (disposed) throw new OperatorNamesError("aborted", 0);
+
+              const claims = (settled[0] as PromiseFulfilledResult<OperatorClaimsEnabledResponse>).value;
+              const records = (settled[1] as PromiseFulfilledResult<OperatorTldRecordsResponse | null>).value;
+              const syncedSummary: OperatorTldSummary = { ...matchedSummary, claimsEnabled: claims.claimsEnabled };
+              activeTlds = activeTlds.map((item) => (item.tld === requestedTld ? syncedSummary : item));
+              detail = { summary: syncedSummary, claims, records };
+            }
           }
         }
 
         if (!run.invalidated && !forbidden) {
+          if (returnedToList && currentView.page !== "list" && currentView.tld === requestedTld) {
+            actionGen += 1;
+            setClaimsError(null);
+            currentView = { page: "list" };
+            setViewSignal(currentView);
+            props.onViewChange?.(currentView);
+          }
           appliedSnapshot = { tlds: activeTlds, selectedTld, detail };
           applySnapshot(appliedSnapshot);
         }
@@ -212,6 +294,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           } else if (!run.invalidated && !forbidden) {
             if (applied !== null) {
               readOwed = true;
+              if (currentView.page === "records" && applied.detail?.records === null) {
+                setRecordsPhase("failed");
+              }
             } else {
               setLoadPhase("failed");
             }
@@ -220,6 +305,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       } finally {
         if (inFlightRun === run) {
           inFlightRun = null;
+          setRecordsChecking(false);
         }
         if (refreshController === controller) {
           refreshController = undefined;
@@ -301,30 +387,36 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return startRefreshRun();
   };
 
-  const setView = (next: ManageTldsView) => {
+  const setView = (next: ManageTldsView, options: { readonly notifyHost?: boolean } = {}) => {
     if (disposed || forbidden) return;
+    if (viewsEqual(next, currentView)) return;
+    actionGen += 1;
     currentView = next;
-    activeToggle = null;
-    toggleController?.abort();
-    toggleController = undefined;
-    setClaimsPending(false);
-    setOptimisticClaims(null);
+    // Do NOT abort an in-flight claim-switch POST when changing views; let the save finish and refresh.
     setClaimsError(null);
     setViewSignal(next);
-    props.onViewChange?.(next);
+    if (options.notifyHost !== false) {
+      props.onViewChange?.(next);
+    }
 
     // Seed detail from plain `applied` when opening a TLD so the screen updates without blanking.
     if (next.page !== "list" && applied) {
       const existingSummary = applied.tlds.find((item) => item.tld === next.tld) ?? null;
       if (existingSummary) {
         const sameTld = applied.detail?.summary.tld === next.tld;
+        const seededRecords = sameTld ? applied.detail!.records : null;
         const seeded: OperatorTldDetailSnapshot = {
           summary: existingSummary,
           claims: sameTld ? applied.detail!.claims : null,
-          records: sameTld ? applied.detail!.records : null,
+          records: seededRecords,
         };
         applied = { ...applied, selectedTld: next.tld, detail: seeded };
         setDetailSignal(seeded);
+        if (next.page === "records") {
+          setRecordsPhase(seededRecords ? "ready" : "loading");
+        }
+      } else if (next.page === "records") {
+        setRecordsPhase("loading");
       }
     }
 
@@ -366,26 +458,31 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
 
     const reviewedVersion = currentDetail.claims.version;
     const toggleId = ++toggleSequence;
+    const myGen = actionGen;
     const controller = new AbortController();
     toggleController = controller;
-    activeToggle = { id: toggleId, tld: wireTld, target: desired };
+    activeToggle = { id: toggleId, gen: myGen, tld: wireTld, target: desired };
 
-    setClaimsPending(true);
+    setClaimsPendingTld(wireTld);
     setOptimisticClaims({ tld: wireTld, value: desired });
     setClaimsError(null);
 
-    const isCurrentAction = () =>
+    const isShowingActionTld = () =>
       !disposed &&
       !forbidden &&
-      activeToggle?.id === toggleId &&
       currentView.page === "tld" &&
       currentView.tld === wireTld;
+
+    const isCurrentAction = () =>
+      isShowingActionTld() &&
+      actionGen === myGen &&
+      activeToggle?.id === toggleId;
 
     const releaseAction = () => {
       if (toggleController === controller) toggleController = undefined;
       if (activeToggle?.id === toggleId) {
         activeToggle = null;
-        setClaimsPending(false);
+        setClaimsPendingTld(null);
         setOptimisticClaims(null);
       }
     };
@@ -397,11 +494,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         controller.signal,
       );
       if (disposed || forbidden) return;
-      applyLocalClaimsUpdate(wireTld, response.claimsEnabled, response.version);
-      releaseAction();
-      if (currentView.page === "tld" && currentView.tld === wireTld) {
+      if (activeToggle?.id === toggleId) {
+        applyLocalClaimsUpdate(wireTld, response.claimsEnabled, response.version);
+      }
+      if (isCurrentAction()) {
         setClaimsError(null);
       }
+      releaseAction();
       void refresh({ invalidate: true }).catch(() => {});
     } catch (error: unknown) {
       if (disposed || forbidden) return;
@@ -412,15 +511,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       }
 
       if (error instanceof OperatorNamesError && error.status === 403) {
-        if (error.code === "forbidden") {
-          enterForbidden();
-          return;
-        }
-        const keepAlert = isCurrentAction();
-        releaseAction();
-        if (keepAlert) {
-          setClaimsError(CLAIM_SAVE_FAILED_MESSAGE);
-        }
+        enterForbidden();
         return;
       }
 
@@ -431,44 +522,38 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         } catch {
           fresh = null;
         }
-        if (!isCurrentAction()) {
-          releaseAction();
-          return;
-        }
+        const showAlertHere = isCurrentAction();
         releaseAction();
-        if (!fresh) {
-          setClaimsError(CLAIM_SAVE_FAILED_MESSAGE);
-        } else {
-          setClaimsError(null);
+        if (showAlertHere) {
+          setClaimsError(fresh ? null : CLAIM_SAVE_FAILED_MESSAGE);
         }
         return;
       }
 
       if (isTldClaimsRefusalError(error)) {
-        applyLocalClaimsUpdate(wireTld, false);
-        const keepAlert = isCurrentAction();
+        const showAlertHere = isCurrentAction();
+        if (activeToggle?.id === toggleId) {
+          applyLocalClaimsUpdate(wireTld, false);
+        }
         releaseAction();
-        if (keepAlert) {
+        if (showAlertHere) {
           setClaimsError(CLAIM_REFUSED_MESSAGE);
         }
         void refresh({ invalidate: true }).catch(() => {});
         return;
       }
 
-      if (
-        error instanceof OperatorNamesError &&
-        ((error.status === 409 && error.code === "heads_unsettled") || error.status === 503)
-      ) {
-        const keepAlert = isCurrentAction();
+      if (error instanceof OperatorNamesError && error.status === 409 && error.code === "heads_unsettled") {
+        const showAlertHere = isCurrentAction();
         releaseAction();
-        if (keepAlert) {
+        if (showAlertHere) {
           setClaimsError(CLAIM_SAVE_FAILED_MESSAGE);
         }
         void refresh({ invalidate: true }).catch(() => {});
         return;
       }
 
-      // Lost answer (network drop, timeout, 5xx, invalid JSON): NEVER auto-retry POST.
+      // Lost answer (network drop, timeout, 503/5xx, invalid JSON): NEVER auto-retry POST.
       // Read first: if server already shows the picked value, done with no alert.
       let fresh: OperatorNamesSnapshot | null = null;
       try {
@@ -476,11 +561,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       } catch {
         fresh = null;
       }
-      if (!isCurrentAction()) {
-        releaseAction();
-        return;
-      }
+      const showAlertHere = isCurrentAction();
       releaseAction();
+      if (!showAlertHere) return;
       const serverValue =
         fresh?.detail?.summary.tld === wireTld
           ? fresh.detail.claims?.claimsEnabled ?? fresh.detail.summary.claimsEnabled
@@ -497,6 +580,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     () => props.client,
     () => {
       void refresh({ invalidate: false }).catch(() => {});
+    },
+  );
+
+  createEffect(
+    () => props.view,
+    (nextView) => {
+      if (nextView) {
+        setView(nextView, { notifyHost: false });
+      }
     },
   );
 
@@ -576,15 +668,44 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         />
       </Match>
       <Match when={viewSignal().page === "records"}>
-        <RecordsPage
-          records={currentRecords()}
-          onCheck={() => void refresh({ invalidate: true }).catch(() => {})}
-        />
+        <SolidSwitch>
+          <Match when={detailSignal()?.records}>
+            <div class="contents" aria-busy={recordsChecking() ? "true" : undefined}>
+              <Show when={recordsChecking()}>
+                <p role="status" class="text-muted-foreground">Checking…</p>
+              </Show>
+              <RecordsPage
+                records={currentRecords()}
+                onCheck={() => void refresh({ invalidate: true }).catch(() => {})}
+              />
+            </div>
+          </Match>
+          <Match when={recordsPhase() === "failed"}>
+            <>
+              <p role="status" class="text-muted-foreground">Couldn’t check the records.</p>
+              <PageActions>
+                <Button
+                  size="lg"
+                  class="w-full md:w-auto md:px-7"
+                  disabled={recordsChecking()}
+                  aria-busy={recordsChecking() ? "true" : undefined}
+                  onClick={() => void refresh({ invalidate: true }).catch(() => {})}
+                >
+                  {recordsChecking() ? "Checking…" : "Check"}
+                </Button>
+              </PageActions>
+            </>
+          </Match>
+          <Match when={true}>
+            <ErrorState page tone="waiting" title="Loading…" />
+          </Match>
+        </SolidSwitch>
       </Match>
       <Match when={viewSignal().page === "tld" && currentTldModel()}>
         {(tldModel) => {
           const wrong = () => tldModel().state === "not-working";
-          const switchDisabled = () => claimsPending() || detailSignal()?.claims === null;
+          const switchDisabled = () =>
+            claimsPendingTld() === detailSignal()?.summary.tld || detailSignal()?.claims === null;
           return (
             <>
               <Show when={claimsError()}>
@@ -624,9 +745,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                   }
                   valueTone={wrong() ? "warning" : undefined}
                   onOpen={() => {
-                    const current = viewSignal();
-                    if (current.page === "tld") {
-                      setView({ page: "records", tld: current.tld });
+                    const tld = applied?.selectedTld;
+                    if (tld) {
+                      setView({ page: "records", tld });
                     }
                   }}
                 />
