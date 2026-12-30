@@ -30,6 +30,7 @@ export interface MemberNamesSnapshot {
 
 export type RefreshMemberNames = (options?: {
   readonly invalidate?: boolean;
+  readonly idleOnly?: boolean;
 }) => Promise<MemberNamesSnapshot>;
 
 export interface MemberClaimSession {
@@ -70,6 +71,8 @@ export function pendingForSession(
 
   // A bound request never falls through to another TLD. While idle, skip
   // stale rows before picking the first pending request in account order.
+  // An empty wire TLD means the member started typing with no rows available.
+  if (tld === "") return null;
   if (tld) {
     const claim = claimForTld(mine, tld);
     return recoverable(claim) ? claim : null;
@@ -1144,7 +1147,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const [selectedTld, setWireTld] = createSignal("");
   const [retiredTld, setRetiredTld] = createSignal("");
   const rememberDraft = (tld: string) => {
-    session.draftTld = currentTypedLabel && tld
+    session.draftTld = currentTypedLabel
       ? props.tlds.find((entry) => entry.tld === tld) ?? { tld }
       : undefined;
   };
@@ -1182,17 +1185,16 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     return openUnused?.tld ?? list[0]?.tld ?? "";
   };
 
-  const abortQuotes = (keep: readonly string[] = []) => {
+  const abortQuotes = () => {
     if (quoteDebounceTimer !== undefined) {
       clearTimeout(quoteDebounceTimer);
       quoteDebounceTimer = undefined;
     }
     for (const [wireTld, controller] of quoteControllers) {
-      if (keep.includes(wireTld)) continue;
       quoteSequences.set(wireTld, (quoteSequences.get(wireTld) ?? 0) + 1);
       controller.abort();
-      quoteControllers.delete(wireTld);
     }
+    quoteControllers.clear();
   };
 
   onCleanup(() => {
@@ -1244,21 +1246,17 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     freshMine?: MemberNameMineView,
     existing?: Record<string, TldQuoteState>,
   ) => {
-    const targets = inspectLocalLabel(targetLabel).kind === "ok" ? quoteTargets(freshMine) : [];
-    if (existing && targets.length === Object.keys(existing).length && targets.every((tld) => existing[tld])) return;
-
-    // When another row becomes unavailable, keep completed answers for
-    // the survivors. A reopening or late reply needs fresh terms.
-    const checkingMap: Record<string, TldQuoteState> = {};
-    if (existing && targets.every((tld) => existing[tld])) {
-      for (const tld of targets) {
-        const state = existing[tld];
-        if (state.forLabel === targetLabel && state.answer.kind !== "checking") checkingMap[tld] = state;
-      }
+    const queryableTlds = inspectLocalLabel(targetLabel).kind === "ok" ? quoteTargets(freshMine) : [];
+    if (existing && queryableTlds.every((tld) => existing[tld]?.forLabel === targetLabel)) {
+      // A transient unverified predecessor blocks its own row until a fresh
+      // account check. It does not change the other TLDs' terms.
+      const unchanged = Object.keys(existing).every((tld) =>
+        queryableTlds.includes(tld) || (session.needsRecheck(tld) && !isTldPaused(tld)),
+      );
+      if (unchanged) return;
     }
-    const keep = Object.keys(checkingMap);
-    abortQuotes(keep);
-    const queryableTlds = targets.filter((tld) => !keep.includes(tld));
+    abortQuotes();
+    const checkingMap: Record<string, TldQuoteState> = {};
     for (const wireTld of queryableTlds) {
       checkingMap[wireTld] = { forLabel: targetLabel, answer: { kind: "checking" }, renewal: "0" };
     }
@@ -1348,7 +1346,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
           return;
         }
         let choice = session.explicitTld ?? session.draftTld?.tld;
-        if (!choice) {
+        if (choice === undefined) {
           const candidates = currentTypedLabel ? [] : wireTldNames().filter(
             (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
           );
@@ -1432,8 +1430,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   createEffect(
     () => [props.tlds, mineView(), selectedTld(), session.phase(), props.open] as const,
     ([tlds, mine, selected, phase, open]) => {
-      if (!open || phase || !selected) return;
-      const newlyUnavailable = !untrack(retiredTld) && !claimsOpen(selected, tlds, mine);
+      if (!open || phase) return;
+      const newlyUnavailable = !!selected && !untrack(retiredTld) && !claimsOpen(selected, tlds, mine);
       if (newlyUnavailable && (currentTypedLabel || !tlds.some((entry) => entry.tld === selected))) {
         setRetiredTld(session.draftTld?.shownTld ?? selected);
       }
@@ -1446,13 +1444,14 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
+    const clearedDraft = !next && !!currentTypedLabel && !session.explicitTld;
     currentTypedLabel = next;
     const selected = selectedTld();
     rememberDraft(selected);
     if (next && selected && !retiredTld() && isTldPaused(selected)) {
       setRetiredTld(session.draftTld?.shownTld ?? selected);
     }
-    if (!next && !session.explicitTld) {
+    if (clearedDraft) {
       const fallback = pickDefaultWireTld();
       if (fallback) {
         setSelectedTld(fallback);
@@ -1462,6 +1461,11 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     setLabel(next);
     if (mineOpenState() === "ready") {
       runQuotesForLabel(next, false);
+      // Only the fresh page snapshot may resume a deferred claim. A read-only
+      // refresh joins any outstanding read and does not schedule write retries.
+      if (clearedDraft && !session.isActive() && pendingForSession(session, mineView(), false)) {
+        void props.refresh?.({ idleOnly: true }).catch(() => {});
+      }
     }
   };
 
@@ -1472,7 +1476,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleRetryCheck = () => {
-    const recheck = retiredTld() ? wireTldNames().some(session.needsRecheck) : session.needsRecheck(selectedTld());
+    const recheck = retiredTld() || !selectedTld()
+      ? wireTldNames().some(session.needsRecheck)
+      : session.needsRecheck(selectedTld());
     if (mineOpenState() !== "ready" || recheck) {
       refreshMineForOpen();
       return;
@@ -1530,8 +1536,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const shownActiveTld = () => {
     const activeTld = session.activeDisplay()?.tld;
     if (activeTld) return displayTldOf(props.tlds, activeTld);
-    const wire = selectedTld() || wireTldNames()[0] || "";
-    return displayTldOf(props.tlds, wire);
+    return displayTldOf(props.tlds, selectedTld());
   };
 
   return (

@@ -42,14 +42,15 @@ export function ChooseHandleOnTld(props: {
 }) {
   const id = createUniqueId();
   const group = createUniqueId();
-  const showChoices = () => props.tlds.length > 1 || !!props.retiredTld;
+  const needsChoice = () => !props.tld || !!props.retiredTld;
+  const showChoices = () => props.tlds.length > 1 || needsChoice();
   const can = (tld: string) => ["available", "priced"].includes(props.answer(tld).kind);
-  const canClaim = () => !props.retiredTld && can(props.tld);
+  const canClaim = () => !needsChoice() && can(props.tld);
   const chosen = () => props.answer(props.tld);
   const anywhere = () => props.tlds.some(can);
   /** The name itself can't be used, or nobody can still get it. */
   const wrong = () => !["empty", "checking", "unchecked", "paused"].includes(chosen().kind) && !anywhere();
-  const unchecked = () => props.retiredTld
+  const unchecked = () => needsChoice()
     ? props.tlds.some((tld) => props.answer(tld).kind === "unchecked")
     : chosen().kind === "unchecked";
   const message = () => {
@@ -64,6 +65,7 @@ export function ChooseHandleOnTld(props: {
   };
   const line = () => {
     const answer = chosen();
+    if (!props.tld && !props.retiredTld) return nameText("where");
     if (props.retiredTld) {
       if (!props.tlds.includes(props.tld)) return nameText("retired", { tld: `.${props.retiredTld}` });
       if (answer.kind === "available" || answer.kind === "priced") return nameText("where");

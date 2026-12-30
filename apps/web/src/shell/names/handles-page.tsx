@@ -163,7 +163,7 @@ export function HandlesPage(props: HandlesPageProps) {
     }, delayMs);
   };
 
-  const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>): Promise<MemberNamesSnapshot> => {
+  const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>, idleOnly = false): Promise<MemberNamesSnapshot> => {
     clearCatchUpTimer();
     const controller = new AbortController();
     refreshController = controller;
@@ -228,8 +228,13 @@ export function HandlesPage(props: HandlesPageProps) {
               if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
-          const pending = pendingForSession(claimSession, mine, untrack(claimOpen));
-          if (pending) claimSession.resumePending(pending, tldsView.tlds);
+          const sheetOpen = untrack(claimOpen);
+          // A read requested by erasing a draft must not take over a subsequent edit.
+          const editing = sheetOpen && (claimSession.draftTld || claimSession.explicitTld);
+          if (!idleOnly || !editing || claimSession.isActive()) {
+            const pending = pendingForSession(claimSession, mine, sheetOpen);
+            if (pending) claimSession.resumePending(pending, tldsView.tlds);
+          }
         }
       } catch (error: unknown) {
         failed = true;
@@ -314,7 +319,7 @@ export function HandlesPage(props: HandlesPageProps) {
       }
       return queuedFollowUp.promise;
     }
-    return startRefreshRun();
+    return startRefreshRun(undefined, options?.idleOnly);
   };
 
   // Page owns the active claim session and polling; claim events trigger serialized refresh().

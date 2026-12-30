@@ -1638,6 +1638,145 @@ describe("HandlesPage", () => {
     },
   );
 
+  test.each(["subset", "opening", "one", "resume", "signed", "gone", "edit", "explicit"] as const)(
+    "an open handle survives TLD changes across completed refreshes (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const opening = scenario === "opening" || scenario === "one";
+      let rows = opening ? ["harbor"] : scenario === "subset" ? ["harbor", "lights", "tide"] : ["harbor", "lights"];
+      let paused = false;
+      let settled = false;
+      let royaltyBps = 500;
+      let pending = false;
+      let hold = false;
+      let release!: () => void;
+      const signed = makeClaim({ tld: "lights", label: "wavecrest" });
+      const { fetchMock, requests } = createTransport((req) => {
+        const url = new URL(req.url, "https://community.example");
+        const tlds = rows.map((tld, order) => ({ tld, order, claimsEnabled: tld !== "harbor" || !paused }));
+        if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
+        if (url.pathname.endsWith("/mine")) {
+          const claim = !pending ? null : scenario === "signed" ? signed : { ...signed, transactionHash: null };
+          const result = jsonResponse({
+            schema: "pirate.v4-name-mine/1", tld: rows[0] ?? "", claim: rows[0] === "lights" ? claim : null,
+            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : null })),
+          });
+          if (hold) return new Promise<Response>((resolve) => { release = () => resolve(result); });
+          return result;
+        }
+        if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: settled }));
+        if (url.pathname.endsWith("/quote")) {
+          return jsonResponse(makeQuote({ tld: url.searchParams.get("tld")!, label: url.searchParams.get("label")!, royaltyBps }));
+        }
+        if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
+        if (url.pathname.includes(REQUEST_ID)) return jsonResponse(signed);
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+        host,
+      ));
+      const advance = async (ms = 10) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        flush();
+      };
+      const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      const radios = () => document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+      const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
+      const posts = () => requests.filter((req) => req.method === "POST");
+      const reads = () => requests.filter((req) => req.url.endsWith("/mine")).length;
+      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      await advance();
+      if (opening) rows = [];
+      buttonByText(host, nameText("add", {}, "en"))!.click();
+      await advance();
+      if (opening || scenario === "subset") {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        if (scenario === "subset") {
+          rows = ["lights", "tide"];
+          await advance(1100);
+          expect(quotes("lights")).toHaveLength(2);
+        } else {
+          expect(quotes("harbor")).toHaveLength(0);
+        }
+        rows = scenario === "opening" ? ["harbor", "lights"] : ["lights"];
+        royaltyBps = 600;
+        await advance(2100);
+        expect(input()?.value).toBe("nightowl");
+        expect(radios()).toHaveLength(rows.length);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[0].checked).toBe(false);
+        expect(submit()?.disabled).toBe(true);
+        if (scenario === "opening") {
+          expect(quotes("harbor")).toHaveLength(1);
+          expect(quotes("lights")).toHaveLength(1);
+          pending = true;
+          await advance(2100);
+          expect(posts()).toHaveLength(0);
+          expect(input()?.value).toBe("nightowl");
+          expect(radios()[1].disabled).toBe(true);
+        }
+        radios()[0].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ label: "nightowl", tld: rows[0], maxRoyaltyBps: 600 });
+        if (scenario === "subset") expect(quotes("lights")).toHaveLength(3);
+        return;
+      }
+
+      if (scenario === "explicit") {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        radios()[1].click();
+        await advance();
+        radios()[0].click();
+        await advance();
+      } else {
+        paused = true;
+        await advance(1100);
+        setInputValue(input()!, "nightowl");
+        await advance();
+      }
+      paused = false;
+      pending = settled = true;
+      await advance(2100);
+      expect(input()?.value).toBe("nightowl");
+      expect(posts()).toHaveLength(0);
+      const before = reads();
+      if (scenario === "gone") pending = false;
+      hold = scenario === "edit";
+      setInputValue(input()!, "");
+      await advance();
+      expect(reads()).toBe(before + (scenario === "explicit" ? 0 : 1));
+      if (scenario === "edit") {
+        setInputValue(input()!, "newlabel");
+        release();
+      }
+      await advance(4100);
+      expect(reads()).toBe(before + (scenario === "explicit" ? 0 : 1));
+      if (scenario === "resume") {
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+      } else {
+        expect(posts()).toHaveLength(0);
+      }
+      if (scenario === "resume" || scenario === "signed") {
+        expect(requests.some((req) => req.method === "GET" && req.url.includes(REQUEST_ID))).toBe(true);
+        expect(document.body.textContent).toContain("wavecrest.lights");
+      } else {
+        expect(input()?.value).toBe(scenario === "edit" ? "newlabel" : "");
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(false);
+      }
+    },
+  );
+
   test("handles loading, failure/reload, primary switch, 409 conflict with notKept, grace rows, omitted Renew, and hidden onAdd", async () => {
     let failInitial = true;
     let conflictPrimary = false;
