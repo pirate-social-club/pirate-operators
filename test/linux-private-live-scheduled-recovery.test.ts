@@ -2777,8 +2777,11 @@ test("End returning 503 before grace expiry settles identical closing playlist o
   const replayText = await replay.text();
   assert.equal(replay.status, 200, replayText);
   assert(replayText.includes("#EXT-X-ENDLIST"));
-  assert(replayText.includes(sha256(segBytes(1))), "replay must include segment-1");
-  assert(replayText.includes(seg2Row.reference), "replay must include last piece segment-2");
+  assert(replayText.includes("segment-1.m4s"), "replay must include segment-1");
+  assert(replayText.includes("segment-2.m4s"), "replay must include last piece segment-2");
+  const seg2Read = await mf.dispatchFetch(site.origin + `/api/public/live/${broadcast.postId}/segment-2.m4s`);
+  assert.equal(seg2Read.status, 200);
+  assert.deepEqual(new Uint8Array(await seg2Read.arrayBuffer()), segBytes(2));
 
   await runUpgradeCheck(t, db, site.origin);
   await assertBackupCheckPasses(db, media, site.communityId, broadcast.id);
@@ -3004,7 +3007,7 @@ test("already-hanging Live heals on next round without resending, normal End sta
   const b1ReplayText = await b1Replay.text();
   assert.equal(b1Replay.status, 200, b1ReplayText);
   assert(b1ReplayText.includes("#EXT-X-ENDLIST"));
-  assert(b1ReplayText.includes(seg1Ref) && b1ReplayText.includes(seg2Ref) && b1ReplayText.includes(seg3Ref),
+  assert(b1ReplayText.includes("segment-1.m4s") && b1ReplayText.includes("segment-2.m4s") && b1ReplayText.includes("segment-3.m4s"),
     "healed replay must include all 3 segments");
   await runUpgradeCheck(t, db, site.origin);
   await assertBackupCheckPasses(db, media, site.communityId, b1.id);
@@ -3030,7 +3033,7 @@ test("already-hanging Live heals on next round without resending, normal End sta
   const b2Replay = await mf.dispatchFetch(site.origin + `/api/public/live/${b2Start.broadcast.postId}/live.m3u8`);
   const b2ReplayText = await b2Replay.text();
   assert.equal(b2Replay.status, 200, b2ReplayText);
-  assert(b2ReplayText.includes("#EXT-X-ENDLIST") && b2ReplayText.includes(seg1Ref) && b2ReplayText.includes(seg2Ref));
+  assert(b2ReplayText.includes("#EXT-X-ENDLIST") && b2ReplayText.includes("segment-1.m4s") && b2ReplayText.includes("segment-2.m4s"));
   const socAfterNormalEnd = bee.socPosts.length;
   await runTick();
   assert.equal(bee.socPosts.length, socAfterNormalEnd);
