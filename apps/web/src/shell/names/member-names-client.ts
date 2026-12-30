@@ -162,6 +162,7 @@ export interface MemberNamesClient {
   claimStatus(requestId: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
   resumeClaim(requestId: string, tld?: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
   holdings(signal?: AbortSignal): Promise<MemberHoldingsViewV5>;
+  clearPrimary(expectedSelectionRevision: number, signal?: AbortSignal): Promise<MemberPrimaryViewV5>;
   setPrimary(input: SetPrimaryNameInput, signal?: AbortSignal): Promise<MemberPrimaryViewV5>;
 }
 
@@ -424,7 +425,8 @@ function decodePrimarySelection(value: unknown): MemberPrimarySelectionViewV5 {
     !isDecimalString(value.expectedRecordVersion) ||
     !isAddress(value.chosenWallet) ||
     typeof value.selectionRevision !== "number" ||
-    !Number.isInteger(value.selectionRevision) ||
+    !Number.isSafeInteger(value.selectionRevision) ||
+    value.selectionRevision < 0 ||
     typeof value.chosenAtMs !== "number" ||
     !Number.isFinite(value.chosenAtMs)
   ) {
@@ -466,7 +468,8 @@ export function decodeHoldingsView(value: unknown): MemberHoldingsViewV5 {
     !Array.isArray(value.wallets) ||
     !value.wallets.every(isAddress) ||
     typeof value.selectionRevision !== "number" ||
-    !Number.isInteger(value.selectionRevision) ||
+    !Number.isSafeInteger(value.selectionRevision) ||
+    value.selectionRevision < 0 ||
     !Array.isArray(value.holdings)
   ) {
     throw invalidResponse();
@@ -485,7 +488,8 @@ export function decodePrimaryView(value: unknown): MemberPrimaryViewV5 {
     !isRecord(value) ||
     value.schema !== "pirate.v5-primary-handle/1" ||
     typeof value.selectionRevision !== "number" ||
-    !Number.isInteger(value.selectionRevision)
+    !Number.isSafeInteger(value.selectionRevision) ||
+    value.selectionRevision < 0
   ) {
     throw invalidResponse();
   }
@@ -501,7 +505,7 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
   const timeoutMs = options.timeoutMs ?? 10_000;
 
   async function request<T>(
-    method: "GET" | "POST" | "PUT",
+    method: "GET" | "POST" | "PUT" | "DELETE",
     path: string,
     decode: (value: unknown) => T,
     body?: unknown,
@@ -593,6 +597,12 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
     },
     holdings: (signal) =>
       request("GET", "/api/pirate-names/holdings", decodeHoldingsView, undefined, signal),
+    clearPrimary: async (expectedSelectionRevision, signal) => {
+      if (!Number.isSafeInteger(expectedSelectionRevision) || expectedSelectionRevision < 0) {
+        throw new MemberNamesError("request_conflict", 400);
+      }
+      return request("DELETE", "/api/pirate-names/primary", decodePrimaryView, { expectedSelectionRevision }, signal);
+    },
     setPrimary: (input, signal) =>
       request("PUT", "/api/pirate-names/primary", decodePrimaryView, input, signal),
   };

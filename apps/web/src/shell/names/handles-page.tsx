@@ -2,7 +2,7 @@
 // One serialized refresh() reads /mine then /holdings sequentially and is the ONLY writer of page state.
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
-import { HandlesList } from "./claim-names.tsx";
+import { HandlesList, type ClearNotice } from "./claim-names.tsx";
 import {
   ClaimHandleFlow,
   consumedClaimsFromMine,
@@ -27,9 +27,9 @@ import type { OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
 
 const DAY_MS = 86_400_000;
-/** Default growing pauses (~15 s total) when rechecking a lost PUT /primary answer. */
-const DEFAULT_LOST_PUT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
-/** After those: one read every 8 s for about a minute, in case the lost PUT is saved very late. */
+/** Default growing pauses (~15 s total) when rechecking a lost /primary answer. */
+const DEFAULT_LOST_WRITE_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
+/** After those: one read every 8 s for about a minute, in case the lost change is saved very late. */
 const LATE_READS = 8;
 
 export interface HandlesPageProps {
@@ -65,6 +65,8 @@ function chosenNameOf(holdings: MemberHoldingsViewV5 | null): string {
   return holdings.holdings.find((item) => item.isChosen)?.shownName ?? holdings.primary?.shownName ?? "";
 }
 
+type PageRead = NonNullable<Parameters<RefreshMemberNames>[0]> & { readonly handlesOnly?: boolean };
+
 interface Deferred<T> {
   readonly promise: Promise<T>;
   readonly resolve: (value: T) => void;
@@ -89,9 +91,13 @@ export function HandlesPage(props: HandlesPageProps) {
   const [shown, setShown] = createSignal("");
   const [notKept, setNotKept] = createSignal(false);
   const [claimOpen, setClaimOpen] = createSignal(false);
+  const [readFailed, setReadFailed] = createSignal(false);
+  const [refreshing, setRefreshing] = createSignal(false);
+  const [switching, setSwitching] = createSignal(false);
+  const [clearNotice, setClearNotice] = createSignal<ClearNotice | undefined>(undefined);
 
   let disposed = false;
-  let switching = false;
+  let pendingClear: { revision: number; acknowledged: boolean } | null = null;
   let readOwed = false;
   let retryAttempt = 0;
   let lastAppliedSnapshot: MemberNamesSnapshot | null = null;
@@ -99,9 +105,9 @@ export function HandlesPage(props: HandlesPageProps) {
   let lastNotKeptTarget: string | null = null;
   // Reads left after a lost choice was shown as failed: the server can still save it for a while.
   let lateReads = 0;
-  let lateReadPrePutRevision: number | null = null;
+  let lateReadPreWriteRevision: number | null = null;
   let settlePendingSwitchIfConfirmed: ((holdings: MemberHoldingsViewV5) => void) | null = null;
-  let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
+  let inFlightRun: { invalidated: boolean; handlesOnly: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
   let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
   let refreshController: AbortController | undefined;
   let switchController: AbortController | undefined;
@@ -137,7 +143,7 @@ export function HandlesPage(props: HandlesPageProps) {
       }, ms);
     });
 
-  const scheduleCatchUpIfNeeded = (lastRunFailed: boolean) => {
+  const scheduleCatchUpIfNeeded = (lastRunFailed: boolean, handlesOnly: boolean) => {
     clearCatchUpTimer();
     if (disposed) return;
     const trailing =
@@ -158,16 +164,20 @@ export function HandlesPage(props: HandlesPageProps) {
     catchUpTimer = setTimeout(() => {
       catchUpTimer = undefined;
       if (!disposed) {
-        void refresh({ invalidate: false }).catch(() => {});
+        void refresh({ handlesOnly: handlesOnly || late }).catch(() => {});
       }
     }, delayMs);
   };
 
-  const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>, idleOnly = false): Promise<MemberNamesSnapshot> => {
+  const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>, options: PageRead = {}): Promise<MemberNamesSnapshot> => {
     clearCatchUpTimer();
     const controller = new AbortController();
     refreshController = controller;
-    const run = { invalidated: false, promise: null as unknown as Promise<MemberNamesSnapshot> };
+    const run = {
+      invalidated: false,
+      handlesOnly: options.handlesOnly ?? false,
+      promise: null as unknown as Promise<MemberNamesSnapshot>,
+    };
 
     const execute = async (): Promise<MemberNamesSnapshot> => {
       let appliedSnapshot: MemberNamesSnapshot | null = null;
@@ -196,7 +206,9 @@ export function HandlesPage(props: HandlesPageProps) {
 
         if (!run.invalidated) {
           appliedSnapshot = { tlds: tldsView.tlds, mine, holdings };
+          const previousRevision = lastAppliedSnapshot?.holdings.selectionRevision;
           lastAppliedSnapshot = appliedSnapshot;
+          setReadFailed(false);
           readOwed = false;
           retryAttempt = 0;
           setTlds(tldsView.tlds);
@@ -206,37 +218,60 @@ export function HandlesPage(props: HandlesPageProps) {
           if (optimisticShown === null) {
             const serverChosen = chosenNameOf(holdings);
             setShown(serverChosen);
+            if (
+              pendingClear !== null &&
+              holdings.indexUpToDate &&
+              holdings.selectionRevision > pendingClear.revision &&
+              (serverChosen || (pendingClear.acknowledged && holdings.selectionRevision === pendingClear.revision + 1)) &&
+              !consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim))
+            ) {
+              // A newer choice can be invisible until its holder is indexed, even on a current index.
+              setClearNotice(serverChosen ? "clearChanged" : "cleared");
+              pendingClear = null;
+              clearRecheckTimer();
+            } else if (untrack(clearNotice) === "clearUnavailable") {
+              setClearNotice("clearUnconfirmed");
+            } else if ((serverChosen || holdings.selectionRevision !== previousRevision) && untrack(clearNotice) === "cleared") {
+              setClearNotice(undefined);
+            }
             if (lastNotKeptTarget !== null && serverChosen === lastNotKeptTarget) {
               lastNotKeptTarget = null;
               lateReads = 0;
-              lateReadPrePutRevision = null;
+              lateReadPreWriteRevision = null;
               setNotKept(false);
             } else if (
               lateReads > 0 &&
               holdings.indexUpToDate &&
-              lateReadPrePutRevision !== null &&
-              holdings.selectionRevision > lateReadPrePutRevision
+              pendingClear === null &&
+              lateReadPreWriteRevision !== null &&
+              holdings.selectionRevision > lateReadPreWriteRevision
             ) {
               lateReads = 0;
-              lateReadPrePutRevision = null;
+              lateReadPreWriteRevision = null;
             } else if (
               lateReads > 0 &&
               holdings.indexUpToDate &&
               !consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim))
             ) {
               lateReads -= 1;
-              if (lateReads === 0) lateReadPrePutRevision = null;
+              if (lateReads === 0) {
+                lateReadPreWriteRevision = null;
+                pendingClear = null;
+              }
             }
           }
           const sheetOpen = untrack(claimOpen);
           // A read requested by erasing a draft must not take over a subsequent edit.
           const editing = sheetOpen && (claimSession.draftTld || claimSession.explicitTld);
-          if (!idleOnly || !editing || claimSession.isActive()) {
+          // Active claims already receive observeMine above. Even a signed row can lead
+          // to a resume POST after expiry, so handle reads must not start recovery.
+          if (!run.handlesOnly && (!options.idleOnly || !editing || claimSession.isActive())) {
             const pending = pendingForSession(claimSession, mine, sheetOpen);
             if (pending) claimSession.resumePending(pending, tldsView.tlds);
           }
         }
       } catch (error: unknown) {
+        if (readOwed && !disposed && !run.invalidated) setReadFailed(true);
         failed = true;
         runError = error;
       } finally {
@@ -257,10 +292,10 @@ export function HandlesPage(props: HandlesPageProps) {
         } else if (queuedFollowUp) {
           const next = queuedFollowUp;
           queuedFollowUp = null;
-          void startRefreshRun(next).catch(() => {});
+          void startRefreshRun(next, { handlesOnly: run.handlesOnly }).catch(() => {});
         } else {
           // Reschedule whenever a state-change read is still owed or a consumed claim trails the index.
-          scheduleCatchUpIfNeeded(failed);
+          scheduleCatchUpIfNeeded(failed, run.handlesOnly);
         }
       }
 
@@ -302,14 +337,16 @@ export function HandlesPage(props: HandlesPageProps) {
   };
 
   /** Ordinary reads join. Explicit rechecks and writes request a fresh snapshot. */
-  const refresh: RefreshMemberNames = (options) => {
+  const refresh = (options: PageRead = {}): Promise<MemberNamesSnapshot> => {
     if (disposed) return Promise.reject(new MemberNamesError("aborted", 0));
-    const invalidate = options?.invalidate ?? false;
+    const invalidate = options.invalidate ?? false;
     if (invalidate) {
       readOwed = true;
     }
     if (inFlightRun) {
-      if (!invalidate && !options?.fresh) {
+      // Joined reads and their replacements also serve the read-only caller.
+      if (options.handlesOnly) inFlightRun.handlesOnly = true;
+      if (!invalidate && !options.fresh) {
         return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
       }
       inFlightRun.invalidated = true;
@@ -319,7 +356,7 @@ export function HandlesPage(props: HandlesPageProps) {
       }
       return queuedFollowUp.promise;
     }
-    return startRefreshRun(undefined, options?.idleOnly);
+    return startRefreshRun(undefined, options);
   };
 
   // Page owns the active claim session and polling; claim events trigger serialized refresh().
@@ -390,25 +427,100 @@ export function HandlesPage(props: HandlesPageProps) {
     );
   };
 
+  const startSwitch = () => {
+    setSwitching(true);
+    pendingClear = null;
+    setClearNotice(undefined);
+    lastNotKeptTarget = null;
+    lateReads = 0;
+    lateReadPreWriteRevision = null;
+    setNotKept(false);
+    const controller = new AbortController();
+    switchController = controller;
+    return controller;
+  };
+
+  const canClear = (view: MemberHoldingsViewV5 | null) =>
+    view?.indexUpToDate && view.primary !== null &&
+    view.primary.selectionRevision === view.selectionRevision &&
+    view.holdings.some((item) => item.isChosen && item.shownName === view.primary?.shownName);
+
+  const canClearDisplayed = (view: MemberHoldingsViewV5 | null) =>
+    !readFailed() && canClear(view) && chosenNameOf(view) === shown();
+
+  const readHandles = () => refresh({ invalidate: true, handlesOnly: true });
+
+  const refreshHandles = async () => {
+    if (refreshing() || switchController) return;
+    setRefreshing(true);
+    try {
+      await readHandles().catch(() => {});
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleClear = async () => {
+    const initial = lastAppliedSnapshot?.holdings;
+    if (switchController || refreshing() || !initial || !canClearDisplayed(initial)) return;
+    const controller = startSwitch();
+    const revision = initial.selectionRevision;
+    setClearNotice("checkingClear");
+    try {
+      if (readOwed) {
+        const synced = await readHandles().catch(() => null);
+        if (disposed) return;
+        // Never retarget a click to the revision of a newly completed claim.
+        if (!synced || !canClear(synced.holdings) || synced.holdings.selectionRevision !== revision) {
+          setClearNotice(synced ? "clearChanged" : "clearUnconfirmed");
+          return;
+        }
+      }
+
+      let acknowledged = false;
+      try {
+        const reply = await props.client.clearPrimary(revision, controller.signal);
+        acknowledged = reply.primary === null && reply.selectionRevision === revision + 1;
+      } catch (error) {
+        if (disposed) return;
+        if (error instanceof MemberNamesError && error.status >= 400 && error.status < 500) {
+          setClearNotice(error.status === 409 ? "clearChanged" : "clearUnconfirmed");
+          await readHandles().catch(() => {});
+          return;
+        }
+      }
+      // A missing reply and a successful DELETE both need independent readback.
+      if (disposed) return;
+      pendingClear = { revision, acknowledged };
+      if (!acknowledged) setClearNotice("clearUnconfirmed");
+      const backoff = props.lostPutBackoffMs ?? DEFAULT_LOST_WRITE_BACKOFF_MS;
+      for (const delay of [0, ...backoff]) {
+        if (delay) await waitDelay(delay);
+        if (disposed || pendingClear === null) return;
+        await readHandles().catch(() => {});
+        if (disposed || pendingClear === null) return;
+      }
+      setClearNotice(readOwed ? "clearUnavailable" : "clearUnconfirmed");
+      lateReads = LATE_READS;
+      lateReadPreWriteRevision = revision;
+      scheduleCatchUpIfNeeded(false, true);
+    } finally {
+      switchController = undefined;
+      setSwitching(false);
+    }
+  };
+
   const handleShow = (targetShownName: string) => {
-    if (switching) return;
+    if (switchController) return;
     const initial = lastAppliedSnapshot?.holdings ?? null;
     if (!initial) return;
     const initialTarget = initial.holdings.find((item) => item.shownName === targetShownName);
     if (!initialTarget || !initialTarget.selectable || initialTarget.status === "grace") return;
     if (shown() === targetShownName) return;
 
-    switching = true;
+    const controller = startSwitch();
     optimisticShown = targetShownName;
-    lastNotKeptTarget = null;
-    lateReads = 0;
-    lateReadPrePutRevision = null;
-    setNotKept(false);
     setShown(targetShownName);
-
-    switchController?.abort();
-    const controller = new AbortController();
-    switchController = controller;
 
     void (async () => {
       let current = initial;
@@ -417,7 +529,7 @@ export function HandlesPage(props: HandlesPageProps) {
       // Wait until no state-change read is owed so a stale expectedSelectionRevision is never sent.
       if (readOwed) {
         try {
-          const synced = await refresh({ invalidate: true });
+          const synced = await readHandles();
           if (disposed || switchController !== controller) return;
           current = synced.holdings;
           const refreshedTarget = current.holdings.find((item) => item.shownName === targetShownName);
@@ -457,7 +569,7 @@ export function HandlesPage(props: HandlesPageProps) {
         readOwed = true;
         optimisticShown = null;
         try {
-          await refresh({ invalidate: true });
+          await readHandles();
         } catch {
           // readOwed stays true so refresh() retries and the next switch waits for authoritative state.
         }
@@ -490,7 +602,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
         const isClear409 = error instanceof MemberNamesError && error.status === 409;
         const isLostAnswer = !(error instanceof MemberNamesError && error.status >= 400 && error.status < 500);
-        const backoff = isLostAnswer ? (props.lostPutBackoffMs ?? DEFAULT_LOST_PUT_BACKOFF_MS) : [];
+        const backoff = isLostAnswer ? (props.lostPutBackoffMs ?? DEFAULT_LOST_WRITE_BACKOFF_MS) : [];
         const totalAttempts = 1 + backoff.length;
 
         for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
@@ -508,7 +620,7 @@ export function HandlesPage(props: HandlesPageProps) {
             }
           }
           try {
-            const snap = await refresh({ invalidate: true });
+            const snap = await readHandles();
             if (disposed || switchController !== controller || settled) return;
             if (chosenNameOf(snap.holdings) === targetShownName) {
               settle(true);
@@ -531,8 +643,8 @@ export function HandlesPage(props: HandlesPageProps) {
           settle(false);
           if (isLostAnswer) {
             lateReads = LATE_READS;
-            lateReadPrePutRevision = prePutRevision;
-            scheduleCatchUpIfNeeded(false);
+            lateReadPreWriteRevision = prePutRevision;
+            scheduleCatchUpIfNeeded(false, true);
           }
         }
       }
@@ -540,7 +652,8 @@ export function HandlesPage(props: HandlesPageProps) {
       if (switchController === controller) {
         settlePendingSwitchIfConfirmed = null;
         optimisticShown = null;
-        switching = false;
+        switchController = undefined;
+        setSwitching(false);
       }
     });
   };
@@ -554,6 +667,12 @@ export function HandlesPage(props: HandlesPageProps) {
           names={ownedNames()}
           shown={shown()}
           onShow={handleShow}
+          onClear={canClearDisplayed(holdingsView()) ? handleClear : undefined}
+          onRefresh={readFailed() || clearNotice() === "clearUnconfirmed" || clearNotice() === "clearChanged"
+            ? refreshHandles : undefined}
+          refreshing={refreshing()}
+          switching={switching()}
+          clearNotice={clearNotice() ?? (readFailed() && !notKept() ? "clearUnavailable" : undefined)}
           onAdd={canAdd() ? () => setClaimOpen(true) : undefined}
           market={props.market}
           state={loadState()}
