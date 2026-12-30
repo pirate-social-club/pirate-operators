@@ -2495,17 +2495,19 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.textContent).toContain("Not confirmed yet");
 
     // Rule 4 & Clarification A: While still on block 100, Save again is disabled (onAgain=undefined) -> ZERO new preview!
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCount2).toBe(1);
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Safe block advances to 101 -> calm unsure poll reads block 101 (still ZERO preview until Save again is clicked!).
+    // Safe block advances to 101 -> calm unsure poll reads block 101 and enables Save again (still ZERO preview until clicked!).
     serverBlock2 = "101";
     serverHash2 = TX_HASH_1;
     await vi.advanceTimersByTimeAsync(100);
     await settle();
     expect(previewCount2).toBe(1);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCount2).toBe(2);
@@ -3156,7 +3158,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Clicking Save again at block 100 is inert (onAgain is undefined) -> ZERO new preview!
+    // Clicking Save again at block 100 is disabled (onAgain is undefined) -> ZERO new preview!
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(1);
@@ -3172,9 +3175,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(previewCalls).toBe(1);
     expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
 
-    // Reopen sheet -> calm poll reads block 101 -> Save again now works -> old wallet 4001 is a complete NO-OP!
+    // Reopen sheet -> calm poll reads block 101 -> Save again is now enabled -> old wallet 4001 is a complete NO-OP!
     findButtonByText(host, /^Save$/u).click();
     await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(40);
     expect(previewCalls).toBe(2);
@@ -3532,9 +3536,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       initialView: { page: "tld", tld: "harbor" },
     });
 
-    // Open unsure sheet -> first calm policy read hits 503 -> Save again stays disabled (inert), uncertain record intact!
+    // Open unsure sheet -> first calm policy read hits 503 -> Save again stays disabled, uncertain record intact!
     findButtonByText(host, /Saving…/u).click();
     await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(0);
@@ -3543,6 +3548,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     // Next calm poll succeeds at block 101 -> Save again is now enabled, gets new preview (never reuses old plan), and completes!
     await vi.advanceTimersByTimeAsync(100);
     await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(60);
     expect(previewCalls).toBe(1);
