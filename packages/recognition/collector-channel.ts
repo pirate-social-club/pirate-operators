@@ -75,22 +75,10 @@ export async function verifyCollectorProof(selection: CollectorSelection, path: 
 
 export async function collectorPost(selection: CollectorSelection, signer: Signer, send: CollectorSend,
   path: string, init: RequestInit) {
-  let request: Request, challenge: Request;
-  try {
-    request = new Request(collectorUrl(selection, path), { ...init, method: "POST", redirect: "error" });
-    challenge = new Request(collectorUrl(selection, "/challenge" + path), {
-      method: "POST", signal: request.signal, redirect: "error",
-    });
-  } catch (error) {
-    if (path === "/open") console.error("collector open request construction", {
-      typeError: error instanceof TypeError,
-      redirect: error instanceof Error && /redirect/i.test(error.message),
-      mode: error instanceof Error && /error/i.test(error.message),
-      manual: error instanceof Error && /manual/i.test(error.message),
-    });
-    throw error;
-  }
-  const response = await send(challenge);
+  const request = new Request(collectorUrl(selection, path), { ...init, method: "POST", redirect: "error" });
+  const response = await send(new Request(collectorUrl(selection, "/challenge" + path), {
+    method: "POST", signal: request.signal, redirect: "error",
+  }));
   if (!response.ok) return response;
   const bytes = await readCanonicalBytes(response, 512, request.signal);
   request.headers.set(proofHeader, await collectorProof(selection, signer, path, request.headers,
