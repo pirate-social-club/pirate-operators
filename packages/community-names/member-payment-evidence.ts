@@ -16,6 +16,7 @@ import {
 import {
   CanonicalTransactionError,
   canonicalReceiptTransaction,
+  isBlockHash,
   isEarlyReceipt,
 } from "../community/canonical-transaction.ts";
 import { checkReceiptPin, type ReceiptPin } from "./receipt-pin.ts";
@@ -273,45 +274,64 @@ export async function verifyCanonicalStepReceipt(
   safeClient: PublicClient, safeHeadNumber: bigint, intent: MemberPaymentIntentRecord,
   expectedStep: UnsignedPaymentStep, txHash: Hex,
 ): Promise<CanonicalReceiptOutcome> {
+  return verifyIssuedStepReceipt(safeClient, safeHeadNumber, [{ intent, step: expectedStep }], txHash);
+}
+
+// Read the transaction once and compare it only with calls already issued
+// when the hash arrived. Never choose between indistinguishable handouts.
+export async function verifyIssuedStepReceipt(
+  safeClient: PublicClient, safeHeadNumber: bigint,
+  issued: readonly { intent: MemberPaymentIntentRecord; step: UnsignedPaymentStep }[], txHash: Hex,
+): Promise<CanonicalReceiptOutcome & { issuedIndex?: number }> {
+  const waiting = { state: "waiting", reason: "receipt_unconfirmed" } as const;
   let receipt: TransactionReceipt | null = null;
-  try { receipt = await safeClient.getTransactionReceipt({ hash: txHash }); } catch { return { state: "waiting", reason: "receipt_unconfirmed" }; }
-  if (!receipt || isEarlyReceipt(receipt) || receipt.blockNumber > safeHeadNumber) return { state: "waiting", reason: "receipt_unconfirmed" };
+  try { receipt = await safeClient.getTransactionReceipt({ hash: txHash }); } catch { return waiting; }
+  if (!receipt || isEarlyReceipt(receipt) || receipt.blockNumber > safeHeadNumber) return waiting;
 
   let matched: Awaited<ReturnType<typeof canonicalReceiptTransaction>>;
   try {
     matched = await canonicalReceiptTransaction(safeClient, { hash: txHash, receipt, head: safeHeadNumber });
   } catch (error) {
-    if (error instanceof CanonicalTransactionError) return { state: "waiting", reason: "receipt_unconfirmed" };
+    if (error instanceof CanonicalTransactionError) return waiting;
     throw error;
   }
 
   const { transaction: tx } = matched;
   const txTo = tx.to ? getAddress(tx.to) : zeroAddress;
-  if (receipt.blockNumber < intent.pinnedBlockNumber ||
-      (tx.chainId !== undefined && tx.chainId !== expectedStep.chainId) || getAddress(tx.from) !== getAddress(expectedStep.from) ||
-      txTo !== getAddress(expectedStep.to) || tx.value !== 0n || tx.input.toLowerCase() !== expectedStep.data.toLowerCase()) {
-    return { state: "mismatch", reason: "transaction_mismatch" };
+  let issuedIndex = -1;
+  for (const [index, { intent, step }] of issued.entries()) {
+    if (receipt.blockNumber < intent.pinnedBlockNumber ||
+        (tx.chainId !== undefined && tx.chainId !== step.chainId) || getAddress(tx.from) !== getAddress(step.from) ||
+        txTo !== getAddress(step.to) || tx.value !== 0n || tx.input.toLowerCase() !== step.data.toLowerCase()) continue;
+    if ((step.kind === "reset" || step.kind === "approve") &&
+        (!intent.latestPin || !isBlockHash(intent.latestPin.hash) || !isBlockHash(intent.pinnedBlockHash) ||
+         intent.latestPin.number < intent.pinnedBlockNumber)) return waiting;
+    if (intent.latestPin) {
+      const result = await checkReceiptPin(safeClient, safeHeadNumber, receipt, intent.latestPin, {
+        number: intent.pinnedBlockNumber, hash: intent.pinnedBlockHash,
+      });
+      if (result === "waiting") return waiting;
+      if (result === "mismatch") continue;
+    }
+    if (issuedIndex !== -1) return waiting;
+    issuedIndex = index;
   }
-
-  if (intent.latestPin) {
-    const result = await checkReceiptPin(safeClient, safeHeadNumber, receipt, intent.latestPin, {
-      number: intent.pinnedBlockNumber, hash: intent.pinnedBlockHash,
-    });
-    if (result === "waiting") return { state: "waiting", reason: "receipt_unconfirmed" };
-    if (result === "mismatch") return { state: "mismatch", reason: "transaction_mismatch" };
-  }
+  if (issuedIndex === -1) return { state: "mismatch", reason: "transaction_mismatch" };
+  const { intent, step: expectedStep } = issued[issuedIndex]!;
 
   const baseProof = {
     stepKind: expectedStep.kind, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash,
     transactionIndex: receipt.transactionIndex, txHash,
   };
   if (receipt.status === "reverted") return { state: "reverted", proof: { ...baseProof, reverted: true } };
-  if (receipt.status !== "success") return { state: "waiting", reason: "receipt_unconfirmed" };
-  if (!verifyOrderedLogs(receipt)) return { state: "mismatch", reason: "transaction_mismatch" };
+  if (receipt.status !== "success") return waiting;
 
   const signer = getAddress(intent.signerWallet);
   const registry = getAddress(intent.registry);
   if (expectedStep.kind === "reset" || expectedStep.kind === "approve") {
+    // A matching token call with incomplete or contradictory event
+    // evidence is unresolved, even if another candidate succeeded.
+    if (!verifyOrderedLogs(receipt)) return waiting;
     const want = expectedStep.kind === "reset" ? 0n : (expectedStep.amount ?? intent.totalCost);
     const asset = getAddress(intent.usdmAsset);
     let sawApproval = false;
@@ -321,14 +341,15 @@ export async function verifyCanonicalStepReceipt(
         const d = decodeEventLog({ abi: ERC20_PAYMENT_ABI, data: log.data, topics: log.topics, strict: true });
         if (d.eventName !== "Approval" || sawApproval || getAddress(d.args.owner) !== signer ||
             getAddress(d.args.spender) !== registry || d.args.value !== want) {
-          return { state: "mismatch", reason: "transaction_mismatch" };
+          return waiting;
         }
         sawApproval = true;
-      } catch { return { state: "mismatch", reason: "transaction_mismatch" }; }
+      } catch { return waiting; }
     }
-    return sawApproval ? { state: "confirmed", proof: { ...baseProof, reverted: false } } : { state: "mismatch", reason: "transaction_mismatch" };
+    return sawApproval ? { state: "confirmed", issuedIndex, proof: { ...baseProof, reverted: false } } : waiting;
   }
 
+  if (!verifyOrderedLogs(receipt)) return { state: "mismatch", reason: "transaction_mismatch" };
   if (expectedStep.kind === "register") {
     const expectedNameKey = sharedNameKeyFor(intent.namespaceId, intent.label);
     const expectedTokenId = sharedTokenIdFor(expectedNameKey, intent.generation);

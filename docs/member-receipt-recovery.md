@@ -9,22 +9,28 @@ an allowance transaction is waiting, `pendingTxHash` identifies it. The
 `pendingTxHashes` list, settlement claims and `confirmedSteps` are reserved
 for registration and renewal.
 
-Each allowance call keeps the hashes submitted for it. Resume checks canonical
-inclusion, the exact call and the token event at the safe head. A mismatched
-submission returns a conflict. The member can supply the correct hash for
-that call. Only one matching success with every other candidate accounted for
-allows another instruction. A missing original still blocks progress after a
-replacement, even if the allowance changed. A rollback can put an earlier
-step back into waiting. A verified revert reports the failure. Only a
-separately verified final receipt can settle a payment.
+Resume checks the exact call and its receipt against the instructions
+already issued when the hash arrived. A delayed reset can still match its
+original handout after the member loses the response containing the next
+approval. A hash cannot confirm a later instruction. An unrelated transaction
+returns a conflict and the member can submit the correct hash.
+
+A missing original, ambiguous handout or exact token call with incomplete
+or contradictory events stays unresolved even if another candidate succeeds.
+A rollback can put an earlier step back into waiting. A verified revert
+reports the failure. Only a separately verified final receipt can settle a
+payment. If that receipt disappears, resume checks even the hashes received
+during an allowance step for a replacement debit. Both settlement claims
+remain permanent.
 
 Expiry stops new instructions. It cannot cancel a token approval. A late
 receipt can therefore leave a residual allowance on an expired quote. A
 retired or superseded enrollment only permits the existing historical lookup
 of a previously claimed final payment.
 
-The two SQLite tables are unchanged. The new progress JSON holds up to eight
-allowance hashes per quote. An additional hash is refused without eviction.
+The two SQLite tables are unchanged. The progress JSON holds up to eight
+allowance handouts and eight candidate hashes per quote. Neither limit evicts
+earlier entries.
 Older rows start with no recorded submissions and use the original quote
 pins for an outstanding call. Missing pins cannot prove approval progress.
 An older writer can discard this added state. Do not mix writer versions.

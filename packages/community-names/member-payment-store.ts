@@ -14,8 +14,8 @@ import type {
 export type MemberPaymentStatus = "open" | "settled" | "reverted" | "expired" | "conflict";
 export const MAX_PENDING_TX_HASHES = 8;
 
-// One group per issued allowance call. Recheck even earlier groups before
-// issuing another call, since a receipt can disappear after a fork.
+// Keep even handouts with no submissions. A hash received during a
+// handout can belong to any previously issued call on this quote.
 export interface ApprovalAttempt {
   readonly step: UnsignedPaymentStep;
   readonly hashes: readonly Hex[];

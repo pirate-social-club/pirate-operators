@@ -7,12 +7,12 @@ import { isDeepStrictEqual } from "node:util";
 import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import {
   BUY_PUBLICATION_DISCLOSURE, ERC20_PAYMENT_ABI, HOLDER_BINDING_DISCLOSURE, MEMBER_PAYMENT_V5_ABI,
-  encodeApproveStep, encodeRegisterStep, encodeRenewStep, encodeResetStep, simulateUnsignedStep, verifyCanonicalStepReceipt,
+  encodeApproveStep, encodeRegisterStep, encodeRenewStep, encodeResetStep, simulateUnsignedStep, verifyCanonicalStepReceipt, verifyIssuedStepReceipt,
   type BuyChoiceMetadata, type ConfirmedPaymentStepProof, type DecodedSimulationFailure,
   type MemberPaymentIntentRecord, type UnsignedPaymentStep,
 } from "../packages/community-names/member-payment-evidence.ts";
 import { isBlockHash } from "../packages/community/canonical-transaction.ts";
-import { MAX_PENDING_TX_HASHES, type MemberPaymentStore, type StoredMemberPaymentIntent } from "../packages/community-names/member-payment-store.ts";
+import { MAX_PENDING_TX_HASHES, type ApprovalAttempt, type MemberPaymentStore, type StoredMemberPaymentIntent } from "../packages/community-names/member-payment-store.ts";
 import { formatShownName, parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
 import type { AuthorityStateV4 } from "../packages/community-names/v4-claims.ts";
@@ -530,22 +530,29 @@ function isAllowanceCall(step: UnsignedPaymentStep | null): step is UnsignedPaym
   return step?.kind === "reset" || step?.kind === "approve";
 }
 
-// Record untrusted submissions before the first source read. A concurrent
-// resume using the previous version must lose its write before returning a call.
-function rememberApproval(store: MemberPaymentStore, record: StoredMemberPaymentIntent, hash: Hex) {
-  const { intent, progress } = record;
+// The first allowance call has the quote's own receipt boundaries. Preserve
+// those even if the next instruction is issued before its hash arrives.
+function issuedAllowances({ intent, progress }: StoredMemberPaymentIntent): readonly ApprovalAttempt[] {
+  if (progress.approvalAttempts?.length) return progress.approvalAttempts;
   const step = progress.handedOutStep;
-  const attempts = progress.approvalAttempts ?? [];
-  if (!isAllowanceCall(step) || progress.claimedPaymentTxHash || attempts.some(a => a.hashes.includes(hash))) return record;
+  if (!isAllowanceCall(step)) return [];
+  const { pinnedBlockNumber, pinnedBlockHash, latestPin } = intent;
+  return [{ step, hashes: [], pins: { pinnedBlockNumber, pinnedBlockHash, latestPin } }];
+}
+
+// The group marks which handouts existed at submission. The receipt
+// identifies the call. Save before chain reads to invalidate stale responses.
+function rememberApproval(store: MemberPaymentStore, record: StoredMemberPaymentIntent, hash: Hex) {
+  const attempts = issuedAllowances(record);
+  const current = attempts.at(-1);
+  if (!current || record.progress.claimedPaymentTxHash || attempts.some(a => a.hashes.includes(hash))) return record;
+  const step = record.progress.handedOutStep;
+  if (isAllowanceCall(step) && !isDeepStrictEqual(current.step, step)) throw new PaymentApiError(409, "progress_changed");
   if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES) {
     throw new PaymentApiError(409, "too_many_pending_transactions");
   }
-  const { pinnedBlockNumber, pinnedBlockHash, latestPin } = intent;
-  // The first call (also on pre-upgrade rows) carries the quote's pins.
-  const current = attempts.at(-1) ?? { step, hashes: [], pins: { pinnedBlockNumber, pinnedBlockHash, latestPin } };
-  if (!isDeepStrictEqual(current.step, step)) throw new PaymentApiError(409, "progress_changed");
   const saved = store.advance(record, {
-    ...progress, approvalAttempts: [...attempts.slice(0, -1), { ...current, hashes: [...current.hashes, hash] }],
+    ...record.progress, approvalAttempts: [...attempts.slice(0, -1), { ...current, hashes: [...current.hashes, hash] }],
   });
   if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
   return saved.record;
@@ -585,14 +592,16 @@ async function handleResume(
   const entrance = normalizedEntranceLabel(options, intent.tld);
   if (entrance !== null && intent.label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
 
-  if (submittedTxHash && isAllowanceCall(record.progress.handedOutStep)) {
+  const { handedOutStep, approvalAttempts, claimedPaymentTxHash, pendingTxHashes } = record.progress;
+  if (submittedTxHash && !claimedPaymentTxHash && !pendingTxHashes.includes(submittedTxHash) &&
+      (isAllowanceCall(handedOutStep) || approvalAttempts?.some(a => !a.hashes.length))) {
     const current = readScopedTld(options, intent.tld);
     if (current.retired || current.enrollmentEpoch !== intent.enrollmentEpoch) {
       throw unresolvedPayment(intent, current.retired ? "tld_retired" : "enrollment_changed");
     }
     record = rememberApproval(options.store, record, submittedTxHash);
   }
-  const attempts = record.progress.approvalAttempts ?? [];
+  const attempts = issuedAllowances(record);
   const submittedFinalHash = submittedTxHash && !attempts.some(a => a.hashes.includes(submittedTxHash)) ? submittedTxHash : null;
 
   return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize: finish }) => {
@@ -647,7 +656,9 @@ async function handleResume(
         await finalize();
         return formatSettledJson(record!, outcomeA.proof, allowance, paymentTokenDecimals, currentState);
       }
-      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, claimedA);
+      // A same-nonce replacement may still be among the unclassified
+      // submissions from an earlier allowance handout.
+      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, claimedA, attempts.flatMap(a => a.hashes));
       if (repl.confirmed.length > 0) {
         const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
@@ -691,38 +702,42 @@ async function handleResume(
     const mismatches: Hex[] = [];
     let unresolved: Hex | undefined;
     let rejected = false;
-    let previousProof: ConfirmedPaymentStepProof | undefined;
     let reverted: ConfirmedPaymentStepProof | undefined;
-    for (const { step, hashes, pins } of attempts) {
-      if (!hashes.length) continue;
+    const proofs = new Map<number, ConfirmedPaymentStepProof>();
+    const unmatched = new Set<number>();
+    const issued = attempts.map(({ step, pins }) => {
       if (!isAllowanceCall(step) || step.expectedAllowance === undefined ||
           !isDeepStrictEqual(step, selectNextStep(intent, step.expectedAllowance))) {
         throw new PaymentApiError(409, "payment_scope_mismatch");
       }
-      if (!pins.latestPin || !isBlockHash(pins.latestPin.hash) || !isBlockHash(pins.pinnedBlockHash) ||
-          pins.latestPin.number < pins.pinnedBlockNumber) {
-        unresolved ??= hashes[0];
+      const { pinnedBlockNumber, pinnedBlockHash, latestPin } = pins;
+      return { step, intent: { ...intent, pinnedBlockNumber, pinnedBlockHash, latestPin } };
+    });
+    for (const [index, { hashes }] of attempts.entries()) {
+      const eligible = issued.slice(0, index + 1);
+      for (const hash of hashes) {
+        const outcome = await verifyIssuedStepReceipt(v.reader.client, v.reader.block.number, eligible, hash);
+        if (outcome.state === "waiting") unresolved ??= hash;
+        else if (outcome.state === "mismatch") {
+          mismatches.push(hash);
+          unmatched.add(index);
+        } else if (outcome.state === "reverted") reverted = outcome.proof;
+        else if (outcome.issuedIndex === undefined || proofs.has(outcome.issuedIndex)) rejected = true;
+        else proofs.set(outcome.issuedIndex, outcome.proof);
+      }
+    }
+    let previousProof: ConfirmedPaymentStepProof | undefined;
+    for (const index of attempts.keys()) {
+      const proof = proofs.get(index);
+      if (!proof) {
+        if (unmatched.has(index)) rejected = true;
         continue;
       }
-      let matches = 0;
-      const { pinnedBlockNumber, pinnedBlockHash, latestPin } = pins;
-      const issued = { ...intent, pinnedBlockNumber, pinnedBlockHash, latestPin };
-      for (const hash of hashes) {
-        const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, issued, step, hash);
-        if (outcome.state === "waiting") unresolved ??= hash;
-        else if (outcome.state === "mismatch") mismatches.push(hash);
-        else if (outcome.state === "reverted") reverted = outcome.proof;
-        else {
-          const proof = outcome.proof;
-          if (previousProof && (proof.blockNumber < previousProof.blockNumber ||
-              (proof.blockNumber === previousProof.blockNumber && proof.transactionIndex <= previousProof.transactionIndex))) {
-            rejected = true;
-          }
-          previousProof = proof;
-          matches++;
-        }
+      if (previousProof && (proof.blockNumber < previousProof.blockNumber ||
+          (proof.blockNumber === previousProof.blockNumber && proof.transactionIndex <= previousProof.transactionIndex))) {
+        rejected = true;
       }
-      if (matches !== 1) rejected = true;
+      previousProof = proof;
     }
 
     // Check final receipts before expiry, including a real debit submitted
@@ -837,16 +852,15 @@ async function handleResume(
     await finalize();
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
-    const approvalAttempts = attempts.filter(a => a.hashes.length);
+    const approvalAttempts = [...attempts];
     if (isAllowanceCall(nextStep)) {
-      if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES) {
+      const previous = attempts.at(-1);
+      const replay = previous && !proofs.has(attempts.length - 1) && isDeepStrictEqual(previous.step, nextStep);
+      if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES ||
+          (!replay && attempts.length >= MAX_PENDING_TX_HASHES)) {
         return conflictJson("too_many_pending_transactions", allowance);
       }
-      const previous = attempts.at(-1);
-      // Replaying an unsubmitted instruction must not move its receipt boundary.
-      if (previous && !previous.hashes.length && isDeepStrictEqual(previous.step, nextStep)) {
-        approvalAttempts.push(previous);
-      } else if (attempts.length || !isDeepStrictEqual(record!.progress.handedOutStep, nextStep)) {
+      if (!replay) {
         approvalAttempts.push({
           step: nextStep, hashes: [], pins: {
             pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash,
