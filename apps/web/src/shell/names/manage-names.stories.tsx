@@ -36,7 +36,7 @@ const TLDS: readonly UsernameTld[] = [
 ];
 const PRICES: LengthPrices = [
   { first: "0" }, { first: "5" }, { first: "5" }, { first: "25" }, { first: "25" },
-  { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "500", after: "1,000" },
+  { first: "50", after: "100" }, { first: "100", after: "200" }, { first: "500", after: "1000" },
 ];
 const PREMIUM: readonly PremiumName[] = [
   { label: "dj", price: { first: "250" } }, { label: "radio", price: { first: "90", after: "180" } },
@@ -374,7 +374,7 @@ export const SixteenAtOnce: Story = {
     await expect(page.getByText("name16.harbor")).toBeInTheDocument();
   },
 };
-/** Many phones only offer a comma. 1,5 is one and a half, and a pasted 1,000 is a thousand. */
+/** A decimal comma works on phones. An ambiguous price needs clarification. */
 export const CommaInAPrice: Story = {
   name: "A price typed with a comma",
   globals: { viewport: { value: "phone", isRotated: false } },
@@ -384,11 +384,18 @@ export const CommaInAPrice: Story = {
     const field = await page.findByRole("textbox", { name: "First year, USDm" });
     await userEvent.clear(field);
     await userEvent.type(field, "25,5");
-    await expect(field).toHaveValue("25.5");
+    await expect(field).toHaveValue("25,5");
     await userEvent.clear(field);
     await userEvent.click(field);
     await userEvent.paste("1,000");
-    await expect(field).toHaveValue("1000");
+    await expect(field).toHaveValue("1,000");
+    await expect(page.getByText("1000 or 1.000?")).toBeVisible();
+    const done = page.getByRole("button", { name: "Done" });
+    await expect(done).toBeDisabled();
+    await userEvent.clear(field);
+    await userEvent.paste("1,000.00");
+    await expect(field).toHaveValue("1,000.00");
+    await expect(done).toBeEnabled();
     await userEvent.clear(field);
     await userEvent.type(field, "25,5");
     await userEvent.click(page.getByRole("button", { name: "Done" }));
