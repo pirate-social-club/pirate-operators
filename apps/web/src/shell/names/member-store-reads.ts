@@ -48,22 +48,28 @@ function wire(part: string) {
 
 // Enrolled TLDs may use international scripts outside the member label alphabet.
 function suffixWire(part: string) {
-  if (!part || /[\s./\\@:?#%\x00-\x1f\x7f]/.test(part)) return;
+  // Match parseTldLabel before URL conversion. Final sigma depends on context.
+  const trimmed = part.trim().toLowerCase().replace(/\.$/, "");
+  if (!trimmed || /[\s./\\@:?#%\x00-\x1f\x7f]/.test(trimmed)) return;
   try {
-    const host = new URL("https://a." + part).hostname;
-    if (host.startsWith("a.")) return host.slice(2);
+    const url = new URL("https://a." + trimmed);
+    if (url.pathname !== "/" || url.search || url.hash || !url.hostname.startsWith("a.")) return;
+    const ascii = url.hostname.slice(2);
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(ascii)) return;
+    if (ascii.slice(2, 4) === "--" && !ascii.startsWith("xn--")) return;
+    return ascii;
   } catch {
     return;
   }
 }
 
 export function lookup(input: string, enrolled: readonly Enrollment[], selected: string): Selection | undefined {
-  const parts = input.trim().split(".");
-  const label = wire(parts[0]!);
-  const tld = parts.length === 1 ? selected : suffixWire(parts[1]!);
+  const [name, ...suffix] = input.trim().split(".");
+  const label = wire(name);
+  const tld = suffix.length ? suffixWire(suffix.join(".")) : selected;
   const target = enrolled.find(row => row.tld === tld);
-  if (parts.length > 2 || !target || !label) return;
-  return { ...target, label, shownName: parts[0]!.toLowerCase() + "." + tld };
+  if (!target || !label) return;
+  return { ...target, label, shownName: name.toLowerCase() + "." + tld };
 }
 
 function check(condition: unknown): asserts condition {
