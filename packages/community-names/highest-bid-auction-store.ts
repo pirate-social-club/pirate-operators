@@ -33,8 +33,8 @@ export type HighestBidIntentPayload =
   | { readonly kind: "cancel"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string }
   | { readonly kind: "bid"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string; readonly years: number; readonly recipient: Address; readonly amount: bigint; readonly maxRenewalPrice: bigint; readonly maxRoyaltyBps: number; readonly deadline: bigint; readonly lotMaxRenewalPrice: bigint; readonly lotMaxRoyaltyBps: number; readonly lotHardEndTime: bigint }
   | { readonly kind: "settle"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly namespaceId: Hex; readonly label: string; readonly years: number; readonly mode: "settle" | "settleTo"; readonly recipient: Address; readonly expectedBid: bigint; readonly winnerMaxRenewalPrice: bigint; readonly winnerMaxRoyaltyBps: number }
-  | { readonly kind: "refundExpired"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly mode: "refundExpired" | "refundExpiredTo"; readonly to: Address | null; readonly expectedBidder: Address; readonly expectedBid: bigint; readonly expectedPending: bigint; readonly confirmSweepAllPending: boolean }
-  | { readonly kind: "claimRefund"; readonly to: Address; readonly expectedAmount: bigint; readonly confirmSweepAllPending: boolean };
+  | { readonly kind: "refundExpired"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly mode: "refundExpired" | "refundExpiredTo"; readonly to: Address | null; readonly expectedBidder: Address; readonly expectedBid: bigint; readonly expectedPending: bigint }
+  | { readonly kind: "claimRefund"; readonly to: Address; readonly expectedAmount: bigint };
 
 export type HighestBidIntentProgress = { readonly pendingTxHashes: readonly Hex[]; readonly claimedFinalTxHash: Hex | null };
 export type StoredHighestBidIntent = {

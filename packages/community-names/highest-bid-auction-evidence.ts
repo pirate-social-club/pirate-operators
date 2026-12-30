@@ -27,12 +27,9 @@ export const sharedHighestBidAuctionV5InitCode: Hex = rawArtifact.initCode;
 export const sharedHighestBidAuctionV5Build = Object.freeze({ ...rawArtifact.build });
 
 export const ERC20_MIN_ABI = parseAbi([
-  "function allowance(address owner, address spender) view returns (uint256)",
-  "function balanceOf(address owner) view returns (uint256)",
-  "function decimals() view returns (uint8)",
-  "function approve(address spender, uint256 amount) returns (bool)",
-  "event Approval(address indexed owner, address indexed spender, uint256 value)",
-  "event Transfer(address indexed from, address indexed to, uint256 value)",
+  "function allowance(address owner, address spender) view returns (uint256)", "function balanceOf(address owner) view returns (uint256)",
+  "function decimals() view returns (uint8)", "function approve(address spender, uint256 amount) returns (bool)",
+  "event Approval(address indexed owner, address indexed spender, uint256 value)", "event Transfer(address indexed from, address indexed to, uint256 value)",
 ]);
 
 export const MAX_SELL_PRICE = 5n * ((1n << 128n) - 1n);
@@ -65,6 +62,7 @@ export type ListedHighestBidLot = {
 };
 
 const COMBINED_ERROR_ABI: Abi = [...sharedHighestBidAuctionV5Abi, ...sharedRegistryV4Abi, ...ERC20_MIN_ABI];
+const LOT_CREATED_SELECTOR = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotCreated") as never);
 const LOT_SETTLED_SELECTOR = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "LotSettled") as never);
 const BID_PLACED_SELECTOR = toEventSelector(sharedHighestBidAuctionV5Abi.find((i) => i.type === "event" && i.name === "BidPlaced") as never);
 export const decodeUint256Result = (abi: Abi, functionName: string, data: Hex): bigint => BigInt(decodeFunctionResult({ abi, functionName, data }) as bigint);
@@ -90,22 +88,17 @@ export function computeExpectedHighestBidRuntimeCodeHash(registry: Address, paym
 }
 
 export async function verifyHighestBidAuctionContract(verified: VerifiedV5Source, auctionAddress: Address) {
-  const auction = requireNonzeroAddress(auctionAddress, "invalid_auction_address");
-  const code = await verified.reader.getCode(auction);
+  const auction = requireNonzeroAddress(auctionAddress, "invalid_auction_address"), code = await verified.reader.getCode(auction);
   requireV4(typeof code === "string" && code.length > 2 && code !== "0x", "auction_code_empty", "auction has no bytecode");
   const [boundRegistry, boundToken, minBidIncrement, paymentTokenDecimals] = (await Promise.all([
-    verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "registry"),
-    verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "paymentToken"),
-    verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "minBidIncrement"),
-    verified.reader.read(verified.source.constructor.paymentToken, ERC20_MIN_ABI, "decimals"),
+    verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "registry"), verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "paymentToken"),
+    verified.reader.read(auction, sharedHighestBidAuctionV5Abi, "minBidIncrement"), verified.reader.read(verified.source.constructor.paymentToken, ERC20_MIN_ABI, "decimals"),
   ])) as [Address, Address, bigint, number];
   requireV4(getAddress(boundRegistry) === verified.source.registry, "auction_registry_mismatch", "auction registry mismatch");
   requireV4(getAddress(boundToken) === verified.source.constructor.paymentToken, "auction_token_mismatch", "auction paymentToken mismatch");
-  const decimals = Number(paymentTokenDecimals);
+  const decimals = Number(paymentTokenDecimals), increment = BigInt(minBidIncrement), actualHash = keccak256(code as Hex).toLowerCase() as Hex;
   requireV4(Number.isSafeInteger(decimals) && decimals >= 0 && decimals <= 18, "invalid_payment_token_decimals", "decimals out of range");
-  const increment = BigInt(minBidIncrement);
   requireV4(increment === 5n * (10n ** BigInt(decimals)), "auction_increment_mismatch", "minBidIncrement mismatch");
-  const actualHash = keccak256(code as Hex).toLowerCase() as Hex;
   requireV4(actualHash === computeExpectedHighestBidRuntimeCodeHash(boundRegistry, boundToken, increment), "auction_bytecode_mismatch", "auction runtimeCodeHash mismatch");
   return { auction, paymentToken: verified.source.constructor.paymentToken, paymentTokenDecimals: decimals, minBidIncrement: increment, runtimeCodeHash: actualHash };
 }
@@ -143,42 +136,50 @@ export async function readHighestBidLot(reader: PinnedV4Reader, auction: Address
   };
 }
 
+async function scanAuctionLogs(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, topics: readonly unknown[]) {
+  const out: Array<{ topics: Hex[]; data: Hex; blockNumber: Hex; transactionHash: Hex }> = [];
+  for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
+    const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
+    const raw = (await reader.client.request({ method: "eth_getLogs", params: [{ address: auction, topics, fromBlock: numberToHex(start), toBlock: numberToHex(end) }] } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex; blockNumber: Hex; transactionHash: Hex }>;
+    for (const log of raw) if (!log.removed) out.push(log);
+  }
+  return out;
+}
+
 export async function findHighestBidLotSettledAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId?: bigint) {
   const out = new Map<bigint, { tokenId: bigint; recipient: Address; price: bigint }>();
   if (fromBlock > reader.block.number) return out;
   const topics = lotId !== undefined ? [LOT_SETTLED_SELECTOR, pad(numberToHex(lotId), { size: 32 })] : [LOT_SETTLED_SELECTOR];
-  for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
-    const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
-    const rawLogs = (await reader.client.request({ method: "eth_getLogs", params: [{ address: auction, topics, fromBlock: numberToHex(start), toBlock: numberToHex(end) }] } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex }>;
-    for (const log of rawLogs) {
-      if (log.removed) continue;
-      const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-      if (d.eventName === "LotSettled") {
-        const a = d.args as unknown as { lotId: bigint; tokenId: bigint; recipient: Address; price: bigint };
-        out.set(BigInt(a.lotId), { tokenId: BigInt(a.tokenId), recipient: getAddress(a.recipient), price: BigInt(a.price) });
-      }
+  for (const log of await scanAuctionLogs(reader, auction, fromBlock, topics)) {
+    const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+    if (d.eventName === "LotSettled") {
+      const a = d.args as unknown as { lotId: bigint; tokenId: bigint; recipient: Address; price: bigint };
+      out.set(BigInt(a.lotId), { tokenId: BigInt(a.tokenId), recipient: getAddress(a.recipient), price: BigInt(a.price) });
     }
   }
   return out;
 }
 
-export async function hasBidderPlacedMatchingBidAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId: bigint, bidder: Address, amount: bigint): Promise<boolean> {
-  if (fromBlock > reader.block.number) return false;
+export async function findMatchingBidTxAtSafe(
+  reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId: bigint, expectedLotHash: Hex, bidder: Address, amount: bigint,
+): Promise<{ ok: true; txHash: Hex | null } | { ok: false }> {
+  if (fromBlock > reader.block.number) return { ok: false };
+  const lotTopic = pad(numberToHex(lotId), { size: 32 });
+  let lotCreatedBlock: bigint | null = null;
+  for (const log of await scanAuctionLogs(reader, auction, fromBlock, [LOT_CREATED_SELECTOR, lotTopic])) {
+    const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+    if (d.eventName === "LotCreated" && (d.args as unknown as { lotHash: Hex }).lotHash.toLowerCase() === expectedLotHash.toLowerCase()) { lotCreatedBlock = BigInt(log.blockNumber); break; }
+  }
+  if (lotCreatedBlock === null) return { ok: false };
   const target = getAddress(bidder);
-  const topics = [BID_PLACED_SELECTOR, pad(numberToHex(lotId), { size: 32 }), pad(target, { size: 32 })];
-  for (let start = fromBlock; start <= reader.block.number; start += 10_000n) {
-    const end = start + 9_999n < reader.block.number ? start + 9_999n : reader.block.number;
-    const rawLogs = (await reader.client.request({ method: "eth_getLogs", params: [{ address: auction, topics, fromBlock: numberToHex(start), toBlock: numberToHex(end) }] } as never)) as Array<{ removed?: boolean; topics: Hex[]; data: Hex }>;
-    for (const log of rawLogs) {
-      if (log.removed) continue;
-      const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-      if (d.eventName === "BidPlaced") {
-        const a = d.args as unknown as { lotId: bigint; bidder: Address; amount: bigint };
-        if (BigInt(a.lotId) === lotId && getAddress(a.bidder) === target && BigInt(a.amount) === amount) return true;
-      }
+  for (const log of await scanAuctionLogs(reader, auction, lotCreatedBlock, [BID_PLACED_SELECTOR, lotTopic, pad(target, { size: 32 })])) {
+    const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
+    if (d.eventName === "BidPlaced") {
+      const a = d.args as unknown as { lotId: bigint; bidder: Address; amount: bigint };
+      if (BigInt(a.lotId) === lotId && getAddress(a.bidder) === target && BigInt(a.amount) === amount) return { ok: true, txHash: log.transactionHash.toLowerCase() as Hex };
     }
   }
-  return false;
+  return { ok: true, txHash: null };
 }
 
 export async function listHighestBidLotsAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, minBidIncrement: bigint, tldsByNamespace: ReadonlyMap<Hex, string>): Promise<ListedHighestBidLot[]> {
@@ -272,6 +273,7 @@ export async function verifyCanonicalHighestBidTx(
     const pinBlock = await reader.client.getBlock({ blockNumber: input.intent.pin.number }).catch(() => null);
     if (!pinBlock?.hash) return { status: "waiting", reason: "receipt_unconfirmed" };
     if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_at_or_before_pin" };
+    if (input.intent.payload.kind === "claimRefund") return { status: "reverted", step: "claimRefund", reason: "preview_replaced" };
   }
   const matched = input.candidates.find(
     (c) => (tx.chainId === undefined || Number(tx.chainId) === c.call.chainId) && getAddress(tx.from) === c.call.from &&
@@ -411,10 +413,9 @@ export async function verifyCanonicalHighestBidTx(
     if (matched.step === "refundExpiredTo") {
       const amt = claimedEv ? BigInt(claimedEv.amount) : 0n;
       const minExpected = payload.expectedBid + payload.expectedPending;
-      if (!claimedEv || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== payload.to || amt < minExpected ||
-        (payload.to !== scope.signerWallet && !payload.confirmSweepAllPending) ||
-        netDelta(scope.auction) !== -amt || netDelta(payload.to!) !== amt) return { status: "mismatch", reason: "refund_expired_verification_failed" };
-      return { status: "confirmed", confirmed, executedTerms: { kind: "refundExpired", lotId: payload.lotId, bidder: payload.expectedBidder, bidAmount: payload.expectedBid, claimedTo: payload.to, claimedAmount: amt, refundMode: "claimed" } };
+      if (!claimedEv || payload.to !== scope.signerWallet || getAddress(claimedEv.bidder) !== scope.signerWallet || getAddress(claimedEv.to) !== scope.signerWallet || amt < minExpected ||
+        netDelta(scope.auction) !== -amt || netDelta(scope.signerWallet) !== amt) return { status: "mismatch", reason: "refund_expired_verification_failed" };
+      return { status: "confirmed", confirmed, executedTerms: { kind: "refundExpired", lotId: payload.lotId, bidder: payload.expectedBidder, bidAmount: payload.expectedBid, claimedTo: scope.signerWallet, claimedAmount: amt, refundMode: "claimed" } };
     }
     const paidOk = Boolean(paidEv && BigInt(paidEv.lotId) === payload.lotId && getAddress(paidEv.bidder) === payload.expectedBidder && BigInt(paidEv.amount) === payload.expectedBid && netDelta(scope.auction) === -payload.expectedBid && netDelta(payload.expectedBidder) === payload.expectedBid);
     const credOk = Boolean(!paidEv && creditedEv && BigInt(creditedEv.lotId) === payload.lotId && getAddress(creditedEv.bidder) === payload.expectedBidder && BigInt(creditedEv.amount) === payload.expectedBid && netDelta(scope.auction) === 0n);
@@ -428,9 +429,9 @@ export async function verifyCanonicalHighestBidTx(
       if (d?.eventName !== "RefundClaimed") continue;
       const a = d.args as unknown as ClaimEv;
       const amt = BigInt(a.amount);
-      if (getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === payload.to && amt >= payload.expectedAmount && amt > 0n &&
-        (payload.to === scope.signerWallet || payload.confirmSweepAllPending) && netDelta(scope.auction) === -amt && netDelta(payload.to) === amt) {
-        return { status: "confirmed", confirmed, executedTerms: { kind: "claimRefund", bidder: scope.signerWallet, to: payload.to, amount: amt } };
+      if (payload.to === scope.signerWallet && getAddress(a.bidder) === scope.signerWallet && getAddress(a.to) === scope.signerWallet && amt >= payload.expectedAmount && amt > 0n &&
+        netDelta(scope.auction) === -amt && netDelta(scope.signerWallet) === amt) {
+        return { status: "confirmed", confirmed, executedTerms: { kind: "claimRefund", bidder: scope.signerWallet, to: scope.signerWallet, amount: amt } };
       }
     }
     return { status: "mismatch", reason: "claim_refund_verification_failed" };

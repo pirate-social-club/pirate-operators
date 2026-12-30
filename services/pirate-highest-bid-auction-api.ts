@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { getAddress, keccak256, stringToHex, zeroAddress, type Address, type Hex } from "viem";
 import {
   decodeUint256Result, encodeAllowanceCall, encodeBidCall, encodeCancelLotCall, encodeClaimRefundCall, encodeCreateLotCall,
-  encodeRefundExpiredCall, encodeSettleCall, ERC20_MIN_ABI, findHighestBidLotSettledAtSafe, hasBidderPlacedMatchingBidAtSafe,
+  encodeRefundExpiredCall, encodeSettleCall, ERC20_MIN_ABI, findHighestBidLotSettledAtSafe, findMatchingBidTxAtSafe,
   listHighestBidLotsAtSafe, LOT_STATUS, MAX_EXTENSION, MAX_SELL_PRICE, MAX_UINT64, readHighestBidLot, SETTLE_WINDOW,
   sharedHighestBidAuctionV5Abi, simulateHighestBidCall, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
   type OnChainHighestBidLot, type UnsignedAuctionCall,
@@ -42,28 +42,16 @@ const json = (v: unknown, status = 200, extra?: Record<string, string>) =>
 const isHex32 = (v: unknown): v is Hex => typeof v === "string" && /^0x[0-9a-fA-F]{64}$/.test(v);
 const requireHex32Nonzero = (v: unknown, name: string): Hex => { if (!isHex32(v) || /^0x0+$/i.test(v)) throw new ApiError(400, `invalid_${name}`); return v.toLowerCase() as Hex; };
 const MAX_UINT256 = (1n << 256n) - 1n;
-const parseBig = (v: unknown, name: string): bigint => {
-  const n = typeof v === "bigint" ? v : typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : typeof v === "string" && /^(0|[1-9][0-9]{0,77})$/.test(v) ? BigInt(v) : -1n;
-  if (n < 0n || n > MAX_UINT256) throw new ApiError(400, `invalid_${name}`);
-  return n;
-};
-const parseIntRange = (v: unknown, min: number, max: number, name: string): number => {
-  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min || v > max) throw new ApiError(400, `invalid_${name}`);
-  return v;
-};
+const parseBig = (v: unknown, name: string): bigint => { const n = typeof v === "bigint" ? v : typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : typeof v === "string" && /^(0|[1-9][0-9]{0,77})$/.test(v) ? BigInt(v) : -1n; if (n < 0n || n > MAX_UINT256) throw new ApiError(400, `invalid_${name}`); return n; };
+const parseIntRange = (v: unknown, min: number, max: number, name: string): number => { if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min || v > max) throw new ApiError(400, `invalid_${name}`); return v; };
 const parseRecipient = (v: unknown, fallback: Address, auction: Address, name: string): Address => {
   if (v === undefined || v === null) return fallback;
   if (typeof v !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(v)) throw new ApiError(400, `invalid_${name}`);
-  const addr = getAddress(v);
-  if (addr === zeroAddress || addr === auction) throw new ApiError(400, `invalid_${name}`);
-  return addr;
+  const addr = getAddress(v); if (addr === zeroAddress || addr === auction) throw new ApiError(400, `invalid_${name}`); return addr;
 };
-
 async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
-  const text = await request.text();
-  if (Buffer.byteLength(text, "utf8") > 32_768) throw new ApiError(413, "payload_too_large");
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new ApiError(400, "invalid_json"); }
+  const text = await request.text(); if (Buffer.byteLength(text, "utf8") > 32_768) throw new ApiError(413, "payload_too_large");
+  let parsed: unknown; try { parsed = JSON.parse(text); } catch { throw new ApiError(400, "invalid_json"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ApiError(400, "invalid_json");
   return parsed as Record<string, unknown>;
 }
@@ -165,9 +153,7 @@ function assertV5LiveConditions(ts: bigint, s: V5LiveState, auction: Address, ma
   if (s.primaryPrice !== NOT_FOR_SALE) throw new ApiError(409, "label_not_locked_for_auction");
   if (s.annualRenewalPrice > maxRenewal || s.royaltyBps > maxRoyalty) throw new ApiError(409, "cap_exceeded");
   if (s.generation === MAX_UINT64 || (s.tokenStatus !== NameStatusV5.Unknown && s.tokenStatus !== NameStatusV5.Released)) throw new ApiError(409, "label_not_available");
-  if (lot && (BigInt(s.authority.bindingRevision) !== lot.bindingRevision || s.authority.authorizationHash.toLowerCase() !== lot.authorizationHash || s.generation + 1n !== lot.expectedGeneration)) {
-    throw new ApiError(409, "lot_invalidated");
-  }
+  if (lot && (BigInt(s.authority.bindingRevision) !== lot.bindingRevision || s.authority.authorizationHash.toLowerCase() !== lot.authorizationHash || s.generation + 1n !== lot.expectedGeneration)) throw new ApiError(409, "lot_invalidated");
 }
 
 async function readBidState(reader: PinnedV4Reader, registry: Address, abi: Parameters<PinnedV4Reader["read"]>[1], auction: Address, paymentToken: Address, lotId: bigint, wallet: Address) {
@@ -204,14 +190,10 @@ function nextBidStep(paymentToken: Address, chainId: number, wallet: Address, au
 }
 
 export async function highestBidAuctionApi(request: Request, options: HighestBidAuctionApiOptions): Promise<Response | null> {
-  const url = new URL(request.url);
-  const path = url.pathname;
+  const url = new URL(request.url), path = url.pathname;
   const isList = path === "/api/pirate-names/highest-bid-auctions", isResume = path === "/api/pirate-names/highest-bid-auctions/resume", isClaimRefund = path === "/api/pirate-names/member/highest-bid-auctions/claim-refund";
-  const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/create$/.exec(path);
-  const cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
-  const bidMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/bid$/.exec(path);
-  const settleMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/settle$/.exec(path);
-  const refundExpiredMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/refund-expired$/.exec(path);
+  const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/create$/.exec(path), cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
+  const bidMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/bid$/.exec(path), settleMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/settle$/.exec(path), refundExpiredMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/refund-expired$/.exec(path);
   if (!isList && !isResume && !isClaimRefund && !createMatch && !cancelMatch && !bidMatch && !settleMatch && !refundExpiredMatch) return null;
 
   try {
@@ -380,6 +362,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     }
 
     if (refundExpiredMatch) {
+      if (body.to !== undefined && body.to !== null) throw new ApiError(400, "invalid_to");
       const lotId = BigInt(refundExpiredMatch[1]!), expectedLotHash = requireHex32Nonzero(body.expectedLotHash, "expected_lot_hash");
       const { v, auc: { auction, paymentToken }, latest } = await openHeads();
       const [safeLot, latestLot, safePending, latestPending] = await Promise.all([
@@ -395,23 +378,19 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (latestLot.bidCount === 0n) { await v.finish(); throw new ApiError(409, "no_bids_placed"); }
       const deadline = latestLot.endTime + SETTLE_WINDOW;
       if (v.reader.block.timestamp <= deadline || latest.block.timestamp <= deadline) { await v.finish(); throw new ApiError(409, "auction_window"); }
-      if (!isWinner && body.to !== undefined && body.to !== null) { await v.finish(); throw new ApiError(403, "forbidden"); }
       const mode: "refundExpired" | "refundExpiredTo" = isWinner ? "refundExpiredTo" : "refundExpired";
-      const to = isWinner ? parseRecipient(body.to, wallet, auction, "to") : null;
-      const pendingAmt = isWinner ? BigInt(latestPending) : 0n, totalSweep = latestLot.highestBid + pendingAmt;
-      const confirmSweep = body.confirmSweepAllPending === true;
-      if (isWinner && to !== wallet && !confirmSweep) { await v.finish(); return json({ error: "sweep_confirmation_required", bidAmount: latestLot.highestBid, pendingRefund: pendingAmt, totalSweepAmount: totalSweep }, 409); }
+      const to = isWinner ? wallet : null, pendingAmt = isWinner ? BigInt(latestPending) : 0n, totalSweep = latestLot.highestBid + pendingAmt;
       const call = encodeRefundExpiredCall(auction, source.chainId, wallet, lotId, mode, to);
       const sim = await simulateHighestBidCall(latest, call); if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
       if (mode === "refundExpiredTo" && decodeUint256Result(sharedHighestBidAuctionV5Abi, "refundExpiredTo", sim.data) !== totalSweep) { await v.finish(); throw new ApiError(409, "sweep_amount_mismatch"); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
-      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: latestLot.namespaceId, enrollmentEpoch: null, signerWallet: wallet }, { kind: "refundExpired", lotId, expectedLotHash, mode, to, expectedBidder: latestLot.highestBidder, expectedBid: latestLot.highestBid, expectedPending: pendingAmt, confirmSweepAllPending: confirmSweep }, { number: latest.block.number, hash: latest.block.hash });
+      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: latestLot.namespaceId, enrollmentEpoch: null, signerWallet: wallet }, { kind: "refundExpired", lotId, expectedLotHash, mode, to, expectedBidder: latestLot.highestBidder, expectedBid: latestLot.highestBid, expectedPending: pendingAmt }, { number: latest.block.number, hash: latest.block.hash });
       return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: mode, lotId, to, bidAmount: latestLot.highestBid, pendingRefund: pendingAmt, amount: totalSweep, sweepsAllPendingRefunds: isWinner, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (isClaimRefund) {
+      if (body.to !== undefined && body.to !== null) throw new ApiError(400, "invalid_to");
       const { v, auc: { auction, paymentToken }, latest } = await openHeads();
-      const to = parseRecipient(body.to, wallet, auction, "to");
       const [safePending, latestPending] = await Promise.all([
         v.reader.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [wallet]) as Promise<bigint>,
         latest.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [wallet]) as Promise<bigint>,
@@ -419,14 +398,12 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (BigInt(safePending) !== BigInt(latestPending)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", reason: "heads_unsettled" }); }
       const pendingAmt = BigInt(latestPending);
       if (pendingAmt === 0n) { await v.finish(); throw new ApiError(409, "no_refund_available"); }
-      const confirmSweep = body.confirmSweepAllPending === true;
-      if (to !== wallet && !confirmSweep) { await v.finish(); return json({ error: "sweep_confirmation_required", pendingRefund: pendingAmt, totalSweepAmount: pendingAmt }, 409); }
-      const call = encodeClaimRefundCall(auction, source.chainId, wallet, to);
+      const call = encodeClaimRefundCall(auction, source.chainId, wallet, wallet);
       const sim = await simulateHighestBidCall(latest, call); if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
       if (decodeUint256Result(sharedHighestBidAuctionV5Abi, "claimRefund", sim.data) !== pendingAmt) { await v.finish(); throw new ApiError(409, "sweep_amount_mismatch"); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
-      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: null, enrollmentEpoch: null, signerWallet: wallet }, { kind: "claimRefund", to, expectedAmount: pendingAmt, confirmSweepAllPending: confirmSweep }, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: "claimRefund", to, amount: pendingAmt, sweepsAllPendingRefunds: true, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: null, enrollmentEpoch: null, signerWallet: wallet }, { kind: "claimRefund", to: wallet, expectedAmount: pendingAmt }, { number: latest.block.number, hash: latest.block.hash });
+      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: "claimRefund", to: wallet, amount: pendingAmt, sweepsAllPendingRefunds: true, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     // POST /api/pirate-names/highest-bid-auctions/resume
@@ -480,6 +457,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     };
     const revertedFinal = uniqueHashes.some((h) => { const r = results.get(h); return r?.status === "reverted" && r.step !== "resetAllowance" && r.step !== "approveAllowance"; });
 
+    const waitHash = () => json({ status: "waiting", outcome: "waiting", intentId: intent!.intentId, reason: "transaction_hash_required", pendingTxHashes: [], confirmedSteps: [] });
     if (intent.payload.kind === "settle") {
       const safeLot = await readHighestBidLot(v.reader, intent.scope.auction, intent.payload.lotId);
       if (safeLot.status === LOT_STATUS.Settled && safeLot.lotHash === intent.payload.expectedLotHash) {
@@ -489,12 +467,20 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
           return json({ status: "settled", outcome: "done", settledByOther: true, intentId: intent.intentId, kind: "settle", lotId: intent.payload.lotId, tokenId: ev.tokenId, recipient: ev.recipient, price: ev.price, published: false, confirmedSteps: [] });
         }
       } else { await v.finish(); }
-      return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] })
-        : json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", pendingTxHashes: [], confirmedSteps: [] });
+      return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] }) : waitHash();
+    }
+    if (intent.payload.kind === "claimRefund") {
+      let orphanedPin = uniqueHashes.some((h) => { const r = results.get(h); return r?.status === "reverted" && r.reason === "preview_replaced"; });
+      if (!orphanedPin && v.reader.block.number >= intent.pin.number) {
+        const pinBlock = await v.reader.client.getBlock({ blockNumber: intent.pin.number }).catch(() => null);
+        if (pinBlock?.hash && pinBlock.hash.toLowerCase() !== intent.pin.hash.toLowerCase()) orphanedPin = true;
+        await v.finish();
+      }
+      if (orphanedPin) return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "preview_replaced", confirmedSteps: [] });
+      return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] }) : waitHash();
     }
     if (intent.payload.kind !== "bid") {
-      return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] })
-        : json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "transaction_hash_required", pendingTxHashes: [], confirmedSteps: [] });
+      return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] }) : waitHash();
     }
 
     const latest = await PinnedV4Reader.open(options.sourceOptions.rpcUrl, "latest", BigInt(source.chainId), options.sourceOptions.rpcRetry);
@@ -503,22 +489,31 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       readBidState(latest, v.source.registry, v.abi, intent.scope.auction, intent.scope.paymentToken, intent.payload.lotId, intent.scope.signerWallet),
     ]);
     if (stringify(safeB) !== stringify(latestB)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "heads_unsettled", confirmedSteps: [] }); }
-    const bidFailedIfNotLanded = async (reason: string) => {
-      const landed = safeB.lot.highestBidder === intent!.scope.signerWallet ||
-        await hasBidderPlacedMatchingBidAtSafe(v.reader, intent!.scope.auction, BigInt(v.source.deployment.blockNumber), intent!.payload.kind === "bid" ? intent!.payload.lotId : 0n, intent!.scope.signerWallet, intent!.payload.kind === "bid" ? intent!.payload.amount : 0n);
-      await v.finish();
-      if (landed) return json({ status: "waiting", outcome: "waiting", intentId: intent!.intentId, reason: "transaction_hash_required", pendingTxHashes: [], confirmedSteps: [] });
-      return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent!.intentId, reason, paidNothing: true, confirmedSteps: [] });
-    };
-    if (safeB.lot.status === LOT_STATUS.None) {
-      if (v.reader.block.timestamp <= intent.payload.deadline) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "lot_not_confirmed", confirmedSteps: [] }); }
-      return bidFailedIfNotLanded("deadline_passed");
+    if (safeB.lot.status !== LOT_STATUS.None && safeB.lot.lotHash === intent.payload.expectedLotHash) {
+      const found = await findMatchingBidTxAtSafe(v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), intent.payload.lotId, intent.payload.expectedLotHash, intent.scope.signerWallet, intent.payload.amount).catch(() => ({ ok: false as const }));
+      if (!found.ok) { await v.finish(); return waitHash(); }
+      if (found.txHash) {
+        const disc = await verifyCanonicalHighestBidTx(v.reader, { hash: found.txHash, intent, candidates: finalCandidateForIntent(intent) });
+        await v.finish();
+        if (disc.status === "confirmed" && disc.executedTerms) {
+          const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: found.txHash }, { chainId: intent.scope.chainId, txHash: found.txHash, kind: disc.confirmed.step });
+          if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: "bid", executedTerms: disc.executedTerms, confirmedSteps: [disc.confirmed] });
+        }
+        return waitHash();
+      }
+      if (safeB.lot.highestBidder === intent.scope.signerWallet) { await v.finish(); return waitHash(); }
     }
-    if (safeB.lot.lotHash !== intent.payload.expectedLotHash) return bidFailedIfNotLanded("lot_mismatch");
+    if (safeB.lot.status === LOT_STATUS.None) {
+      await v.finish();
+      return v.reader.block.timestamp <= intent.payload.deadline ? json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "lot_not_confirmed", confirmedSteps: [] })
+        : staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "deadline_passed", paidNothing: true, confirmedSteps: [] });
+    }
+    if (safeB.lot.lotHash !== intent.payload.expectedLotHash) { await v.finish(); return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "lot_mismatch", paidNothing: true, confirmedSteps: [] }); }
     if (safeB.lot.status === LOT_STATUS.Cancelled || safeB.lot.status === LOT_STATUS.Settled || safeB.lot.status === LOT_STATUS.Refunded ||
       v.reader.block.timestamp > safeB.lot.endTime || v.reader.block.timestamp > intent.payload.deadline) {
+      await v.finish();
       const reason = safeB.lot.status === LOT_STATUS.Cancelled ? "lot_cancelled" : safeB.lot.status === LOT_STATUS.Settled ? "lot_settled" : safeB.lot.status === LOT_STATUS.Refunded ? "lot_refunded" : v.reader.block.timestamp > safeB.lot.endTime ? "auction_ended" : "deadline_passed";
-      return bidFailedIfNotLanded(reason);
+      return staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason, paidNothing: true, confirmedSteps: [] });
     }
     if (revertedFinal) { await v.finish(); return json({ status: "waiting", outcome: "waiting", intentId: intent.intentId, reason: "deadline_not_elapsed", confirmedSteps: [] }); }
     if (wallet !== intent.scope.signerWallet) { await v.finish(); throw new ApiError(403, "wallet_mismatch"); }
