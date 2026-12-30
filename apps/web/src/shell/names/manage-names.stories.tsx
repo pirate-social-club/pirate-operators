@@ -106,7 +106,7 @@ function Manage(props: {
             onPrice={() => setPage("price")} onPremium={() => setPage("premium")} onReserved={() => setPage("reserved")} onGift={props.look ? undefined : () => setPage("gift")}
             onRecords={() => setPage("records")} />}
       <SaveSheet open={props.save !== undefined} phase={props.save ?? "preparing"} steps={3} saved={1} wallet={props.save === "wrong-wallet" ? "0x7099…79C8" : undefined}
-        onNext={() => {}} onRetry={() => {}} onClose={() => {}} />
+        onNext={() => {}} onCheck={() => {}} onAgain={() => {}} onRetry={() => {}} onClose={() => {}} />
     </ManagementShell>
   );
 }
