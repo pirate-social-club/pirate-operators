@@ -28,11 +28,14 @@ import {
   encodeA,
   encodeRRset,
   encodeTLSA,
+  encodeTXT,
   RRTYPE,
   sharedNameKeyFor,
   sharedNamespaceIdFor,
   sharedTokenIdFor,
 } from "../packages/community-names/v4-codec.ts";
+import { selectPrimaryHandleV5, syncHoldingsIndexV5 } from "../packages/community-names/holdings-indexer.ts";
+import { readIndexedLabelsForTld, seedStoredTld } from "../packages/community-names/tld-store.ts";
 import { sharedSourceSha256V4 } from "../packages/community-names/v4-source.ts";
 import { PirateNameClaimService } from "../services/pirate-name-claim-service.ts";
 import {
@@ -40,6 +43,7 @@ import {
   MultiTldZoneSyncRunner,
   parseMultiZoneSyncConfig,
   parseZoneSyncConfig,
+  SignedZoneSyncRunner,
 } from "../services/pirate-zone-sync-runner.ts";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 
@@ -641,3 +645,99 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
     await stack.dispose();
   }
 });
+
+for (const mode of ["explicit", "indexed"] as const) {
+  test(`narrower ${mode} coverage after restart keeps custom DNS and withdraws only profile defaults`, async (t) => {
+    const stack = await startLocalV4Stack();
+    t.after(() => stack.dispose());
+    const pdns = await startLocalPowerDnsApi("coverage-fixture");
+    t.after(() => pdns.close());
+    const tld = "testtld";
+    const { namespaceId, authHash, scopeAuth: { communityId } } =
+      await stack.admitTld({ tld, authTag: "coverage", scopeTag: "coverage" });
+    const { db, sourceOptions } = stack;
+    await seedStoredTld(db, { tld, sortOrder: 0, claimsEnabled: true });
+    const labels = ["harbortxt", "newroute"];
+    const recipient = stack.accounts.memberA.address;
+    const token = (label: string) => sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), 1n);
+    for (const label of labels) await stack.writeReg(0, "gift", [namespaceId, label, recipient]);
+    await stack.writeReg(5, "setRecord", [
+      token("harbortxt"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["keep"])] }),
+    ]);
+    await stack.settle();
+    const sync = async () => syncHoldingsIndexV5({ db, communityId, sourceOptions: await sourceOptions() });
+    await sync();
+    for (const label of labels) {
+      await selectPrimaryHandleV5({
+        db, communityId, subjectId: label, authorId: keccak256(stringToHex(label)), recipient, tld, label, sourceOptions,
+      });
+    }
+
+    const restart = (explicit?: string[], finish = async () => {}) => new SignedZoneSyncRunner({
+      config: parseZoneSyncConfig({
+        tld, communityId, labels: explicit, rpcUrl: stack.rpcUrl, source: stack.source,
+        expectedSourceSha256: stack.expectedSourceSha256,
+        pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "coverage-fixture" },
+        zonePolicy: {
+          nameservers: ["ns1.testtld."],
+          glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
+          defaultProfileHost: {
+            ipv4Addresses: ["198.51.100.10"], ipv6Addresses: ["2001:db8::10"], tlsaSpkiSha256: ["ab".repeat(32)],
+          },
+        },
+      }),
+      claimsDb: db, sourceOptions,
+      proofs: {
+        async verifyNamespace() {
+          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 3600n, finish };
+        },
+      },
+    });
+    const records = (label: string) => pdns.zones.get("testtld.")!.rrsets
+      .filter((rr) => rr.name === `${label}.testtld.` || rr.name === `_443._tcp.${label}.testtld.`)
+      .map((rr) => [rr.type, ...rr.records.map((record) => record.content)]).sort();
+    const intents = async () =>
+      (await db.prepare("SELECT label FROM pirate_v5_published_dns ORDER BY label").all()).results;
+    await restart(mode === "explicit" ? labels : undefined).runOnce();
+    assert.deepEqual(records("harbortxt"), [
+      ["A", "198.51.100.10"], ["AAAA", "2001:db8::10"], ["TLSA", `3 1 1 ${"ab".repeat(32)}`], ["TXT", '"keep"'],
+    ]);
+    assert.deepEqual(await intents(), [{ label: "harbortxt" }, { label: "newroute" }]);
+
+    // Restore with less discovery data but the original primary choices and publication history.
+    await stack.writeReg(5, "setRecord", [
+      token("newroute"), dnsKey("", RRTYPE.A), encodeRRset({ ttl: 120, rdatas: [encodeA("203.0.113.55")] }),
+    ]);
+    await stack.settle();
+    const narrowed = mode === "explicit" ? ["unrelated"] : undefined;
+    if (mode === "indexed") {
+      await sync();
+      await db.prepare("DELETE FROM pirate_v5_tokens WHERE namespace_id = ?").bind(namespaceId).run();
+      const index = await readIndexedLabelsForTld(db, tld);
+      assert.equal(index.ready, true);
+      assert.deepEqual(index.labels, []);
+    }
+    const before = structuredClone(pdns.zones.get("testtld."));
+    await assert.rejects(restart(narrowed, async () => { throw new Error("proof unavailable"); }).runOnce(), /proof unavailable/);
+    assert.deepEqual(pdns.zones.get("testtld."), before);
+    assert.deepEqual(await intents(), [{ label: "harbortxt" }, { label: "newroute" }]);
+
+    const result = await restart(narrowed).runOnce();
+    assert.equal(result.projection.coverage, mode === "explicit" ? "partial" : "complete");
+    assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+    assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
+    assert.deepEqual(await intents(), []);
+    assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
+
+    if (mode === "indexed") {
+      // A previously published label can disappear from discovery. Never combine two different
+      // safe blocks to justify removing its records, even when both reads succeed.
+      await restart(["harbortxt"]).runOnce();
+      const restored = structuredClone(pdns.zones.get("testtld."));
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+      await assert.rejects(restart(undefined, async () => { await stack.settle(); }).runOnce(), /source_unconfirmed/);
+      assert.deepEqual(pdns.zones.get("testtld."), restored);
+      assert.deepEqual(await intents(), [{ label: "harbortxt" }]);
+    }
+  });
+}
