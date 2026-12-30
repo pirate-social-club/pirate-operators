@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { lchown, lstat, mkdtemp, rm } from "node:fs/promises";
 import type { TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
+const miniflareSyncWait = `--require=${fileURLToPath(new URL("../../harness/ci/miniflare-sync-wait.cjs", import.meta.url))}`;
 
 /** Null only when an ordinary user may not make the namespace. As root, a missing
  * right fails the test, so the CI worker never loses this coverage. */
@@ -45,7 +47,7 @@ echo ${floor} > /proc/sys/net/ipv4/ip_unprivileged_port_start
 ip link set lo up
 ${phoneAddress ? "ip addr add 192.0.2.1/32 dev lo" : ""}
 exec /usr/bin/setpriv --inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "$@"`,
-    "boot", ...identity, process.execPath, ...process.execArgv.filter(flag => !flag.startsWith("--test")), fixture, ...args,
+    "boot", ...identity, process.execPath, miniflareSyncWait, ...process.execArgv.filter(flag => !flag.startsWith("--test")), fixture, ...args,
     ], { env, timeout, maxBuffer: 2 ** 22 }).catch(error => {
       if (fixture === "--test") throw Error(error.stdout + error.stderr);
       throw error;

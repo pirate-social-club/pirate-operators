@@ -269,9 +269,12 @@ test.each(["Back", "Cancel"])("a phone launch needs a tap and %s wins over a lat
   expect(page.events).toEqual(["open", "poll"]);
   action(dismiss).click();
   await soon(() => expect(input()?.readOnly).toBe(false));
+  await soon(() => expect(page.events).toEqual(["open", "poll", "cancel", "verify"]));
   page.complete();
-  await new Promise(resolve => setTimeout(resolve, 0));
-  expect(page.events).toEqual(["open", "poll", "cancel"]);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(page.events).toEqual(["open", "poll", "cancel", "verify"]);
+  expect(page.events).not.toContain("send");
+  expect(page.requests.map(request => request.verification)).toEqual(["open", "poll", "cancel"]);
   expect(page.openApp).toHaveBeenCalledTimes(dismiss === "Cancel" ? 1 : 0);
   expect(input().value).toBe("Keep this");
   expect(dialog()).toBeNull();

@@ -463,7 +463,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   if (!saved && refused) throw tooFast(refused.until, at);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
-  if (enrollment && "consumed" in grant) grant.consumed?.();
+  if ("consumed" in grant) grant.consumed?.();
   return { requestId, targetId: saved.target_id };
 }
 

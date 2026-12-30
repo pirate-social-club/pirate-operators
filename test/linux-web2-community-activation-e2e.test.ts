@@ -397,7 +397,7 @@ async function generateSelfSignedTls(dir: string, hostname: string) {
   return { keyPath, certPath, certPem };
 }
 
-async function startLocalAnvil(port: number, publish = false) {
+async function startLocalAnvil(port: number) {
   const initialTimestamp = Math.floor(Date.now() / 1000) - 90;
   const child = spawn(
     "anvil",
@@ -410,7 +410,11 @@ async function startLocalAnvil(port: number, publish = false) {
       String(CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
-      ...(publish ? ["--block-base-fee-per-gas", "1000000", "--gas-price", "1000000", "--disable-min-priority-fee"] : []),
+      "--block-base-fee-per-gas",
+      "1000000",
+      "--gas-price",
+      "1000000",
+      "--disable-min-priority-fee",
       "--silent",
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
@@ -1285,7 +1289,7 @@ test(
       const mounted = browserLab ? await import("./fixtures/linux-web2-mounted-three-activity.ts") : undefined;
       const player = browserLab ? await import("./fixtures/mounted-player.ts") : undefined;
       const anvilPort = await pickFreePort();
-      const anvil = await startLocalAnvil(anvilPort, Boolean(mounted));
+      const anvil = await startLocalAnvil(anvilPort);
       cleanups.push(() => anvil.stop());
       assert.equal(await anvil.client.getChainId(), CHAIN_ID);
       const rpcProxy = mounted

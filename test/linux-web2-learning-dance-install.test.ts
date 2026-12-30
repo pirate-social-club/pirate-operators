@@ -336,6 +336,11 @@ async function startLocalAnvil(port: number) {
       String(CHAIN_ID),
       "--timestamp",
       String(initialTimestamp),
+      "--block-base-fee-per-gas",
+      "1000000",
+      "--gas-price",
+      "1000000",
+      "--disable-min-priority-fee",
       // A real endpoint answers for old blocks. Anvil forgets them after a few thousand.
       "--max-persisted-states",
       "20000",
