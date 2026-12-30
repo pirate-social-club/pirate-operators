@@ -1,6 +1,8 @@
 # Member Store reads
 
-`memberStoreReadApi` is an unmounted GET handler. Supply the member payment authenticator, the same verified source and claims scope, a read-only policy index path and a trusted `entrancePolicy(tld)`. The policy must return the target enrollment epoch and either a protected label or an explicit null label. Missing policy, malformed labels and stale enrollment fail closed. Only the local chain and the application testnet are accepted.
+The community proxy accepts authenticated GET requests for the two Store paths below. The unified router reserves them for the optional `memberStoreRead` handler and returns 404 when it is absent. No claim server mount is enabled here.
+
+For future server wiring, bind `memberStoreRead` to `memberStoreReadApi` with the verified member authenticator, the same verified source and claims scope, a read-only policy index path and a trusted `entrancePolicy(tld)`. Resolve the subject and linked wallets from the verified member token. Keep Store reads independent of payment writes. The policy must return the target enrollment epoch and either a protected label or an explicit null label. Missing policy, malformed labels and stale enrollment fail closed. Only the local chain and the application testnet are accepted.
 
 Both responses carry `tld`, `enrollmentEpoch`, `safeBlockNumber`, `safeBlockHash` and `safeBlockTimestamp`. Amounts are atomic $USDm decimal strings. Block numbers and Unix seconds are decimal strings too. Render amounts with the returned `paymentTokenDecimals`. Reads use one canonical safe block and recheck it and local enrollment before returning. Treat a source failure as unavailable and discard any stale terms.
 
@@ -16,10 +18,14 @@ The opaque cursor keeps the last scanned label private. It is scoped to the memb
 
 ## Look up a name
 
-`GET /api/pirate-names/member/store/terms` requires `tld`, `label` and a linked `signerWallet`. Optional `years` ranges from 1 to 5 and defaults to 1. Accept short names and emoji. This read also checks length-based prices and works without an index. The later router should keep query parameters out of access logs.
+`GET /api/pirate-names/member/store/terms` requires `tld`, `label` and a linked `signerWallet`. Optional `years` ranges from 1 to 5 and defaults to 1. Accept short names and emoji. This read also checks length-based prices and works without an index. The proxy checks the selected wallet against current account bindings. The API checks it again against the authenticated wallet list. Never substitute a default wallet. Log only the normalized route, omitting all query parameters.
 
 Only `for_sale` supplies `firstYearPrice`, `annualRenewalPrice`, `totalCost`, `balance`, `years`, `proposedExpiry`, `authorityValidUntil` and `deadline`. An underfunded wallet still gets the terms. A hold permits these terms only for its linked payer. Other outcomes are `reserved`, `taken`, `not_for_sale` and `disabled`. None establishes free eligibility.
 
 Expiry is estimated from the checked block and the registry year. The display deadline is ten minutes from that block, capped at authority expiry. No intent, payment approval or registration is created. A later purchase must recheck enrollment, wallet, prices and availability through payment preflight and obtain its own deadline.
 
-Run `node --test test/pirate-hns-member-store-read.test.ts` with the disposable local registry to reproduce the behavior. Server mounting, index wakeups, purchase integration and UI are separate work.
+## Integration checks
+
+Run `node --test test/pirate-hns-member-store-read.test.ts test/pirate-hns-member-store-router.test.ts test/pirate-hns-falling-auction-reads.test.ts` with the disposable registry. The router test verifies signed forwarding of both auction continuations. Each auction service remains responsible for checking its own cursor.
+
+When integrating #906, update `test/pirate-hns-highest-bid-auction-reads.test.ts` lines 213–215 at `76bf7eb67`. Its falling-auction rejection cases predate #919. Keep the two-forward assertion for the highest-bid cases, then check falling pagination against the falling handler. Both lists now accept a single `tld`, `limit` and `cursor` each. Keep the duplicate and unknown field checks and the pinned continuation tests for both services.

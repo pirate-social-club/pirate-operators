@@ -6,7 +6,7 @@
 // token carrying (iss, aud, communityId, kid, subjectId, recipient), and forwards
 // to the standalone V4 claim service.
 import type { D1Database } from "@cloudflare/workers-types";
-import { getAddress, type Address, type Hex } from "viem";
+import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import {
   accountSession,
   authenticatedWrite,
@@ -278,6 +278,8 @@ export async function pirateNamesCommunityProxyApi(
     | "member_payment_quote"
     | "member_payment_resume"
     | "member_reminders"
+    | "member_store_listings"
+    | "member_store_terms"
     | "auctions_list"
     | "auctions_resume"
     | "operator_falling_resume"
@@ -451,6 +453,10 @@ export async function pirateNamesCommunityProxyApi(
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "member_reminders";
+  } else if (path === "/api/pirate-names/member/store/listings" || path === "/api/pirate-names/member/store/terms") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    method = "GET";
+    routeKind = path.endsWith("/terms") ? "member_store_terms" : "member_store_listings";
   } else if (path === "/api/pirate-names/auctions") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
@@ -591,14 +597,26 @@ export async function pirateNamesCommunityProxyApi(
     if (routeKind === "member_reminders" && url.search) {
       return reply({ error: "invalid_request" }, 400);
     }
-    if (routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list") {
+    const storeRead = routeKind === "member_store_listings" || routeKind === "member_store_terms";
+    if (storeRead && (request.body || url.search.length > 2048 || !url.searchParams.get("tld"))) {
+      return reply({ error: "invalid_request" }, 400);
+    }
+    const forwardQuery = storeRead || routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list";
+    if (forwardQuery) {
+      const allowed = new Set(routeKind === "member_store_terms"
+        ? ["tld", "label", "signerWallet", "years"]
+        : ["tld", "limit", "cursor"]);
       for (const key of url.searchParams.keys()) {
-        if (routeKind === "auctions_list") {
-          if (!["tld", "limit", "cursor"].includes(key) || url.searchParams.getAll(key).length !== 1) {
-            return reply({ error: "invalid_request" }, 400);
-          }
-        } else if (key !== "tld") return reply({ error: "invalid_request" }, 400);
+        if (!allowed.delete(key)) return reply({ error: "invalid_request" }, 400);
       }
+    }
+    let storeSigner: Address | undefined;
+    if (routeKind === "member_store_terms") {
+      const wallet = url.searchParams.get("signerWallet") ?? "";
+      if (!url.searchParams.get("label") || !isAddress(wallet) || wallet === zeroAddress) {
+        return reply({ error: "invalid_request" }, 400);
+      }
+      storeSigner = getAddress(wallet);
     }
     if (routeKind === "claim_resume") {
       for (const key of url.searchParams.keys()) {
@@ -690,10 +708,10 @@ export async function pirateNamesCommunityProxyApi(
       upstreamPath = "/api/pirate-names/member/payments/resume";
     } else if (routeKind === "member_reminders") {
       upstreamPath = "/api/pirate-names/member/reminders";
-    } else if (routeKind === "auctions_list") {
+    } else if (forwardQuery) {
       const params = new URLSearchParams(url.searchParams);
       if (queryTld) params.set("tld", queryTld);
-      upstreamPath = "/api/pirate-names/auctions" + (params.size ? "?" + params : "");
+      upstreamPath = path + (params.size ? "?" + params : "");
     } else if (routeKind === "auctions_resume") {
       upstreamPath = "/api/pirate-names/auctions/resume";
     } else if (routeKind === "operator_falling_resume") {
@@ -704,10 +722,6 @@ export async function pirateNamesCommunityProxyApi(
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/${lotId!}/cancel`;
     } else if (routeKind === "member_falling_buy") {
       upstreamPath = `/api/pirate-names/member/auctions/${lotId!}/buy`;
-    } else if (routeKind === "highest_bid_auctions_list") {
-      upstreamPath = queryTld
-        ? `/api/pirate-names/highest-bid-auctions?tld=${encodeURIComponent(queryTld)}`
-        : "/api/pirate-names/highest-bid-auctions";
     } else if (routeKind === "highest_bid_auctions_resume") {
       upstreamPath = "/api/pirate-names/highest-bid-auctions/resume";
     } else if (routeKind === "operator_highest_resume") {
@@ -909,6 +923,9 @@ export async function pirateNamesCommunityProxyApi(
     // Resolve ALL server-proven wallets currently bound to this account in `credential_bindings`.
     const sessionWallet = getAddress(session.wallet);
     const linkedWallets = await listAccountWallets(ports.db, session.account_id);
+    if (storeSigner && !linkedWallets.includes(storeSigner)) {
+      return reply({ error: "wallet_not_linked" }, 403);
+    }
     const wallets = [
       sessionWallet,
       ...linkedWallets.filter((w) => w.toLowerCase() !== sessionWallet.toLowerCase()),
