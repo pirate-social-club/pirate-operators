@@ -670,7 +670,7 @@ for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as co
     const recipient = stack.accounts.memberA.address;
     const token = (label: string) => sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), 1n);
     for (const label of labels) await stack.writeReg(0, "gift", [namespaceId, label, recipient]);
-    if (fullZone) {
+    if (mode === "indexed" || fullZone) {
       await stack.writeReg(0, "gift", [namespaceId, "customonly", recipient]);
       await stack.writeReg(5, "setRecord", [
         token("customonly"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["independent"])] }),
@@ -782,6 +782,34 @@ for (const mode of ["explicit", "indexed", "full-zone", "orphaned cursor"] as co
       assert.deepEqual(await intents(), []);
     }
     assert.equal(repeated.publish.action, "unchanged");
+
+    if (mode === "indexed" || mode === "explicit") {
+      // No default intent remains. Only indexed discovery may revisit custom
+      // records outside the original list. Manual zone owners stay untouched.
+      const manual = { name: "manual.testtld.", type: "A", ttl: 120, records: [{ content: "192.0.2.7", disabled: false }] };
+      pdns.zones.get("testtld.")!.rrsets.push(manual);
+      await stack.writeReg(5, "setRecord", [
+        token("newroute"), dnsKey("", RRTYPE.A), encodeRRset({ ttl: 120, rdatas: [encodeA("203.0.113.56")] }),
+      ]);
+      if (mode === "indexed") {
+        assert.deepEqual(firstCustom, [["TXT", '"independent"']]);
+        await stack.writeReg(5, "setRecord", [
+          token("customonly"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["changed"])] }),
+        ]);
+      }
+      await stack.settle();
+      await restart(narrowed).runOnce();
+      assert.deepEqual(records("manual"), [["A", "192.0.2.7"]]);
+      assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
+      assert.deepEqual(await intents(), []);
+      if (mode === "explicit") {
+        assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
+      } else {
+        assert.deepEqual([records("newroute"), records("customonly")], [
+          [["A", "203.0.113.56"]], [["TXT", '"changed"']],
+        ]);
+      }
+    }
 
     if (mode === "indexed") {
       // A previously published label can disappear from discovery. Never combine two different
