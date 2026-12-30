@@ -79,7 +79,6 @@ export interface ManageTldsPageProps {
   readonly wallet?: OperatorWalletSigner;
   readonly writeStorage?: OperatorWriteStorage;
   readonly writeLock?: OperatorWriteLock | null;
-  readonly writeTabId?: string;
   readonly writePollBaseMs?: number;
   readonly writeMaxPollMs?: number;
   readonly unsureAfterMs?: number;
@@ -1251,7 +1250,6 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
             wallet,
             storage: props.writeStorage,
             lock: props.writeLock,
-            tabId: props.writeTabId,
             pollBaseMs: props.writePollBaseMs,
             maxPollMs: props.writeMaxPollMs,
             unsureAfterMs: props.unsureAfterMs,

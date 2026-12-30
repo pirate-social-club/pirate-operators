@@ -42,10 +42,9 @@ import {
 import {
   createMemoryWriteLock,
   createMemoryWriteStorage,
-  writeLegacyPlansKey,
   writeStorageKey,
+  type OperatorWriteAttemptRecord,
   type OperatorWriteStorage,
-  type PendingOperatorWriteRecord,
 } from "../src/shell/names/operator-write-flow.ts";
 
 const OPERATOR_ADDR = "0x1111111111111111111111111111111111111111";
@@ -511,10 +510,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
     // Hash was persisted BEFORE first write-resume call!
     expect(persistedBeforeFirstResume).not.toBeNull();
-    const savedRecord = JSON.parse(persistedBeforeFirstResume!) as PendingOperatorWriteRecord;
-    expect(savedRecord.planId).toBe(PLAN_ID);
-    expect(savedRecord.transactionHash).toBe(TX_HASH_1);
-    expect(savedRecord.state).toBe("pending");
+    const savedAttempts = JSON.parse(persistedBeforeFirstResume!) as OperatorWriteAttemptRecord[];
+    expect(savedAttempts).toHaveLength(1);
+    expect(savedAttempts[0]?.planId).toBe(PLAN_ID);
+    expect(savedAttempts[0]?.transactionHash).toBe(TX_HASH_1);
 
     // Currently polling `waiting` -> SaveSheet shows "Saving…"
     expect(document.body.textContent).toContain("Saving…");
@@ -621,16 +620,16 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
   test("3. reload with persisted { planId, transactionHash } automatically replays hash to write-resume without re-opening wallet", async () => {
     const storage = createMemoryWriteStorage();
-    const persisted: PendingOperatorWriteRecord = {
-      tld: "harbor",
-      planId: PLAN_ID,
-      transactionHash: TX_HASH_1,
-      stepIndex: 0,
-      totalSteps: 1,
-      state: "pending",
-      tabId: "previous-tab",
-      updatedAt: Date.now(),
-    };
+    const persisted: OperatorWriteAttemptRecord[] = [
+      {
+        tld: "harbor",
+        planId: PLAN_ID,
+        transactionHash: TX_HASH_1,
+        stepIndex: 0,
+        totalSteps: 1,
+        createdAtMs: Date.now(),
+      },
+    ];
     storage.setItem(writeStorageKey("harbor"), JSON.stringify(persisted));
 
     const resumeBodies: OperatorWriteResumeRequest[] = [];
@@ -656,7 +655,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       client,
       wallet,
       writeStorage: storage,
-      writeTabId: "reloaded-tab",
       initialView: { page: "tld", tld: "harbor" },
     });
 
@@ -763,7 +761,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: tab1Wallet.wallet,
       writeStorage: sharedStorage,
       writeLock: sharedLock,
-      writeTabId: "tab-1",
       writePollBaseMs: 60_000,
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -772,7 +769,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: tab2Wallet.wallet,
       writeStorage: sharedStorage,
       writeLock: sharedLock,
-      writeTabId: "tab-2",
       writePollBaseMs: 60_000,
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -1357,7 +1353,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: w1.wallet,
       writeStorage: sharedStorage,
       writeLock: sharedLockB,
-      writeTabId: "concurrent-1",
       writePollBaseMs: 60_000,
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -1366,7 +1361,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: w2.wallet,
       writeStorage: sharedStorage,
       writeLock: sharedLockB,
-      writeTabId: "concurrent-2",
       writePollBaseMs: 60_000,
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -1379,33 +1373,34 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(h2, /^Save$/u).click();
     await settle();
 
-    // Exactly ONE wallet prompt opened!
+    // Exactly ONE wallet prompt opened; Tab 2 waits on the lock showing "Confirm in your wallet"!
     expect(w1.sendSpy.mock.calls.length + w2.sendSpy.mock.calls.length).toBe(1);
+    expect(document.body.textContent).toContain("Confirm in your wallet");
 
-    // Tab 1 clearly refuses (4001) -> removes wallet lock -> Tab 2 resumes and cleanly exits `saving`!
+    // Tab 1 clearly refuses (4001) -> removes attempt record & releases lock -> Tab 2 rereads empty storage and returns to idle (NEVER auto-sends)!
     resolveTab1Wallet({ status: "rejected" });
     await settle();
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toBeNull();
+    expect(w1.sendSpy.mock.calls.length + w2.sendSpy.mock.calls.length).toBe(1);
 
-    // C. Missing-hash does NOT rewrite identical ambiguous record or loop across two tabs!
+    // C. Stored attempt with `transactionHash: null` and free Web Lock -> `unsure` (no polling loop, no storage rewrite)!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    let resumeCount = 0;
     const storageLoop = createMemoryWriteStorage();
     const setSpy = vi.spyOn(storageLoop, "setItem");
     storageLoop.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify({
-        tld: "harbor",
-        planId: PLAN_ID,
-        transactionHash: null,
-        stepIndex: 0,
-        totalSteps: 1,
-        state: "ambiguous",
-        tabId: "other-tab",
-        updatedAt: Date.now(),
-      } satisfies PendingOperatorWriteRecord),
+      JSON.stringify([
+        {
+          tld: "harbor",
+          planId: PLAN_ID,
+          transactionHash: null,
+          stepIndex: 0,
+          totalSteps: 1,
+          createdAtMs: Date.now(),
+        },
+      ] satisfies OperatorWriteAttemptRecord[]),
     );
     setSpy.mockClear();
 
@@ -1416,31 +1411,23 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
       if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
-        resumeCount += 1;
         return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 200);
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
     const clientC = createOperatorNamesClient({ fetch: fetchMissing });
-    await mountPage({
+    const hostUnsure = await mountPage({
       client: clientC,
       wallet: makeWallet().wallet,
       writeStorage: storageLoop,
-      writeTabId: "observer-1",
       writePollBaseMs: 60_000,
       initialView: { page: "tld", tld: "harbor" },
     });
-    await mountPage({
-      client: clientC,
-      wallet: makeWallet().wallet,
-      writeStorage: storageLoop,
-      writeTabId: "observer-2",
-      writePollBaseMs: 60_000,
-      initialView: { page: "tld", tld: "harbor" },
-    });
-    // Each tab polled once and did NOT rewrite the identical ambiguous record (zero storage ping-pong!)
     expect(setSpy).not.toHaveBeenCalled();
-    expect(resumeCount).toBe(2);
+    // Clicking the Saving… banner opens SaveSheet in `unsure` ("Not confirmed yet")!
+    findButtonByText(hostUnsure, /Saving…/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
   });
 
   test("12. R1 #6/#7: late ready after leaving TLD does NOT open wallet, and reload into default list replays persisted pending hash", async () => {
@@ -1505,16 +1492,16 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     const listStorage = createMemoryWriteStorage();
     listStorage.setItem(
       writeStorageKey("harbor"),
-      JSON.stringify({
-        tld: "harbor",
-        planId: PLAN_ID,
-        transactionHash: TX_HASH_1,
-        stepIndex: 0,
-        totalSteps: 1,
-        state: "pending",
-        tabId: "prior-tab",
-        updatedAt: Date.now(),
-      } satisfies PendingOperatorWriteRecord),
+      JSON.stringify([
+        {
+          tld: "harbor",
+          planId: PLAN_ID,
+          transactionHash: TX_HASH_1,
+          stepIndex: 0,
+          totalSteps: 1,
+          createdAtMs: Date.now(),
+        },
+      ] satisfies OperatorWriteAttemptRecord[]),
     );
     const replayed: OperatorWriteResumeRequest[] = [];
     const fetchListReload = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1827,7 +1814,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     let serverSafeHash = BLOCK_HASH;
     let previewCalls = 0;
     const resumeBodies: OperatorWriteResumeRequest[] = [];
-    let resolveLateWallet!: (res: OperatorWalletSendResult) => void;
     let walletCallIdx = 0;
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1897,7 +1883,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.textContent).toContain("Saved");
     expect(storage.getItem(writeStorageKey("harbor"))).toBeNull();
 
-    // B. onAgain starts a NEW preview while preserving old planId in legacy storage!
+    // B. Unanswered wallet promise keeps Web Lock -> after 2m shows `unsure` -> `onAgain` starts a new attempt
+    // while a late hash from the first wallet promise STILL delivers on the first `planId`!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
@@ -1905,13 +1892,20 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     serverSafeBlock = "100";
     serverSafeHash = BLOCK_HASH;
     previewCalls = 0;
+    resumeBodies.length = 0;
+    let resolveFirstWallet!: (res: OperatorWalletSendResult) => void;
+    let resolveSecondWallet!: (res: OperatorWalletSendResult) => void;
 
     const walletB = makeWallet({
-      sendCall: async () => {
+      sendCall: () => {
         walletCallIdx += 1;
-        if (walletCallIdx === 1) return { status: "ambiguous", reason: "closed" };
+        if (walletCallIdx === 1) {
+          return new Promise<OperatorWalletSendResult>((resolve) => {
+            resolveFirstWallet = resolve;
+          });
+        }
         return new Promise<OperatorWalletSendResult>((resolve) => {
-          resolveLateWallet = resolve;
+          resolveSecondWallet = resolve;
         });
       },
     });
@@ -1927,6 +1921,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(hostB, /^Save$/u).click();
     await settle();
+    expect(document.body.textContent).toContain("Confirm in your wallet");
     await vi.advanceTimersByTimeAsync(120_000);
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
@@ -1934,8 +1929,12 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(2);
-    expect(storage.getItem(writeLegacyPlansKey("harbor"))).toContain(PLAN_ID);
-    resolveLateWallet({ status: "rejected" });
+
+    // Late hash arrives from Attempt 1 -> lands on Attempt 1's own `PLAN_ID` and is sent to write-resume!
+    resolveFirstWallet({ status: "sent", transactionHash: TX_HASH_1 });
+    await settle();
+    expect(resumeBodies).toContainEqual({ planId: PLAN_ID, transactionHash: TX_HASH_1 });
+    resolveSecondWallet({ status: "rejected" });
     await settle();
   });
 
@@ -2092,13 +2091,60 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(hostReject, /^Save$/u).click();
     await settle();
-    expect(unmountStorage.getItem(writeStorageKey("harbor"))).toContain('"state":"wallet"');
+    expect(unmountStorage.getItem(writeStorageKey("harbor"))).toContain(PLAN_ID);
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
     resolveUnmountReject({ status: "rejected" });
     await settle();
     expect(unmountStorage.getItem(writeStorageKey("harbor"))).toBeNull();
+
+    // D. Storage write failure AFTER eth_sendTransaction returns a hash:
+    // NEVER drops the hash and NEVER shows "Nothing was changed": keeps in memory, sends to write-resume, shows `saving`!
+    let failWritesNow = false;
+    const baseMem = createMemoryWriteStorage();
+    const flakyAfterSendStorage: OperatorWriteStorage = {
+      getItem: (k) => baseMem.getItem(k),
+      setItem: (k, v) => {
+        if (failWritesNow) throw new Error("QuotaExceededError");
+        baseMem.setItem(k, v);
+      },
+      removeItem: (k) => baseMem.removeItem(k),
+    };
+    const flakyResumes: OperatorWriteResumeRequest[] = [];
+    const fetchFlaky = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        flakyResumes.push(JSON.parse(String(init?.body)) as OperatorWriteResumeRequest);
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const wFlaky = makeWallet({
+      sendCall: async () => {
+        failWritesNow = true;
+        return { status: "sent", transactionHash: TX_HASH_1 };
+      },
+    });
+    const hostFlaky = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchFlaky }),
+      wallet: wFlaky.wallet,
+      writeStorage: flakyAfterSendStorage,
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostFlaky.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostFlaky, /^Save$/u).click();
+    await settle();
+    expect(flakyResumes).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
   });
 
   test("17. Fix #2 #6/#7/#8/#9/#10: canStillPrompt aborts before eth_sendTransaction, expiresAt re-fetches ready, mismatched pins auto-converge, duplicate canonical labels rejected, uniform 8+ tiers updated together, and minFreeLabelLength!=8 read-only", async () => {
