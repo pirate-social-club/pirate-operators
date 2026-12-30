@@ -724,6 +724,16 @@ test("Falling auction V5 API: lifecycle, rollback LotMismatch, safe lag, rebind 
   assert.equal(byId.get("4")?.lotState, "not_sold");
   assert.equal(byId.get("4")?.actualBuyer, null);
 
+  assert.equal(byId.get("1")?.completedAt, String((await stack.publicClient.getBlock({ blockNumber: buyBlockBeforeLag })).timestamp));
+  assert.equal(byId.get("4")?.completedAt, null);
+  receiptOverride = { txHash: buyTx.hash, mode: "wrongPrice" };
+  const disputed = await get("/api/pirate-names/auctions");
+  receiptOverride = null;
+  const sale = (disputed.body.lots as Array<Record<string, unknown>>).find(l => l.lotId === "1");
+  assert.equal(sale?.lotState, "sold");
+  assert.equal(sale?.actualBuyer, null);
+  assert.equal(sale?.completedAt, null);
+
   // 6. Round 1 & Round 2 review regression checks:
   // (a) Invalid runtime auth.role rejected with 403 forbidden on BOTH POST and GET /auctions.
   currentAuth = { subject: "bad-role", role: "superuser" as never, wallet: memberA.address, csrfVerified: true };
