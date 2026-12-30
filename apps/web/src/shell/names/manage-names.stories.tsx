@@ -439,3 +439,5 @@ export const PremiumKept: Story = {
     await expect(page.queryByRole("button", { name: /vault/ })).toBeNull();
   },
 };
+/** The wallet closed without an answer. Only the moderator can see there whether it sent anything. */
+export const SaveUnsure: Story = { name: "Saving: the wallet gave no answer", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" save="unsure" /> };
