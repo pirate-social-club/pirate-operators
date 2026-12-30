@@ -91,6 +91,7 @@ export function HandlesPage(props: HandlesPageProps) {
   let switching = false;
   let readOwed = false;
   let retryAttempt = 0;
+  let lastAppliedSnapshot: MemberNamesSnapshot | null = null;
   let optimisticShown: string | null = null;
   let lastNotKeptTarget: string | null = null;
   let settlePendingSwitchIfConfirmed: ((holdings: MemberHoldingsViewV5) => void) | null = null;
@@ -133,12 +134,11 @@ export function HandlesPage(props: HandlesPageProps) {
   const scheduleCatchUpIfNeeded = (lastRunFailed: boolean) => {
     clearCatchUpTimer();
     if (disposed) return;
-    const mine = mineView();
-    const holdings = holdingsView();
     const trailing =
-      mine !== null &&
-      holdings !== null &&
-      consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim));
+      lastAppliedSnapshot !== null &&
+      consumedClaimsFromMine(lastAppliedSnapshot.mine).some((claim) =>
+        needsIndexCatchUp(lastAppliedSnapshot!.holdings, claim),
+      );
     if (!readOwed && !trailing) return;
     const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : 1500);
     const delayMs = lastRunFailed
@@ -179,6 +179,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
         if (!run.invalidated) {
           appliedSnapshot = { tlds: tldsView.tlds, mine, holdings };
+          lastAppliedSnapshot = appliedSnapshot;
           readOwed = false;
           retryAttempt = 0;
           setTlds(tldsView.tlds);
@@ -341,7 +342,7 @@ export function HandlesPage(props: HandlesPageProps) {
   });
 
   const isTargetConfirmedInState = (target: MemberHoldingItemV5): boolean => {
-    const view = holdingsView();
+    const view = lastAppliedSnapshot?.holdings ?? holdingsView();
     if (!view) return false;
     return (
       (view.primary?.tld === target.tld && view.primary?.label === target.label) ||

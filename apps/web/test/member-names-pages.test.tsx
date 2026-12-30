@@ -2074,12 +2074,10 @@ describe("HandlesPage", () => {
     // Wait for the claim-consumed refresh() to be in flight
     await vi.waitFor(() => expect(resolveStaleRefreshHoldings).toBeTypeOf("function"));
 
-    // Member switches primary to existingb.harbor -> invalidates the in-flight refresh() and queues ONE follow-up
+    // Member switches primary to existingb.harbor while claim-consumed refresh() is in flight:
+    // invalidates the in-flight refresh(), queues ONE follow-up, and waits until nothing is owed before PUT!
     const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
     radios[1]!.click();
-    await vi.waitFor(() => {
-      expect(requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary")).toHaveLength(1);
-    });
 
     // Release the invalidated run with stale rev 2 (hA chosen) -> MUST be dropped, then follow-up runs and converges!
     resolveStaleRefreshHoldings(
@@ -2095,12 +2093,12 @@ describe("HandlesPage", () => {
     expect(host.querySelector("[role='alert']")).toBeNull();
     expect(host.textContent).not.toContain(nameText("add", {}, "en"));
 
-    // Next switch sends authoritative expectedSelectionRevision: 3
+    // Next switch sends authoritative expectedSelectionRevision: 3 (not rolled back to 2!)
     finalRadios[0]!.click();
     await vi.waitFor(() => {
       const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
-      expect(puts).toHaveLength(2);
-      expect((puts[1]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(3);
+      expect(puts).toHaveLength(1);
+      expect((puts[0]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(3);
     });
   });
 
