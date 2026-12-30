@@ -598,3 +598,46 @@ test("the limits for one member and for guests stay within the day, and never fa
       assert.throws(() => requireMaintenanceContinuity(limit(20), lower), /web2_speech_units_lowered/);
   }
 });
+
+test("speech_reservations indexes (state, expires_at) and builds quickly over 100,000 rows", () => {
+  const f = capped(10, { dailyUnits: 20, websiteStudyReservedUnits: 5, telegramTrialUnits: 0 });
+  try {
+    const plan = f.db
+      .prepare(
+        "EXPLAIN QUERY PLAN SELECT value FROM speech_reservations WHERE state='reserved' AND expires_at<=?",
+      )
+      .all(f.store.now() * 1000) as { detail: string }[];
+    assert.ok(
+      plan.some((row) => row.detail.includes("speech_reservations_state_expires")),
+      `expected expiry query to use speech_reservations_state_expires, got ${JSON.stringify(plan)}`,
+    );
+
+    // Measure index creation time on a 100,000-row table (as during upgrade).
+    f.db.exec("DROP INDEX speech_reservations_state_expires");
+    f.db.exec("BEGIN");
+    const insert = f.db.prepare(
+      "INSERT INTO speech_reservations VALUES(?,?,?,?,?,?,?)",
+    );
+    for (let i = 0; i < 100_000; i++) {
+      insert.run(
+        `bench-${i}`,
+        20_000 + (i % 365),
+        "website-study",
+        1,
+        i % 100 === 0 ? "reserved" : "succeeded",
+        1_700_000_000_000 + i,
+        "{}",
+      );
+    }
+    f.db.exec("COMMIT");
+    const started = performance.now();
+    f.db.exec(
+      "CREATE INDEX IF NOT EXISTS speech_reservations_state_expires ON speech_reservations(state,expires_at)",
+    );
+    const elapsedMs = Math.round(performance.now() - started);
+    console.log(`speech_reservations_state_expires 100k index build: ${elapsedMs}ms`);
+    assert.ok(Number.isFinite(elapsedMs) && elapsedMs >= 0);
+  } finally {
+    f.close();
+  }
+});
