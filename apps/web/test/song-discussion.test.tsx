@@ -795,3 +795,45 @@ test.each(["active member", "dismiss then edit"])("one comment across concurrent
   expect(comments).toHaveLength(1);
   expect(host.textContent).toContain("Only this comment");
 });
+
+test("pagehide during an active palm scan does not cancel the scan or lose the vote", async () => {
+  let release!: (verified: boolean) => void;
+  const held = new Promise<boolean>(resolve => { release = resolve; });
+  const verify = vi.fn((_scope: { signal: AbortSignal; command?: unknown }) => held);
+  const writes: unknown[] = [];
+  let access = "verify";
+  vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      const command = JSON.parse(String(options.body));
+      writes.push(command);
+      return Response.json({ requestId: command.requestId, targetId: postId });
+    }
+    return Response.json({ communityId, postId, viewer: { authorId, access }, score: writes.length,
+      viewerVote: writes.length ? "up" : null, voteVersion: writes.length, comments: [], commentCount: 0, nextCursor: null });
+  });
+  const host = document.createElement("div");
+  document.body.append(host);
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null}
+      session={{ authorId, csrf: "fixture" } as CommunitySessionView}
+      integrations={{ version: 1, verifySongEngagement: verify }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const button = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+  await vi.waitFor(() => expect(button()?.disabled).toBe(false));
+  button()!.click();
+  await vi.waitFor(() => expect(verify).toHaveBeenCalledOnce());
+
+  window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+  flush();
+  expect(verify.mock.calls[0]![0].signal.aborted).toBe(false);
+
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  access = "verified";
+  release(true);
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ kind: "vote", vote: "up", commentId: null });
+});

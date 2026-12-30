@@ -1954,3 +1954,78 @@ test("denied tab storage leaves the comment editable without dispatch", async ({
   await expect(draft).toHaveValue("Still unsent");
   expect(writes).toEqual([]);
 });
+
+test("phone palm check survives switching to Very.org (pagehide) and offers a second-phone code", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => "Mozilla/5.0 (Linux; Android 14)" });
+  });
+  await serveCommunity(page, true, false, false, "strict-origin", { songs: true, boundedSession: true });
+  const key = "A".repeat(43) + "=";
+  const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "sess1", key, action: "verify" });
+  let verified = false, readyToComplete = false, voted = false;
+  const steps: string[] = [];
+  await page.route(origin + post + "**", route => {
+    const request = route.request();
+    if (request.method() === "GET") {
+      return route.fulfill({
+        json: {
+          ...member,
+          score: voted ? 9 : 8,
+          viewerVote: voted ? "up" : null,
+          voteVersion: voted ? 1 : 0,
+          viewer: { authorId: ownerAuthorId, access: verified ? "verified" : "verify" },
+        },
+      });
+    }
+    const body = request.postDataJSON();
+    if (body.verification) {
+      steps.push(body.verification);
+      if (body.verification === "open") return route.fulfill({ json: { state: "pending", launchUrl } });
+      if (body.verification === "poll") {
+        if (!readyToComplete) return route.fulfill({ json: { state: "pending" } });
+        verified = true;
+        return route.fulfill({ json: { state: "complete" } });
+      }
+      return route.fulfill({ json: { state: "cancelled" } });
+    }
+    steps.push("vote");
+    voted = true;
+    return route.fulfill({ json: { requestId: body.requestId, targetId: catalogPostId } });
+  });
+
+  await page.goto(songUrl);
+  const up = votes(page, "Published fixture song").getByRole("button", { name: "Upvote" });
+  await up.click();
+
+  const sheet = page.getByRole("dialog", { name: "Scan your palm" });
+  await expect(sheet).toBeVisible();
+  await sheet.getByRole("button", { name: "Scan with another phone" }).click();
+  await expect(sheet.getByRole("img", { name: "QR code for the Very.org app" })).toBeVisible();
+  await sheet.getByRole("button", { name: "Back" }).click();
+  await expect(sheet.getByRole("button", { name: "Open Very.org app" })).toBeVisible();
+
+  await sheet.getByRole("button", { name: "Open Very.org app" }).click();
+  await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+
+  // Switching to the verifier app on mobile can fire pagehide and hide the tab.
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+  expect(steps).not.toContain("cancel");
+
+  readyToComplete = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(up).toHaveAttribute("aria-pressed", "true");
+  expect(steps).not.toContain("cancel");
+  expect(steps).toContain("vote");
+});

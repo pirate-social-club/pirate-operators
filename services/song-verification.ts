@@ -4,8 +4,9 @@ import { SCALAR_FIELD } from "../packages/rewards/very-proof.ts";
 import type { SongVerification } from "./song-engagement.ts";
 
 const purpose = "song-engagement";
-/** Time to get the app and scan. Shorter than the provider keeps a session open. */
-const lifetime = 300_000;
+/** Time to get the app, enroll and scan. If the provider ends its session sooner,
+ * polling stops and offers Try again without losing the member's action. */
+const lifetime = 900_000;
 type Scope = Parameters<SongVerification>[0];
 
 export function songEngagementScope(communityId: string) {

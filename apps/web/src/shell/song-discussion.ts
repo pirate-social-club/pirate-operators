@@ -25,8 +25,8 @@ interface Drafts {
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
 const actionLimit = 120_000;
-/** The server gives a scan five minutes. The rest is for opening it and a last answer. */
-const scanLimit = 330_000;
+/** The server gives a scan fifteen minutes. The rest is for opening it and a last answer. */
+const scanLimit = 930_000;
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
 const storageFailure = "Couldn’t save the request in this tab. This attempt wasn’t sent.";
 const savedNotice = "Change saved.";
@@ -118,7 +118,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
 
   type Scope = {
     key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
-    attempting?: boolean; approved?: { command: Command; until: number };
+    attempting?: boolean; scanning?: boolean; approved?: { command: Command; until: number };
   };
   let current: Scope | undefined;
   type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number; until: number; interrupted?: boolean };
@@ -147,6 +147,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       scope.stop.signal.removeEventListener("abort", finish);
       stop.abort();
       scope.attempting = false;
+      scope.scanning = false;
       setBusy(scope, false);
     };
     const expire = () => {
@@ -179,16 +180,21 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     };
     let timer = setTimeout(expire, Math.max(0, until - Date.now()));
     /** From now on. A scan takes longer than a tap may otherwise wait. */
-    const allow = (ms: number) => {
+    const allow = (ms: number, scanning = false) => {
       if (signal.aborted) return;
+      scope.scanning = scanning;
       until = Date.now() + ms;
       clearTimeout(timer);
       timer = setTimeout(expire, ms);
     };
+    const hideAttempt = () => {
+      // Switching to the verifier app can fire pagehide on mobile browsers; keep an active scan alive.
+      if (!scope.scanning) cancel();
+    };
     scope.stop.signal.addEventListener("abort", finish, { once: true });
     window.addEventListener("pageshow", current, { signal });
     document.addEventListener("visibilitychange", current, { signal });
-    window.addEventListener("pagehide", cancel, { signal });
+    window.addEventListener("pagehide", hideAttempt, { signal });
     window.addEventListener("pirate-address-lost", cancel, { signal });
     return { scope, current, signal, finish, allow };
   }
@@ -514,7 +520,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       // persisted restoration so bfcache cannot serve old values or zero.
       let restoreRead = false;
       const hide = () => {
-        if (!active(scope)) return;
+        if (!active(scope) || scope.scanning) return;
         const hadView = !!songVote() || votesHeld();
         const idle = !scope.attempting;
         scope.approved = undefined;
@@ -715,11 +721,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         next.communityId !== props.communityId) return false;
     let ended: string | undefined;
     try {
-      attempt.allow(scanLimit);
+      attempt.allow(scanLimit, true);
       const checked = await verify(Object.freeze({
         communityId: next.communityId, postId: post()!, authorId: next.authorId, csrf: session.csrf,
-        signal, current, command: next,
-      })).finally(() => attempt.allow(actionLimit));
+        signal, current, command: next, extend: () => attempt.allow(scanLimit, true),
+      })).finally(() => attempt.allow(actionLimit, false));
       if (!checked || !current()) return false;
       const fresh = await refreshAction(attempt, next);
       if (!fresh || !current()) return false;

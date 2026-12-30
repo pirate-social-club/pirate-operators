@@ -158,7 +158,7 @@ test("discussion alone requires live enablement and restore clearance before ope
   }
 });
 
-test("a scan outlives failed and lost questions, and ends with its own five minutes", async () => {
+test("a scan outlives failed and lost questions, and ends with its own fifteen minutes", async () => {
   const { env, admission, calls, state, answer } = fixture();
   let time = 1_800_000_000_000;
   const start = time, check = songEngagementVerifier(env, admission, () => time)!;
@@ -188,18 +188,18 @@ test("a scan outlives failed and lost questions, and ends with its own five minu
   const asked = calls.length;
   const slow = async () => { throw new CommunityError("community_authority_unavailable", 503); };
   await assert.rejects(ask(signal, slow), /community_authority_unavailable/);
-  time = start + 299_999;
+  time = start + 899_999;
   assert.deepEqual(await ask(), { state: "complete" });
   assert.equal(calls.length, asked, "a proved scan is not asked for again");
-  assert.equal((await check({ ...command, action: "read" }, signal))?.expiresAt, start + 300_000);
+  assert.equal((await check({ ...command, action: "read" }, signal))?.expiresAt, start + 900_000);
   assert.equal(await check({ ...command, accountId: "other" }, signal), null);
-  time = start + 300_000;
+  time = start + 900_000;
   assert.equal(await check({ ...command, action: "read" }, signal), null);
   await assert.rejects(ask(), /verification_changed/);
 
   // Nor does an unanswered one last longer.
   await check.interact!(command, "open", signal, confirm);
-  time += 300_000;
+  time += 900_000;
   await assert.rejects(ask(), /verification_changed/);
 });
 

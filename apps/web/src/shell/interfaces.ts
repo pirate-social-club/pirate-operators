@@ -105,6 +105,7 @@ export interface ShellIntegrations {
   verifySongEngagement?: (scope: Readonly<{
     communityId: string; postId: string; authorId: string; csrf: string; signal: AbortSignal; command: Readonly<Command>;
     current: () => boolean;
+    extend?: () => void;
   }>) => Promise<boolean>;
   /** Normal song action, not a declaration of recording readiness. */
   danceNavigation?: ShellDanceNavigation;

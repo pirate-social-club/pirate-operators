@@ -35,6 +35,16 @@ export const StartComputer: Story = { name: "Start, computer", args: { device: "
 export const StartIPhone: Story = { name: "Start, iPhone", args: { device: "iphone", state: { step: "start" } }, globals: phone };
 export const PalmComputer: Story = { name: "Palm, computer", args: { device: "desktop", state: { step: "scan", method: "palm" } } };
 export const PalmIPhone: Story = { name: "Palm, iPhone", args: { device: "iphone", state: { step: "scan", method: "palm" } }, globals: phone };
+export const PalmIPhoneWithCodeOption: Story = {
+  name: "Palm, iPhone with second-phone code",
+  args: { device: "iphone", state: { step: "scan", method: "palm" }, onGetApp: fn(), onShowCode: fn() },
+  globals: phone,
+};
+export const PalmIPhoneShowingCode: Story = {
+  name: "Palm, iPhone showing code",
+  args: { device: "iphone", state: { step: "scan", method: "palm" }, showingCode: true, onShowCode: fn() },
+  globals: phone,
+};
 export const PalmAndroid: Story = { name: "Palm, Android", args: { device: "android", state: { step: "scan", method: "palm" } }, globals: phone };
 export const PassportComputer: Story = { name: "Passport or ID, computer", args: { device: "desktop", state: { step: "scan", method: "id" } } };
 export const PassportIPhone: Story = { name: "Passport or ID, iPhone", args: { device: "iphone", state: { step: "scan", method: "id" } }, globals: phone };

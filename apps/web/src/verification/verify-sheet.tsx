@@ -38,6 +38,9 @@ export interface VerifySheetProps {
   readonly onGetApp?: (store: VerifierAppStore) => void;
   /** Desktop only: the store whose code stands in place of the scan's. */
   readonly gettingApp?: VerifierAppStore | null;
+  /** Phone only: shows the QR code so a second phone can scan it. */
+  readonly showingCode?: boolean;
+  readonly onShowCode?: () => void;
   readonly onBack: () => void;
   readonly onCancel: () => void;
   readonly onRetry: () => void;
@@ -57,7 +60,8 @@ export function VerifySheet(props: VerifySheetProps) {
   const method = () => ("method" in props.state ? props.state.method : undefined);
   const h = (key: HumanCheckKey, values?: Record<string, string>) => humanCheckMessage(locale(), key, values);
   const palm = () => method() === "palm";
-  const getsApp = () => !!props.onGetApp && palm() && props.state.step === "scan";
+  const showingPhoneCode = () => phone() && palm() && props.state.step === "scan" && !!props.showingCode;
+  const getsApp = () => !!props.onGetApp && palm() && props.state.step === "scan" && !showingPhoneCode();
   const store = () => (getsApp() && !phone() ? props.gettingApp : null);
   const view = (): { mark?: HumanCheckMark; title: string; line?: string } => {
     const app = store();
@@ -66,7 +70,7 @@ export function VerifySheet(props: VerifySheetProps) {
       case "notOpened": return { mark: "warning", title: h("notOpened"), line: h("haveApp") };
       case "start": return { mark: "scan", title: h("title"), line: t("start") };
       case "scan":
-        return phone()
+        return phone() && !showingPhoneCode()
           ? { mark: palm() ? "palm" : "scan", title: h(palm() ? "scanPalm" : "title"), line: palm() ? h("uniqueHuman") : t("haveId") }
           : { title: h(palm() ? "scanPalm" : "title"), line: palm() ? h("uniqueHuman") : t("scanWithPhoneHaveId") };
       case "waiting": return { mark: "waiting", title: h("waiting", { app: palm() ? "Very.org" : "ZKPassport" }) };
@@ -97,12 +101,12 @@ export function VerifySheet(props: VerifySheetProps) {
             <div aria-hidden="true" class="mx-auto h-1.5 w-12 rounded-full bg-border" />
           </Show>
           <HumanCheckBody
-            step={`${props.state.step}:${method() ?? ""}:${store() ?? ""}`}
+            step={`${props.state.step}:${method() ?? ""}:${store() ?? ""}:${showingPhoneCode() ? "code" : ""}`}
             mark={view().mark}
             title={view().title}
             line={view().line}
             code={
-              <Show when={!phone() && props.state.step === "scan"}>
+              <Show when={props.state.step === "scan" && (!phone() || showingPhoneCode())}>
                 <Show when={store()} fallback={<ScanCode
                   src={props.qrSrc}
                   alt={t(palm() ? "palmCode" : "idCode")}
@@ -122,7 +126,7 @@ export function VerifySheet(props: VerifySheetProps) {
                 {t("scanId")}
               </Button>
             </Show>
-            <Show when={props.state.step === "scan" && phone()}>
+            <Show when={props.state.step === "scan" && phone() && !showingPhoneCode()}>
               <Button class="w-full" size="lg" onClick={() => props.onOpenApp(method()!)}>
                 {openLabel()}
               </Button>
@@ -135,6 +139,11 @@ export function VerifySheet(props: VerifySheetProps) {
             </Show>
             <Show when={getsApp() && phone()}>
               <StoreLink locale={locale()} onGetApp={props.onGetApp} />
+            </Show>
+            <Show when={props.state.step === "scan" && phone() && palm() && !showingPhoneCode() && props.onShowCode}>
+              <Button class="w-full text-muted-foreground" size="sm" variant="ghost" onClick={() => props.onShowCode?.()}>
+                {h("scanOtherPhone")}
+              </Button>
             </Show>
             <Show when={getsApp() && !phone() && !store()}>
               <StoreButtons locale={locale()} onGetApp={props.onGetApp} />
