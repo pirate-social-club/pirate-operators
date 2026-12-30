@@ -1,0 +1,1122 @@
+// Behavioral component + client + codec tests for Track Q2c-1:
+// Saving Price, Premium, Reserved, Sales, and Entrance Protection via C2 + Wallet.
+// Exercises exact server wire shapes from services/pirate-operator-write-api.ts and
+// packages/community-names/operator-write-intent.ts.
+import { render } from "@solidjs/web";
+import { createSignal, flush } from "solid-js";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import {
+  ManageTldsPage,
+  type ManageTldsPageProps,
+  type ManageTldsView,
+} from "../src/shell/names/manage-tlds-page.tsx";
+import {
+  createOperatorNamesClient,
+  type OperatorClaimsEnabledResponse,
+  type OperatorLengthPrice,
+  type OperatorOverridesResponse,
+  type OperatorPolicyResponse,
+  type OperatorTldSummary,
+  type OperatorWriteCall,
+  type OperatorWritePreviewRequest,
+  type OperatorWriteResumeRequest,
+} from "../src/shell/names/operator-names-client.ts";
+import {
+  createEip1193OperatorWallet,
+  type OperatorWalletSendResult,
+  type OperatorWalletSigner,
+} from "../src/shell/names/operator-wallet.ts";
+import {
+  buildEntranceRepairChanges,
+  buildPremiumChanges,
+  buildPriceChanges,
+  buildReservedChanges,
+  mapBlockedPriceToLengthRow,
+  parseRoyaltyPercentToBps,
+  parseTokenAmountToAtomic,
+} from "../src/shell/names/operator-write-codec.ts";
+import {
+  createMemoryWriteStorage,
+  writeStorageKey,
+  type PendingOperatorWriteRecord,
+} from "../src/shell/names/operator-write-flow.ts";
+
+const OPERATOR_ADDR = "0x1111111111111111111111111111111111111111";
+const OTHER_WALLET = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+const SELLER_ADDR = "0x5555555555555555555555555555555555555555";
+const REGISTRY_ADDR = "0x2222222222222222222222222222222222222222";
+const BLOCK_HASH = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PLAN_ID = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TX_HASH_1 = "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const E18 = (whole: string) => `${whole}${"0".repeat(18)}`;
+
+let disposers: Array<() => void> = [];
+
+afterEach(() => {
+  for (const dispose of disposers) dispose();
+  disposers = [];
+  document.body.replaceChildren();
+  vi.useRealTimers();
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function makeSummary(overrides: Partial<OperatorTldSummary> = {}): OperatorTldSummary {
+  return {
+    tld: "harbor",
+    displayTld: "harbor",
+    namespaceId: "0x1111111111111111111111111111111111111111111111111111111111111111",
+    claimsEnabled: true,
+    retired: false,
+    enrollmentEpoch: 1,
+    authorityStatus: "open",
+    authorityValidUntil: "1900000000",
+    issuanceEnabled: true,
+    salesEnabled: true,
+    indexUpToDate: true,
+    indexedBlockNumber: "100",
+    backfilledBlock: "100",
+    countsKnown: true,
+    activeCount: 42,
+    graceCount: 0,
+    recordsStatus: "ok",
+    needsSwitch: false,
+    confirmations: 12,
+    ...overrides,
+  };
+}
+
+function makeClaims(overrides: Partial<OperatorClaimsEnabledResponse> = {}): OperatorClaimsEnabledResponse {
+  return {
+    tld: "harbor",
+    namespaceId: "0x1111111111111111111111111111111111111111111111111111111111111111",
+    claimsEnabled: true,
+    salesEnabled: true,
+    salesHeadAgreement: "agreed",
+    pricingState: "paid",
+    version: 1_700_000_000_001,
+    enrollmentEpoch: 1,
+    existingClaimsPreserved: true,
+    recentAudits: [],
+    ...overrides,
+  };
+}
+
+function makeDefaultLengthPrices(): readonly OperatorLengthPrice[] {
+  return [
+    { length: 1, repeats: false, primaryPrice: "not_for_sale", annualRenewalPrice: "0" },
+    { length: 2, repeats: false, primaryPrice: E18("100"), annualRenewalPrice: E18("200") },
+    { length: 3, repeats: false, primaryPrice: E18("50"), annualRenewalPrice: E18("100") },
+    { length: 4, repeats: false, primaryPrice: E18("25"), annualRenewalPrice: E18("25") },
+    { length: 5, repeats: false, primaryPrice: E18("25"), annualRenewalPrice: E18("25") },
+    { length: 6, repeats: false, primaryPrice: E18("5"), annualRenewalPrice: E18("5") },
+    { length: 7, repeats: false, primaryPrice: E18("5"), annualRenewalPrice: E18("5") },
+    { length: 8, repeats: true, primaryPrice: "not_for_sale", annualRenewalPrice: E18("1") },
+  ];
+}
+
+function makePolicy(overrides: Partial<OperatorPolicyResponse> = {}): OperatorPolicyResponse {
+  return {
+    tld: "harbor",
+    displayTld: "harbor",
+    retired: false,
+    enrollmentEpoch: 1,
+    operator: OPERATOR_ADDR,
+    entranceLabel: "club",
+    entranceProtectionDrift: false,
+    safeBlockNumber: "100",
+    safeBlockHash: BLOCK_HASH,
+    authorityStatus: "open",
+    paymentTokenDecimals: 18,
+    salesEnabled: true,
+    royaltyBps: 250,
+    minFreeLabelLength: 8,
+    lengthPrices: makeDefaultLengthPrices(),
+    hasExtraTiers: false,
+    distinctLongRenewals: false,
+    ...overrides,
+  };
+}
+
+function makeOverrides(overrides: Partial<OperatorOverridesResponse> = {}): OperatorOverridesResponse {
+  return {
+    tld: "harbor",
+    displayTld: "harbor",
+    retired: false,
+    entranceLabel: "club",
+    safeBlockNumber: "100",
+    safeBlockHash: BLOCK_HASH,
+    indexedBlockNumber: "100",
+    overrideEpoch: "1",
+    paymentTokenDecimals: 18,
+    indexUpToDate: true,
+    snapshotReady: true,
+    countsKnown: true,
+    pricedCount: 2,
+    reservedCount: 4,
+    sellers: [SELLER_ADDR],
+    overrides: [
+      {
+        label: "admin",
+        displayLabel: "admin",
+        visibleLength: 5,
+        hasPremiumPrice: true,
+        primaryPrice: "not_for_sale",
+        annualRenewalPrice: "0",
+        isBlocked: true,
+        reservedFor: null,
+        isCommunityEntrance: false,
+      },
+      {
+        label: "club",
+        displayLabel: "club",
+        visibleLength: 4,
+        hasPremiumPrice: true,
+        primaryPrice: "not_for_sale",
+        annualRenewalPrice: "0",
+        isBlocked: true,
+        reservedFor: null,
+        isCommunityEntrance: true,
+      },
+      {
+        label: "dj",
+        displayLabel: "dj",
+        visibleLength: 2,
+        hasPremiumPrice: true,
+        primaryPrice: E18("250"),
+        annualRenewalPrice: E18("250"),
+        isBlocked: false,
+        reservedFor: null,
+        isCommunityEntrance: false,
+      },
+      {
+        label: "nightowl",
+        displayLabel: "nightowl",
+        visibleLength: 8,
+        hasPremiumPrice: false,
+        primaryPrice: null,
+        annualRenewalPrice: null,
+        isBlocked: false,
+        reservedFor: OTHER_WALLET,
+        isCommunityEntrance: false,
+      },
+      {
+        label: "vault",
+        displayLabel: "vault",
+        visibleLength: 5,
+        hasPremiumPrice: true,
+        primaryPrice: E18("90"),
+        annualRenewalPrice: E18("180"),
+        isBlocked: false,
+        reservedFor: SELLER_ADDR,
+        isCommunityEntrance: false,
+      },
+    ],
+    nextCursor: null,
+    ...overrides,
+  };
+}
+
+function makeCall(overrides: Partial<OperatorWriteCall> = {}): OperatorWriteCall {
+  return {
+    chainId: 6343,
+    from: OPERATOR_ADDR,
+    to: REGISTRY_ADDR,
+    value: "0",
+    data: "0x12345678",
+    method: "setRoyaltyBps",
+    ...overrides,
+  };
+}
+
+function makeReady(overrides: Record<string, unknown> = {}) {
+  return {
+    status: "ready",
+    planId: PLAN_ID,
+    expectedSigner: OPERATOR_ADDR,
+    ownerApprovalRequired: false,
+    paymentTokenDecimals: 18,
+    effects: [{ method: "setRoyaltyBps" }],
+    completed: 0,
+    confirmed: [],
+    call: makeCall(),
+    ...overrides,
+  };
+}
+
+async function settle(ticks = 30): Promise<void> {
+  for (let i = 0; i < ticks; i += 1) {
+    await Promise.resolve();
+    flush();
+  }
+}
+
+async function mountPage(props: ManageTldsPageProps): Promise<HTMLElement> {
+  const host = document.body.appendChild(document.createElement("div"));
+  const dispose = render(() => <ManageTldsPage {...props} />, host);
+  disposers.push(dispose);
+  await settle();
+  return host;
+}
+
+function findButtonByText(root: ParentNode, pattern: RegExp): HTMLButtonElement {
+  const button = [...root.querySelectorAll("button")].find((node) => pattern.test(node.textContent ?? ""));
+  if (!button) throw new Error(`Button matching ${pattern} not found in:\n${root.textContent}`);
+  return button;
+}
+
+function setInputValue(input: HTMLInputElement, value: string): void {
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function makeWallet(
+  options: {
+    account?: string | null;
+    chainId?: number;
+    sendCall?: (call: OperatorWriteCall) => Promise<OperatorWalletSendResult>;
+  } = {},
+) {
+  const sendSpy = vi.fn(
+    options.sendCall ?? (async () => ({ status: "sent", transactionHash: TX_HASH_1 }) as const),
+  );
+  const wallet: OperatorWalletSigner = {
+    getAccount: vi.fn(async () => (options.account === undefined ? OPERATOR_ADDR : options.account)),
+    getChainId: vi.fn(async () => options.chainId ?? 6343),
+    sendCall: sendSpy,
+  };
+  return { wallet, sendSpy };
+}
+
+describe("Track Q2c-1 pure BigInt codec, cap, hold isolation, and wallet wrapper", () => {
+  test("converts decimal prices and royalty percents via exact BigInt/integer math and retains extra tiers beyond 8 chars", () => {
+    expect(parseTokenAmountToAtomic("0", 18)).toBe("0");
+    expect(parseTokenAmountToAtomic("Free", 18)).toBe("0");
+    expect(parseTokenAmountToAtomic("1,000", 18)).toBe(E18("1000"));
+    expect(parseTokenAmountToAtomic("0.123456789012345678", 18)).toBe("123456789012345678");
+    expect(parseTokenAmountToAtomic("1000000.000000000000000001", 18)).toBe("1000000000000000000000001");
+    expect(parseTokenAmountToAtomic("25.5", 6)).toBe("25500000");
+    // Too many fractional digits -> rejected
+    expect(parseTokenAmountToAtomic("1.23", 1)).toBeNull();
+    expect(parseTokenAmountToAtomic("10", null)).toBeNull();
+
+    expect(parseRoyaltyPercentToBps("0")).toBe(0);
+    expect(parseRoyaltyPercentToBps("2.5")).toBe(250);
+    expect(parseRoyaltyPercentToBps("5")).toBe(500);
+    expect(parseRoyaltyPercentToBps("2.05")).toBe(205);
+    expect(parseRoyaltyPercentToBps("100")).toBe(10_000);
+    expect(parseRoyaltyPercentToBps("100.01")).toBeNull();
+    expect(parseRoyaltyPercentToBps("1.234")).toBeNull();
+
+    // Policy with 10 tiers (distinct renewals at 9 and 10 characters)
+    const policy10 = makePolicy({
+      hasExtraTiers: true,
+      distinctLongRenewals: true,
+      lengthPrices: [
+        ...makeDefaultLengthPrices().slice(0, 7),
+        { length: 8, repeats: false, primaryPrice: "not_for_sale", annualRenewalPrice: E18("1") },
+        { length: 9, repeats: false, primaryPrice: "not_for_sale", annualRenewalPrice: E18("2") },
+        { length: 10, repeats: true, primaryPrice: "not_for_sale", annualRenewalPrice: E18("3") },
+      ],
+    });
+    const built = buildPriceChanges(
+      [
+        { first: "0", varies: true }, // 8+
+        { first: "7" }, // 7 changed from 5 -> 7
+        { first: "5" },
+        { first: "25" },
+        { first: "25" },
+        { first: "50", after: "100" },
+        { first: "100", after: "200" },
+        { first: "0", off: true },
+      ],
+      { discount: "0", royalty: "3.25" },
+      policy10,
+    );
+    expect(built.error).toBeUndefined();
+    expect(built.changes?.royaltyBps).toBe(325);
+    expect(built.changes?.tiers).toHaveLength(10);
+    expect(built.changes?.tiers?.[6]).toEqual({ primary: E18("7"), renewal: E18("7") });
+    // Distinct renewals for lengths 9 and 10 are retained verbatim!
+    expect(built.changes?.tiers?.[8]).toEqual({ primary: "not_for_sale", renewal: E18("2") });
+    expect(built.changes?.tiers?.[9]).toEqual({ primary: "not_for_sale", renewal: E18("3") });
+  });
+
+  test("enforces 16-name cap on Premium & Reserved, never sends other-wallet/auction holds, and repairs entrance as not_for_sale premium", () => {
+    const policy = makePolicy({ entranceProtectionDrift: true });
+    const overrides = makeOverrides();
+
+    // 17 premium changes -> rejected
+    const seventeenPremium = Array.from({ length: 17 }, (_, i) => ({
+      label: `prem${i + 1}`,
+      price: { first: "10" },
+    }));
+    expect(buildPremiumChanges(seventeenPremium, overrides, policy).error).toBe("too_many_changes");
+
+    // 17 reserved changes -> rejected
+    const seventeenReserved = Array.from({ length: 17 }, (_, i) => `res${i + 1}`);
+    expect(buildReservedChanges(seventeenReserved, overrides, policy).error).toBe("too_many_changes");
+
+    // Reserved diff: removes `admin`, adds `support`, ignores held `nightowl` & auction `vault` & entrance `club`
+    const resBuilt = buildReservedChanges(["support", "nightowl", "vault", "club"], overrides, policy);
+    expect(resBuilt.error).toBeUndefined();
+    expect(resBuilt.changes?.reservations).toBeUndefined();
+    expect(resBuilt.changes?.premiums).toEqual([
+      { label: "support", price: { primary: "not_for_sale", renewal: E18("5") } },
+      { label: "admin", price: null },
+    ]);
+
+    // Entrance repair sends `premiums: [{ label: "club", price: { primary: "not_for_sale", renewal } }]` — NEVER `reservations`!
+    const repair = buildEntranceRepairChanges(policy, overrides);
+    expect(repair).toEqual({
+      premiums: [{ label: "club", price: { primary: "not_for_sale", renewal: "0" } }],
+    });
+    expect(repair?.reservations).toBeUndefined();
+
+    // Blocked price routes to exact length row via BigInt + decimals
+    const route = mapBlockedPriceToLengthRow(
+      { primary: E18("50"), renewal: E18("100") },
+      18,
+      undefined,
+      policy.lengthPrices,
+    );
+    expect(route.lengthLabel).toBe("3 characters");
+    expect(route.formattedPrice).toBe("$50");
+  });
+
+  test("EIP-1193 wallet wrapper classifies 4001 as rejected and closed/timeout errors as ambiguous", async () => {
+    const rejectedWallet = createEip1193OperatorWallet({
+      request: async ({ method }) => {
+        if (method === "eth_accounts") return [OPERATOR_ADDR];
+        if (method === "eth_chainId") return "0x18c7";
+        const err = new Error("User denied") as Error & { code: number };
+        err.code = 4001;
+        throw err;
+      },
+    });
+    expect(await rejectedWallet.sendCall(makeCall())).toEqual({ status: "rejected" });
+
+    const timeoutWallet = createEip1193OperatorWallet({
+      request: async ({ method }) => {
+        if (method === "eth_accounts") return [OPERATOR_ADDR];
+        if (method === "eth_chainId") return "0x18c7";
+        throw new Error("Wallet popup closed without answer");
+      },
+    });
+    expect((await timeoutWallet.sendCall(makeCall())).status).toBe("ambiguous");
+  });
+});
+
+describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
+  test("1. single-step save persists { planId, transactionHash } BEFORE write-resume, polls waiting -> complete -> done + refresh", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    const previewBodies: OperatorWritePreviewRequest[] = [];
+    const resumeBodies: OperatorWriteResumeRequest[] = [];
+    let persistedBeforeFirstResume: string | null = null;
+    let resumeCalls = 0;
+    let serverRoyaltyBps = 250;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ royaltyBps: serverRoyaltyBps }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        expect((init?.headers as Record<string, string>)?.["x-csrf-token"]).toBe("csrf-123");
+        previewBodies.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        if (resumeCalls === 0) {
+          persistedBeforeFirstResume = storage.getItem(writeStorageKey("harbor"));
+        }
+        resumeCalls += 1;
+        resumeBodies.push(JSON.parse(String(init?.body)) as OperatorWriteResumeRequest);
+        if (resumeCalls === 1) {
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+        }
+        serverRoyaltyBps = 500;
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet, sendSpy } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock, csrfToken: "csrf-123" });
+    const host = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    const royaltyInput = host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!;
+    expect(royaltyInput).toBeTruthy();
+    setInputValue(royaltyInput, "5");
+    await settle();
+
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+
+    // Exact review + ONLY royaltyBps changed (tiers omitted!)
+    expect(previewBodies).toHaveLength(1);
+    expect(previewBodies[0]).toEqual({
+      review: {
+        operator: OPERATOR_ADDR,
+        enrollmentEpoch: 1,
+        safeBlockNumber: "100",
+        safeBlockHash: BLOCK_HASH,
+      },
+      changes: { royaltyBps: 500 },
+    });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    // Hash was persisted BEFORE first write-resume call!
+    expect(persistedBeforeFirstResume).not.toBeNull();
+    const savedRecord = JSON.parse(persistedBeforeFirstResume!) as PendingOperatorWriteRecord;
+    expect(savedRecord.planId).toBe(PLAN_ID);
+    expect(savedRecord.transactionHash).toBe(TX_HASH_1);
+    expect(savedRecord.state).toBe("pending");
+
+    // Currently polling `waiting` -> SaveSheet shows "Saving…"
+    expect(document.body.textContent).toContain("Saving…");
+    expect(resumeBodies[0]).toEqual({ planId: PLAN_ID, transactionHash: TX_HASH_1 });
+
+    // Advance poll timer -> server returns `complete` -> storage cleared + SaveSheet shows "Saved" + policy refreshed!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(document.body.textContent).toContain("Saved");
+    expect(storage.getItem(writeStorageKey("harbor"))).toBeNull();
+  });
+
+  test("2. multi-step save waits for user tap on next part, fetches fresh ready before wallet, and refusal in middle shows part (not rejected)", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    let resumeCalls = 0;
+    const step1Call = makeCall({ data: "0x11111111", method: "setLengthPrices" });
+    const step2StaleCall = makeCall({ data: "0x22222222", method: "setRoyaltyBps" });
+    const step2FreshCall = makeCall({ data: "0x33333333", method: "setRoyaltyBps" });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(
+          makeReady({
+            effects: [{ method: "setLengthPrices" }, { method: "setRoyaltyBps" }, { method: "setSalesEnabled" }],
+            completed: 0,
+            call: step1Call,
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+        }
+        if (resumeCalls === 2) {
+          // Step 1 confirmed -> ready for step 2
+          return jsonResponse(
+            makeReady({
+              effects: [{ method: "setLengthPrices" }, { method: "setRoyaltyBps" }, { method: "setSalesEnabled" }],
+              completed: 1,
+              confirmed: [{ hashTx: TX_HASH_1 }],
+              call: step2StaleCall,
+            }),
+          );
+        }
+        // Fresh ready right before opening wallet for step 2!
+        return jsonResponse(
+          makeReady({
+            effects: [{ method: "setLengthPrices" }, { method: "setRoyaltyBps" }, { method: "setSalesEnabled" }],
+            completed: 1,
+            confirmed: [{ hashTx: TX_HASH_1 }],
+            call: step2FreshCall,
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    let walletCalls = 0;
+    const { wallet, sendSpy } = makeWallet({
+      sendCall: async () => {
+        walletCalls += 1;
+        if (walletCalls === 1) return { status: "sent", transactionHash: TX_HASH_1 };
+        return { status: "rejected" };
+      },
+    });
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "4");
+    await settle();
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+
+    // Poll confirms step 1 -> transitions to "next" WITHOUT auto-opening wallet!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Confirm the next part");
+    expect(document.body.textContent).toContain("1 of 3 saved");
+
+    // User taps Confirm -> fetches FRESH ready (step2FreshCall!) -> wallet refuses -> phase "part"!
+    findButtonByText(document.body, /^Confirm$/u).click();
+    await settle();
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy.mock.calls[1]?.[0]).toEqual(step2FreshCall);
+    expect(document.body.textContent).toContain("Couldn’t save everything");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+  });
+
+  test("3. reload with persisted { planId, transactionHash } automatically replays hash to write-resume without re-opening wallet", async () => {
+    const storage = createMemoryWriteStorage();
+    const persisted: PendingOperatorWriteRecord = {
+      tld: "harbor",
+      planId: PLAN_ID,
+      transactionHash: TX_HASH_1,
+      stepIndex: 0,
+      totalSteps: 1,
+      state: "pending",
+      tabId: "previous-tab",
+      updatedAt: Date.now(),
+    };
+    storage.setItem(writeStorageKey("harbor"), JSON.stringify(persisted));
+
+    const resumeBodies: OperatorWriteResumeRequest[] = [];
+    let resolveResume!: (res: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeBodies.push(JSON.parse(String(init?.body)) as OperatorWriteResumeRequest);
+        return new Promise<Response>((resolve) => {
+          resolveResume = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet, sendSpy } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      writeTabId: "reloaded-tab",
+      initialView: { page: "tld", tld: "harbor" },
+    });
+
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(resumeBodies).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+    expect(host.textContent).toContain("Saving…");
+
+    resolveResume(
+      jsonResponse({
+        status: "complete",
+        planId: PLAN_ID,
+        completed: 1,
+        effects: [{ method: "setRoyaltyBps" }],
+        confirmed: [{ hashTx: TX_HASH_1 }],
+      }),
+    );
+    await settle();
+    expect(storage.getItem(writeStorageKey("harbor"))).toBeNull();
+  });
+
+  test("4. wallet closed without answer (ambiguous) and 202 missing_transaction_hash stay on saving and NEVER re-offer the same call", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    let resumeCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse(makeReady());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 202);
+        }
+        // Even if server later returns ready for step 0, NEVER offer the same call to wallet again!
+        return jsonResponse(makeReady({ completed: 0 }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet, sendSpy } = makeWallet({
+      sendCall: async () => ({ status: "ambiguous", reason: "popup_closed" }),
+    });
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "6");
+    await settle();
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(resumeCalls).toBe(1);
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+
+    await vi.advanceTimersByTimeAsync(200);
+    await settle();
+    expect(resumeCalls).toBe(2);
+    // Still NEVER offered the same call again!
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).toContain("Saving…");
+  });
+
+  test("5. two-tab coordination: second tab sees active pending plan/hash and NEVER opens the wallet", async () => {
+    const sharedStorage = createMemoryWriteStorage();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const tab1Wallet = makeWallet();
+    const tab2Wallet = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+
+    const host1 = await mountPage({
+      client,
+      wallet: tab1Wallet.wallet,
+      writeStorage: sharedStorage,
+      writeTabId: "tab-1",
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    const host2 = await mountPage({
+      client,
+      wallet: tab2Wallet.wallet,
+      writeStorage: sharedStorage,
+      writeTabId: "tab-2",
+      writePollBaseMs: 60_000,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+
+    // Tab 1 starts save and broadcasts tx hash
+    setInputValue(host1.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host1, /^Save$/u).click();
+    await settle();
+    expect(tab1Wallet.sendSpy).toHaveBeenCalledTimes(1);
+
+    // Tab 2 tries to save the same TLD -> MUST NOT open wallet!
+    setInputValue(host2.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "7");
+    await settle();
+    findButtonByText(host2, /^Save$/u).click();
+    await settle();
+    expect(tab2Wallet.sendSpy).not.toHaveBeenCalled();
+  });
+
+  test("6. wrong wallet, ownerApprovalRequired, 409 conflict + blockedPrice routing, and 503 recovery while saving", async () => {
+    vi.useFakeTimers();
+    const storage = createMemoryWriteStorage();
+    let mode: "wrong-wallet" | "owner" | "conflict" | "blocked-price" | "503-recover" = "wrong-wallet";
+    let resumeCalls = 0;
+    let policyFetches = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        policyFetches += 1;
+        return jsonResponse(makePolicy());
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        if (mode === "owner") {
+          return jsonResponse({
+            status: "blocked",
+            planId: PLAN_ID,
+            ownerApprovalRequired: true,
+            reason: "product_owner_approval_required",
+            completed: 0,
+          });
+        }
+        if (mode === "conflict") {
+          return jsonResponse({ status: "conflict", error: "snapshot_changed", planId: PLAN_ID }, 409);
+        }
+        if (mode === "blocked-price") {
+          return jsonResponse(
+            {
+              status: "conflict",
+              error: "blocked_name",
+              planId: PLAN_ID,
+              blockedPrice: { primary: E18("50"), renewal: E18("100") },
+              paymentTokenDecimals: 18,
+            },
+            409,
+          );
+        }
+        return jsonResponse(makeReady());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "source_unavailable" }, 503);
+        }
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setRoyaltyBps" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    // A. Wrong wallet -> shows Wrong wallet + expected short address, zero sendCall!
+    const wrongWallet = makeWallet({ account: OTHER_WALLET });
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({
+      client,
+      wallet: wrongWallet.wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host, /^Save$/u).click();
+    await settle();
+    expect(wrongWallet.sendSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Wrong wallet");
+    expect(document.body.textContent).toContain("0x1111…1111");
+
+    // B. ownerApprovalRequired -> shows owner phase, zero wallet prompt!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    mode = "owner";
+    const okWallet = makeWallet();
+    const hostOwner = await mountPage({
+      client,
+      wallet: okWallet.wallet,
+      writeStorage: storage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostOwner.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostOwner, /^Save$/u).click();
+    await settle();
+    expect(okWallet.sendSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("The owner has to do this");
+
+    // C. 409 conflict -> shows Something changed and refreshes policy!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    mode = "conflict";
+    const beforeConflictFetches = policyFetches;
+    const hostConflict = await mountPage({
+      client,
+      wallet: okWallet.wallet,
+      writeStorage: storage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostConflict.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostConflict, /^Save$/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Something changed");
+    expect(policyFetches).toBeGreaterThan(beforeConflictFetches + 1);
+
+    // D. 409 blockedPrice -> routes to exact length row ("3 characters: $50")!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    mode = "blocked-price";
+    const hostBlocked = await mountPage({
+      client,
+      wallet: okWallet.wallet,
+      writeStorage: storage,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostBlocked.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostBlocked, /^Save$/u).click();
+    await settle();
+    expect(hostBlocked.textContent).toContain("3 characters");
+    expect(hostBlocked.textContent).toContain("$50");
+
+    // E. 503 while saving -> stays on Saving… and recovers on poll!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    mode = "503-recover";
+    const host503 = await mountPage({
+      client,
+      wallet: okWallet.wallet,
+      writeStorage: storage,
+      writePollBaseMs: 100,
+      writeMaxPollMs: 400,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(host503.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(host503, /^Save$/u).click();
+    await settle();
+    expect(document.body.textContent).toContain("Saving…");
+    expect(document.body.textContent).not.toContain("Nothing was changed.");
+
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(document.body.textContent).toContain("Saved");
+  });
+
+  test("7. unprotected community address shows openAddress/ownOpen and sends entrance as not_for_sale premium (never reservation)", async () => {
+    const previewBodies: OperatorWritePreviewRequest[] = [];
+    const storage = createMemoryWriteStorage();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ entranceProtectionDrift: true }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        // Entrance `club` is not yet in overrides because it is unprotected!
+        return jsonResponse(
+          makeOverrides({
+            overrides: makeOverrides().overrides.filter((o) => !o.isCommunityEntrance),
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodies.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return jsonResponse({
+          status: "complete",
+          planId: PLAN_ID,
+          completed: 1,
+          effects: [{ method: "setPremiumPrices" }],
+          confirmed: [{ hashTx: TX_HASH_1 }],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "tld", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={client}
+            wallet={wallet}
+            writeStorage={storage}
+            view={view()}
+            onViewChange={setView}
+          />
+        ),
+        host,
+      ),
+    );
+    await settle();
+
+    // TldPage shows openAddress warning
+    expect(host.textContent).toContain("club.harbor isn’t reserved.");
+
+    // Navigate to Reserved names -> shows ownOpen + Reserve button
+    findButtonByText(host, /^Reserved names/u).click();
+    await settle();
+    expect(host.textContent).toContain("club.harbor");
+    expect(host.textContent).toContain("Not reserved");
+
+    findButtonByText(host, /^Reserve$/u).click();
+    await settle();
+
+    expect(previewBodies).toHaveLength(1);
+    expect(previewBodies[0]?.changes).toEqual({
+      premiums: [{ label: "club", price: { primary: "not_for_sale", renewal: E18("25") } }],
+    });
+    expect(previewBodies[0]?.changes.reservations).toBeUndefined();
+    expect(document.body.textContent).toContain("Saved");
+  });
+
+  test("8. salesEnabled toggle saves via C2, 403 during save cancels everything and calls onNotFound once, and in-flight save does not block claims switch on other TLDs", async () => {
+    const previewBodies: OperatorWritePreviewRequest[] = [];
+    const storage = createMemoryWriteStorage();
+    let trigger403 = false;
+    let lightsClaims = false;
+    const onNotFound = vi.fn();
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [
+            makeSummary({ tld: "harbor", displayTld: "harbor", claimsEnabled: true, salesEnabled: false }),
+            makeSummary({ tld: "lights", displayTld: "lights", claimsEnabled: lightsClaims, salesEnabled: true }),
+          ],
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: true, salesEnabled: false }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "lights", claimsEnabled: lightsClaims }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" && init?.method === "POST") {
+        lightsClaims = true;
+        return jsonResponse({
+          claimsEnabled: true,
+          changed: true,
+          version: 1_700_000_000_002,
+          enrollmentEpoch: 1,
+          salesEnabled: true,
+          existingClaimsPreserved: true,
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ salesEnabled: false }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/policy") {
+        return jsonResponse(makePolicy({ tld: "lights", displayTld: "lights", salesEnabled: true }));
+      }
+      if (url.includes("/overrides")) {
+        return jsonResponse(makeOverrides());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        if (trigger403) return jsonResponse({ error: "forbidden" }, 403);
+        previewBodies.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady({ call: makeCall({ method: "setSalesEnabled" }) }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        if (trigger403) return jsonResponse({ error: "forbidden" }, 403);
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const { wallet } = makeWallet();
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "tld", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={client}
+            wallet={wallet}
+            writeStorage={storage}
+            writePollBaseMs={60_000}
+            view={view()}
+            onViewChange={setView}
+            onNotFound={onNotFound}
+          />
+        ),
+        host,
+      ),
+    );
+    await settle();
+
+    // Paid names off -> click Turn on -> sends { salesEnabled: true }
+    expect(host.textContent).toContain("Paid names are off");
+    findButtonByText(host, /^Turn on$/u).click();
+    await settle();
+    expect(previewBodies[0]?.changes).toEqual({ salesEnabled: true });
+
+    // Switch to `lights` while `harbor` save is in flight -> Q2a claiming switch on `lights` still works!
+    setView({ page: "tld", tld: "lights" });
+    await settle();
+    const lightsSwitch = host.querySelector<HTMLInputElement>('input[aria-label="Members can claim"]')!;
+    expect(lightsSwitch.disabled).toBe(false);
+    lightsSwitch.click();
+    await settle();
+    expect(lightsClaims).toBe(true);
+
+    // Return to `harbor` -> TldPage still shows Saving… banner!
+    setView({ page: "tld", tld: "harbor" });
+    await settle();
+    expect(host.textContent).toContain("Saving…");
+
+    // 403 during save cancels everything and calls onNotFound ONCE!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    storage.removeItem(writeStorageKey("harbor"));
+    trigger403 = true;
+    const host403 = await mountPage({
+      client,
+      wallet,
+      writeStorage: storage,
+      onNotFound,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(host403, /^Turn on$/u).click();
+    await settle();
+    expect(onNotFound).toHaveBeenCalledTimes(1);
+    expect(host403.textContent).toContain("Page not found");
+  });
+});
