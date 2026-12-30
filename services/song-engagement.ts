@@ -28,7 +28,7 @@ interface Scope {
  * actions in this community. Null requires verification. Failure denies access. */
 export interface SongVerification {
   (scope: Readonly<Scope>, signal: AbortSignal): Promise<(Scope & {
-    subject: string; expiresAt: number; current?: () => boolean; readBack?: () => void;
+    subject: string; expiresAt: number; current?: () => boolean; readBack?: () => void; consumed?: () => void;
   }) | null>;
   /** Local readiness only. Never open or poll on a guest read. */
   available?(communityId: string): boolean;
@@ -51,6 +51,7 @@ async function approval(check: SongVerification | undefined, scope: Scope, signa
         Number.isSafeInteger(grant.expiresAt) &&
         typeof grant.subject === "string" && grant.subject.trim() && grant.subject.length <= 512)
       return { access: "verified", expiresAt: grant.expiresAt, current: grant.current, readBack: grant.readBack,
+        consumed: grant.consumed,
         subject: hashJson([scope.purpose, scope.communityId, grant.subject]) };
   } catch { /* Provider errors and proof material stay private. */ }
   return { access: "unavailable" };
@@ -289,7 +290,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   }
   const checked = !scope || session?.blocked || member?.valid === false ? { access: "blocked", subject: undefined }
     : member?.valid ? { access: "verified", subject: member.subject, expiresAt: session!.expires_at,
-        current: () => available(service!, communityId), readBack: undefined }
+        current: () => available(service!, communityId), readBack: undefined, consumed: undefined }
     : await approval(service, scope, request.signal);
   // Recheck settled authority after verification, before the guarded batch.
   // Removing makes nobody a member and writes nothing under the owner's name. So
@@ -301,7 +302,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   await requireReleasedComments();
   const walletOnly = settledOwner && byWallet();
   const grant = walletOnly ? { access: "verified", subject: undefined, expiresAt: session!.expires_at,
-      current: undefined, readBack: undefined }
+      current: undefined, readBack: undefined, consumed: undefined }
     : checked.subject && (checked.expiresAt <= at || checked.current?.() === false)
       ? { access: "unavailable", subject: undefined } : checked;
   const viewer = session ? { authorId: session.author_id, access: grant.access } : null;
@@ -462,6 +463,7 @@ export async function songEngagement(request: Request, thread: Thread, anonymous
   if (!saved && refused) throw tooFast(refused.until, at);
   if (!saved && action.kind === "delete") insist(false, "comment_author_required", 403);
   insist(saved?.payload_hash === payload, "engagement_conflict", 409);
+  if (enrollment && "consumed" in grant) grant.consumed?.();
   return { requestId, targetId: saved.target_id };
 }
 

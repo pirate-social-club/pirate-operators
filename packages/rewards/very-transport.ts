@@ -72,6 +72,7 @@ export function hostedProvider(
   async function request(
     url: string,
     body?: unknown,
+    onGone?: "bridge_expired",
   ): Promise<Record<string, unknown>> {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
@@ -86,6 +87,8 @@ export function hostedProvider(
         redirect: "manual",
         signal: AbortSignal.timeout(15_000),
       });
+      if (onGone && (response.status === 404 || response.status === 410))
+        throw new Error(onGone);
       if (!response.ok || !response.body) throw new Error();
       reader = response.body.getReader();
       let size = 0;
@@ -98,7 +101,9 @@ export function hostedProvider(
         chunks.push(part.value);
       }
       return object(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    } catch {
+    } catch (error) {
+      if (onGone && error instanceof Error && error.message === onGone)
+        throw error;
       // Never surface provider bodies, handles, URLs or proof-bearing errors.
       throw new Error("provider_unavailable_or_invalid");
     } finally {
@@ -127,6 +132,8 @@ export function hostedProvider(
     async poll(session, key) {
       const result = await request(
         `${bridge}/session/${encodeURIComponent(session.id)}`,
+        undefined,
+        "bridge_expired",
       );
       if (
         ["initialized", "pending", "received", "processing"].includes(
@@ -134,6 +141,8 @@ export function hostedProvider(
         )
       )
         return null;
+      if (result.status === "expired" || result.status === "timeout")
+        throw new Error("bridge_expired");
       if (result.status !== "completed") throw new Error("bridge_failed");
       return decrypt(result.response, key);
     },
