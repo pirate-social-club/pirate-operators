@@ -885,7 +885,7 @@ export class OperatorWriteController {
   /** Returns true if storage holds an unresolved attempt or conflict for `tld`. */
   hasPersistedPending(tld: string): boolean {
     if (this.readCurrentAttempt(tld) !== null) return true;
-    return this.readDeliveryList(tld).some((entry) => entry.conflict);
+    return this.readDeliveries(tld).some((entry) => entry.conflict);
   }
 
   private getPendingRequestForTld(tld: string): OperatorWritePreviewRequest | null {
@@ -893,7 +893,7 @@ export class OperatorWriteController {
     if (live) return live;
     const stored = this.readCurrentAttempt(tld);
     if (stored?.request) return stored.request;
-    const conflict = this.readDeliveryList(tld).find((entry) => entry.conflict);
+    const conflict = this.readDeliveries(tld).find((entry) => entry.conflict);
     return conflict?.request ?? null;
   }
 
