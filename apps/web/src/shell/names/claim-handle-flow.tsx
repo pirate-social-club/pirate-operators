@@ -40,9 +40,11 @@ export interface MemberClaimSession {
   /** The member's choice lasts until the sheet closes, including failure and retry. */
   explicitTld?: string;
   readonly isObservedExpired: (tld: string, requestId: string) => boolean;
+  readonly isSupersededPending: (claim: MemberNameClaimView) => boolean;
+  readonly needsRecheck: (tld: string) => boolean;
   submit(input: SubmitFreeClaimInput, displayLabel: string, priorRequestId?: string | null): void;
   resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
-  observeMine?(mine: MemberNameMineView | null): void;
+  observeMine?(mine: MemberNameMineView | null, forQuotes?: boolean): void;
   resetTerminal(): void;
   dispose(): void;
 }
@@ -56,7 +58,8 @@ export function pendingForSession(
   const displayed = session.isActive() || sheetOpen ? untrack(session.activeDisplay) : null;
   const tld = displayed?.tld ?? session.explicitTld;
   const claim = tld ? claimForTld(mine, tld) : pendingClaimFromMine(mine);
-  return claim?.state === "pending" && !session.isObservedExpired(claim.tld, claim.requestId) ? claim : null;
+  if (claim?.state !== "pending" || session.isObservedExpired(claim.tld, claim.requestId)) return null;
+  return session.isSupersededPending(claim) ? null : claim;
 }
 
 export interface MemberClaimSessionOptions {
@@ -315,6 +318,8 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let controller: AbortController | undefined;
   const observedExpiredByTld = new Map<string, Set<string>>();
   const observedSignedClaimKeys = new Set<string>();
+  const supersededKeys = new Set<string>();
+  const [recheckTlds, setRecheckTlds] = createSignal<ReadonlySet<string>>(new Set());
   const observedConsumedByKey = new Map<string, MemberNameClaimView>();
   const claimKey = (tld: string, requestId: string) => `${tld}\0${requestId}`;
 
@@ -349,12 +354,27 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }
   };
 
-  const recordObservedMine = (mine: MemberNameMineView | null | undefined) => {
+  const isSupersededPending = (claim: MemberNameClaimView) => {
+    const key = claimKey(claim.tld, claim.requestId);
+    return isUnsignedPending(claim) && supersededKeys.has(key) && !observedSignedClaimKeys.has(key);
+  };
+
+  const recordObservedMine = (mine: MemberNameMineView | null, forQuotes: boolean) => {
     if (!mine) return;
-    recordObservedClaim(mine.claim);
-    if (mine.tlds) {
-      for (const entry of mine.tlds) recordObservedClaim(entry.claim);
+    const rows = [mine.claim, ...(mine.tlds ?? []).map((entry) => entry.claim)];
+    for (const claim of rows) {
+      recordObservedClaim(claim);
+      if (claim?.state === "superseded") supersededKeys.add(claimKey(claim.tld, claim.requestId));
     }
+    // A failed policy lookup cannot revive the predecessor or authorize a fresh send.
+    // Keep its quotes blocked until the form rechecks /mine, even if holdings lags.
+    const recheck = new Set<string>(forQuotes ? [] : untrack(recheckTlds));
+    for (const claim of rows) {
+      if (!claim) continue;
+      if (isSupersededPending(claim)) recheck.add(claim.tld);
+      else if (claim.state === "consumed" || claim.state === "pending") recheck.delete(claim.tld);
+    }
+    setRecheckTlds(recheck);
   };
 
   const cancelFollowStep = () => {
@@ -601,7 +621,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     const step = followSeq;
     const resolve = (mine: MemberNameMineView) => {
       if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+      if (!options.refresh) recordObservedMine(mine, false);
       const found = claimForTld(mine, tld);
+      if (found && isSupersededPending(found)) {
+        fail(false);
+        return;
+      }
       if (found && found.requestId !== requestId && (found.state === "consumed" || found.state === "pending")) {
         setActiveDisplay({ tld, label: displayLabelFromClaim(found, []) });
       }
@@ -979,6 +1004,8 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     activeDisplay,
     isActive: () => active,
     isObservedExpired,
+    isSupersededPending,
+    needsRecheck: (tld) => recheckTlds().has(tld),
     submit(input, displayLabel, previous = null) {
       if (active) return;
       stopWork();
@@ -1019,8 +1046,8 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       armSlowTimer();
       followClaim(claim);
     },
-    observeMine(mine) {
-      recordObservedMine(mine);
+    observeMine(mine, forQuotes = false) {
+      recordObservedMine(mine, forQuotes);
       if (disposed || !active || !mine) return;
       if (awaitingTerminalRefusalMine) {
         awaitingTerminalRefusalMine(mine);
@@ -1110,8 +1137,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     return false;
   };
 
-  const isTldUsed = (wireTld: string): boolean => {
-    const claim = claimForTld(mineView(), wireTld);
+  const isTldUsed = (wireTld: string, freshMine?: MemberNameMineView): boolean => {
+    if (!freshMine && session.needsRecheck(wireTld)) return true;
+    const claim = claimForTld(freshMine ?? mineView(), wireTld);
     if (!claim) return false;
     if (session.isObservedExpired(wireTld, claim.requestId)) return false;
     return claim.state === "consumed" || claim.state === "pending";
@@ -1155,6 +1183,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (local.kind === "short") return { kind: "short" };
     if (mineOpenState() === "failed") return { kind: "unchecked" };
     if (mineOpenState() === "loading") return { kind: "checking" };
+    if (session.needsRecheck(wireTld)) return { kind: "unchecked" };
     if (isTldUsed(wireTld)) return { kind: "used" };
     return quoteStates()[wireTld]?.answer ?? { kind: "checking" };
   };
@@ -1174,7 +1203,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (availableTld) setSelectedTld(availableTld);
   };
 
-  const runQuotesForLabel = (targetLabel: string, immediate: boolean) => {
+  const runQuotesForLabel = (targetLabel: string, immediate: boolean, freshMine?: MemberNameMineView) => {
     abortAllQuotes();
     if (targetLabel.length === 0) {
       setQuoteStates({});
@@ -1186,7 +1215,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       return;
     }
 
-    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld));
+    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld, freshMine));
     if (queryableTlds.length === 0) {
       setQuoteStates({});
       return;
@@ -1202,6 +1231,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       quoteDebounceTimer = undefined;
       if (disposed || !props.open || currentTypedLabel !== targetLabel) return;
       for (const wireTld of queryableTlds) {
+        if (!freshMine && session.needsRecheck(wireTld)) continue;
         const seq = (quoteSequences.get(wireTld) ?? 0) + 1;
         quoteSequences.set(wireTld, seq);
         const controller = new AbortController();
@@ -1269,6 +1299,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     void loadMine()
       .then((fetched) => {
         if (disposed || !props.open || seq !== openRefreshSeq) return;
+        session.observeMine?.(fetched, true);
         setMineView(fetched);
         props.onMineUpdated?.(fetched);
         setMineOpenState("ready");
@@ -1292,7 +1323,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
           setLabel(currentTypedLabel);
         }
         if (currentTypedLabel) {
-          runQuotesForLabel(currentTypedLabel, true);
+          runQuotesForLabel(currentTypedLabel, true, fetched);
         }
       })
       .catch((error: unknown) => {
@@ -1371,7 +1402,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleRetryCheck = () => {
-    if (mineOpenState() !== "ready") {
+    if (mineOpenState() !== "ready" || session.needsRecheck(selectedTld())) {
       refreshMineForOpen();
       return;
     }

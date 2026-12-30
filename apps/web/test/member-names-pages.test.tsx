@@ -3853,7 +3853,7 @@ describe("HandlesPage", () => {
 
   const mountPolicyChange = async (
     outcome: "superseded" | "pending" | "signed" | "consumed" | "newer" | "budget_exhausted" | "lost"
-      | "delayed" | "later" | "lost-pending" | "lost-retry",
+      | "delayed" | "later" | "lost-pending" | "lost-retry" | "edit",
     onSubmit = false,
   ) => {
     vi.useFakeTimers();
@@ -3868,6 +3868,11 @@ describe("HandlesPage", () => {
       ...(changed && outcome === "later" ? [{ tld: "lights", claimsEnabled: true, order: 0 }] : []),
       { tld: "harbor", claimsEnabled: true, order: 1 },
     ];
+    const edit = {
+      pending: false,
+      delayHoldings: false,
+      release: () => {},
+    };
     const policyChanged = () => {
       changed = true;
       if (outcome === "signed") claim = makeClaim();
@@ -3885,8 +3890,11 @@ describe("HandlesPage", () => {
         });
       }
       if (path === "/api/pirate-names/mine") {
+        if (outcome === "edit" && changed && claim?.state !== "consumed") {
+          claim = edit.pending ? makeClaim({ transactionHash: null }) : superseded;
+        }
         // A policy lookup outage briefly hides supersession before the fresh POST settles.
-        let perTld = changed && outcome !== "pending" ? superseded : claim;
+        let perTld = changed && outcome !== "pending" && outcome !== "edit" ? superseded : claim;
         if (lostReply && (outcome === "lost-pending" || outcome === "lost-retry")) {
           recoveryReads += 1;
           if (recoveryReads === 1) claim = makeClaim({ transactionHash: null });
@@ -3902,16 +3910,22 @@ describe("HandlesPage", () => {
         });
       }
       if (path === "/api/pirate-names/holdings") {
+        if (edit.delayHoldings) {
+          edit.delayHoldings = false;
+          return new Promise<Response>((resolve) => {
+            edit.release = () => resolve(jsonResponse(makeHoldings([], { indexUpToDate: false })));
+          });
+        }
         if (outcome === "delayed" && changed && !releaseHoldings) {
           return new Promise<Response>((resolve) => {
             releaseHoldings = () => resolve(jsonResponse(makeHoldings([])));
           });
         }
-        return jsonResponse(makeHoldings(claim?.state === "consumed" ? [makeHolding()] : []));
+        return jsonResponse(makeHoldings(claim?.state === "consumed" ? [makeHolding({ label: claim.label })] : []));
       }
       if (path === "/api/pirate-names/quote") {
-        const tld = new URLSearchParams(req.url.split("?")[1]).get("tld")!;
-        return jsonResponse(makeQuote({ tld, royaltyBps: changed ? 600 : 500 }));
+        const params = new URLSearchParams(req.url.split("?")[1]);
+        return jsonResponse(makeQuote({ tld: params.get("tld")!, label: params.get("label")!, royaltyBps: changed ? 600 : 500 }));
       }
       if (path === "/api/pirate-names/claims") {
         if (!claim) {
@@ -3923,7 +3937,7 @@ describe("HandlesPage", () => {
           lostReply = true;
           throw new TypeError("lost fresh claim reply");
         }
-        claim = makeClaim({ requestId: nextId, state: "consumed" });
+        claim = makeClaim({ requestId: nextId, state: "consumed", label: (req.body as { label: string }).label });
         return jsonResponse(claim);
       }
       if (path === `/api/pirate-names/claims/${REQUEST_ID}/resume`) return policyChanged();
@@ -3978,7 +3992,7 @@ describe("HandlesPage", () => {
       await open();
       await advance(1000);
     }
-    return { advance, click, input, posts, quotes, resumes, requests, nextId, open, releaseHoldings };
+    return { advance, click, input, posts, quotes, resumes, requests, nextId, open, releaseHoldings, edit };
   };
 
   test.each(["superseded", "budget_exhausted"] as const)(
@@ -4005,6 +4019,47 @@ describe("HandlesPage", () => {
       expect(document.body.textContent).toContain(nameText(outcome === "superseded" ? "ready" : "claimFailed", {}, "en"));
     },
   );
+
+  test("catch-up preserves an edited label when the superseded predecessor briefly reads pending", async () => {
+    const page = await mountPolicyChange("edit", true);
+    page.edit.delayHoldings = true;
+    await page.click("tryAgain");
+    setInputValue(page.input()!, "wavecrest");
+    page.edit.release();
+    await page.advance();
+    const editedQuotes = () => page.quotes().filter((r) => r.url.includes("label=wavecrest"));
+    const reads = () => page.requests.filter((r) => r.url.endsWith("/mine")).length;
+    expect(editedQuotes()).toHaveLength(1);
+
+    page.edit.pending = true;
+    const beforeCatchUp = reads();
+    await page.advance(5000);
+    expect(page.resumes()).toHaveLength(0);
+    expect(reads()).toBe(beforeCatchUp + 1);
+    expect(page.input()?.value).toBe("wavecrest");
+    expect(buttonByText(document.body, nameText("claim", {}, "en"))).toBeUndefined();
+
+    // A deliberate recheck during the outage must stay blocked without polling.
+    await page.click("tryAgain");
+    await page.advance(5000);
+    expect(reads()).toBe(beforeCatchUp + 2);
+    expect(page.input()?.value).toBe("wavecrest");
+    expect(editedQuotes()).toHaveLength(1);
+    expect(page.resumes()).toHaveLength(0);
+    expect(page.posts()).toHaveLength(1);
+
+    page.edit.pending = false;
+    await page.click("tryAgain");
+    await page.advance(5000);
+    expect(reads()).toBe(beforeCatchUp + 3);
+    expect(editedQuotes()).toHaveLength(2);
+    expect(page.posts()).toHaveLength(1);
+    await page.click("claim");
+    expect(page.posts()).toHaveLength(2);
+    expect(page.posts()[1].body).toMatchObject({ label: "wavecrest", tld: "harbor", maxRoyaltyBps: 600 });
+    expect(page.resumes()).toHaveLength(0);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+  });
 
   test("opening during delayed holdings never resumes a request already seen as superseded", async () => {
     const page = await mountPolicyChange("delayed");
