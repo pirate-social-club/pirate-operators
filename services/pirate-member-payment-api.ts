@@ -394,6 +394,8 @@ async function handleQuote(
     if (!headsOrdered(v.reader.block, latest.block)) { await finalize(); return json({ status: "waiting", reason: "heads_unsettled" }); }
     const paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken);
     const now = latest.block.timestamp;
+    const latestBlock = { number: latest.block.number, hash: latest.block.hash };
+    const latestPin = { ...latestBlock, parentHash: latest.block.parentHash };
     const quoteId = `0x${randomBytes(32).toString("hex")}` as Hex;
     let intent: MemberPaymentIntentRecord;
     let allowance: bigint;
@@ -417,7 +419,7 @@ async function handleQuote(
         enrollmentEpoch: row.enrollmentEpoch, entranceLabel: entrance, label, action: "buy",
         tokenId: sharedTokenIdFor(sharedNameKeyFor(row.namespaceId, label), nextGen), generation: nextGen,
         holder: null, recordVersion: null, holderBindingDisclosure: null,
-        pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash,
+        pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash, latestPin,
         expectedExpiry: null, years, proposedExpiry: now + BigInt(years) * s.yearSeconds, yearSeconds: s.yearSeconds,
         firstYearPrice: s.quote.primaryPrice, annualRenewalPrice: s.quote.annualRenewalPrice,
         totalCost: s.quote.totalCost, maxCost: s.quote.totalCost, maxRenewalPrice: s.quote.annualRenewalPrice,
@@ -444,7 +446,7 @@ async function handleQuote(
         enrollmentEpoch: row.enrollmentEpoch, entranceLabel: entrance, label, action: "renew",
         tokenId: s.tokenId, generation: s.generation, holder: s.holder, recordVersion: s.recordVersion,
         holderBindingDisclosure: HOLDER_BINDING_DISCLOSURE,
-        pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash,
+        pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash, latestPin,
         expectedExpiry: s.currentExpiry, years, proposedExpiry, yearSeconds: s.yearSeconds,
         firstYearPrice: null, annualRenewalPrice: s.annualRenewalPrice,
         totalCost, maxCost: totalCost, maxRenewalPrice: null, royaltyBps: s.royaltyBps, maxRoyaltyBps: null,
@@ -464,7 +466,7 @@ async function handleQuote(
     return json(formatQuoteSummary(record, allowance, paymentTokenDecimals, {
       status: "ready", call: step,
       checkedBlock: { number: v.reader.block.number, hash: v.reader.block.hash },
-      latestBlock: { number: latest.block.number, hash: latest.block.hash },
+      latestBlock,
     }));
   });
 }

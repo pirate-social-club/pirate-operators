@@ -2,10 +2,11 @@
 // Refuses claims, policy, or payment databases; uses atomic BEGIN IMMEDIATE versioned updates.
 import { DatabaseSync } from "node:sqlite";
 import type { Address, Hex } from "viem";
+import type { ReceiptPin } from "./receipt-pin.ts";
 
 export type AuctionIntentKind = "create" | "cancel" | "buy";
 export type AuctionStepKind = "createLot" | "cancelLot" | "resetAllowance" | "approveAllowance" | "buy";
-export type AuctionPin = { readonly number: bigint; readonly hash: Hex };
+export type AuctionPin = ReceiptPin;
 
 export type ConfirmedAuctionStep = {
   readonly step: AuctionStepKind; readonly txHash: Hex; readonly blockNumber: bigint;
@@ -53,7 +54,9 @@ export type AuctionIntentProgress = {
 
 export type StoredAuctionIntent = {
   readonly intentId: Hex; readonly scope: AuctionIntentScope; readonly payload: AuctionIntentPayload;
-  readonly pin: AuctionPin; readonly createdAtMs: number; readonly progress: AuctionIntentProgress; readonly version: number;
+  readonly pin: AuctionPin;
+  readonly latestPin?: AuctionPin; // Absent on older intents.
+  readonly createdAtMs: number; readonly progress: AuctionIntentProgress; readonly version: number;
 };
 
 export type FinalTxClaim = { readonly chainId: number; readonly txHash: Hex; readonly kind: string };

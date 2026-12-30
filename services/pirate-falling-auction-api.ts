@@ -9,7 +9,7 @@ import {
   simulateAuctionCall, verifyCanonicalAuctionTx, verifyFallingAuctionContract, type UnsignedAuctionCall,
 } from "../packages/community-names/falling-auction-evidence.ts";
 import {
-  MAX_PENDING_TX_HASHES, type AuctionIntentPayload, type AuctionIntentScope, type AuctionStepKind,
+  MAX_PENDING_TX_HASHES, type AuctionIntentPayload, type AuctionIntentScope, type AuctionPin, type AuctionStepKind,
   type ExecutedAuctionTerms, type FallingAuctionStore, type StoredAuctionIntent,
 } from "../packages/community-names/falling-auction-store.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
@@ -108,19 +108,24 @@ async function requireMutatingGuards(request: Request, options: FallingAuctionAp
   return { auth, wallet: getAddress(auth.wallet), source };
 }
 
-const makeIntentId = (scope: AuctionIntentScope, payload: AuctionIntentPayload, pinNumber: bigint, pinHash: Hex): Hex =>
-  `0x${createHash("sha256").update(stringify([scope, payload, pinNumber, pinHash])).digest("hex")}` as Hex;
+const makeIntentId = (scope: AuctionIntentScope, payload: AuctionIntentPayload, pin: AuctionPin, latestPin: AuctionPin): Hex =>
+  `0x${createHash("sha256").update(stringify([scope, payload, pin, latestPin])).digest("hex")}` as Hex;
 
 function createStoredIntent(
   options: FallingAuctionApiOptions, subject: string, chainId: number, registry: Address, auction: Address,
   paymentToken: Address, tld: string, namespaceId: Hex, enrollmentEpoch: number, signerWallet: Address,
-  payload: AuctionIntentPayload, pin: { number: bigint; hash: Hex },
+  payload: AuctionIntentPayload, safe: AuctionPin, latest: AuctionPin,
 ) {
   const scope: AuctionIntentScope = {
     communityId: options.communityId.toLowerCase() as Hex, subject, chainId, registry, auction, paymentToken, tld,
     namespaceId: namespaceId.toLowerCase() as Hex, enrollmentEpoch, signerWallet,
   };
-  return options.store.create({ intentId: makeIntentId(scope, payload, pin.number, pin.hash), scope, payload, pin, createdAtMs: Date.now() });
+  const pin = { number: safe.number, hash: safe.hash };
+  const latestPin = { number: latest.number, hash: latest.hash };
+  return options.store.create({
+    intentId: makeIntentId(scope, payload, pin, latestPin), scope, payload, pin,
+    latestPin: { ...latestPin, parentHash: latest.parentHash }, createdAtMs: Date.now(),
+  });
 }
 
 function finalCandidateForIntent(intent: StoredAuctionIntent): { step: AuctionStepKind; call: UnsignedAuctionCall }[] {
@@ -302,7 +307,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tld, epoch);
 
-      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
+      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, v.reader.block, latest.block);
       return json({ status: "ready", intentId: intent.intentId, step: "createLot", paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
@@ -339,7 +344,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       requireActiveTld(options, tld, epoch);
 
       const payload: AuctionIntentPayload = { kind: "cancel", lotId, expectedLotHash, label: latestLot.lot.label };
-      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
+      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, v.reader.block, latest.block);
       return json({ status: "ready", intentId: intent.intentId, step: "cancelLot", lotId, expectedLotHash, paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
@@ -382,7 +387,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tldRow.tld, epoch);
 
-      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tldRow.tld, lot.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
+      const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tldRow.tld, lot.namespaceId, epoch, wallet, payload, v.reader.block, latest.block);
       return json({
         status: "ready", outcome: "waiting", intentId: intent.intentId, step, lotId, expectedLotHash, label: lot.label, years: lot.years,
         paymentTokenDecimals, currentPrice: latestB.currentPrice, allowance: latestB.allowance, balance: latestB.balance, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block,
