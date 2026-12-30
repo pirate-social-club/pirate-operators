@@ -70,6 +70,7 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
+  defineChain,
   encodeAbiParameters,
   http,
   keccak256,
@@ -258,13 +259,19 @@ const CHAIN_ID = 6343;
 const ORIGIN = "https://community.web2.example";
 const SIM_API_KEY = "sk_community_fixture_elevenlabs_key_v1";
 
-const web2ChainDef = {
+const web2ChainDef = defineChain({
   id: CHAIN_ID,
   name: "local-web2-anvil",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1"] } },
-  fees: { defaultPriorityFee: 1_000_000n },
-} as const;
+  fees: {
+    async estimateFeesPerGas({ block, type }) {
+      if (type === "legacy") return null;
+      const base = block.baseFeePerGas ?? 1_000_000n;
+      return { maxFeePerGas: base * 2n + 1_000_000n, maxPriorityFeePerGas: 0n };
+    },
+  },
+});
 
 type SplitMigrationRow = {
   name: string;

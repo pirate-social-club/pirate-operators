@@ -47,6 +47,7 @@ import test from "node:test";
 import {
   createPublicClient,
   createWalletClient,
+  defineChain,
   http,
   keccak256,
   zeroAddress,
@@ -281,13 +282,19 @@ const communityKaraokeSignerAccount = privateKeyToAccount(
   communityKaraokeSignerKey,
 );
 
-const web2ChainDef = {
+const web2ChainDef = defineChain({
   id: CHAIN_ID,
   name: "local-web2-activation-anvil",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1"] } },
-  fees: { defaultPriorityFee: 1_000_000n },
-} as const;
+  fees: {
+    async estimateFeesPerGas({ block, type }) {
+      if (type === "legacy") return null;
+      const base = block.baseFeePerGas ?? 1_000_000n;
+      return { maxFeePerGas: base * 2n + 1_000_000n, maxPriorityFeePerGas: 0n };
+    },
+  },
+});
 
 const OVERLAYS = [
   "packages/community/catalog-phase-rebuild.sql",
