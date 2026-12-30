@@ -14,7 +14,7 @@ import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { phoneActions, type ActionTimes } from "./phone-actions.ts";
-import { actionPrefix, chatCursor, liveEndPattern, liveResumePattern, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
+import { actionPrefix, chatCursor, liveEndPattern, liveResumePattern, memberAction, songEngagementPattern, uploadPaths } from "../../packages/community/member-actions.ts";
 import { singleSong } from "../../packages/community/member-reads.ts";
 import { liveMetadata, phoneRead } from "../../packages/community/phone-reads.ts";
 import { hash, privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
@@ -215,6 +215,9 @@ function readLimits() {
     host: allowance(12, 24, 24),
     // Profile saves stay apart from viewer short reads, at most half per address.
     profile: allowance(3, 6, 12),
+    // Confirmed owner actions (operator/, profile/operator/) stay apart from viewer
+    // short reads and are granted only after the server has confirmed the owner.
+    operator: allowance(4, 4, 8),
     // Every page asks for one before anything else, and it takes no chain.
     proof: allowance(4, 10, 40),
   };
@@ -343,11 +346,12 @@ export async function applicationPools(p: PublicIngress, report: (reason?: strin
       } finally { probe.destroy(); }
       // Shared agent covers all non-host groups full at once: 50 short + 64 playback
       // + 64 live + 6 profile incoming + 6 profile open PUTs + 6 ordinary open PUTs
-      // + 50 Karaoke handshakes = 246 <= 256. The Live host gets its own 64-socket
-      // agent: 24 limits.host * 1 pre-check (live/broadcast/<id>/owner) = 24
-      // + 6 open host PUTs between parts + up to 6 Live PUTs in ordinary places
-      // = 36 <= 64, so host requests never wait behind viewers, members, or each
-      // other's checks.
+      // + 50 Karaoke handshakes = 246 <= 256 (unchanged from base). The Live host
+      // and confirmed owner actions share the 64-socket hostAgent: 24 limits.host
+      // * 1 pre-check (live/broadcast/<id>/owner) + 6 open host PUTs between parts
+      // + up to 6 Live PUTs in ordinary places + 4 confirmed operator actions
+      // = 40 <= 64 (was 36 <= 64). Total upstream connections: 246 + 40 = 286 <= 320
+      // (was 246 + 36 = 282 <= 320), with upload RSS unchanged under 2 GiB of 8 GiB.
       const agentOptions = {
         keepAlive: true, timeout: 4000, maxCachedSessions: 0, ca, servername: p.upstreamServerName,
         checkServerIdentity(host: string, cert: PeerCertificate) {
@@ -617,8 +621,11 @@ async function serve(p: PublicIngress, pools: Awaited<ReturnType<typeof applicat
     return void res.end(JSON.stringify(answer));
   }
   if (req.method === "OPTIONS") {
-    res.writeHead(204, { "Access-Control-Allow-Methods": method,
-      "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" + (chat ? ", X-Live-Chat" : "") });
+    res.writeHead(204, {
+      "Access-Control-Max-Age": "600",
+      "Access-Control-Allow-Methods": method,
+      "Access-Control-Allow-Headers": "Accept, Range, If-Range, If-None-Match" + (chat ? ", X-Live-Chat" : ""),
+    });
     return void res.end();
   }
   await forward(p, pool, req, res, path, kind, queued);
@@ -634,6 +641,8 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
   const signer = phoneSigner(p.dataDirectory, p.phone, communityId);
   const pools = await applicationPools(p, status.reads, observe);
   const actions = phoneActions(p, pools, communityId, times);
+  const isOperatorPath = (url: string | undefined) =>
+    !!url && (url.startsWith(actionPrefix + "operator/") || url.startsWith(actionPrefix + "profile/operator/"));
   async function handle(req: IncomingMessage, res: ServerResponse, upload: boolean) {
     status.served();
     if (!upload && !req.url?.startsWith("/api/named/")) {
@@ -642,8 +651,20 @@ export async function openPhoneEntrance(p: PublicIngress, fd: number, lease: Ope
     }
     const peer = req.headers["x-phone-peer"], generation = pools.generation;
     if (typeof peer !== "string" || !peer) return refuse(res, 403);
+    // Validate the path, method and headers before giving any place. An invalid
+    // request never takes a slot and revokes any owner confirmation on its token.
+    const reqHeaders = new Headers();
+    for (let i = 0; i < req.rawHeaders.length; i += 2) reqHeaders.append(req.rawHeaders[i], req.rawHeaders[i + 1]);
+    const route = memberAction(req.url!, req.method!, reqHeaders, true);
+    if (!route) {
+      actions.forgetConfirmedOwner(req.headers.origin, req.headers.authorization);
+      return refuse(res, 403);
+    }
+    const confirmedOperator = !upload && req.method !== "OPTIONS" && isOperatorPath(req.url) &&
+      actions.isConfirmedOwner(req.headers.origin, req.headers.authorization);
     const acquire = req.url?.startsWith(actionPrefix + "live/broadcast/") ? limits.host :
-      req.url === actionPrefix + "profile/owner" && (upload || req.method === "OPTIONS") ? limits.profile : limits.short;
+      req.url === actionPrefix + "profile/owner" && (upload || req.method === "OPTIONS") ? limits.profile :
+      confirmedOperator ? limits.operator : limits.short;
     if (!await acquire(peer, res) || res.destroyed) return;
     if (generation !== pools.generation) return refuse(res, 503);
     await actions.serve(req, res, upload);

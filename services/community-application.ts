@@ -2886,8 +2886,17 @@ async function communityFetchBusiness(
             env.DB,
             context.communityId,
             () => firstSongRuntime(env, c, freshAuthority(ports, deployment), deployment).release,
+            ports.now?.(),
           );
-        })().catch(() => {}));
+        })().catch((error: unknown) => {
+          const code =
+            error instanceof CommunityError
+              ? error.code
+              : error instanceof Error && error.message
+                ? error.message
+                : "withdrawn_song_pin_removal_failed";
+          console.error(JSON.stringify({ level: "error", event: "withdrawn_song_pin_removal_failed", code }));
+        }));
       }
       return reply(songChanged);
     }
@@ -4629,7 +4638,7 @@ async function maintainWeb2Community(
             };
             const [files, withdrawnFiles, cancels] = await Promise.allSettled([
               removeEarlyPins(env.DB, release, ports.now?.()),
-              removeWithdrawnSongPins(env.DB, config.communityId, release),
+              removeWithdrawnSongPins(env.DB, config.communityId, release, ports.now?.()),
               cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
             ]);
             if (cancels.status === "rejected") throw cancels.reason;
