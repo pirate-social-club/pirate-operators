@@ -646,7 +646,7 @@ test("Slice 1: multi-TLD zone publisher synthesizes default A/AAAA/TLSA, cleans 
   }
 });
 
-for (const mode of ["explicit", "indexed"] as const) {
+for (const mode of ["explicit", "indexed", "full-zone"] as const) {
   test(`narrower ${mode} coverage after restart keeps custom DNS and withdraws only profile defaults`, async (t) => {
     const stack = await startLocalV4Stack();
     t.after(() => stack.dispose());
@@ -658,9 +658,16 @@ for (const mode of ["explicit", "indexed"] as const) {
     const { db, sourceOptions } = stack;
     await seedStoredTld(db, { tld, sortOrder: 0, claimsEnabled: true });
     const labels = ["harbortxt", "newroute"];
+    const fullZone = mode === "full-zone";
     const recipient = stack.accounts.memberA.address;
     const token = (label: string) => sharedTokenIdFor(sharedNameKeyFor(namespaceId, label), 1n);
     for (const label of labels) await stack.writeReg(0, "gift", [namespaceId, label, recipient]);
+    if (fullZone) {
+      await stack.writeReg(0, "gift", [namespaceId, "customonly", recipient]);
+      await stack.writeReg(5, "setRecord", [
+        token("customonly"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["independent"])] }),
+      ]);
+    }
     await stack.writeReg(5, "setRecord", [
       token("harbortxt"), dnsKey("", RRTYPE.TXT), encodeRRset({ ttl: 120, rdatas: [encodeTXT(["keep"])] }),
     ]);
@@ -678,6 +685,7 @@ for (const mode of ["explicit", "indexed"] as const) {
         tld, communityId, labels: explicit, rpcUrl: stack.rpcUrl, source: stack.source,
         expectedSourceSha256: stack.expectedSourceSha256,
         pdns: { apiBaseUrl: pdns.baseUrl, apiKey: "coverage-fixture" },
+        publishOptions: { deletionPolicy: fullZone ? "authoritative-full-zone" : "managed-only" },
         zonePolicy: {
           nameservers: ["ns1.testtld."],
           glue: [{ name: "ns1.testtld.", type: "A", address: "198.51.100.10" }],
@@ -710,7 +718,13 @@ for (const mode of ["explicit", "indexed"] as const) {
     ]);
     await stack.settle();
     const narrowed = mode === "explicit" ? ["unrelated"] : undefined;
-    if (mode === "indexed") {
+    if (fullZone) {
+      assert.deepEqual(records("customonly"), [["TXT", '"independent"']]);
+      pdns.zones.get("testtld.")!.rrsets.push({
+        name: "orphan.testtld.", type: "TXT", ttl: 120, records: [{ content: '"obsolete"', disabled: false }],
+      });
+    }
+    if (mode !== "explicit") {
       await sync();
       await db.prepare("DELETE FROM pirate_v5_tokens WHERE namespace_id = ?").bind(namespaceId).run();
       const index = await readIndexedLabelsForTld(db, tld);
@@ -727,7 +741,20 @@ for (const mode of ["explicit", "indexed"] as const) {
     assert.deepEqual(records("harbortxt"), [["TXT", '"keep"']]);
     assert.deepEqual(records("newroute"), [["A", "203.0.113.55"]]);
     assert.deepEqual(await intents(), []);
-    assert.equal((await restart(narrowed).runOnce()).publish.action, "unchanged");
+    const firstCustom = records("customonly");
+    const repeated = await restart(narrowed).runOnce();
+    if (fullZone) {
+      assert.deepEqual(records("orphan"), []);
+      assert.deepEqual({
+        firstCustom, secondCustom: records("customonly"),
+        secondTxt: records("harbortxt"), secondAddress: records("newroute"),
+      }, {
+        firstCustom: [["TXT", '"independent"']], secondCustom: [["TXT", '"independent"']],
+        secondTxt: [["TXT", '"keep"']], secondAddress: [["A", "203.0.113.55"]],
+      });
+      assert.deepEqual(await intents(), []);
+    }
+    assert.equal(repeated.publish.action, "unchanged");
 
     if (mode === "indexed") {
       // A previously published label can disappear from discovery. Never combine two different
