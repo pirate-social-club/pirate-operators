@@ -55,7 +55,11 @@ async function verifiedEvent(reader: PinnedV4Reader, auction: Address, logs: Rpc
     reader.client.getBlock({ blockNumber }),
     reader.client.getTransactionReceipt({ hash: log.transactionHash! }),
   ]);
-  if (header.number !== blockNumber || header.hash !== log.blockHash || header.timestamp > reader.block.timestamp ||
+  const pin = reader.block;
+  if (blockNumber === pin.number && (header.hash !== pin.hash || header.timestamp !== pin.timestamp ||
+      (pin.parentHash && header.parentHash !== pin.parentHash))) return null;
+  if (blockNumber + 1n === pin.number && pin.parentHash && header.hash !== pin.parentHash) return null;
+  if (header.number !== blockNumber || header.hash !== log.blockHash || header.timestamp > pin.timestamp ||
       header.transactions[index] !== log.transactionHash || receipt.transactionHash !== log.transactionHash ||
       receipt.blockHash !== header.hash || receipt.blockNumber !== blockNumber || receipt.transactionIndex !== index ||
       receipt.status !== "success") return null;
@@ -65,14 +69,27 @@ async function verifiedEvent(reader: PinnedV4Reader, auction: Address, logs: Rpc
       row.blockNumber !== blockNumber || row.transactionHash !== log.transactionHash || row.transactionIndex !== index ||
       row.data !== log.data || row.topics.length !== log.topics.length || row.topics.some((topic, i) => topic !== log.topics[i])) return null;
   const decoded = decodeEventLog({ abi, topics: row.topics, data: row.data, strict: true });
-  return { name: decoded.eventName, blockNumber, timestamp: header.timestamp, tx: receipt.transactionHash,
+  return { name: decoded.eventName, blockNumber, blockHash: header.hash, parentHash: header.parentHash,
+    timestamp: header.timestamp, tx: receipt.transactionHash, transactionIndex: index, logIndex: row.logIndex,
     args: decoded.args as unknown as {
       namespaceId: Hex; labelHash: Hex; lotHash: Hex; buyer: Address; recipient: Address;
       price: bigint; years_: number; annualRenewalPrice: bigint; royaltyBps: number;
     } };
 }
 
-function validSale(lot: OnChainLot, event: NonNullable<Awaited<ReturnType<typeof verifiedEvent>>>) {
+type VerifiedEvent = NonNullable<Awaited<ReturnType<typeof verifiedEvent>>>;
+
+// Cancellation may precede the scheduled start, but never the creation event.
+function followsCreation(creation: VerifiedEvent, completion: VerifiedEvent) {
+  if (completion.timestamp < creation.timestamp || completion.blockNumber < creation.blockNumber) return false;
+  if (completion.blockNumber === creation.blockNumber) {
+    return completion.blockHash === creation.blockHash && completion.timestamp === creation.timestamp &&
+      completion.transactionIndex >= creation.transactionIndex && completion.logIndex > creation.logIndex;
+  }
+  return completion.blockNumber !== creation.blockNumber + 1n || completion.parentHash === creation.blockHash;
+}
+
+function validSale(lot: OnChainLot, event: VerifiedEvent) {
   const { args, timestamp } = event;
   if (event.name !== "LotSettled" || lot.status !== LOT_STATUS.Settled || timestamp < lot.startTime || timestamp > lot.endTime) return false;
   const price = lot.startPrice - (lot.startPrice - lot.floorPrice) * (timestamp - lot.startTime) / (lot.endTime - lot.startTime);
@@ -83,12 +100,13 @@ function validSale(lot: OnChainLot, event: NonNullable<Awaited<ReturnType<typeof
 
 async function lotHistory(reader: PinnedV4Reader, auction: Address, lot: OnChainLot, logs: RpcLog[]) {
   const rows = logs.filter(log => BigInt(log.topics[1]!) === lot.lotId);
-  const [creation, terminal] = await Promise.all([
+  const [creation, completion] = await Promise.all([
     verifiedEvent(reader, auction, rows.filter(log => log.topics[0] === created)).catch(() => null),
     verifiedEvent(reader, auction, rows.filter(log => log.topics[0] !== created)).catch(() => null),
   ]);
   const listed = creation && creation.args.lotHash === lot.lotHash && creation.args.namespaceId === lot.namespaceId &&
     creation.args.labelHash === lot.labelHash;
+  const terminal = listed && completion && !followsCreation(creation, completion) ? null : completion;
   const sale = terminal && validSale(lot, terminal);
   const cancelled = lot.status === LOT_STATUS.Cancelled && terminal?.name === "LotCancelled";
   return {
