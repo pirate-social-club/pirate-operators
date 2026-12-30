@@ -5776,10 +5776,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse({ error: "not_found" }, 404);
       } });
       const writeLock = createMemoryWriteLock();
-      const mount = (signer: ReturnType<typeof makeWallet>, page: "tld" | "prices" | "reserved" = "tld") =>
+      const mount = (signer: { wallet: OperatorWalletSigner }, page: "tld" | "prices" | "reserved" = "tld") =>
         mountPage({ client, writeStorage, writeLock, wallet: signer.wallet, writePollBaseMs: 100,
           initialView: { page, tld: "harbor" } });
-      return { state, writeStorage, previews, mount };
+      return { state, writeStorage, writeLock, previews, mount };
     }
 
     async function saveRoyalty(host: HTMLElement, value = "5") {
@@ -6409,6 +6409,97 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       }
       expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).toBeNull();
       expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+      ["preview", "decline"], ["account", "decline"],
+      ["preview", "missing"], ["account", "missing"],
+      ["preview", "hash"], ["account", "hash"],
+      ["preview", "dismiss"], ["account", "dismiss"],
+      ["account", "changed receipt"],
+    ])("Save again at the adapter boundary during %s with %s", async (stage, result) => {
+      vi.useFakeTimers();
+      const { state, mount, writeStorage, writeLock, previews } = editor();
+      let resolveFirst!: (hash: string) => void;
+      let rejectFirst!: (reason: unknown) => void;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      const transactions: unknown[] = [];
+      let accounts = 0;
+      const wallet = createEip1193OperatorWallet({
+        request: async ({ method, params }) => {
+          if (method === "eth_accounts") {
+            if (++accounts === 4 && stage === "account") await held;
+            return [OPERATOR_ADDR];
+          }
+          if (method === "eth_chainId") return "0x18c7";
+          if (method === "eth_sendTransaction") {
+            transactions.push(params?.[0]);
+            if (transactions.length === 1) {
+              return new Promise<string>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+            }
+            return TX_HASH_2;
+          }
+          throw new Error(method);
+        },
+      });
+      const resumes: OperatorWriteResumeRequest[] = [];
+      state.resume = async (body) => {
+        resumes.push(body);
+        return jsonResponse({ status: "waiting", planId: body.planId, reason: "receipt_unconfirmed" });
+      };
+      await saveRoyalty(await mount({ wallet }, "prices"));
+      state.policy = makePolicy(newer);
+      state.preview = async () => {
+        if (stage === "preview") await held;
+        return jsonResponse(makeReady({ planId: thirdPlan, call: makeCall({ data: "0x22222222" }) }));
+      };
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle(60);
+      expect(previews.map((body) => body.review.safeBlockNumber)).toEqual(["100", "101"]);
+      expect(accounts).toBe(stage === "preview" ? 2 : 4);
+      expect(transactions).toHaveLength(1);
+      expect(await writeLock.isHeld(key)).toBe(true);
+      expect(readSave(writeStorage).active?.planId).toBe(stage === "preview" ? PLAN_ID : thirdPlan);
+      if (result === "missing") {
+        if (stage === "preview") writeStorage.removeItem(key);
+        else {
+          const record = JSON.parse(writeStorage.getItem(key)!);
+          delete record.active.fallback;
+          writeStorage.setItem(key, JSON.stringify(record));
+        }
+      }
+      if (result === "dismiss") {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await settle();
+        expect(await writeLock.isHeld(key)).toBe(false);
+      }
+      if (result === "hash") resolveFirst(TX_HASH_1);
+      else rejectFirst({ code: 4001 });
+      await settle(60);
+      if (result === "changed receipt") {
+        const record = JSON.parse(writeStorage.getItem(key)!);
+        record.active.state = "confirming";
+        record.active.transactionHash = TX_HASH_1;
+        writeStorage.setItem(key, JSON.stringify(record));
+      }
+      release();
+      await settle(80);
+      if (result === "decline") {
+        expect(transactions).toEqual([
+          expect.objectContaining({ data: "0x12345678" }), expect.objectContaining({ data: "0x22222222" }),
+        ]);
+        expect(resumes).toEqual([{ planId: thirdPlan, transactionHash: TX_HASH_2 }]);
+        expect(readSave(writeStorage).active).toMatchObject({ planId: thirdPlan, state: "confirming", transactionHash: TX_HASH_2 });
+        expect(await writeLock.isHeld(key)).toBe(true);
+      } else {
+        expect(transactions).toHaveLength(1);
+        if (result === "hash" || result === "changed receipt") {
+          expect(readSave(writeStorage).active?.transactionHash).toBe(TX_HASH_1);
+        }
+      }
     });
 
     test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
