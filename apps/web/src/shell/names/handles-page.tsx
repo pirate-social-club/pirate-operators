@@ -181,6 +181,9 @@ export function HandlesPage(props: HandlesPageProps) {
           props.client.mine(controller.signal),
         ]);
         if (disposed) throw new MemberNamesError("aborted", 0);
+        if (!run.invalidated) {
+          claimSession.observeMine?.(mine);
+        }
         const holdings = await props.client.holdings(controller.signal);
         if (disposed) throw new MemberNamesError("aborted", 0);
 

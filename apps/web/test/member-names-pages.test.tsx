@@ -3921,4 +3921,329 @@ describe("HandlesPage", () => {
     expect(resumeAttempts).toBe(1);
     expect(mineReads).toBe(2);
   });
+
+  test("terminal 409 refusal on POST .../resume decides from healthy /mine and reaches Try again without looping even when /holdings returns 503", async () => {
+    vi.useFakeTimers();
+    let resumeAttempts = 0;
+    let holdings503s = 0;
+    const unsignedClaim = makeClaim({ state: "pending", transactionHash: null });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: unsignedClaim,
+          tlds: [{ tld: "harbor", claimsEnabled: true, claim: unsignedClaim }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        if (resumeAttempts >= 1) {
+          holdings503s += 1;
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+      }
+      if (
+        parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}/resume` &&
+        req.method === "POST"
+      ) {
+        resumeAttempts += 1;
+        return jsonResponse({ error: "submit_window_expired" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-resume-409-holdings-503",
+      nowMs: () => NOW_MS,
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={1000} />,
+        host,
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(nameText("add", {}, "en")),
+    )!;
+    addBtn.click();
+    flush();
+    expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
+
+    // t = 1000ms: POST .../resume returns 409 -> /mine succeeds, /holdings fails 503 -> still transitions cleanly to failed!
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(holdings503s).toBeGreaterThanOrEqual(1);
+    expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+    expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))).toBeTruthy();
+
+    // Advance several poll intervals: stays failed with zero additional resume POSTs
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
+    expect(resumeAttempts).toBe(1);
+    expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+  });
+
+  test("delayed initial POST /claims returning older unsigned view after signed /mine snapshot switches directly to GET /status with zero resume POST", async () => {
+    vi.useFakeTimers();
+    let resolveInitialPost!: (res: Response) => void;
+    let postStarted = false;
+    let resumeAttempts = 0;
+    let statusPolls = 0;
+    let currentClaim: MemberNameClaimView | null = null;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        if (postStarted && currentClaim === null) {
+          // Concurrent catch-up observes the signed pending claim while initial POST /claims is still in flight
+          currentClaim = makeClaim({ state: "pending", transactionHash: TX_HASH });
+        }
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: currentClaim,
+          tlds: [{ tld: "harbor", claimsEnabled: true, claim: currentClaim }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        if (currentClaim?.state === "consumed") {
+          return jsonResponse(
+            makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true, indexedBlockNumber: "1001" }),
+          );
+        }
+        // Trailing index keeps catch-up refresh active while initial POST is delayed
+        return jsonResponse(makeHoldings([], { indexUpToDate: false, indexedBlockNumber: "1000" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postStarted = true;
+        return new Promise<Response>((resolve) => {
+          resolveInitialPost = resolve;
+        });
+      }
+      if (
+        parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}/resume` &&
+        req.method === "POST"
+      ) {
+        resumeAttempts += 1;
+        return jsonResponse(makeClaim({ state: "pending", transactionHash: TX_HASH }), 200);
+      }
+      if (
+        parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}` &&
+        req.method === "GET"
+      ) {
+        statusPolls += 1;
+        currentClaim = makeClaim({ state: "consumed" });
+        return jsonResponse(currentClaim, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-delayed-post",
+      nowMs: () => NOW_MS,
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            quoteDebounceMs={0}
+            pollIntervalMs={1000}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(nameText("add", {}, "en")),
+    )!;
+    addBtn.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const input = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!;
+    setInputValue(input, "nightowl");
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    expect(postStarted).toBe(true);
+
+    // Catch-up refresh runs while initial POST /claims is still in flight and observes signed claim
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(currentClaim?.transactionHash).toBe(TX_HASH);
+
+    // Delayed initial POST /claims now resolves with an older unsigned view for the same requestId
+    resolveInitialPost(jsonResponse(makeClaim({ state: "pending", transactionHash: null }), 202));
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    // Switches directly to GET /status with ZERO POST .../resume
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(resumeAttempts).toBe(0);
+    expect(statusPolls).toBe(1);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    expect(host.textContent).toContain("nightowl.harbor");
+  });
+
+  test.each(["signed", "consumed"] as const)(
+    "concurrent tab /mine flip to %s suppresses pending unsigned resume timer before delayed /holdings finishes",
+    async (flipMode) => {
+      vi.useFakeTimers();
+      let resumeAttempts = 0;
+      let statusPolls = 0;
+      let mineReads = 0;
+      let resolveDelayedHoldings: ((res: Response) => void) | null = null;
+      let currentClaim: MemberNameClaimView = makeClaim({
+        state: "pending",
+        transactionHash: null,
+      });
+
+      const { fetchMock } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          mineReads += 1;
+          if (mineReads >= 3 && currentClaim.state === "pending" && currentClaim.transactionHash === null) {
+            currentClaim =
+              flipMode === "signed"
+                ? makeClaim({ state: "pending", transactionHash: TX_HASH })
+                : makeClaim({ state: "consumed" });
+          }
+          return jsonResponse({
+            schema: "pirate.v4-name-mine/1",
+            tld: "harbor",
+            claim: currentClaim,
+            tlds: [{ tld: "harbor", claimsEnabled: true, claim: currentClaim }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          if (mineReads === 3 && !resolveDelayedHoldings) {
+            // Delay /holdings past the pending t = 3000ms unsigned resume timer
+            return new Promise<Response>((resolve) => {
+              resolveDelayedHoldings = resolve;
+            });
+          }
+          if (currentClaim.state === "consumed") {
+            return jsonResponse(
+              makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true, indexedBlockNumber: "1001" }),
+            );
+          }
+          return jsonResponse(makeHoldings([], { indexUpToDate: false, indexedBlockNumber: "1000" }));
+        }
+        if (
+          parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}/resume` &&
+          req.method === "POST"
+        ) {
+          resumeAttempts += 1;
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        if (
+          parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}` &&
+          req.method === "GET"
+        ) {
+          statusPolls += 1;
+          currentClaim = makeClaim({ state: "consumed" });
+          return jsonResponse(currentClaim, 200);
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({
+        fetch: fetchMock,
+        csrfToken: () => "csrf-resume-delayed-holdings",
+        nowMs: () => NOW_MS,
+      });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(
+        render(
+          () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={1000} />,
+          host,
+        ),
+      );
+
+      // t = 0: initial load (mineReads = 1)
+      await vi.advanceTimersByTimeAsync(10);
+      flush();
+
+      // t = 1000ms: resume #1 returns 503 -> refresh (mineReads = 2) -> resume #2 scheduled for t = 3000ms
+      await vi.advanceTimersByTimeAsync(1000);
+      flush();
+      expect(resumeAttempts).toBe(1);
+
+      // t = 2000ms: catch-up /mine resolves with flipMode, while /holdings is held open past t = 3000ms!
+      await vi.advanceTimersByTimeAsync(1000);
+      flush();
+      expect(mineReads).toBe(3);
+      expect(resolveDelayedHoldings).not.toBeNull();
+
+      // Advance past t = 3000ms while /holdings is STILL in flight: resume #2 MUST already be suppressed!
+      await vi.advanceTimersByTimeAsync(1500);
+      flush();
+      expect(resumeAttempts).toBe(1);
+      // Not marked done before indexed /holdings resolves
+      expect(host.textContent).not.toContain("nightowl.harbor");
+
+      // Release delayed /holdings -> finishes cleanly
+      resolveDelayedHoldings!(
+        jsonResponse(
+          currentClaim.state === "consumed"
+            ? makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true, indexedBlockNumber: "1001" })
+            : makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(1500);
+      flush();
+      expect(resumeAttempts).toBe(1);
+      if (flipMode === "signed") {
+        expect(statusPolls).toBe(1);
+      } else {
+        expect(statusPolls).toBe(0);
+      }
+      expect(host.textContent).toContain("nightowl.harbor");
+    },
+  );
 });

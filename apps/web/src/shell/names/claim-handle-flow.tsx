@@ -290,10 +290,17 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let waitingForHoldings = false;
   let handlingExpired = false;
   let failedTerminalRequestId: string | null = null;
+  let awaitingTerminalRefusalMine: {
+    readonly claim: MemberNameClaimView;
+    readonly runId: number;
+    readonly step: number;
+  } | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
   const observedExpiredByTld = new Map<string, Set<string>>();
+  const observedSignedRequestIds = new Set<string>();
+  const observedConsumedByRequestId = new Map<string, MemberNameClaimView>();
 
   const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
   const resumeDelayMs = (attempt: number) => {
@@ -315,6 +322,24 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   const isObservedExpired = (tld: string, requestId: string): boolean =>
     observedExpiredByTld.get(tld)?.has(requestId) ?? false;
 
+  const recordObservedClaim = (claim: MemberNameClaimView | null | undefined) => {
+    if (!claim) return;
+    if (claim.state === "consumed") {
+      observedSignedRequestIds.add(claim.requestId);
+      observedConsumedByRequestId.set(claim.requestId, claim);
+    } else if (claim.state === "pending" && claim.transactionHash !== null) {
+      observedSignedRequestIds.add(claim.requestId);
+    }
+  };
+
+  const recordObservedMine = (mine: MemberNameMineView | null | undefined) => {
+    if (!mine) return;
+    recordObservedClaim(mine.claim);
+    if (mine.tlds) {
+      for (const entry of mine.tlds) recordObservedClaim(entry.claim);
+    }
+  };
+
   const cancelFollowStep = () => {
     if (pollTimer !== undefined) {
       clearTimeout(pollTimer);
@@ -322,6 +347,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }
     controller?.abort();
     controller = undefined;
+    awaitingTerminalRefusalMine = null;
     followSeq += 1;
   };
 
@@ -367,14 +393,14 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }
   };
 
-  const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
+  const waitForIndexedHoldings = (claim: MemberNameClaimView, invalidateFirst = true) => {
     cancelFollowStep();
     followingUnsigned = false;
     handlingExpired = false;
     waitingForHoldings = true;
     const runId = sessionRunId;
     const step = followSeq;
-    let firstCheck = true;
+    let firstCheck = invalidateFirst;
     const checkHoldings = () => {
       if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
       const useInvalidate = firstCheck;
@@ -589,32 +615,38 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       return options.client.mine(current.signal);
     };
 
+    const resolveTerminalRefusalFromMine = (mine: MemberNameMineView) => {
+      awaitingTerminalRefusalMine = null;
+      const found = claimForTld(mine, claim.tld);
+      if (found && (found.requestId === claim.requestId || found.label === claim.label)) {
+        if (found.state === "consumed") {
+          waitForIndexedHoldings(found, false);
+          return;
+        }
+        if (found.state === "pending" && found.transactionHash !== null) {
+          startStatusPolling(found, runId);
+          return;
+        }
+        if (found.state === "expired-unconsumed") {
+          recordExpired(found);
+          fail(false);
+          return;
+        }
+      }
+      failedTerminalRequestId = claim.requestId;
+      fail(false);
+    };
+
     const checkMineAfterTerminalRefusal = () => {
       if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+      awaitingTerminalRefusalMine = { claim, runId, step };
       void readMineOnly()
         .then((mine) => {
           if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
           if (!options.refresh) {
             options.onMineObserved?.(mine);
           }
-          const found = claimForTld(mine, claim.tld);
-          if (found && (found.requestId === claim.requestId || found.label === claim.label)) {
-            if (found.state === "consumed") {
-              waitForIndexedHoldings(found);
-              return;
-            }
-            if (found.state === "pending" && found.transactionHash !== null) {
-              startStatusPolling(found, runId);
-              return;
-            }
-            if (found.state === "expired-unconsumed") {
-              recordExpired(found);
-              fail(false);
-              return;
-            }
-          }
-          failedTerminalRequestId = claim.requestId;
-          fail(false);
+          resolveTerminalRefusalFromMine(mine);
         })
         .catch((error: unknown) => {
           if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
@@ -787,6 +819,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     const runId = sessionRunId;
     activeRequestId = claim.requestId;
     activeClaimTld = claim.tld;
+    recordObservedClaim(claim);
     if (claim.state === "consumed") {
       waitForIndexedHoldings(claim);
       return;
@@ -795,7 +828,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       handleObservedExpired(claim, runId);
       return;
     }
-    if (isUnsignedPending(claim)) {
+    const alreadyConsumed = observedConsumedByRequestId.get(claim.requestId);
+    if (alreadyConsumed) {
+      waitForIndexedHoldings(alreadyConsumed);
+      return;
+    }
+    if (isUnsignedPending(claim) && !observedSignedRequestIds.has(claim.requestId)) {
       startUnsignedResume(claim, runId);
       return;
     }
@@ -911,6 +949,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       sendSubmit(input, priorExpiredRequestId);
     },
     resumePending(claim, tlds) {
+      recordObservedClaim(claim);
       if (
         !active &&
         untrack(phase) === "failed" &&
@@ -937,21 +976,51 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       followClaim(claim);
     },
     observeMine(mine) {
+      recordObservedMine(mine);
+      if (disposed || !active || !mine) return;
       if (
-        disposed ||
-        !active ||
+        awaitingTerminalRefusalMine &&
+        awaitingTerminalRefusalMine.runId === sessionRunId &&
+        awaitingTerminalRefusalMine.step === followSeq
+      ) {
+        const pendingRefusal = awaitingTerminalRefusalMine;
+        awaitingTerminalRefusalMine = null;
+        const found = claimForTld(mine, pendingRefusal.claim.tld);
+        if (
+          found &&
+          (found.requestId === pendingRefusal.claim.requestId ||
+            found.label === pendingRefusal.claim.label)
+        ) {
+          if (found.state === "consumed") {
+            waitForIndexedHoldings(found, false);
+            return;
+          }
+          if (found.state === "pending" && found.transactionHash !== null) {
+            startStatusPolling(found, pendingRefusal.runId);
+            return;
+          }
+          if (found.state === "expired-unconsumed") {
+            recordExpired(found);
+            fail(false);
+            return;
+          }
+        }
+        failedTerminalRequestId = pendingRefusal.claim.requestId;
+        fail(false);
+        return;
+      }
+      if (
         !activeRequestId ||
         !activeClaimTld ||
         waitingForHoldings ||
-        handlingExpired ||
-        !mine
+        handlingExpired
       ) {
         return;
       }
       const found = claimForTld(mine, activeClaimTld);
       if (!found || found.requestId !== activeRequestId) return;
       if (found.state === "consumed") {
-        waitForIndexedHoldings(found);
+        waitForIndexedHoldings(found, false);
         return;
       }
       if (found.state === "expired-unconsumed") {
