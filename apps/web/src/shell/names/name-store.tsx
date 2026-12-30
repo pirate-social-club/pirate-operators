@@ -13,14 +13,29 @@ export interface NameForSale {
   readonly detail?: string;
 }
 
+/** Money that could not be sent back by itself. It stays here until it is collected. */
+function Refund(props: { amount?: string; disabled?: boolean; onCollect?: () => void }) {
+  return (
+    <Show when={props.amount}>
+      {(amount) => <Rows><Row label="Refund available" detail={amount()}
+        right={<Button size="sm" variant="outline" disabled={props.disabled} onClick={() => props.onCollect?.()}>Collect</Button>} /></Rows>}
+    </Show>
+  );
+}
+
 export function NamesForSale(props: {
   names: readonly NameForSale[];
+  /** From any auction on this community's TLDs. */
+  refund?: string;
+  refundDisabled?: boolean;
+  onRefund?: () => void;
   onOpen: (name: string) => void;
 }) {
   const [search, setSearch] = createSignal("");
   const found = () => props.names.filter((item) => item.name.includes(search().trim().toLowerCase()));
   return (
     <>
+      <Refund amount={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
       <NameField label="Search names" placeholder="Search names" value={search()} onInput={setSearch} />
       <Group label="For sale">
         <Rows label="Names for sale">
@@ -96,8 +111,9 @@ export function NameAuction(props: {
   outbid?: string;
   /** Once it has ended: what it means for this member. */
   result?: { readonly label: string; readonly detail: string };
-  /** Money that could not be sent back by itself. It stays here until it is collected. */
+  /** Only where this member was outbid. */
   refund?: string;
+  refundDisabled?: boolean;
   onRefund?: () => void;
   /** None once it has ended, except for whoever won. */
   action?: "Bid" | "Buy" | "Get name" | "Get refund" | "Handles" | "Cancel auction";
@@ -117,10 +133,7 @@ export function NameAuction(props: {
       <Show when={props.result}>
         {(result) => <div role="status"><Rows><Row label={result().label} detail={result().detail} /></Rows></div>}
       </Show>
-      <Show when={props.refund}>
-        {(amount) => <Rows><Row label="Refund available" detail={amount()}
-          right={<Button size="sm" variant="outline" onClick={() => props.onRefund?.()}>Collect</Button>} /></Rows>}
-      </Show>
+      <Refund amount={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
       <Lines lines={props.facts} />
       <Show when={props.action}>
         {(action) => (
@@ -179,6 +192,8 @@ export function BidSheet(props: {
   open: boolean;
   name: string;
   least: number;
+  /** The whole balance: more than this can't be bid. */
+  most: number;
   available: string;
   /** Stories only. */
   forceMobile?: boolean;
@@ -186,7 +201,7 @@ export function BidSheet(props: {
   onClose: () => void;
 }) {
   const [bid, setBid] = createSignal("");
-  const ready = () => Number(bid()) >= props.least;
+  const ready = () => Number(bid()) >= props.least && Number(bid()) <= props.most;
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
       <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
