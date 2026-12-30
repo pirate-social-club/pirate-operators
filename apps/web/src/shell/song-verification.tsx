@@ -159,6 +159,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         void ask();
       };
       document.addEventListener("visibilitychange", again, { signal: controller.signal });
+      window.addEventListener("pageshow", again, { signal: controller.signal });
       window.addEventListener("online", again, { signal: controller.signal });
       await ask();
     };
