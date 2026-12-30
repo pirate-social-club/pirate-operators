@@ -93,6 +93,8 @@ import {
 } from "./pirate-operator-claims-api.ts";
 import { operatorNamesReadApi } from "./pirate-operator-names-read-api.ts";
 import type { OperatorTldReadOptions } from "../packages/community-names/operator-tld-read.ts";
+import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
+import { policyScope, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
 import { operatorPolicyApi } from "./pirate-operator-policy-api.ts";
 import { operatorWriteApi } from "./pirate-operator-write-api.ts";
 import { sqliteWritePlans, type WritePlans } from "../packages/community-names/operator-write-store.ts";
@@ -382,7 +384,7 @@ export interface PirateClaimServerConfig {
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
-  /** Background holdings-index & pending-claim catch-up interval in seconds (default 15; 0 disables timer). */
+  /** Background holdings, policy and pending-claim catch-up interval in seconds (default 15; 0 disables timer). */
   indexerIntervalSeconds?: number;
 }
 
@@ -1085,7 +1087,7 @@ export interface StartClaimServerOptions {
   indexerIntervalSeconds?: number;
   /** Maximum age in ms since the last clean worker sync before `indexUpToDate` flips false. */
   indexFreshnessMaxAgeMs?: number;
-  /** Start an immediate non-blocking holdings catch-up & pending-choice pass at launch (default true when interval > 0). */
+  /** Start an immediate non-blocking holdings, policy and pending-choice pass at launch (default true when interval > 0). */
   startIndexerOnLaunch?: boolean;
   /** Run one bounded dropped-tx & unsigned-claim recovery pass on startup even when `indexerIntervalSeconds === 0` (default true). */
   startRecoveryOnLaunch?: boolean;
@@ -1312,14 +1314,16 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     return trimmed;
   };
 
-  if (resolvedOperatorPolicyOpts) {
-    assertFileBackedDbPath(resolvedOperatorPolicyOpts.policyDbPath, "operatorPolicy.policyDbPath");
+  const policyPath = resolvedOperatorPolicyOpts &&
+    resolve(assertFileBackedDbPath(resolvedOperatorPolicyOpts.policyDbPath, "operatorPolicy.policyDbPath"));
+  const writePolicyPath = resolvedOperatorWriteOpts &&
+    resolve(assertFileBackedDbPath(resolvedOperatorWriteOpts.policyDbPath, "operatorWrite.policyDbPath"));
+  if (policyPath && writePolicyPath && policyPath !== writePolicyPath) {
+    throw new Error("invalid_config: operatorPolicy and operatorWrite must share one policyDbPath");
   }
-  if (resolvedOperatorWriteOpts) {
-    assertFileBackedDbPath(resolvedOperatorWriteOpts.policyDbPath, "operatorWrite.policyDbPath");
-    if (!resolvedOperatorWriteOpts.plans) {
-      assertFileBackedDbPath(resolvedOperatorWriteOpts.plansDbPath, "operatorWrite.plansDbPath");
-    }
+  const policyDbPath = policyPath ?? writePolicyPath;
+  if (resolvedOperatorWriteOpts && !resolvedOperatorWriteOpts.plans) {
+    assertFileBackedDbPath(resolvedOperatorWriteOpts.plansDbPath, "operatorWrite.plansDbPath");
   }
   if (resolvedMemberPaymentOpts && !resolvedMemberPaymentOpts.store) {
     assertFileBackedDbPath(resolvedMemberPaymentOpts.dbPath, "memberPayment.dbPath");
@@ -1359,6 +1363,42 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     );
   }
 
+  const dbScope = {
+    chainId: config.source.chainId,
+    registry: config.source.registry,
+    deploymentBlock: config.source.deployment.blockNumber,
+  } as const;
+  const defaultSourceOptions =
+    options.sourceOptions ??
+    (async (): Promise<SharedV4SourceOptions> => ({
+      source: config.source,
+      expectedSourceSha256: config.expectedSourceSha256,
+      rpcUrl: config.rpcUrl,
+      maxAgeSeconds: config.maxSourceAgeSeconds,
+      cacheVerifiedDeployment: true,
+    }));
+  const fileBackedClaimsDbPath =
+    !options.db && config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
+  const policyOptions = async (
+    opts: PirateOperatorPolicyServerOptions | PirateOperatorWriteServerOptions,
+  ): Promise<PolicyOptions> => ({
+    claimsDbPath: fileBackedClaimsDbPath!,
+    policyDbPath: policyDbPath!,
+    communityId: config.authorization.communityId,
+    sourceOptions: await (opts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions)(),
+    entranceLabel: opts.entranceLabel ?? (() => null),
+  });
+  // Validate every mounted source before opening the claims file. Scope binding and
+  // enrollment seeding are durable even if a later startup check rejects the config.
+  for (const opts of [resolvedOperatorPolicyOpts, resolvedOperatorWriteOpts]) {
+    if (!opts) continue;
+    const scope = policyScope(await policyOptions(opts));
+    if (scope.chainId !== dbScope.chainId || scope.registry.toLowerCase() !== dbScope.registry.toLowerCase() ||
+        scope.deploymentBlock !== dbScope.deploymentBlock) {
+      throw new Error("invalid_config: operator policy source must match the claims registry scope");
+    }
+  }
+
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
   const db = options.db ?? ownedSqlite!.db;
   try {
@@ -1367,12 +1407,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     // at process startup, refusing to start immediately on any mismatch.
     await ensureClaimsDbScopeBound(
       db,
-      {
-        communityId: config.authorization.communityId,
-        chainId: config.source.chainId,
-        registry: config.source.registry,
-        deploymentBlock: config.source.deployment.blockNumber,
-      },
+      { communityId: config.authorization.communityId, ...dbScope },
       options.nowMs?.() ?? Date.now(),
     );
     const authenticate =
@@ -1399,16 +1434,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     if (!signGrant || !submitterAddress || !signSubmitterTx) {
       throw new Error("invalid_config: grant signer and submitter signing credentials or callbacks are required");
     }
-
-    const defaultSourceOptions =
-      options.sourceOptions ??
-      (async (): Promise<SharedV4SourceOptions> => ({
-        source: config.source,
-        expectedSourceSha256: config.expectedSourceSha256,
-        rpcUrl: config.rpcUrl,
-        maxAgeSeconds: config.maxSourceAgeSeconds,
-        cacheVerifiedDeployment: true,
-      }));
 
     const lookupInjectedProofs = (targetTld: string): V4ScopeProofPort | undefined => {
       if (options.proofsByTld instanceof Map) return options.proofsByTld.get(targetTld);
@@ -1567,12 +1592,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const resolvedIndexFreshnessMaxAgeMs =
       options.indexFreshnessMaxAgeMs ??
       (resolvedIndexerIntervalSec > 0 ? Math.max(5_000, resolvedIndexerIntervalSec * 4 * 1000) : 60_000);
-    const dbScope = {
-      chainId: config.source.chainId,
-      registry: config.source.registry,
-      deploymentBlock: config.source.deployment.blockNumber,
-    } as const;
-
     // Remember the worker's last clean holdings sync so `/holdings`, `/received`, and `GET /primary`
     // answer strictly from ONE atomic DB batch with ZERO chain requests.
     const workerState: {
@@ -2033,6 +2052,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       triggerHoldingsSync();
       triggerPendingChoiceReconcile();
       triggerPendingClaimRecovery();
+      triggerPolicySync();
     };
 
     const handlesPort: PirateHandlesApiPort = {
@@ -2150,8 +2170,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return run;
     };
 
-    const fileBackedClaimsDbPath =
-      !options.db && config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
     const claimWriter: SerializedClaimsWriterPort = {
       async setClaimsEnabled(input) {
         if (!fileBackedClaimsDbPath) {
@@ -2319,40 +2337,88 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         });
     }
 
+    const policyWorker = resolvedOperatorPolicyOpts ?? resolvedOperatorWriteOpts;
+    // One chunk per turn. Coalesce wakes and put lagging namespaces at the back of the queue.
+    const policyQueue = new Set<PirateTldRouteEntry>();
+    let activePolicySyncPromise: Promise<void> | null = null;
+    let policyTimer: ReturnType<typeof setTimeout> | undefined;
+    const drainPolicyQueue = () => {
+      if (shuttingDown || !policyWorker || activePolicySyncPromise || policyTimer) return;
+      activePolicySyncPromise = (async () => {
+        for (let remaining = 8; remaining > 0 && !shuttingDown; remaining--) {
+          const entry = policyQueue.values().next().value;
+          if (!entry) break;
+          policyQueue.delete(entry);
+          try {
+            const opts = await policyOptions(policyWorker);
+            if (shuttingDown || !tldEntries.includes(entry)) continue;
+            const result = await syncOperatorPolicyIndex(opts, entry.tld);
+            if (!result.snapshotReady && !shuttingDown && tldEntries.includes(entry)) policyQueue.add(entry);
+          } catch (error) {
+            policyQueue.delete(entry);
+            logError(JSON.stringify({
+              event: "claim_server_policy_sync_error", tld: entry.tld,
+              code: error instanceof V4RegistryError ? error.code : "sync_failed",
+            }));
+          }
+        }
+      })().finally(() => {
+        activePolicySyncPromise = null;
+        if (!shuttingDown && policyQueue.size) {
+          policyTimer = setTimeout(() => {
+            policyTimer = undefined;
+            drainPolicyQueue();
+          }, 250);
+          policyTimer.unref();
+        }
+      });
+    };
+    const triggerPolicySync = (target?: string) => {
+      if (shuttingDown || !policyWorker) return;
+      for (const entry of tldEntries) {
+        if (target === undefined || entry.tld === target) policyQueue.add(entry);
+      }
+      drainPolicyQueue();
+    };
+
+    // A new safe hash invalidates even a previously complete checkpoint. Wake only on
+    // authenticated misses, without waiting for replay or changing the API response.
+    const wakeOnPolicyMiss = (request: Request, response: Response | null) => {
+      const match = /\/tlds\/([^/]+)\/(?:overrides|write-preview|write-resume)$/.exec(new URL(request.url).pathname);
+      if (match && response?.ok) {
+        void response.clone().json().then(value => {
+          const body = value as { snapshotReady?: boolean; safeBlockHash?: Hex; reason?: string };
+          if ((body.snapshotReady === false && body.safeBlockHash) || body.reason === "waiting_for_policy_index") {
+            const tld = parseTldLabel(decodeURIComponent(match[1]));
+            if (tld) triggerPolicySync(tld);
+          }
+        }).catch(() => logError(JSON.stringify({ event: "claim_server_policy_wake_error" })));
+      }
+      return response;
+    };
+
     let operatorPolicyHandler: ((request: Request) => Promise<Response | null>) | undefined;
     if (resolvedOperatorPolicyOpts) {
       const polOpts = resolvedOperatorPolicyOpts;
-      const polSourceOptions = polOpts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions;
-      const polIsWalletLinked =
-        polOpts.isWalletLinked ?? options.isWalletLinked ?? (async () => false);
-      operatorPolicyHandler = async (request: Request) =>
-        operatorPolicyApi(request, {
-          claimsDbPath: fileBackedClaimsDbPath!,
-          policyDbPath: polOpts.policyDbPath,
-          communityId: config.authorization.communityId,
-          sourceOptions: await polSourceOptions(),
-          entranceLabel: polOpts.entranceLabel ?? (() => null),
-          isWalletLinked: polIsWalletLinked,
+      operatorPolicyHandler = async request =>
+        wakeOnPolicyMiss(request, await operatorPolicyApi(request, {
+          ...await policyOptions(polOpts),
+          isWalletLinked: polOpts.isWalletLinked ?? options.isWalletLinked ?? (async () => false),
           authenticate: operatorSimpleAuth!,
-        });
+        }));
     }
 
     let operatorWriteHandler: ((request: Request) => Promise<Response | null>) | undefined;
     if (resolvedOperatorWriteOpts) {
       const writeOpts = resolvedOperatorWriteOpts;
-      const writeSourceOptions = writeOpts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions;
       const plans = writeOpts.plans ?? sqliteWritePlans(writeOpts.plansDbPath!);
-      operatorWriteHandler = async (request: Request) =>
-        operatorWriteApi(request, {
-          claimsDbPath: fileBackedClaimsDbPath!,
-          policyDbPath: writeOpts.policyDbPath,
-          communityId: config.authorization.communityId,
-          sourceOptions: await writeSourceOptions(),
-          entranceLabel: writeOpts.entranceLabel ?? (() => null),
+      operatorWriteHandler = async request =>
+        wakeOnPolicyMiss(request, await operatorWriteApi(request, {
+          ...await policyOptions(writeOpts),
           surface: writeOpts.surface ?? "manage",
           plans,
           authenticate: operatorSimpleAuth!,
-        });
+        }));
     }
 
     let memberPaymentHandler: ((request: Request) => Promise<Response | null>) | undefined;
@@ -2630,6 +2696,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     if (shouldStartOnLaunch) {
       triggerHoldingsSync();
       triggerPendingChoiceReconcile();
+      triggerPolicySync();
     }
     if (shouldRunStartupRecovery) {
       triggerPendingClaimRecovery();
@@ -2646,11 +2713,14 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       if (closePromise) return closePromise;
       shuttingDown = true;
       resyncRequested = false;
+      clearTimeout(policyTimer);
+      policyQueue.clear();
       if (indexerTimer) {
         clearInterval(indexerTimer);
         indexerTimer = null;
       }
       closePromise = (async () => {
+        if (activePolicySyncPromise) await activePolicySyncPromise;
         while (activeSyncPromise) {
           await activeSyncPromise.catch(() => {});
         }
@@ -2707,7 +2777,10 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           if (!normalized) throw new Error(`invalid_tld: ${targetTld}`);
           await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
           const idx = tldEntries.findIndex((e) => e.tld === normalized);
-          if (idx >= 0) tldEntries.splice(idx, 1);
+          if (idx >= 0) {
+            policyQueue.delete(tldEntries[idx]);
+            tldEntries.splice(idx, 1);
+          }
           servicesMap.delete(normalized);
         });
       },
@@ -2738,6 +2811,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             nowMs: options.nowMs?.() ?? Date.now(),
           });
           publishTldEntry(built);
+          triggerPolicySync(built.entry.tld);
           return built.service;
         });
       },
