@@ -3851,6 +3851,194 @@ describe("HandlesPage", () => {
     },
   );
 
+  const mountPolicyChange = async (
+    outcome: "superseded" | "pending" | "signed" | "consumed" | "newer" | "budget_exhausted" | "lost",
+    onSubmit = false,
+  ) => {
+    vi.useFakeTimers();
+    const nextId = "0x" + "78".repeat(32);
+    const superseded = makeClaim({ state: "superseded" });
+    let lostReply = false;
+    let claim: MemberNameClaimView | null = null;
+    let changed = false;
+    const policyChanged = () => {
+      changed = true;
+      if (outcome === "signed") claim = makeClaim();
+      else if (outcome === "consumed") claim = makeClaim({ requestId: nextId, state: "consumed" });
+      else if (outcome === "newer") claim = makeClaim({ requestId: nextId, transactionHash: null });
+      else if (outcome !== "pending") claim = superseded;
+      return jsonResponse({ error: "policy_changed" }, 409);
+    };
+    const { fetchMock, requests } = createTransport((req) => {
+      const path = req.url.split("?")[0];
+      if (path === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (path === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim,
+          tlds: [{ tld: "harbor", claimsEnabled: true, claim: changed && outcome !== "pending" ? superseded : claim }],
+        });
+      }
+      if (path === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings(claim?.state === "consumed" ? [makeHolding()] : []));
+      }
+      if (path === "/api/pirate-names/quote") return jsonResponse(makeQuote({ royaltyBps: changed ? 600 : 500 }));
+      if (path === "/api/pirate-names/claims") {
+        if (!claim) {
+          claim = makeClaim({ transactionHash: null });
+          return onSubmit ? policyChanged() : jsonResponse({ error: "service_unavailable" }, 503);
+        }
+        if (outcome === "budget_exhausted") return jsonResponse({ error: outcome }, 409);
+        if (outcome === "lost" && !lostReply) {
+          lostReply = true;
+          throw new TypeError("lost fresh claim reply");
+        }
+        claim = makeClaim({ requestId: nextId, state: "consumed" });
+        return jsonResponse(claim);
+      }
+      if (path === `/api/pirate-names/claims/${REQUEST_ID}/resume`) return policyChanged();
+      if (path === `/api/pirate-names/claims/${REQUEST_ID}` || path === `/api/pirate-names/claims/${nextId}/resume`) {
+        claim = makeClaim({ requestId: claim!.requestId, state: "consumed" });
+        return jsonResponse(claim);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+    const advance = async (ms = 10) => {
+      await vi.advanceTimersByTimeAsync(ms);
+      flush();
+    };
+    const open = async () => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const dispose = render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+        host,
+      );
+      disposers.push(dispose);
+      await advance();
+      const add = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(nameText("add", {}, "en")));
+      add!.click();
+      flush();
+      await advance();
+    };
+    const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+    const click = async (key: "claim" | "tryAgain") => {
+      const button = buttonByText(document.body, nameText(key, {}, "en"));
+      expect(button?.disabled).toBe(false);
+      button!.click();
+      flush();
+      await advance();
+    };
+    const posts = () => requests.filter((r) => r.method === "POST" && r.url.endsWith("/claims"));
+    const quotes = () => requests.filter((r) => r.url.includes("/quote?"));
+    const resumes = () => requests.filter((r) => r.url.includes("/resume"));
+    await open();
+    setInputValue(input()!, "nightowl");
+    await advance();
+    await click("claim");
+    if (!onSubmit) {
+      // Reload while the grant is unavailable. Only /mine knows the pending label now.
+      disposers.pop()!();
+      document.body.replaceChildren();
+      await open();
+      await advance(1000);
+    }
+    return { advance, click, input, posts, quotes, resumes, requests, nextId, open };
+  };
+
+  test.each(["superseded", "budget_exhausted"] as const)(
+    "after a grant outage and policy_changed on resume, Try again quotes once and waits for a new click (%s)",
+    async (outcome) => {
+      const page = await mountPolicyChange(outcome);
+      expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+      expect(page.quotes()).toHaveLength(1);
+      await page.click("tryAgain");
+      await page.advance(5000);
+      expect(page.input()?.value).toBe("nightowl");
+      expect(page.quotes()).toHaveLength(2);
+      expect(page.posts()).toHaveLength(1);
+      expect(page.resumes()).toHaveLength(1);
+      await page.click("claim");
+      await page.advance(5000);
+      expect(page.posts()).toHaveLength(2);
+      const [first, second] = page.posts().map((r) => r.body as { idempotencyKey: string });
+      expect(second.idempotencyKey).toBeTruthy();
+      expect(second.idempotencyKey).not.toBe(first.idempotencyKey);
+      expect(second).toMatchObject({ label: "nightowl", maxRoyaltyBps: 600 });
+      expect(page.resumes()).toHaveLength(1);
+      expect(page.quotes()).toHaveLength(2);
+      expect(document.body.textContent).toContain(nameText(outcome === "superseded" ? "ready" : "claimFailed", {}, "en"));
+    },
+  );
+
+  test("a lost fresh POST retries its own key when /mine still shows the superseded request", async () => {
+    const page = await mountPolicyChange("lost");
+    await page.click("tryAgain");
+    await page.click("claim");
+    await page.advance(5000);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    const keys = page.posts().map((r) => (r.body as { idempotencyKey: string }).idempotencyKey);
+    expect(keys).toHaveLength(3);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(keys[2]).toBe(keys[1]);
+    expect(page.resumes()).toHaveLength(1);
+  });
+
+  test.each([true, false])("policy_changed with pending /mine never unlocks a fresh key (initial POST %s)", async (onSubmit) => {
+    const page = await mountPolicyChange("pending", onSubmit);
+    await page.advance(5000);
+    expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+    expect(page.resumes()).toHaveLength(onSubmit ? 0 : 1);
+    await page.click("tryAgain");
+    await page.advance(5000);
+    expect(page.input()).toBeNull();
+    expect(page.quotes()).toHaveLength(1);
+    expect(page.posts()).toHaveLength(1);
+  });
+
+  test.each(["signed", "consumed", "newer"] as const)(
+    "a %s account claim wins over a superseded row during policy_changed refresh",
+    async (winner) => {
+      const page = await mountPolicyChange(winner);
+      await page.advance(5000);
+      expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+      expect(page.posts()).toHaveLength(1);
+      expect(page.quotes()).toHaveLength(1);
+      expect(page.resumes()).toHaveLength(winner === "newer" ? 2 : 1);
+      if (winner === "newer") expect(page.resumes()[1].url).toContain(page.nextId);
+      if (winner === "signed") expect(page.requests.some((r) => r.url.endsWith(REQUEST_ID))).toBe(true);
+    },
+  );
+
+  test("a newer unsigned account claim wins on the initial policy_changed refresh", async () => {
+    const page = await mountPolicyChange("newer", true);
+    await page.advance(5000);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    expect(page.resumes()).toHaveLength(1);
+    expect(page.resumes()[0].url).toContain(page.nextId);
+    expect(page.posts()).toHaveLength(1);
+  });
+
+  test("policy_changed on submit leaves a superseded handle available after reload without resuming", async () => {
+    const page = await mountPolicyChange("superseded", true);
+    expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+    disposers.pop()!();
+    document.body.replaceChildren();
+    await page.open();
+    await page.advance(5000);
+    expect(page.input()?.value).toBe("nightowl");
+    expect(page.quotes()).toHaveLength(2);
+    expect(page.posts()).toHaveLength(1);
+    expect(page.resumes()).toHaveLength(0);
+  });
+
   test("terminal 409 refusal on POST .../resume checks /mine once and transitions cleanly to failed without looping", async () => {
     vi.useFakeTimers();
     let resumeAttempts = 0;

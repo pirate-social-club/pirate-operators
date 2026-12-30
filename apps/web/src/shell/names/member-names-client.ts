@@ -1,7 +1,7 @@
 // Same-origin browser client and label/price helpers for member name pages.
 import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 
-export type MemberNameClaimState = "pending" | "consumed" | "expired-unconsumed";
+export type MemberNameClaimState = "pending" | "consumed" | "expired-unconsumed" | "superseded";
 
 export interface MemberNameTld {
   readonly tld: string;
@@ -253,11 +253,13 @@ export function formatAtomicPrice(atomic: string, paymentTokenDecimals?: number)
 /** Extract the member's claim for a given TLD from GET /api/pirate-names/mine. */
 export function claimForTld(mine: MemberNameMineView | null | undefined, tld: string): MemberNameClaimView | null {
   if (!mine) return null;
-  if (mine.tlds) {
-    const entry = mine.tlds.find((item) => item.tld === tld);
-    if (entry) return entry.claim;
+  const root = mine.tld === tld ? mine.claim : null;
+  const entry = mine.tlds?.find((item) => item.tld === tld);
+  // The account claim can advance while the per-TLD view still shows the old request.
+  if (entry?.claim?.state === "superseded" && (root?.state === "pending" || root?.state === "consumed")) {
+    return root;
   }
-  return mine.tld === tld ? mine.claim : null;
+  return entry ? entry.claim : root;
 }
 
 /** Find any in-flight pending claim in GET /api/pirate-names/mine. */
@@ -341,7 +343,7 @@ export function decodeQuoteView(value: unknown): MemberNameQuoteView {
   return value as unknown as MemberNameQuoteView;
 }
 
-export function decodeClaimView(value: unknown): MemberNameClaimView {
+export function decodeClaimView(value: unknown, fromMine = false): MemberNameClaimView {
   if (
     !isRecord(value) ||
     value.schema !== "pirate.v4-name-claim/1" ||
@@ -352,7 +354,8 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
     !isNonEmptyString(value.name) ||
     !isNonEmptyString(value.shownName) ||
     !isAddress(value.recipient) ||
-    (value.state !== "pending" && value.state !== "consumed" && value.state !== "expired-unconsumed") ||
+    (value.state !== "pending" && value.state !== "consumed" && value.state !== "expired-unconsumed" &&
+      !(fromMine && value.state === "superseded" && value.transactionHash == null && value.receipt == null)) ||
     (value.transactionHash !== undefined && value.transactionHash !== null && !isBytes32(value.transactionHash)) ||
     value.automaticReissueAllowed !== false
   ) {
@@ -382,7 +385,7 @@ export function decodeMineView(value: unknown): MemberNameMineView {
   if (!validEmpty && !isNonEmptyString(value.tld)) {
     throw invalidResponse();
   }
-  const claim = value.claim !== null ? decodeClaimView(value.claim) : null;
+  const claim = value.claim !== null ? decodeClaimView(value.claim, true) : null;
   let tlds: MemberNameMineTldEntry[] | undefined;
   if (value.tlds !== undefined) {
     if (!Array.isArray(value.tlds)) throw invalidResponse();
@@ -397,7 +400,7 @@ export function decodeMineView(value: unknown): MemberNameMineView {
       return {
         tld: entry.tld,
         claimsEnabled: entry.claimsEnabled,
-        claim: entry.claim !== null ? decodeClaimView(entry.claim) : null,
+        claim: entry.claim !== null ? decodeClaimView(entry.claim, true) : null,
       };
     });
   }

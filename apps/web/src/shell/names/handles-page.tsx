@@ -372,7 +372,7 @@ export function HandlesPage(props: HandlesPageProps) {
     return tlds().some((entry) => {
       if (!entry.claimsEnabled) return false;
       const claim = claimForTld(currentMine, entry.tld);
-      return claim === null || claim.state === "expired-unconsumed";
+      return claim === null || claim.state === "expired-unconsumed" || claim.state === "superseded";
     });
   });
 
