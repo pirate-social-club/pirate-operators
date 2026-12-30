@@ -6926,12 +6926,15 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       ["price", "undelivered"], ["price", "receipt"], ["repeat", "undelivered"], ["repeat", "receipt"],
       ["next", "undelivered"], ["next", "receipt"], ["next reload", "undelivered"], ["next reload", "receipt"],
       ["next overlap", "receipt"], ["next unknown", "undelivered"],
+      ["new royalty", "receipt"], ["new royalty", "undelivered"],
+      ["changed epoch", "receipt"], ["unknown prior", "undelivered"], ["same data", "receipt"],
     ])("detached settings evidence permits only independent calls (%s, %s)", async (action, evidence) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
       const next = action.startsWith("next");
       const prices = makeCall({ method: "setLengthPrices", data: "0x11111111" });
       const royalty = makeCall({ method: "setRoyaltyBps", data: "0x22222222" });
+      const changedRoyalty = makeCall({ method: "setRoyaltyBps", data: "0x2222222200000007" });
       const effects = next ? [{ method: prices.method }, { method: royalty.method }] : [{ method: royalty.method }];
       const prompts: Array<(hash: string) => void> = [];
       const calls: unknown[] = [];
@@ -6966,7 +6969,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         const confirmed = [{ hashTx: TX_HASH_2 }];
         if (!next) return jsonResponse({ status: "complete", planId: TX_HASH_2, completed: 1, effects, confirmed });
         const call = body.transactionHash ? royalty : action === "next overlap" ? prices :
-          action === "next unknown" ? { ...royalty, method: undefined } : royalty;
+          action === "next unknown" ? { ...royalty, data: "0x" } : royalty;
         return jsonResponse(makeReady({ planId: TX_HASH_2, effects, completed: 1, confirmed, call }));
       };
       const host = await mount({ wallet }, "prices");
@@ -6981,6 +6984,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       prompts[1]!(TX_HASH_2);
       await settle(60);
       state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2,
+        ...(action === "changed epoch" ? { enrollmentEpoch: 2 } : {}),
         ...(next ? { lengthPrices: makeDefaultLengthPrices().map((p) =>
           p.length === 2 ? { ...p, primaryPrice: E18("125") } : p) } : { royaltyBps: 500 }),
       });
@@ -7001,12 +7005,19 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (!next || action === "next reload") {
         disposers.pop()!();
         await settle();
+        if (action === "unknown prior") {
+          const legacy = JSON.parse(writeStorage.getItem(key)!);
+          delete legacy.unacked[0].call;
+          delete legacy.unacked[0].field;
+          writeStorage.setItem(key, JSON.stringify(legacy));
+        }
         const restored = await mount({ wallet }, next ? "tld" : "prices");
         if (next) findButtonByText(restored, /Confirm the next part/u).click();
         else {
-          const call = action === "price" ? prices : royalty;
+          const call = action === "new royalty" ? changedRoyalty : action === "repeat" ? royalty :
+            action === "same data" ? { ...prices, data: royalty.data } : prices;
           state.preview = () => jsonResponse(makeReady({ planId: thirdPlan, call, effects: [{ method: call.method }] }));
-          if (action === "price") {
+          if (action !== "repeat" && action !== "new royalty") {
             await editPrice(restored);
             findButtonByText(restored, /^Save$/u).click();
           } else await saveRoyalty(restored, "7");
@@ -7020,13 +7031,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         expect(reads).toContainEqual({ planId: TX_HASH_2 });
       }
       pending();
-      if (action === "repeat" || action === "next overlap" || action === "next unknown") {
+      if (!["price", "new royalty", "next", "next reload"].includes(action)) {
         expect(prompts).toHaveLength(2);
         expect(document.body.textContent).toContain("Something changed");
       } else {
         expect(prompts).toHaveLength(3);
-        expect(calls[2]).toMatchObject({ data: next ? royalty.data : prices.data });
-        if (!next) expect(previews[2]?.changes.royaltyBps).toBeUndefined();
+        expect(calls[2]).toMatchObject({ data: next ? royalty.data : action === "new royalty" ? changedRoyalty.data : prices.data });
+        if (action === "price") expect(previews[2]?.changes.royaltyBps).toBeUndefined();
+        if (action === "new royalty") expect(previews[2]?.changes).toEqual({ royaltyBps: 700 });
       }
     });
 
