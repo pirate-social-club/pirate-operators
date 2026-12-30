@@ -1855,6 +1855,7 @@ describe("HandlesPage", () => {
       let holdings = makeHoldings([first, second]);
       let unavailable = false;
       let claim: MemberNameClaimView | null = pending ? makeClaim({ tld: "lights" }) : null;
+      let expired: MemberNameClaimView | null = null;
       let answer!: (res: Response) => void;
       let lose!: () => void;
       const { fetchMock, requests } = createTransport(({ url, method }) => {
@@ -1864,7 +1865,7 @@ describe("HandlesPage", () => {
         });
         if (url.endsWith("/mine")) return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "lights", claim });
         if (url.endsWith("/holdings")) return unavailable ? jsonResponse({}, 503) : jsonResponse(holdings);
-        if (url.endsWith(REQUEST_ID)) return jsonResponse(claim);
+        if (url.endsWith(REQUEST_ID)) return jsonResponse(expired ?? claim);
         if (method === "POST" && url.endsWith("/resume?tld=lights")) {
           claim = makeClaim({ tld: "lights" });
           return jsonResponse(claim);
@@ -1893,6 +1894,15 @@ describe("HandlesPage", () => {
         reads: () => requests.filter((req) => req.url.endsWith("/holdings")).length,
         show(view: MemberHoldingsViewV5) { holdings = view; unavailable = false; },
         failReads() { unavailable = true; },
+        polls: () => requests.filter((req) => req.url.endsWith(REQUEST_ID)),
+        signed() { claim = makeClaim({ tld: "lights" }); },
+        expireWithSuccessor() {
+          expired = makeClaim({ tld: "lights", state: "expired-unconsumed", transactionHash: TX_HASH });
+          claim = makeClaim({
+            tld: "lights", label: "wavecrest", requestId: "0x" + "7b".repeat(32),
+            requestHash: "0x" + "8c".repeat(32), transactionHash: null,
+          });
+        },
         unsigned() { claim = makeClaim({ tld: "lights", transactionHash: null }); },
         settleClaim() { claim = makeClaim({ tld: "lights", state: "consumed" }); },
         success() { answer(jsonResponse({ schema: "pirate.v5-primary-handle/1", primary: null, selectionRevision: 4 })); },
@@ -2026,6 +2036,61 @@ describe("HandlesPage", () => {
       await tick(45);
       expect(ui.writes().map((req) => req.method)).toEqual(["DELETE", "POST"]);
       expect(ui.writes()[1]!.url).toBe(`/api/pirate-names/claims/${REQUEST_ID}/resume?tld=lights`);
+    });
+
+    test.each(["refresh", "clear", "switch"] as const)(
+      "%s cannot start polling a signed claim or resume its distinct unsigned successor after expiry",
+      async (action) => {
+        vi.useFakeTimers();
+        const ui = page();
+        const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+        await tick(1);
+        if (action === "refresh") {
+          ui.clear()!.click();
+          ui.show(changed);
+          ui.conflict();
+          await tick(40);
+        }
+        const before = ui.reads();
+        ui.signed();
+        if (action === "refresh") buttonByText(ui.host, "Refresh handles")!.click();
+        else if (action === "switch") {
+          ui.host.querySelectorAll<HTMLInputElement>("input[type=radio]")[1]!.click();
+          ui.show(changed);
+        } else {
+          ui.clear()!.click();
+          ui.show(cleared);
+          ui.success();
+        }
+        await tick(1);
+        expect(ui.reads()).toBe(before + 1);
+        ui.expireWithSuccessor();
+        await tick(21);
+        await tick(60);
+        expect(ui.writes().filter((req) => req.method === "POST").map((req) => req.url)).toEqual([]);
+        expect(ui.polls()).toHaveLength(0);
+        expect(ui.writes().map((req) => req.method)).toEqual([action === "switch" ? "PUT" : "DELETE"]);
+      },
+    );
+
+    test("Add handle starts signed recovery after a read-only refresh left the claim idle", async () => {
+      vi.useFakeTimers();
+      const ui = page();
+      const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+      await tick(1);
+      ui.clear()!.click();
+      ui.show(changed);
+      ui.conflict();
+      await tick(40);
+      ui.signed();
+      buttonByText(ui.host, "Refresh handles")!.click();
+      await tick(45);
+      expect(ui.polls()).toHaveLength(0);
+      buttonByText(ui.host, "Add handle")!.click();
+      await tick(25);
+      expect(ui.polls()).toHaveLength(1);
+      expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
     });
 
     test.each(["clear", "late clear", "switch", "switch retry"] as const)(
