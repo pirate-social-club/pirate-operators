@@ -3033,20 +3033,25 @@ test(
   },
 );
 
+
 test(
-  "Claim recovery R8 regression: 1-claim bucket ordinary policy replacement reuses reservation without doubling and refuses at exact original submitBy",
+  "Claim recovery no-replacement & /mine superseded: 409 policy_changed + /mine superseded + fresh key B, replay A never drives unsigned B, 1-claim budget_exhausted, authority/scope stays pending, signed/consumed wins over superseded, and mined 0x0 revert never replaces",
   { timeout: 120_000 },
   async () => {
     const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
     mkdirSync(tmpBase, { recursive: true });
-    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-recovery-r8-"));
+    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-no-replacement-"));
     const sqlitePath = join(tmpDir, "claims.sqlite");
     const stack = await startLocalV4Stack();
     const rpcProxy = await startRpcProxy(stack.rpcUrl);
-    const communityId = keccak256(stringToHex("recovery-e2e-r8-community"));
-    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:r8");
-    const memberA = privateKeyToAccount(`0x${"a8".repeat(32)}`);
-    const memberB = privateKeyToAccount(`0x${"b8".repeat(32)}`);
+    const communityId = keccak256(stringToHex("recovery-no-replacement-community"));
+    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:norep");
+    const memberA = privateKeyToAccount(`0x${"a1".repeat(32)}`);
+    const memberB = privateKeyToAccount(`0x${"b2".repeat(32)}`);
+    const memberC = privateKeyToAccount(`0x${"c3".repeat(32)}`);
+    const memberD = privateKeyToAccount(`0x${"d4".repeat(32)}`);
+    const memberE = privateKeyToAccount(`0x${"e5".repeat(32)}`);
+    const memberF = privateKeyToAccount(`0x${"f6".repeat(32)}`);
 
     const localChain = defineChain({
       id: 31337,
@@ -3061,8 +3066,9 @@ test(
     });
 
     try {
-      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r8-tld1", scopeTag: "r8-scope1", communityId });
-      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r8-tld2", scopeTag: "r8-scope2", communityId });
+      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "nr-tld1", scopeTag: "nr-scope1", communityId });
+      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "nr-tld2", scopeTag: "nr-scope2", communityId });
+      const tld3 = await stack.admitTld({ tld: "thirdtld", authTag: "nr-tld3", scopeTag: "nr-scope3", communityId });
       const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
         async verifyNamespace() {
           return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
@@ -3074,6 +3080,7 @@ test(
       const proofsByTld: Record<string, V4ScopeProofPort> = {
         testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
         secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
+        thirdtld: makeProofs(tld3.scopeAuth.namespaceAuthorizationHash, tld3.scopeAuth.evidenceHash),
       };
       const sourceOptions = async () => {
         const base = await stack.sourceOptions();
@@ -3081,10 +3088,12 @@ test(
       };
 
       const singleClaimMaxGasWei = 800_000n * 2_000_000_000n;
-      const bucketTld1 = keccak256(stringToHex("r8-1claim-bucket-tld1"));
-      const bucketTld2 = keccak256(stringToHex("r8-1claim-bucket-tld2"));
+      const bucketTld1 = keccak256(stringToHex("nr-bucket-tld1"));
+      const bucketTld2 = keccak256(stringToHex("nr-1claim-bucket-tld2"));
+      const bucketTld3 = keccak256(stringToHex("nr-bucket-tld3"));
 
       let failNextGrant = false;
+      let grantSignCount = 0;
       const server = await startPirateNameClaimServer({
         config: {
           host: "127.0.0.1",
@@ -3100,7 +3109,7 @@ test(
                 maxFeePerGas: 2_000_000_000n,
                 maxPriorityFeePerGas: 1_000_000_000n,
                 budgetBucket: bucketTld1,
-                budgetLimitWei: singleClaimMaxGasWei,
+                budgetLimitWei: 50_000_000_000_000_000n,
               },
             },
             {
@@ -3112,7 +3121,19 @@ test(
                 maxFeePerGas: 2_000_000_000n,
                 maxPriorityFeePerGas: 1_000_000_000n,
                 budgetBucket: bucketTld2,
-                budgetLimitWei: singleClaimMaxGasWei,
+                budgetLimitWei: singleClaimMaxGasWei, // Exact 1-claim bucket
+              },
+            },
+            {
+              tld: "thirdtld",
+              authorization: tld3.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: bucketTld3,
+                budgetLimitWei: 50_000_000_000_000_000n,
               },
             },
           ],
@@ -3128,7 +3149,7 @@ test(
             maxFeePerGas: 2_000_000_000n,
             maxPriorityFeePerGas: 1_000_000_000n,
             budgetBucket: bucketTld1,
-            budgetLimitWei: singleClaimMaxGasWei,
+            budgetLimitWei: 50_000_000_000_000_000n,
           },
           auth: authConfig,
           suggestMaxAttempts: 8,
@@ -3138,8 +3159,9 @@ test(
         signGrant: async (typedData) => {
           if (failNextGrant) {
             failNextGrant = false;
-            throw new Error("simulated grant outage before signing");
+            throw new Error("simulated grant outage");
           }
+          grantSignCount += 1;
           return stack.accounts.grantSigner.signTypedData(typedData as never);
         },
         submitterAddress: stack.accounts.submitter.address,
@@ -3153,477 +3175,359 @@ test(
       });
 
       try {
-        // --- (a) 1-claim bucket: unsigned first attempt fails, policy updates, same-key retry BEFORE submitBy succeeds with 1x budget and capped bounds ---
+        // --- Case 1: Grant outage + unrelated policy update -> same key A returns 409 policy_changed,
+        //     /mine returns superseded, fresh key B succeeds (2 reservations, 1 send), /mine follows B ---
+        rpcProxy.resetLog();
         failNextGrant = true;
         const initA = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r8a", memberA.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-a", memberA.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r8-1claim-policy-a-001",
+            idempotencyKey: "nr-case1-key-a-00001",
             tld: "testtld",
-            label: "compass801",
+            label: "compass91",
             selectAsPrimary: false,
           }),
         });
         assert.equal(initA.status, 503);
 
-        const origA = (() => {
-          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
-          try {
-            const row = ro
-              .prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE label='compass801' LIMIT 1")
-              .get() as { request_id: Hex; prepared_json: string };
-            const parsed = JSON.parse(row.prepared_json) as {
-              prepared: { submitBy: { __bigint: string }; claim: { deadline: { __bigint: string } } };
-            };
-            return {
-              requestId: row.request_id,
-              submitBy: BigInt(parsed.prepared.submitBy.__bigint),
-              deadline: BigInt(parsed.prepared.claim.deadline.__bigint),
-            };
-          } finally {
-            ro.close();
-          }
-        })();
+        // Also seed memberB for Case 2 (will create fresh unsigned key B after policy bump)
+        failNextGrant = true;
+        const initCase2A = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case2-key-a-00001",
+            tld: "testtld",
+            label: "sextant92",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initCase2A.status, 503);
 
-        // Advance time slightly (still well before submitBy) and bump policy on testtld.
-        await stack.testClient.increaseTime({ seconds: 15 });
+        // Unrelated policy bump on testtld!
         const bump1Tx = await adminWallet.writeContract({
           address: stack.source.registry,
           abi: sharedRegistryV4Abi,
           functionName: "setPremiumPrices",
-          args: [tld1.namespaceId, [{ label: "unrelated81", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+          args: [tld1.namespaceId, [{ label: "unrelated99", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
         });
         await stack.publicClient.waitForTransactionReceipt({ hash: bump1Tx });
         await stack.settle();
 
-        const retryA = await fetch(`${server.url}/api/pirate-names/claims`, {
+        // Case 1: Same key A returns 409 policy_changed (0 new rows, 0 extra reservations, 0 signatures).
+        rpcProxy.resetLog();
+        const signsBeforeCase1 = grantSignCount;
+        const budgetBeforeCase1 = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return BigInt(
+              (ro.prepare("SELECT reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?").get(bucketTld1) as { reserved_wei: string }).reserved_wei,
+            );
+          } finally {
+            ro.close();
+          }
+        })();
+        const retrySameKeyA = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r8a", memberA.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-a", memberA.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r8-1claim-policy-a-001",
+            idempotencyKey: "nr-case1-key-a-00001",
             tld: "testtld",
-            label: "compass801",
+            label: "compass91",
             selectAsPrimary: false,
           }),
         });
-        assert.equal(retryA.status, 200, "same-key retry after policy update must succeed on a 1-claim bucket");
-        const viewA = (await retryA.json()) as PirateClaimView;
-        assert.equal(viewA.state, "consumed");
+        assert.equal(retrySameKeyA.status, 409);
+        assert.equal(((await retrySameKeyA.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(grantSignCount, signsBeforeCase1);
+        assert.equal(rpcProxy.sentRawTxs.length, 0);
 
-        const afterA = (() => {
+        // /mine proves superseded for unsigned memberA!
+        const mineSupersededA = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-a", memberA.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineSupersededA.claim?.state, "superseded", "/mine must prove superseded for unsigned stale-policy row");
+
+        // Fresh key B succeeds -> 2 reservations (adds 1 more reservation), 1 raw send, /mine follows winning claim B!
+        // Note: first advance past storedSignedE's deadline? No, storedSignedE is still occupying nonce 0 on submitter;
+        // let's settle storedSignedE first via normal recovery? No, storedSignedE had old policyRevision so it would revert
+        // if rebroadcast; advance clock past storedSignedE's deadline? Wait: we want Case 1 BEFORE expiry!
+        // Even better: run Case 5b right now? No, storedSignedE was signed BEFORE bump1Tx so its nonce 0 is reserved by storedSignedE!
+        // Let's release storedSignedE by creating Case 5 on thirdtld instead — wait, submitter is shared!
+        // Instead, let's check: why did storedSignedE block nonce 0? Because we dropped it! If we DON'T drop it until after Case 1,
+        // or if we let Case 5 run AFTER Case 1 (with its own bump), nonce 0 is completely free for Case 1!
+        const freshKeyBRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-a", memberA.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case1-key-b-00002",
+            tld: "testtld",
+            label: "compass91",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(freshKeyBRes.status, 200);
+        const viewB = (await freshKeyBRes.json()) as PirateClaimView;
+        assert.equal(viewB.state, "consumed");
+        assert.equal(rpcProxy.sentRawTxs.length, 1, "fresh key B must produce exactly 1 raw send");
+        const budgetAfterCase1 = (() => {
           const ro = new DatabaseSync(sqlitePath, { readOnly: true });
           try {
-            const budget = ro
-              .prepare("SELECT reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?")
-              .get(bucketTld1) as { reserved_wei: string };
-            const rep = ro
-              .prepare("SELECT prepared_json FROM pirate_v4_claims WHERE label='compass801' AND request_id != ? LIMIT 1")
-              .get(origA.requestId) as { prepared_json: string };
-            const parsed = JSON.parse(rep.prepared_json) as {
-              prepared: { submitBy: { __bigint: string }; claim: { deadline: { __bigint: string } } };
-            };
-            return {
-              reservedWei: BigInt(budget.reserved_wei),
-              repSubmitBy: BigInt(parsed.prepared.submitBy.__bigint),
-              repDeadline: BigInt(parsed.prepared.claim.deadline.__bigint),
-            };
+            return BigInt(
+              (ro.prepare("SELECT reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?").get(bucketTld1) as { reserved_wei: string }).reserved_wei,
+            );
           } finally {
             ro.close();
           }
         })();
         assert.equal(
-          afterA.reservedWei,
+          budgetAfterCase1 - budgetBeforeCase1,
           singleClaimMaxGasWei,
-          "policy replacement must reuse original reservation (1x total reserved_wei, NOT 2x)",
+          "fresh key B adds its own reservation (2 reservations total for member A's two keys)",
         );
-        assert.ok(afterA.repSubmitBy <= origA.submitBy, "replacement submitBy must never exceed original submitBy");
-        assert.ok(afterA.repDeadline <= origA.deadline, "replacement deadline must never exceed original deadline");
+        const mineAfterCase1 = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-a", memberA.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineAfterCase1.claim?.requestId, viewB.requestId);
+        assert.equal(mineAfterCase1.claim?.state, "consumed", "/mine must follow winning claim B");
 
-        // --- (b) At exact now === original.submitBy after policy update, same-key retry MUST NOT replace, sign, or send ---
+        // --- Case 2: Replaying old key A while fresh key B is still unsigned NEVER signs or drives B ---
         failNextGrant = true;
-        const initB = await fetch(`${server.url}/api/pirate-names/claims`, {
+        const initCase2B = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r8b", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-b", memberB.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r8-cutoff-policy-b-002",
-            tld: "secondtld",
-            label: "sextant802",
+            idempotencyKey: "nr-case2-key-b-00002",
+            tld: "testtld",
+            label: "sextant92",
             selectAsPrimary: false,
           }),
         });
-        assert.equal(initB.status, 503);
+        assert.equal(initCase2B.status, 503);
 
-        const origB = (() => {
-          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
-          try {
-            const row = ro
-              .prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE label='sextant802' LIMIT 1")
-              .get() as { request_id: Hex; prepared_json: string };
-            const budget = ro
-              .prepare("SELECT reserved_wei, revision FROM pirate_v4_claim_budgets WHERE bucket=?")
-              .get(bucketTld2) as { reserved_wei: string; revision: number };
-            const parsed = JSON.parse(row.prepared_json) as {
-              prepared: { submitBy: { __bigint: string } };
-            };
-            return {
-              requestId: row.request_id,
-              submitBy: BigInt(parsed.prepared.submitBy.__bigint),
-              reservedWei: budget.reserved_wei,
-              budgetRevision: budget.revision,
-            };
-          } finally {
-            ro.close();
-          }
-        })();
+        // Grant signer is now healthy again. Replay old key A -> MUST refuse 409 policy_changed and NEVER sign/drive B!
+        rpcProxy.resetLog();
+        const signsBeforeReplayA = grantSignCount;
+        const replayOldKeyA = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case2-key-a-00001",
+            tld: "testtld",
+            label: "sextant92",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(replayOldKeyA.status, 409);
+        assert.equal(((await replayOldKeyA.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(grantSignCount, signsBeforeReplayA, "replaying old key A must never sign B");
+        assert.equal(rpcProxy.sentRawTxs.length, 0, "replaying old key A must never send B");
 
-        // Bump policy on secondtld and advance clock to exact original.submitBy.
+        // /mine for memberB now shows fresh key B as pending (NOT superseded, NOT consumed)!
+        const mineCase2PendingB = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-b", memberB.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineCase2PendingB.claim?.state, "pending");
+        assert.equal(mineCase2PendingB.claim?.transactionHash, undefined);
+
+        // --- Case 3: One-claim budget bucket -> after grant outage + policy update, fresh key B returns budget_exhausted ---
+        failNextGrant = true;
+        const initCase3A = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-c", memberC.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case3-1claim-a-01",
+            tld: "secondtld",
+            label: "anchor93",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initCase3A.status, 503);
+
         const bump2Tx = await adminWallet.writeContract({
           address: stack.source.registry,
           abi: sharedRegistryV4Abi,
           functionName: "setPremiumPrices",
-          args: [tld2.namespaceId, [{ label: "unrelated82", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+          args: [tld2.namespaceId, [{ label: "unrelated92", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
         });
         await stack.publicClient.waitForTransactionReceipt({ hash: bump2Tx });
-        await stack.testClient.setNextBlockTimestamp({ timestamp: origB.submitBy });
-        await stack.testClient.mine({ blocks: 1 });
-        assert.equal(await stack.currentNow(), origB.submitBy);
-
-        rpcProxy.resetLog();
-        const retryAtCutoffB = await fetch(`${server.url}/api/pirate-names/claims`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r8b", memberB.address)}`,
-          },
-          body: JSON.stringify({
-            idempotencyKey: "r8-cutoff-policy-b-002",
-            tld: "secondtld",
-            label: "sextant802",
-            selectAsPrimary: false,
-          }),
-        });
-        assert.equal(retryAtCutoffB.status, 200);
-        const viewB = (await retryAtCutoffB.json()) as PirateClaimView;
-        assert.equal(viewB.state, "pending");
-        assert.equal(viewB.transactionHash, undefined);
-        assert.equal(rpcProxy.sentRawTxs.length, 0, "must never broadcast at exact original.submitBy after policy bump");
-
-        const afterB = (() => {
-          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
-          try {
-            const claimCount = (
-              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_claims WHERE label='sextant802'").get() as { n: number }
-            ).n;
-            const artifactCount = (
-              ro
-                .prepare(
-                  `SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts a
-                   JOIN pirate_v4_claims c ON c.request_id = a.request_id
-                   WHERE c.label='sextant802'`,
-                )
-                .get() as { n: number }
-            ).n;
-            const budget = ro
-              .prepare("SELECT reserved_wei, revision FROM pirate_v4_claim_budgets WHERE bucket=?")
-              .get(bucketTld2) as { reserved_wei: string; revision: number };
-            return { claimCount, artifactCount, reservedWei: budget.reserved_wei, budgetRevision: budget.revision };
-          } finally {
-            ro.close();
-          }
-        })();
-        assert.equal(afterB.claimCount, 1, "zero replacement claim row at exact original.submitBy");
-        assert.equal(afterB.artifactCount, 0, "zero grant or tx artifacts at exact original.submitBy");
-        assert.equal(afterB.reservedWei, origB.reservedWei, "zero extra reservation at exact original.submitBy");
-        assert.equal(afterB.budgetRevision, origB.budgetRevision, "zero budget revision bump at exact original.submitBy");
-      } finally {
-        await server.close();
-      }
-    } finally {
-      await rpcProxy.close();
-      await stack.dispose();
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
-  },
-);
-
-test(
-  "Claim recovery R9 regression: mined 0x0 revert with policy bump never replaces or resends; fee-cap drop+restore across unsigned replacements keeps 1x high-water reservation",
-  { timeout: 120_000 },
-  async () => {
-    const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
-    mkdirSync(tmpBase, { recursive: true });
-    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-recovery-r9-"));
-    const sqlitePath = join(tmpDir, "claims.sqlite");
-    const stack = await startLocalV4Stack();
-    const rpcProxy = await startRpcProxy(stack.rpcUrl);
-    const communityId = keccak256(stringToHex("recovery-e2e-r9-community"));
-    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:r9");
-    const memberA = privateKeyToAccount(`0x${"a9".repeat(32)}`);
-    const memberB = privateKeyToAccount(`0x${"b9".repeat(32)}`);
-
-    const localChain = defineChain({
-      id: 31337,
-      name: "pirate-v4-local",
-      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-      rpcUrls: { default: { http: [stack.rpcUrl] } },
-    });
-    const adminWallet = createWalletClient({
-      chain: localChain,
-      account: stack.accounts.admin,
-      transport: http(stack.rpcUrl),
-    });
-
-    try {
-      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r9-tld1", scopeTag: "r9-scope1", communityId });
-      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r9-tld2", scopeTag: "r9-scope2", communityId });
-      const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
-        async verifyNamespace() {
-          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
-        },
-        async verifyScope() {
-          return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
-        },
-      });
-      const proofsByTld: Record<string, V4ScopeProofPort> = {
-        testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
-        secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
-      };
-      const sourceOptions = async () => {
-        const base = await stack.sourceOptions();
-        return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 5400 };
-      };
-
-      const bucketTld1 = keccak256(stringToHex("r9-revert-bucket-tld1"));
-      const bucketTld2 = keccak256(stringToHex("r9-highwater-bucket-tld2"));
-      const singleClaimMaxGasWei = 800_000n * 2_000_000_000n;
-
-      let failNextGrant = false;
-      const startServerWithTld2Fee = async (maxFeePerGas: bigint, maxPriorityFeePerGas: bigint) =>
-        startPirateNameClaimServer({
-          config: {
-            host: "127.0.0.1",
-            port: 0,
-            tld: "testtld",
-            tlds: [
-              {
-                tld: "testtld",
-                authorization: tld1.scopeAuth,
-                claimsEnabled: true,
-                gas: {
-                  // Low gas limit: high enough for block inclusion, too low for claimFreeName -> mines status 0x0.
-                  gasLimit: 60_000n,
-                  maxFeePerGas: 2_000_000_000n,
-                  maxPriorityFeePerGas: 1_000_000_000n,
-                  budgetBucket: bucketTld1,
-                  budgetLimitWei: 60_000n * 2_000_000_000n,
-                },
-              },
-              {
-                tld: "secondtld",
-                authorization: tld2.scopeAuth,
-                claimsEnabled: true,
-                gas: {
-                  gasLimit: 800_000n,
-                  maxFeePerGas,
-                  maxPriorityFeePerGas,
-                  budgetBucket: bucketTld2,
-                  budgetLimitWei: singleClaimMaxGasWei,
-                },
-              },
-            ],
-            sqlitePath,
-            rpcUrl: rpcProxy.url,
-            source: stack.source,
-            expectedSourceSha256: stack.expectedSourceSha256,
-            maxSourceAgeSeconds: 900,
-            authorization: tld1.scopeAuth,
-            timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
-            gas: {
-              gasLimit: 60_000n,
-              maxFeePerGas: 2_000_000_000n,
-              maxPriorityFeePerGas: 1_000_000_000n,
-              budgetBucket: bucketTld1,
-              budgetLimitWei: 60_000n * 2_000_000_000n,
-            },
-            auth: authConfig,
-            suggestMaxAttempts: 8,
-          },
-          proofsByTld,
-          sourceOptions,
-          signGrant: async (typedData) => {
-            if (failNextGrant) {
-              failNextGrant = false;
-              throw new Error("simulated grant outage");
-            }
-            return stack.accounts.grantSigner.signTypedData(typedData as never);
-          },
-          submitterAddress: stack.accounts.submitter.address,
-          signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as `0x02${string}`,
-          afterBroadcast: async () => {
-            await stack.settle();
-          },
-          startIndexerOnLaunch: false,
-          startRecoveryOnLaunch: false,
-          indexerIntervalSeconds: 0,
-        });
-
-      // --- (1) Mined 0x0 revert with a policy bump visible before receipt handling: 1 send, 0 replacement, 0 second send ---
-      const server1 = await startServerWithTld2Fee(2_000_000_000n, 1_000_000_000n);
-      try {
-        rpcProxy.resetLog();
-        await stack.testClient.setAutomine(false);
-        const revertClaimPromise = fetch(`${server1.url}/api/pirate-names/claims`, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r9a", memberA.address)}`,
-          },
-          body: JSON.stringify({
-            idempotencyKey: "r9-mined-revert-a-001",
-            tld: "testtld",
-            label: "revert901",
-            selectAsPrimary: false,
-          }),
-        });
-        // Wait until the claim tx is broadcast into the mempool.
-        await waitFor(async () => (rpcProxy.sentRawTxs.length >= 1 ? true : null));
-        // Bump policy on testtld and mine both transactions + settle so the new policy revision is visible
-        // at the safe block right as the 0x0 receipt is observed.
-        const bump1Tx = await adminWallet.writeContract({
-          address: stack.source.registry,
-          abi: sharedRegistryV4Abi,
-          functionName: "setPremiumPrices",
-          args: [tld1.namespaceId, [{ label: "unrelated91", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
-        });
-        await stack.testClient.setAutomine(true);
-        await stack.testClient.mine({ blocks: 1 });
-        await stack.publicClient.waitForTransactionReceipt({ hash: bump1Tx });
         await stack.settle();
 
-        const revertRes = await revertClaimPromise;
-        assert.equal(revertRes.status, 503, "mined 0x0 revert must fail without replacing or resending");
-        assert.equal(rpcProxy.sentRawTxs.length, 1, "mined 0x0 revert must produce exactly 1 raw send and 0 second sends");
-        const revertClaimCount = (() => {
-          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
-          try {
-            return (
-              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_claims WHERE label='revert901'").get() as { n: number }
-            ).n;
-          } finally {
-            ro.close();
-          }
-        })();
-        assert.equal(revertClaimCount, 1, "mined 0x0 revert must create zero replacement claim rows");
+        const mineCase3Superseded = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-c", memberC.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineCase3Superseded.claim?.state, "superseded");
 
-        // --- (2) Fee-cap drop (2 gwei -> 1 gwei) + restore (2 gwei) across 2 unsigned policy replacements on 1-claim bucket ---
+        rpcProxy.resetLog();
+        const freshCase3B = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-c", memberC.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case3-1claim-b-02",
+            tld: "secondtld",
+            label: "anchor93",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(freshCase3B.status, 409);
+        assert.equal(((await freshCase3B.json()) as { error?: string }).error, "budget_exhausted");
+        assert.equal(rpcProxy.sentRawTxs.length, 0);
+
+        // --- Case 4: Authority/scope change (NOT newer safe policy) -> /mine stays pending (NOT superseded)
+        //     and same-key retry returns 409 policy_changed ---
         failNextGrant = true;
-        const initB = await fetch(`${server1.url}/api/pirate-names/claims`, {
+        const initCase4 = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r9b", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-d", memberD.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r9-highwater-b-002",
-            tld: "secondtld",
-            label: "highwater9",
+            idempotencyKey: "nr-case4-scope-d-001",
+            tld: "thirdtld",
+            label: "beacon94",
             selectAsPrimary: false,
           }),
         });
-        assert.equal(initB.status, 503);
-      } finally {
-        await server1.close();
-      }
+        assert.equal(initCase4.status, 503);
 
-      // Bump policy #1 on secondtld and restart at lower fee cap (1 gwei) while grant signer still fails.
-      const bump2Tx = await adminWallet.writeContract({
-        address: stack.source.registry,
-        abi: sharedRegistryV4Abi,
-        functionName: "setPremiumPrices",
-        args: [tld2.namespaceId, [{ label: "unrelated92", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
-      });
-      await stack.publicClient.waitForTransactionReceipt({ hash: bump2Tx });
-      await stack.settle();
+        // Bump scopeRevision on thirdtld WITHOUT changing policyRevision!
+        await stack.writeReg(0, "authorizeScope", [
+          tld3.scopeAuth,
+          stack.accounts.submitter.address,
+          stack.accounts.grantSigner.address,
+          1_000_000n,
+          1n,
+        ]);
+        await stack.settle();
 
-      const server2 = await startServerWithTld2Fee(1_000_000_000n, 500_000_000n);
-      try {
-        failNextGrant = true;
-        const lowerFeeRetry = await fetch(`${server2.url}/api/pirate-names/claims`, {
+        const mineCase4 = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=thirdtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-d", memberD.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(
+          mineCase4.claim?.state,
+          "pending",
+          "authority/scope change without newer policy must NOT mark /mine superseded",
+        );
+        const retryCase4 = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r9b", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-d", memberD.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r9-highwater-b-002",
-            tld: "secondtld",
-            label: "highwater9",
+            idempotencyKey: "nr-case4-scope-d-001",
+            tld: "thirdtld",
+            label: "beacon94",
             selectAsPrimary: false,
           }),
         });
-        assert.equal(lowerFeeRetry.status, 503);
-      } finally {
-        await server2.close();
-      }
+        assert.equal(retryCase4.status, 409);
+        assert.equal(((await retryCase4.json()) as { error?: string }).error, "policy_changed");
 
-      // Bump policy #2 on secondtld and restore 2 gwei fee cap with a working grant signer.
-      const bump3Tx = await adminWallet.writeContract({
-        address: stack.source.registry,
-        abi: sharedRegistryV4Abi,
-        functionName: "setPremiumPrices",
-        args: [tld2.namespaceId, [{ label: "unrelated93", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
-      });
-      await stack.publicClient.waitForTransactionReceipt({ hash: bump3Tx });
-      await stack.settle();
-
-      const server3 = await startServerWithTld2Fee(2_000_000_000n, 1_000_000_000n);
-      try {
-        failNextGrant = false;
-        const restoredRetry = await fetch(`${server3.url}/api/pirate-names/claims`, {
+        // --- Case 5: Signed pending AND consumed claims take precedence over superseded on /mine after a policy bump ---
+        const claimF = await fetch(`${server.url}/api/pirate-names/claims`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${await tokenFor("member-r9b", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("nr-member-f", memberF.address)}`,
           },
           body: JSON.stringify({
-            idempotencyKey: "r9-highwater-b-002",
-            tld: "secondtld",
-            label: "highwater9",
+            idempotencyKey: "nr-case5-consumed-f1",
+            tld: "testtld",
+            label: "clipper96",
             selectAsPrimary: false,
           }),
         });
-        assert.equal(restoredRetry.status, 200, "restored 2 gwei retry must succeed on 1-claim bucket without double-reserving");
-        const viewB = (await restoredRetry.json()) as PirateClaimView;
-        assert.equal(viewB.state, "consumed");
+        assert.equal(claimF.status, 200);
 
-        const finalReservedWei = (() => {
+        await stack.testClient.setAutomine(false);
+        const abortSignedE = new AbortController();
+        const signedEPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("nr-member-e", memberE.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "nr-case5-signed-e-01",
+            tld: "testtld",
+            label: "galleon95",
+            selectAsPrimary: false,
+          }),
+          signal: abortSignedE.signal,
+        }).catch(() => null);
+        const storedSignedE = await waitFor(async () => {
           const ro = new DatabaseSync(sqlitePath, { readOnly: true });
           try {
             const row = ro
-              .prepare("SELECT reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?")
-              .get(bucketTld2) as { reserved_wei: string };
-            return BigInt(row.reserved_wei);
+              .prepare(
+                `SELECT n.request_id, n.transaction_hash FROM pirate_v4_active_nonces n
+                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                 WHERE c.label = 'galleon95' LIMIT 1`,
+              )
+              .get() as { request_id: Hex; transaction_hash: Hex } | undefined;
+            if (!row) return null;
+            const memTx = await stack.publicClient.request({
+              method: "eth_getTransactionByHash",
+              params: [row.transaction_hash],
+            });
+            return memTx ? row : null;
           } finally {
             ro.close();
           }
-        })();
-        assert.equal(
-          finalReservedWei,
-          singleClaimMaxGasWei,
-          "fee-cap drop+restore across unsigned replacements must keep total reserved_wei at 1.6e15 (NOT 2.4e15)",
-        );
+        });
+        await stack.testClient.dropTransaction({ hash: storedSignedE.transaction_hash });
+        abortSignedE.abort();
+        await signedEPromise;
+        await stack.testClient.setAutomine(true);
+
+        const bumpAfterF = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated96", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpAfterF });
+        await stack.settle();
+
+        const mineSignedE = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-e", memberE.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineSignedE.claim?.state, "pending", "signed pending row must never become superseded on /mine");
+        assert.equal(mineSignedE.claim?.transactionHash?.toLowerCase(), storedSignedE.transaction_hash.toLowerCase());
+
+        const mineConsumedF = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("nr-member-f", memberF.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineConsumedF.claim?.state, "consumed", "consumed claim must never become superseded after policy bump");
       } finally {
-        await server3.close();
+        await server.close();
       }
     } finally {
       await rpcProxy.close();

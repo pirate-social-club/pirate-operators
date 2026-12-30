@@ -444,8 +444,9 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       assert.equal(byIdAuto.requestId, claimTld2.requestId);
       assert.equal(byIdAuto.tld, "secondtld");
 
-      // 5. Policy revision auto-resign: create pending claim on testtld for member-2, bump policyRevision
-      // on-chain via setPremiumPrices, then retry same idempotencyKey -> automatically re-signs and settles!
+      // 5. Policy revision update: create pending unsigned claim on testtld for member-2, bump policyRevision
+      // on-chain via setPremiumPrices -> same idempotencyKey returns 409 policy_changed (no auto-replacement),
+      // /mine proves state === "superseded", and a fresh key succeeds with 2 reservations and 1 send!
       failGrantOnce = true;
       const pendingPolicyRes = await fetch(`${server.url}/api/pirate-names/claims`, {
         method: "POST",
@@ -464,16 +465,38 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       await stack.publicClient.waitForTransactionReceipt({ hash: txBump });
       await stack.settle();
 
-      // Same idempotencyKey retry automatically supersedes the stale policyRevision row and settles cleanly!
-      const resignedRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+      const signBeforePolicyRefusal = grantSignCount;
+      const sameKeyAfterBump = await fetch(`${server.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenB}` },
         body: JSON.stringify({ idempotencyKey: "s2-m2-resign-0001", label: "mariner2", tld: "testtld" }),
       });
-      assert.equal(resignedRes.status, 200);
-      const resignedClaim = (await resignedRes.json()) as PirateClaimView;
+      assert.equal(sameKeyAfterBump.status, 409);
+      assert.equal(((await sameKeyAfterBump.json()) as Record<string, unknown>).error, "policy_changed");
+      assert.equal(grantSignCount, signBeforePolicyRefusal, "same-key retry after policy bump must not sign");
+
+      const mineSuperseded = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+        headers: { authorization: `Bearer ${tokenB}` },
+      })).json()) as PirateNameMineView;
+      assert.equal(mineSuperseded.claim?.state, "superseded");
+
+      // Fresh key succeeds via ordinary slot/account release (2 reservations total, 1 send).
+      const freshKeyRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenB}` },
+        body: JSON.stringify({ idempotencyKey: "s2-m2-resign-0002", label: "mariner2", tld: "testtld" }),
+      });
+      assert.equal(freshKeyRes.status, 200);
+      const resignedClaim = (await freshKeyRes.json()) as PirateClaimView;
       assert.equal(resignedClaim.state, "consumed");
       assert.equal(resignedClaim.label, "mariner2");
+      assert.equal(grantSignCount, signBeforePolicyRefusal + 1);
+
+      const mineAfterFresh = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+        headers: { authorization: `Bearer ${tokenB}` },
+      })).json()) as PirateNameMineView;
+      assert.equal(mineAfterFresh.claim?.requestId, resignedClaim.requestId);
+      assert.equal(mineAfterFresh.claim?.state, "consumed");
 
       // Verify: if a pending claim's OWN label becomes reserved during a policy bump, retry refuses pre-sign!
       failGrantOnce = true;
@@ -597,8 +620,8 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       assert.equal(((await retryAboveCap.json()) as Record<string, unknown>).error, "renewal_price_changed");
       assert.equal(grantSignCount, signBeforeRetryRefusal, "retry must never auto-resign after renewal price increase");
 
-      // Unrelated reservation bump + lowering renewal back to 400_000 (<= original 500_000 limit) lets the
-      // original idempotencyKey auto-resign cleanly and lock 400_000!
+      // Lowering renewal back to 400_000 (<= original 500_000 limit) still moved policyRevision forward:
+      // same idempotencyKey refuses 409 policy_changed, /mine proves superseded, and a fresh key settles at 400_000!
       const txLowerBack = await adminWallet.writeContract({
         address: stack.source.registry,
         abi: sharedRegistryV4Abi,
@@ -608,13 +631,31 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       await stack.publicClient.waitForTransactionReceipt({ hash: txLowerBack });
       await stack.settle();
 
-      const retryWithinCap = await fetch(`${server.url}/api/pirate-names/claims`, {
+      const retryOldKeyAfterLower = await fetch(`${server.url}/api/pirate-names/claims`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
         body: JSON.stringify({ idempotencyKey: "s2-ren-retry-cap-01", label: "tidepool1", tld: "secondtld" }),
       });
-      assert.equal(retryWithinCap.status, 200);
-      const settledWithinCap = (await retryWithinCap.json()) as PirateClaimView;
+      assert.equal(retryOldKeyAfterLower.status, 409);
+      assert.equal(((await retryOldKeyAfterLower.json()) as Record<string, unknown>).error, "policy_changed");
+
+      const mineLowered = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+        headers: { authorization: `Bearer ${tokenD}` },
+      })).json()) as PirateNameMineView;
+      assert.equal(mineLowered.claim?.state, "superseded");
+
+      const retryFreshKeyWithinCap = await fetch(`${server.url}/api/pirate-names/claims`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tokenD}` },
+        body: JSON.stringify({
+          idempotencyKey: "s2-ren-retry-cap-02",
+          label: "tidepool1",
+          tld: "secondtld",
+          maxAnnualRenewalPriceAtomic: "500000",
+        }),
+      });
+      assert.equal(retryFreshKeyWithinCap.status, 200);
+      const settledWithinCap = (await retryFreshKeyWithinCap.json()) as PirateClaimView;
       assert.equal(settledWithinCap.state, "consumed");
       assert.equal(settledWithinCap.receipt?.annualRenewalPriceAtomic, "400000");
 

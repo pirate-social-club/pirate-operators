@@ -6,7 +6,7 @@
 // EIP-1559 transaction bytes before persistence and broadcast, resumes saved
 // original claims on explicit same-key retry within window, and allows explicit
 // re-claim only after confirmed expired-unconsumed or Released generation proof.
-import { createHash, randomBytes, randomInt } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import {
   createPublicClient,
@@ -179,7 +179,7 @@ export interface PirateClaimView {
   name: string;
   shownName: string;
   recipient: Address;
-  state: "pending" | "consumed" | "expired-unconsumed";
+  state: "pending" | "consumed" | "expired-unconsumed" | "superseded";
   transactionHash?: Hex;
   receipt?: {
     tokenId: string;
@@ -243,10 +243,6 @@ interface StoredPreparedEnvelope {
   claimTimeSelectionRevision?: number;
   /** TLD's `enrollment_epoch` at claim creation time so retiring & re-adding a TLD cancels prior wishes. */
   claimTimeTldEpoch?: number;
-  /** Highest sponsorship gas wei already reserved for this unsigned claim chain in `reservedBudgetBucket`. */
-  reservedBudgetWei?: bigint;
-  /** Budget bucket where `reservedBudgetWei` was reserved. */
-  reservedBudgetBucket?: Hex;
 }
 
 const MAX_UINT128 = (1n << 128n) - 1n;
@@ -1038,16 +1034,7 @@ export class PirateNameClaimService {
       const chainState = await this.#readCurrentTokenAndPolicy(opts, priorRow.label);
       if (chainState.policyRevision > envelope.prepared.claim.policyRevision) {
         if (signed) {
-          const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
-          const txReceipt = await client.request({ method: "eth_getTransactionReceipt", params: [signed.hash] }).catch(() => "unknown");
-          const txMempool = await client.request({ method: "eth_getTransactionByHash", params: [signed.hash] }).catch(() => "unknown");
-          const receiptSafe =
-            txReceipt === null ||
-            (typeof txReceipt === "object" && txReceipt !== null && (txReceipt as { status?: string }).status === "0x0");
-          const mempoolSafe = txReceipt !== null || txMempool === null;
-          if (!receiptSafe || !mempoolSafe) {
-            throw new PirateClaimServiceError("name_taken", 409, "label still has an in-flight claim transaction");
-          }
+          throw new PirateClaimServiceError("name_taken", 409, "label still has a signed claim transaction");
         }
         const policyDigest = hashJson(JSON.parse(serializeWithBigInt({
           priorRequestId: priorRow.request_id,
@@ -1111,16 +1098,7 @@ export class PirateNameClaimService {
       const chainState = await this.#readCurrentTokenAndPolicy(opts, priorRow.label);
       if (chainState.policyRevision > envelope.prepared.claim.policyRevision) {
         if (signed) {
-          const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
-          const txReceipt = await client.request({ method: "eth_getTransactionReceipt", params: [signed.hash] }).catch(() => "unknown");
-          const txMempool = await client.request({ method: "eth_getTransactionByHash", params: [signed.hash] }).catch(() => "unknown");
-          const receiptSafe =
-            txReceipt === null ||
-            (typeof txReceipt === "object" && txReceipt !== null && (txReceipt as { status?: string }).status === "0x0");
-          const mempoolSafe = txReceipt !== null || txMempool === null;
-          if (!receiptSafe || !mempoolSafe) {
-            throw new PirateClaimServiceError("already_claimed", 409, `${kind} still has an in-flight claim transaction`);
-          }
+          throw new PirateClaimServiceError("already_claimed", 409, `${kind} still has a signed claim transaction`);
         }
         const evidenceDigest = hashJson(JSON.parse(serializeWithBigInt({
           kind,
@@ -1157,14 +1135,9 @@ export class PirateNameClaimService {
       selectAsPrimary?: boolean;
       claimTimeSelectionRevision?: number;
       claimTimeTldEpoch?: number;
-      /** For unsigned policy-revision replacement in the same budget bucket: charge only non-negative delta. */
-      priorReservedGasWei?: bigint;
     },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
-    const priorReservedGasWei = acceptedTerms?.priorReservedGasWei ?? 0n;
-    const budgetDeltaWei = maxGasWei > priorReservedGasWei ? maxGasWei - priorReservedGasWei : 0n;
-    const highWaterReservedWei = maxGasWei > priorReservedGasWei ? maxGasWei : priorReservedGasWei;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
     const selectAsPrimary = acceptedTerms?.selectAsPrimary === true;
@@ -1174,8 +1147,6 @@ export class PirateNameClaimService {
       acceptedMaxAnnualRenewalPrice: acceptedTerms?.acceptedMaxAnnualRenewalPrice ?? prepared.annualRenewalPrice,
       acceptedRenewalToken: getAddress(acceptedTerms?.acceptedRenewalToken ?? prepared.renewalToken),
       acceptedMaxRoyaltyBps,
-      reservedBudgetWei: highWaterReservedWei,
-      reservedBudgetBucket: bucket,
       ...(acceptedTerms?.claimTimeTldEpoch !== undefined
         ? { claimTimeTldEpoch: acceptedTerms.claimTimeTldEpoch }
         : {}),
@@ -1197,7 +1168,7 @@ export class PirateNameClaimService {
       throw new PirateClaimServiceError("authority_changed", 409, "budget bucket limit changed");
     }
     const used = BigInt(prev?.reserved_wei ?? "0");
-    const next = used + budgetDeltaWei;
+    const next = used + maxGasWei;
     if (next > this.config.gas.budgetLimitWei) {
       throw new PirateClaimServiceError("budget_exhausted", 409, "sponsorship gas budget exhausted");
     }
@@ -1379,11 +1350,18 @@ export class PirateNameClaimService {
     // if the TLD was closed/retired/re-enrolled, OR if a policy-superseded predecessor already has a
     // signed transaction artifact, valid=0 rolls back the ENTIRE batch (including budget)!
     const gTld = guardId();
-    const gPriorUnsigned = guardId();
     const nsLower = this.namespaceId.toLowerCase();
     const expectedEpochParam = acceptedTerms?.claimTimeTldEpoch ?? null;
-    const priorUnsignedReqId =
-      supersede?.reason === "policy_revision_superseded" ? supersede.priorSlot.request_id : null;
+    const priorUnsignedReqIds = Array.from(
+      new Set(
+        [
+          supersede?.reason === "policy_revision_superseded" ? supersede.priorSlot.request_id : null,
+          subjectSupersede?.reason === "policy_revision_superseded" ? subjectSupersede.priorRequestId : null,
+          recipientSupersede?.reason === "policy_revision_superseded" ? recipientSupersede.priorRequestId : null,
+        ].filter((id): id is Hex => id !== null),
+      ),
+    );
+    const guardIdsToDelete: string[] = [gSlot, gSubject, gRecipient, gBudget, gTld];
     stmts.push(
       this.config.db
         .prepare(
@@ -1398,17 +1376,25 @@ export class PirateNameClaimService {
            END`,
         )
         .bind(gTld, nsLower, expectedEpochParam, nsLower, expectedEpochParam),
-      this.config.db
-        .prepare(
-          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
-           SELECT ?, CASE
-             WHEN ? IS NOT NULL AND EXISTS(
-               SELECT 1 FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'
-             ) THEN 0
-             ELSE 1
-           END`,
-        )
-        .bind(gPriorUnsigned, priorUnsignedReqId, priorUnsignedReqId),
+    );
+    for (const priorReqId of priorUnsignedReqIds) {
+      const gPriorUnsigned = guardId();
+      guardIdsToDelete.push(gPriorUnsigned);
+      stmts.push(
+        this.config.db
+          .prepare(
+            `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+             SELECT ?, CASE
+               WHEN EXISTS(
+                 SELECT 1 FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'
+               ) THEN 0
+               ELSE 1
+             END`,
+          )
+          .bind(gPriorUnsigned, priorReqId),
+      );
+    }
+    stmts.push(
       this.config.db
         .prepare(
           `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
@@ -1416,20 +1402,20 @@ export class PirateNameClaimService {
         )
         .bind(gBudget, bucket, nextBudgetRev, next.toString(), requestId),
       this.config.db
-        .prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?,?,?,?,?)")
-        .bind(gSlot, gSubject, gRecipient, gBudget, gTld, gPriorUnsigned),
+        .prepare(`DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (${guardIdsToDelete.map(() => "?").join(",")})`)
+        .bind(...guardIdsToDelete),
     );
 
     try {
       await this.config.db.batch(stmts);
     } catch {
-      if (priorUnsignedReqId) {
-        const priorArtifacts = await this.#loadArtifacts(priorUnsignedReqId);
+      for (const priorReqId of priorUnsignedReqIds) {
+        const priorArtifacts = await this.#loadArtifacts(priorReqId);
         if (priorArtifacts.transaction) {
           throw new PirateClaimServiceError(
             "request_conflict",
             409,
-            "cannot replace a claim that already has a signed transaction",
+            "cannot supersede a claim that already has a signed transaction",
           );
         }
       }
@@ -1468,7 +1454,7 @@ export class PirateNameClaimService {
         .prepare("SELECT limit_wei, reserved_wei FROM pirate_v4_claim_budgets WHERE bucket=?")
         .bind(bucket)
         .first<{ limit_wei: string; reserved_wei: string }>();
-      if (latestBudget && BigInt(latestBudget.reserved_wei) + budgetDeltaWei > BigInt(latestBudget.limit_wei)) {
+      if (latestBudget && BigInt(latestBudget.reserved_wei) + maxGasWei > BigInt(latestBudget.limit_wei)) {
         throw new PirateClaimServiceError("budget_exhausted", 409, "sponsorship gas budget exhausted under contention");
       }
       const active = await this.#findActiveSlot(prepared.claim.label);
@@ -1999,248 +1985,14 @@ export class PirateNameClaimService {
     throw new PirateClaimServiceError("service_unavailable", 503, "timed out waiting for claimFreeName receipt");
   }
 
-  async #resignForPolicyRevision(
-    row: StoredClaimRow,
-    envelope: StoredPreparedEnvelope,
-    currentPolicyRevision: bigint,
-    subjectId: string,
-    resignDepth: number,
-    canSend?: () => Promise<boolean> | boolean,
-  ): Promise<PirateClaimView> {
-    const prepared = envelope.prepared;
-    const accepted = envelopeAcceptedTerms(envelope);
-    if (resignDepth >= 3) {
-      throw new PirateClaimServiceError("authority_changed", 503, "policy revision changed repeatedly during claim");
-    }
-    if (!isClaimChainPermitted(prepared.source.chainId)) {
-      throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
-    }
-    if (canSend && !(await canSend())) {
-      throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
-    }
-    const tldRow = await this.config.db
-      .prepare("SELECT claims_enabled, retired, enrollment_epoch FROM pirate_v4_tlds WHERE lower(namespace_id)=? LIMIT 1")
-      .bind(this.namespaceId.toLowerCase())
-      .first<{ claims_enabled: number; retired: number; enrollment_epoch: number }>();
-    if (
-      tldRow &&
-      (tldRow.claims_enabled !== 1 ||
-        tldRow.retired !== 0 ||
-        envelope.claimTimeTldEpoch === undefined ||
-        Number(tldRow.enrollment_epoch) !== envelope.claimTimeTldEpoch)
-    ) {
-      throw new PirateClaimServiceError("claims_closed", 409, `claims are closed or enrollment changed on .${this.config.tld}`);
-    }
-    // Never replace or reuse sponsorship once the predecessor already has ANY signed transaction artifact.
-    const priorArtifacts = await this.#loadArtifacts(row.request_id);
-    if (priorArtifacts.transaction) {
-      throw new PirateClaimServiceError(
-        "request_conflict",
-        409,
-        "cannot replace a claim that already has a signed transaction",
-      );
-    }
-    const alreadySuperseded = await this.#findPolicySupersededChild(row.request_id, subjectId);
-    if (alreadySuperseded) {
-      return this.#drivePersistedClaim(alreadySuperseded, subjectId, resignDepth + 1, { canSend });
-    }
-    const specialRefusal = this.#checkSpecialNameRule(row.label);
-    if (specialRefusal) {
-      throw new PirateClaimServiceError(specialRefusal.reason, 409, specialRefusal.message);
-    }
-    const opts = await this.config.sourceOptions();
-    const beforeQuoteNow = await this.#currentNowSec(opts);
-    if (beforeQuoteNow >= prepared.submitBy || beforeQuoteNow >= prepared.claim.deadline) {
-      throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-    }
-    const quoted = await quoteScopeClaim(
-      opts,
-      { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
-      this.config.proofs,
-    );
-    const afterQuoteNow = await this.#currentNowSec(opts);
-    if (afterQuoteNow >= prepared.submitBy || afterQuoteNow >= prepared.claim.deadline) {
-      throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-    }
-    if (quoted.snapshot.quote.initialPrice === NOT_FOR_SALE) {
-      throw new PirateClaimServiceError("name_reserved", 409, "label is reserved and unavailable");
-    }
-    if (quoted.snapshot.quote.initialPrice > 0n) {
-      throw new PirateClaimServiceError("not_free", 409, "label is no longer free-eligible");
-    }
-    if (getAddress(quoted.snapshot.quote.renewalToken) !== accepted.acceptedRenewalToken) {
-      throw new PirateClaimServiceError(
-        "renewal_terms_changed",
-        409,
-        "renewal payment token changed after claim was requested",
-      );
-    }
-    if (quoted.snapshot.quote.annualRenewalPrice > accepted.acceptedMaxAnnualRenewalPrice) {
-      throw new PirateClaimServiceError(
-        "renewal_price_changed",
-        409,
-        `annual renewal price ${quoted.snapshot.quote.annualRenewalPrice.toString()} exceeds accepted limit ${accepted.acceptedMaxAnnualRenewalPrice.toString()}`,
-      );
-    }
-    if (Number(quoted.snapshot.quote.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
-      throw new PirateClaimServiceError(
-        "royalty_above_max",
-        409,
-        `royalty ${Number(quoted.snapshot.quote.royaltyBps)} bps exceeds accepted limit ${accepted.acceptedMaxRoyaltyBps} bps`,
-      );
-    }
-    const recipient = getAddress(row.recipient);
-    const [activeSlot, activeSubject, activeRecipient] = await Promise.all([
-      this.#findActiveSlot(row.label),
-      this.#findSubjectClaim(row.subject_id),
-      this.#findRecipientClaim(recipient),
-    ]);
-    if (!activeSlot || activeSlot.request_id !== row.request_id) {
-      const child = await this.#findPolicySupersededChild(row.request_id, subjectId);
-      if (child) return this.#drivePersistedClaim(child, subjectId, resignDepth + 1, { canSend });
-      throw new PirateClaimServiceError("name_taken", 409, "label reservation moved while re-signing for policy revision");
-    }
-    const evidenceDigest = hashJson(JSON.parse(serializeWithBigInt({
-      priorRequestId: row.request_id,
-      priorPolicyRevision: prepared.claim.policyRevision.toString(),
-      newPolicyRevision: currentPolicyRevision.toString(),
-      observedBlockHash: quoted.snapshot.block.hash,
-    })));
-    const slotSupersede: SlotSupersedeProof = {
-      priorSlot: activeSlot,
-      reason: "policy_revision_superseded",
-      evidenceDigest,
-    };
-    const subjectSupersede: AccountClaimSupersedeProof | undefined =
-      activeSubject && activeSubject.request_id === row.request_id
-        ? { priorRequestId: row.request_id, priorRevision: activeSubject.revision, reason: "policy_revision_superseded", evidenceDigest }
-        : undefined;
-    const recipientSupersede: AccountClaimSupersedeProof | undefined =
-      activeRecipient && activeRecipient.request_id === row.request_id
-        ? { priorRequestId: row.request_id, priorRevision: activeRecipient.revision, reason: "policy_revision_superseded", evidenceDigest }
-        : undefined;
-    const derivedKey = `re_${createHash("sha256")
-      .update(`${row.idempotency_key}|pr|${currentPolicyRevision.toString()}`)
-      .digest("hex")
-      .slice(0, 32)}`;
-    const newRequestId = `0x${randomBytes(32).toString("hex")}` as Hex;
-    const rawNextPrepared = prepareSharedClaimV4(
-      sharedRegistryV4Abi,
-      quoted.preparationSource,
-      quoted.snapshot,
-      quoted.authorization,
-      { requestId: newRequestId, label: row.label, recipient },
-      quoted.observedAt,
-      this.config.timing,
-    );
-    // Never extend a policy-superseded replacement past the original request's submitBy or deadline.
-    const cappedDeadline =
-      rawNextPrepared.claim.deadline < prepared.claim.deadline
-        ? rawNextPrepared.claim.deadline
-        : prepared.claim.deadline;
-    const rawCappedSubmitBy =
-      rawNextPrepared.submitBy < prepared.submitBy
-        ? rawNextPrepared.submitBy
-        : prepared.submitBy;
-    const cappedSubmitBy = rawCappedSubmitBy < cappedDeadline ? rawCappedSubmitBy : cappedDeadline;
-    if (
-      afterQuoteNow >= cappedSubmitBy ||
-      afterQuoteNow >= cappedDeadline ||
-      rawNextPrepared.claim.issuedAt > cappedDeadline
-    ) {
-      throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-    }
-    const cappedClaim = Object.freeze({
-      ...rawNextPrepared.claim,
-      deadline: cappedDeadline,
-    });
-    const nextPrepared: PreparedSharedClaimV4 = Object.freeze({
-      ...rawNextPrepared,
-      claim: cappedClaim,
-      requestHash: hashTypedData(claimTypedDataV4(sharedRegistryV4Abi, rawNextPrepared.source, cappedClaim)),
-      submitBy: cappedSubmitBy,
-    });
-    // Compute high-water-mark reserved sponsorship wei in the SAME budget bucket across the unsigned
-    // replacement chain (checking both envelope.reservedBudgetWei and ancestor rows as fallback).
-    const currentBucketLower = this.config.gas.budgetBucket.toLowerCase();
-    let highWaterReservedWei = 0n;
-    const absorbRowHighWater = (candidateRow: StoredClaimRow, candidateEnv: StoredPreparedEnvelope): void => {
-      if (
-        candidateEnv.reservedBudgetBucket !== undefined &&
-        candidateEnv.reservedBudgetBucket.toLowerCase() !== currentBucketLower
-      ) {
-        return;
-      }
-      const fromEnv = candidateEnv.reservedBudgetWei ?? 0n;
-      const fromRow = BigInt(candidateRow.max_gas_wei);
-      const best = fromEnv > fromRow ? fromEnv : fromRow;
-      if (best > highWaterReservedWei) {
-        highWaterReservedWei = best;
-      }
-    };
-    absorbRowHighWater(row, envelope);
-    let cursorRequestId = row.request_id;
-    for (let hop = 0; hop < 10; hop++) {
-      const parentRel = await this.config.db
-        .prepare(
-          `SELECT request_id FROM pirate_v4_slot_releases
-           WHERE superseded_by_request_id=? AND reason='policy_revision_superseded'
-           ORDER BY released_at_ms DESC LIMIT 1`,
-        )
-        .bind(cursorRequestId)
-        .first<{ request_id: Hex }>();
-      if (!parentRel) break;
-      const parentRow = await this.#findById(parentRel.request_id);
-      if (!parentRow) break;
-      const parentArtifacts = await this.#loadArtifacts(parentRow.request_id);
-      if (parentArtifacts.transaction) {
-        throw new PirateClaimServiceError(
-          "request_conflict",
-          409,
-          "cannot reuse reservation from a predecessor that already has a signed transaction",
-        );
-      }
-      absorbRowHighWater(parentRow, this.#decodeEnvelope(parentRow));
-      cursorRequestId = parentRow.request_id;
-    }
-
-    // Carry the member's original accepted renewal limit, royalty ceiling, primary-choice intent,
-    // and existing high-water-mark sponsor gas reservation unchanged (charging only non-negative deltaWei).
-    const { row: newRow } = await this.#persistOriginal(
-      { subjectId: row.subject_id, ...(row.author_id ? { authorId: row.author_id } : {}), recipient },
-      derivedKey,
-      quoted.selectionSha256,
-      nextPrepared,
-      slotSupersede,
-      subjectSupersede,
-      recipientSupersede,
-      {
-        ...accepted,
-        priorReservedGasWei: highWaterReservedWei,
-        ...(envelope.claimTimeTldEpoch !== undefined
-          ? { claimTimeTldEpoch: envelope.claimTimeTldEpoch }
-          : {}),
-        ...(envelope.selectAsPrimary === true
-          ? {
-              selectAsPrimary: true,
-              claimTimeSelectionRevision: envelope.claimTimeSelectionRevision ?? 0,
-            }
-          : {}),
-      },
-    );
-    return this.#drivePersistedClaim(newRow, subjectId, resignDepth + 1, { canSend });
-  }
-
   /** Execute or resume a persisted original claim using ONLY its stored PreparedSharedClaimV4.
-   * When `originalRowOnly` is true (authenticated member `POST /claims/:requestId/resume`),
-   * NEVER creates a replacement claim, NEVER reserves extra gas, and NEVER extends past `submitBy`;
-   * instead revalidates chain!=4326, live TLD state, special rules, on-chain authority/scope,
-   * policy revision & terms, and strict `now < submitBy` immediately before grant signing,
-   * submitter tx signing, nonce-custody commit, and broadcast. */
+   * NEVER creates a replacement claim, NEVER walks superseded child rows, NEVER reserves extra gas,
+   * and NEVER extends past `submitBy`. Both ordinary same-key retries and `POST /claims/:requestId/resume`
+   * follow one rule: if a signed tx exists, reconcile; if unsigned and policy/authority/scope moved on,
+   * return 409 `policy_changed` (no new row, no reservation, no signature). */
   async #drivePersistedClaim(
     row: StoredClaimRow,
     subjectId: string,
-    resignDepth = 0,
     driveOptions?: {
       triggerContentionRecovery?: boolean;
       retryDelaysMs?: readonly number[];
@@ -2250,22 +2002,13 @@ export class PirateNameClaimService {
     },
   ): Promise<PirateClaimView> {
     const originalRowOnly = driveOptions?.originalRowOnly === true;
-    let activeRow = row;
-    if (!originalRowOnly) {
-      for (let hop = 0; hop < 5; hop++) {
-        const child = await this.#findPolicySupersededChild(activeRow.request_id, subjectId);
-        if (!child) break;
-        activeRow = child;
-      }
-    }
-
-    const envelope = this.#decodeEnvelope(activeRow);
+    const envelope = this.#decodeEnvelope(row);
     const prepared = envelope.prepared;
     if (!isClaimChainPermitted(prepared.source.chainId)) {
       throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
     }
     const opts = await this.config.sourceOptions();
-    const artifacts = await this.#loadArtifacts(activeRow.request_id);
+    const artifacts = await this.#loadArtifacts(row.request_id);
     const existingSigned = artifacts.transaction ? (JSON.parse(artifacts.transaction) as StoredSignedTx) : undefined;
 
     // Reconcile first so already-consumed or confirmed expired-unconsumed originals never re-sign or re-send.
@@ -2275,13 +2018,13 @@ export class PirateNameClaimService {
       ...(existingSigned ? { signed: existingSigned } : {}),
     });
     if (precheck.state === "consumed" || precheck.state === "expired-unconsumed") {
-      return this.reconcileClaim(activeRow.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subjectId);
     }
 
     // Never resend an already-signed row from ANY HTTP retry (ordinary POST or POST .../resume):
     // dropped-tx rebroadcast is owned strictly by the validated signed-only worker.
     if (existingSigned) {
-      return this.reconcileClaim(activeRow.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subjectId);
     }
 
     const accepted = envelopeAcceptedTerms(envelope);
@@ -2296,14 +2039,14 @@ export class PirateNameClaimService {
       if (driveOptions?.canSend && !(await driveOptions.canSend())) {
         throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
       }
-      const specialRefusal = this.#checkSpecialNameRule(activeRow.label);
+      const specialRefusal = this.#checkSpecialNameRule(row.label);
       if (specialRefusal) {
         throw new PirateClaimServiceError(specialRefusal.reason, 409, specialRefusal.message);
       }
       const freshOpts = await this.config.sourceOptions();
       const quoted = await quoteScopeClaim(
         freshOpts,
-        { tld: this.config.tld, label: activeRow.label, authorization: this.config.authorization },
+        { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
         this.config.proofs,
       );
       const q = quoted.snapshot.quote;
@@ -2315,20 +2058,12 @@ export class PirateNameClaimService {
       }
       if (
         q.reservedFor !== "0x0000000000000000000000000000000000000000" &&
-        getAddress(q.reservedFor) !== getAddress(activeRow.recipient)
+        getAddress(q.reservedFor) !== getAddress(row.recipient)
       ) {
         throw new PirateClaimServiceError("name_reserved", 409, "label is reserved for another recipient");
       }
       if ((q.status !== 0 && q.status !== 3) || q.generation !== prepared.claim.generation) {
         throw new PirateClaimServiceError("name_taken", 409, "label is no longer available for this claim");
-      }
-      if (
-        q.policyRevision !== prepared.claim.policyRevision ||
-        q.authorityRevision !== prepared.claim.authorityRevision ||
-        q.scopeRevision !== prepared.claim.scopeRevision ||
-        q.scopeAuthorizationHash.toLowerCase() !== prepared.claim.scopeAuthorizationHash.toLowerCase()
-      ) {
-        throw new PirateClaimServiceError("policy_changed", 409, "namespace policy or authority changed; cannot resume original claim");
       }
       if (!q.issuanceEnabled) {
         throw new PirateClaimServiceError("claims_closed", 409, "namespace issuance is disabled");
@@ -2341,6 +2076,14 @@ export class PirateNameClaimService {
       }
       if (Number(q.royaltyBps) > accepted.acceptedMaxRoyaltyBps || Number(prepared.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
         throw new PirateClaimServiceError("royalty_above_max", 409, "royalty exceeds accepted limit");
+      }
+      if (
+        q.policyRevision !== prepared.claim.policyRevision ||
+        q.authorityRevision !== prepared.claim.authorityRevision ||
+        q.scopeRevision !== prepared.claim.scopeRevision ||
+        q.scopeAuthorizationHash.toLowerCase() !== prepared.claim.scopeAuthorizationHash.toLowerCase()
+      ) {
+        throw new PirateClaimServiceError("policy_changed", 409, "namespace policy or authority changed; cannot resume original claim");
       }
       // Recheck live TLD open state AND strict clock cutoff AFTER the awaited quote finishes
       // so a TLD close or clock tick reaching submitBy during the quote RPC aborts immediately
@@ -2355,44 +2098,13 @@ export class PirateNameClaimService {
     };
 
     const nowSec = await this.#currentNowSec(opts);
-    if (originalRowOnly) {
-      await assertPreCommitEligible();
-    } else {
-      if (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline) {
-        // Never replace, sign, or send an ordinary request at or past its original submitBy/deadline.
-        return this.reconcileClaim(activeRow.request_id, subjectId);
-      }
-      // If an operator batch (e.g. reserved names or royalty update) raised on-chain policy.revision
-      // while this grant was pending, the old grant can never verify on chain — re-quote and re-sign
-      // automatically ONLY for explicit POST /claims same-key requests (never for original-row-only resume),
-      // and ONLY when the TLD is still open, before the original submitBy, and on the exact original enrollment epoch.
-      const chainCheck = await this.#readCurrentTokenAndPolicy(opts, activeRow.label);
-      if (chainCheck.royaltyBps > accepted.acceptedMaxRoyaltyBps || Number(prepared.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
-        throw new PirateClaimServiceError(
-          "royalty_above_max",
-          409,
-          `royalty ${Math.max(chainCheck.royaltyBps, Number(prepared.royaltyBps))} bps exceeds accepted limit ${accepted.acceptedMaxRoyaltyBps} bps`,
-        );
-      }
-      if (chainCheck.policyRevision > prepared.claim.policyRevision) {
-        return this.#resignForPolicyRevision(
-          activeRow,
-          envelope,
-          chainCheck.policyRevision,
-          subjectId,
-          resignDepth,
-          driveOptions?.canSend,
-        );
-      }
-      await assertPreCommitEligible();
+    if (!originalRowOnly && (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline)) {
+      // At or past submitBy or deadline on ordinary retry: do not sign or send late; return honest reconciliation view.
+      return this.reconcileClaim(row.request_id, subjectId);
     }
+    await assertPreCommitEligible();
 
-    if (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline) {
-      // At or past submitBy or deadline: do not sign or send late; return honest reconciliation view.
-      return this.reconcileClaim(activeRow.request_id, subjectId);
-    }
-
-    const ensuredGrant = await this.#ensureGrant(activeRow, prepared, {
+    const ensuredGrant = await this.#ensureGrant(row, prepared, {
       beforeSign: assertPreCommitEligible,
       ...(envelope.claimTimeTldEpoch !== undefined ? { expectedTldEpoch: envelope.claimTimeTldEpoch } : {}),
     });
@@ -2400,7 +2112,7 @@ export class PirateNameClaimService {
       if (originalRowOnly) {
         throw new PirateClaimServiceError("claims_closed", 409, "claim is no longer eligible to resume");
       }
-      return this.reconcileClaim(activeRow.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subjectId);
     }
     const { grantSignature, pendingGrantArtifact } = ensuredGrant;
     if (!existingSigned) {
@@ -2409,7 +2121,7 @@ export class PirateNameClaimService {
         if (originalRowOnly) {
           throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
         }
-        return this.reconcileClaim(activeRow.request_id, subjectId);
+        return this.reconcileClaim(row.request_id, subjectId);
       }
     }
 
@@ -2419,103 +2131,68 @@ export class PirateNameClaimService {
     const retryDelays = driveOptions?.retryDelaysMs ?? NONCE_CONTENTION_RETRY_DELAYS_MS;
     const triggerContentionRecovery = driveOptions?.triggerContentionRecovery ?? true;
     let contentionRecoveryTriggered = false;
-    const broadcastResult = await (async (): Promise<StoredSignedTx | { resigned: PirateClaimView } | null> => {
+    let acceptedTx: StoredSignedTx | null = null;
+    for (let attempt = 0; ; attempt++) {
       try {
-        let acceptedTx: StoredSignedTx | null = null;
-        for (let attempt = 0; ; attempt++) {
-          try {
-            acceptedTx = await withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
-              const ensured = await this.#ensureSignedTx(activeRow, prepared, grantSignature, opts, {
-                beforeSign: assertPreCommitEligible,
-                beforeCommit: assertPreCommitEligible,
-                ...(pendingGrantArtifact ? { pendingGrantArtifact } : {}),
-                ...(envelope.claimTimeTldEpoch !== undefined
-                  ? { expectedTldEpoch: envelope.claimTimeTldEpoch }
-                  : {}),
-              });
-              if (!ensured) {
-                if (originalRowOnly) {
-                  const lockNow = await this.#currentNowSec(opts);
-                  if (lockNow >= prepared.submitBy || lockNow >= prepared.claim.deadline) {
-                    throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-                  }
-                  throw new PirateClaimServiceError("claims_closed", 409, "claim is no longer eligible to resume");
-                }
-                return null;
-              }
-              const { signedTx, created } = ensured;
-              if (!created) {
-                // Another caller already won the atomic SQLite signed-tx + nonce commit:
-                // converge immediately without resending or blocking in #waitForReceipt.
-                return null;
-              }
-              // Commitment boundary already won inside #ensureSignedTx's atomic SQLite batch:
-              // send immediately before strict now < submitBy WITHOUT another quote or claimsEnabled check.
-              const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts);
-              if (!sent && originalRowOnly) {
-                throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-              }
-              return sent ? signedTx : null;
-            });
-            break;
-          } catch (nonceErr) {
-            if (triggerContentionRecovery && !contentionRecoveryTriggered && isSubmitterNonceReservedError(nonceErr)) {
-              contentionRecoveryTriggered = true;
-              this.config.onSubmitterNonceContention?.();
-            }
-            if (!isRetryableNonceContentionError(nonceErr) || attempt >= retryDelays.length) {
-              throw nonceErr;
-            }
-            const checkNow = await this.#currentNowSec(opts);
-            if (checkNow >= prepared.submitBy || checkNow >= prepared.claim.deadline) {
-              if (originalRowOnly) {
-                throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
-              }
-              acceptedTx = null;
-              break;
-            }
-            await new Promise((r) => setTimeout(r, retryDelays[attempt]!));
-          }
-        }
-        if (acceptedTx) {
-          await this.#waitForReceipt(acceptedTx, opts, {
-            timeoutMs: driveOptions?.receiptWaitTimeoutMs ?? 60_000,
+        acceptedTx = await withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
+          const ensured = await this.#ensureSignedTx(row, prepared, grantSignature, opts, {
+            beforeSign: assertPreCommitEligible,
+            beforeCommit: assertPreCommitEligible,
+            ...(pendingGrantArtifact ? { pendingGrantArtifact } : {}),
+            ...(envelope.claimTimeTldEpoch !== undefined
+              ? { expectedTldEpoch: envelope.claimTimeTldEpoch }
+              : {}),
           });
-        }
-        return acceptedTx;
-      } catch (broadcastErr: unknown) {
-        if (!originalRowOnly) {
-          // Reload predecessor artifacts: if a signed transaction already exists (including after a
-          // mined 0x0 revert), NEVER replace or reuse its spent sponsorship allowance.
-          const latestArtifacts = await this.#loadArtifacts(activeRow.request_id);
-          if (!latestArtifacts.transaction) {
-            const afterFailOpts = await this.config.sourceOptions();
-            const failNow = await this.#currentNowSec(afterFailOpts);
-            const postFailState =
-              failNow < prepared.submitBy && failNow < prepared.claim.deadline
-                ? await this.#readCurrentTokenAndPolicy(afterFailOpts, activeRow.label).catch(() => null)
-                : null;
-            if (postFailState && postFailState.policyRevision > prepared.claim.policyRevision) {
-              return {
-                resigned: await this.#resignForPolicyRevision(
-                  activeRow,
-                  envelope,
-                  postFailState.policyRevision,
-                  subjectId,
-                  resignDepth,
-                  driveOptions?.canSend,
-                ),
-              };
+          if (!ensured) {
+            if (originalRowOnly) {
+              const lockNow = await this.#currentNowSec(opts);
+              if (lockNow >= prepared.submitBy || lockNow >= prepared.claim.deadline) {
+                throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
+              }
+              throw new PirateClaimServiceError("claims_closed", 409, "claim is no longer eligible to resume");
             }
+            return null;
           }
+          const { signedTx, created } = ensured;
+          if (!created) {
+            // Another caller already won the atomic SQLite signed-tx + nonce commit:
+            // converge immediately without resending or blocking in #waitForReceipt.
+            return null;
+          }
+          // Commitment boundary already won inside #ensureSignedTx's atomic SQLite batch:
+          // send immediately before strict now < submitBy WITHOUT another quote or claimsEnabled check.
+          const sent = await this.#broadcastOnly(row, signedTx, prepared, opts);
+          if (!sent && originalRowOnly) {
+            throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
+          }
+          return sent ? signedTx : null;
+        });
+        break;
+      } catch (nonceErr) {
+        if (triggerContentionRecovery && !contentionRecoveryTriggered && isSubmitterNonceReservedError(nonceErr)) {
+          contentionRecoveryTriggered = true;
+          this.config.onSubmitterNonceContention?.();
         }
-        throw broadcastErr;
+        if (!isRetryableNonceContentionError(nonceErr) || attempt >= retryDelays.length) {
+          throw nonceErr;
+        }
+        const checkNow = await this.#currentNowSec(opts);
+        if (checkNow >= prepared.submitBy || checkNow >= prepared.claim.deadline) {
+          if (originalRowOnly) {
+            throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
+          }
+          acceptedTx = null;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, retryDelays[attempt]!));
       }
-    })();
-    if (broadcastResult && typeof broadcastResult === "object" && "resigned" in broadcastResult) {
-      return broadcastResult.resigned;
     }
-    return this.reconcileClaim(activeRow.request_id, subjectId);
+    if (acceptedTx) {
+      await this.#waitForReceipt(acceptedTx, opts, {
+        timeoutMs: driveOptions?.receiptWaitTimeoutMs ?? 60_000,
+      });
+    }
+    return this.reconcileClaim(row.request_id, subjectId);
   }
 
   /** Inspect one blocking active-nonce claim owned by THIS TLD service under the submitter lock.
@@ -2832,7 +2509,7 @@ export class PirateNameClaimService {
       if (slotRelease || !activeSlot || activeSlot.request_id !== row.request_id) {
         return this.reconcileClaim(row.request_id, subject);
       }
-      return await this.#drivePersistedClaim(row, subject.subjectId, 0, {
+      return await this.#drivePersistedClaim(row, subject.subjectId, {
         triggerContentionRecovery: true,
         originalRowOnly: true,
         canSend: options?.canSend,
@@ -2913,7 +2590,7 @@ export class PirateNameClaimService {
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
       if (existing) {
         assertSameKeyCompatible(existing);
-        return await this.#drivePersistedClaim(existing, subject.subjectId, 0, { canSend: options?.canSend });
+        return await this.#drivePersistedClaim(existing, subject.subjectId, { canSend: options?.canSend });
       }
 
       const initialOpts = await this.config.sourceOptions();
@@ -2951,7 +2628,7 @@ export class PirateNameClaimService {
       const existingSubject = await this.#findSubjectClaim(subject.subjectId);
       if (existingSubject) {
         const sameKeyWinner = await recheckSameKey();
-        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, 0, { canSend: options?.canSend });
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
         try {
           subjectSupersede = await this.#evaluateAccountClaimRelease(
             "subject",
@@ -2960,7 +2637,7 @@ export class PirateNameClaimService {
           );
         } catch (err) {
           const raced = await recheckSameKey();
-          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, 0, { canSend: options?.canSend });
+          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, { canSend: options?.canSend });
           throw err;
         }
       }
@@ -2969,7 +2646,7 @@ export class PirateNameClaimService {
       const existingRecipient = await this.#findRecipientClaim(recipient);
       if (existingRecipient) {
         const sameKeyWinner = await recheckSameKey();
-        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, 0, { canSend: options?.canSend });
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
         try {
           recipientSupersede = await this.#evaluateAccountClaimRelease(
             "recipient",
@@ -2978,7 +2655,7 @@ export class PirateNameClaimService {
           );
         } catch (err) {
           const raced = await recheckSameKey();
-          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, 0, { canSend: options?.canSend });
+          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, { canSend: options?.canSend });
           throw err;
         }
       }
@@ -3035,7 +2712,7 @@ export class PirateNameClaimService {
         const sameKeyWinner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
         if (sameKeyWinner) {
           assertSameKeyCompatible(sameKeyWinner);
-          return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, 0, { canSend: options?.canSend });
+          return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
         }
         try {
           supersede = await this.#evaluateSlotRelease(activeSlot, quoted.snapshot.quote);
@@ -3043,7 +2720,7 @@ export class PirateNameClaimService {
           const racedSameKey = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
           if (racedSameKey) {
             assertSameKeyCompatible(racedSameKey);
-            return await this.#drivePersistedClaim(racedSameKey, subject.subjectId, 0, { canSend: options?.canSend });
+            return await this.#drivePersistedClaim(racedSameKey, subject.subjectId, { canSend: options?.canSend });
           }
           throw slotErr;
         }
@@ -3088,7 +2765,7 @@ export class PirateNameClaimService {
       );
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
-      return await this.#drivePersistedClaim(row, subject.subjectId, 0, { canSend: options?.canSend });
+      return await this.#drivePersistedClaim(row, subject.subjectId, { canSend: options?.canSend });
     } catch (error) {
       throw mapError(error);
     }
@@ -3099,6 +2776,45 @@ export class PirateNameClaimService {
     const opts = await this.config.sourceOptions();
     const chainState = await this.#readCurrentTokenAndPolicy(opts, view.label);
     return chainState.status === 3 || chainState.generation > BigInt(view.receipt.generation);
+  }
+
+  /** Prove `superseded` server-side for `/mine`: ONLY when an unsigned pending row has no
+   * transaction artifact, valid unchanged authority & scope, and a strictly newer safe on-chain
+   * policy revision. Signed, consumed, expired-unconsumed, or unprovable rows never become `superseded`. */
+  async #resolveMineClaimView(requestId: Hex, subject: PirateClaimSubject): Promise<PirateClaimView> {
+    const view = await this.reconcileClaim(requestId, subject);
+    if (view.state !== "pending" || view.transactionHash !== undefined) {
+      return view;
+    }
+    const row = await this.#findById(requestId);
+    if (!row) return view;
+    const artifacts = await this.#loadArtifacts(row.request_id);
+    if (artifacts.transaction) return view;
+    try {
+      const envelope = this.#decodeEnvelope(row);
+      const prepared = envelope.prepared;
+      const opts = await this.config.sourceOptions();
+      const quoted = await quoteScopeClaim(
+        opts,
+        { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
+        this.config.proofs,
+      );
+      const q = quoted.snapshot.quote;
+      const authorityAndScopeUnchanged =
+        q.authorityRevision === prepared.claim.authorityRevision &&
+        q.scopeRevision === prepared.claim.scopeRevision &&
+        q.scopeAuthorizationHash.toLowerCase() === prepared.claim.scopeAuthorizationHash.toLowerCase();
+      if (q.policyRevision > prepared.claim.policyRevision && authorityAndScopeUnchanged) {
+        const artifactsAfter = await this.#loadArtifacts(row.request_id);
+        if (artifactsAfter.transaction) {
+          return this.reconcileClaim(requestId, subject);
+        }
+        return { ...view, state: "superseded" };
+      }
+    } catch {
+      // If chain or authority/scope proof cannot be verified, stay `pending` (never guess).
+    }
+    return view;
   }
 
   async getMyClaim(subject: PirateClaimSubject): Promise<PirateNameMineView> {
@@ -3115,14 +2831,14 @@ export class PirateNameClaimService {
         return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
       }
       if (subjectClaim && (!recipientClaim || subjectClaim.request_id === recipientClaim.request_id)) {
-        const view = await this.reconcileClaim(subjectClaim.request_id, subject);
+        const view = await this.#resolveMineClaimView(subjectClaim.request_id, subject);
         if (await this.#isConsumedClaimLapsed(view)) {
           return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
         }
         return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: view };
       }
       if (!subjectClaim && recipientClaim) {
-        const view = await this.reconcileClaim(recipientClaim.request_id, subject);
+        const view = await this.#resolveMineClaimView(recipientClaim.request_id, subject);
         if (view.state === "expired-unconsumed" || (await this.#isConsumedClaimLapsed(view))) {
           return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
         }
@@ -3130,8 +2846,8 @@ export class PirateNameClaimService {
       }
       // Both subjectClaim and recipientClaim exist and point to DIFFERENT request_ids.
       const [subjectView, recipientView] = await Promise.all([
-        this.reconcileClaim(subjectClaim!.request_id, subject),
-        this.reconcileClaim(recipientClaim!.request_id, subject),
+        this.#resolveMineClaimView(subjectClaim!.request_id, subject),
+        this.#resolveMineClaimView(recipientClaim!.request_id, subject),
       ]);
       const subjectLapsed = await this.#isConsumedClaimLapsed(subjectView);
       const recipientLapsed = await this.#isConsumedClaimLapsed(recipientView);
