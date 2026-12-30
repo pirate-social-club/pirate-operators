@@ -1,4 +1,5 @@
 // What the planned username screens work with. No server or contract types yet.
+import { expiresInText, nameText } from "./names-locale.ts";
 
 /** What a name costs. 0 is free. */
 export interface NamePrice {
@@ -28,14 +29,17 @@ const amount = (price: string): number | null => {
   return /^\d+(\.\d+)?$/u.test(text) ? Number(text) : null;
 };
 
+/** Costs nothing, written as 0 or as Free. */
+export const isFree = (price: string): boolean => amount(price) === 0;
+
 /** A dollar sign goes before a number, and 0 is Free. */
 export const dollars = (price: string): string =>
-  amount(price) === 0 ? "Free" : amount(price) === null ? price.trim() : `$${price.trim()}`;
+  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${price.trim()}`;
 
 /** What a name costs, in one line. */
 export const yearly = (first: string, after: string): string => {
-  if (amount(first) === amount(after)) return amount(first) === 0 ? "Free." : `${dollars(first)} per year.`;
-  return `${dollars(first)}, then ${amount(after) === 0 ? "free" : `${dollars(after)} per year`}.`;
+  if (amount(first) === amount(after)) return isFree(first) ? nameText("freeLine") : nameText("perYear", { price: dollars(first) });
+  return isFree(after) ? nameText("thenFree", { first: dollars(first) }) : nameText("thenPerYear", { first: dollars(first), after: dollars(after) });
 };
 
 /** Under a price in a list, only when later years cost something else. */
@@ -109,10 +113,10 @@ export const REMIND_DAYS = [30, 7] as const;
 
 /** Under a name in Handles. */
 export function expiryLine(owned: OwnedName): string {
-  if (owned.days < 0) return `Expired. Renew by ${owned.renewBy}`;
-  if (owned.days === 0) return "Expires today";
-  if (owned.days === 1) return "Expires tomorrow";
-  return owned.days <= REMIND_DAYS[0] ? `Expires in ${owned.days} days` : `Expires ${owned.expires}`;
+  if (owned.days < 0) return nameText("expired", { date: owned.renewBy });
+  if (owned.days === 0) return nameText("expiresToday");
+  if (owned.days === 1) return nameText("expiresTomorrow");
+  return owned.days <= REMIND_DAYS[0] ? expiresInText(owned.days) : nameText("expiresOn", { date: owned.expires });
 }
 
 /** A long Handshake record, short enough to read. Copy always takes the whole one. */

@@ -14,6 +14,7 @@ import {
   cn,
 } from "../../design-system.ts";
 import { StatusGlyph } from "../../ui/error-state.tsx";
+import { nameText } from "./names-locale.ts";
 
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -293,7 +294,7 @@ export function Lines(props: { lines: readonly (readonly [string, string])[] }) 
         {([label, value]) => (
           <div class="flex items-center justify-between gap-3 border-b border-border-soft py-3">
             <dt class="text-muted-foreground">{label}</dt>
-            <dd class="text-end font-medium">{value}</dd>
+            <dd class="text-end font-medium"><bdi>{value}</bdi></dd>
           </div>
         )}
       </For>
@@ -308,7 +309,7 @@ export function NamesPage(props: { title: string; onBack: () => void; children: 
       <MobilePageHeader class="sticky md:hidden" density="compact" title={props.title} onBackClick={() => props.onBack()} />
       <main class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 p-5 md:py-8">
         <div class="flex items-center gap-2 max-md:sr-only">
-          <IconButton aria-label="Back" class="-ms-2 max-md:hidden" variant="ghost" onClick={() => props.onBack()}>
+          <IconButton aria-label={nameText("back")} class="-ms-2 max-md:hidden" variant="ghost" onClick={() => props.onBack()}>
             <IconArrowLeft class="size-5 rtl:rotate-180" />
           </IconButton>
           <Type as="h1" variant="h2">{props.title}</Type>
@@ -338,7 +339,7 @@ export function SheetMessage(props: {
       </div>
       <Show when={props.kind !== "waiting"}>
         <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>
-          {retry() ? "Try again" : "Done"}
+          {nameText(retry() ? "tryAgain" : "done")}
         </Button>
       </Show>
     </div>

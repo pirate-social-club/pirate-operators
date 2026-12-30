@@ -6,6 +6,8 @@ import { NotificationsContent } from "../notifications-content.tsx";
 import { ChooseHandleOnTld, HandlesList, RenewName, type NameAnswer, type RenewChoice } from "./claim-names.tsx";
 import { REMIND_DAYS, type OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
+import { nameDay, nameText } from "./names-locale.ts";
+import { inArabic } from "../../../test/story-language.ts";
 import emojiPicture from "./pictures/emoji.svg";
 import expiredPicture from "./pictures/expired.svg";
 import longPicture from "./pictures/long-name.svg";
@@ -110,8 +112,15 @@ const OWNED: readonly OwnedName[] = [
 ];
 const PER_YEAR: Record<string, number> = { "nightowl.harbor": 0, "nightowl.lights": 5, "dj.harbor": 200 };
 const DAY = 86_400_000;
-const dayName = (time: number) => new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(time);
-const later = (date: string, days: number) => dayName(Date.parse(`${date} UTC`) + days * DAY);
+const later = (date: string, days: number) => nameDay(Date.parse(`${ENDS.get(date) ?? date} UTC`) + days * DAY);
+/** The Arabic day of a made-up name, back to the one it was made from. */
+const ENDS = new Map<string, string>();
+const ARABIC_OWNED = (): readonly OwnedName[] => [OWNED[0]!, { ...OWNED[1]!, expires: "10 Jan 2027", days: 12 }, { ...OWNED[2]!, expires: "20 Dec 2026", days: -9, renewBy: "19 Jan 2027" }]
+  .map((owned) => {
+    const expires = nameDay(Date.parse(`${owned.expires} UTC`));
+    ENDS.set(expires, owned.expires);
+    return { ...owned, expires, renewBy: owned.days < 0 ? nameDay(Date.parse(`${owned.renewBy} UTC`), false) : owned.renewBy };
+  });
 /** As in the contract: a year is 365 days and starts where the last one ends, also for an expired name. */
 const renewalsOf = (owned: OwnedName, has: number): readonly RenewChoice[] => [1, 2, 5].map((years) => {
   const price = PER_YEAR[owned.name]! * years;
@@ -127,7 +136,7 @@ function Handles(props: { names?: readonly OwnedName[]; renewing?: string; empty
   const [phase, setPhase] = createSignal(start.phase);
   const choices = (name: string) => renewalsOf(names().find((one) => one.name === name)!, start.has);
   return (
-    <NamesPage title="Handles" onBack={() => {}}>
+    <NamesPage title={nameText("handles")} onBack={() => {}}>
       <HandlesList names={names()} shown={shown()} onShow={setShown} onRenew={setRenewing} onAdd={() => {}} market="https://opensea.io" />
       <Show when={renewing()} keyed>
         {(name) => (
@@ -187,6 +196,14 @@ export const RenewFailed: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => <Handles renewing="nightowl.lights" phase="failed" />,
 };
+/** The same screens in Arabic. */
+const arabic = { globals: { viewport: { value: "phone", isRotated: false } }, beforeEach: inArabic } as const;
+export const ArabicClaim: Story = { ...arabic, name: "Arabic: every TLD on its own line", render: () => <Claim label="nightowls" tld="lights" tlds={["harbor", "lights", "tide"]} later="1" /> };
+export const ArabicTaken: Story = { ...arabic, name: "Arabic: taken", render: () => <Claim label="tidewater" /> };
+export const ArabicUsed: Story = { ...arabic, name: "Arabic: the free one is used", render: () => <Claim label="wavemaker" tlds={["harbor"]} used={["harbor"]} /> };
+export const ArabicHandles: Story = { ...arabic, name: "Arabic: a member’s handles", render: () => <Handles names={ARABIC_OWNED()} /> };
+export const ArabicRenew: Story = { ...arabic, name: "Arabic: renewing", render: () => <Handles names={ARABIC_OWNED()} renewing="nightowl.lights" /> };
+export const ArabicDone: Story = { ...arabic, name: "Arabic: renewed", render: () => <Handles names={ARABIC_OWNED()} renewing="nightowl.lights" phase="done" /> };
 /** Twice before the day and once when it has passed. Each opens Handles with the sheet for that name. */
 export const Reminders: Story = {
   name: "Reminders in Notifications",
