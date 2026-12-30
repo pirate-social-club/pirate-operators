@@ -434,7 +434,8 @@ export class OperatorWriteController {
     const existing = this.sessions.get(tld);
     if (
       existing &&
-      (existing.phase === "saving" ||
+      (existing.sheetOpen ||
+        existing.phase === "saving" ||
         existing.phase === "unsure" ||
         existing.phase === "wallet" ||
         existing.phase === "preparing" ||
@@ -1037,6 +1038,7 @@ export class OperatorWriteController {
       freshReview.operator.toLowerCase() !== uncertainReq.review.operator.toLowerCase() ||
       freshReview.enrollmentEpoch !== uncertainReq.review.enrollmentEpoch
     ) {
+      this.removeCurrentAttempt(s.tld, s.activeAttemptId);
       this.releaseSaveLock(s);
       s.phase = "changed";
       this.callbacks.onStateChange();
