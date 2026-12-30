@@ -33,7 +33,7 @@ import {
   type MemberPrimarySelectionViewV5,
   type MemberReceivedViewV5,
 } from "../packages/community-names/holdings-indexer.ts";
-import { formatShownName, parseNameLabel } from "../packages/community-names/name-label.ts";
+import { formatShownName, formatShownTld, parseNameLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import {
   claimTypedDataV4,
@@ -108,6 +108,7 @@ export interface PirateClaimServiceConfig {
 
 export interface PirateTldSummaryView {
   tld: string;
+  shownTld: string;
   claimsEnabled: boolean;
   order: number;
 }
@@ -145,6 +146,7 @@ export interface PirateClaimQuoteView {
   generation: string;
   initialPriceAtomic: string;
   renewalToken: Address;
+  paymentTokenDecimals: number;
   annualRenewalPriceAtomic: string;
   royaltyBps: number;
   minFreeLabelLength: number;
@@ -756,6 +758,7 @@ export class PirateNameClaimService {
         generation: q.generation.toString(),
         initialPriceAtomic: q.initialPrice.toString(),
         renewalToken: getAddress(q.renewalToken),
+        paymentTokenDecimals: quoted.snapshot.paymentTokenDecimals,
         annualRenewalPriceAtomic: q.annualRenewalPrice.toString(),
         royaltyBps: Number(q.royaltyBps),
         minFreeLabelLength: Number(q.minFreeLabelLength),
@@ -2505,7 +2508,12 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       if (!subject) return reply({ error: "unauthorized" }, 401);
       const view: PirateTldsView = {
         schema: "pirate.v4-name-tlds/1",
-        tlds: entries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
+        tlds: entries.map((e) => ({
+          tld: e.tld,
+          shownTld: formatShownTld(e.tld),
+          claimsEnabled: e.claimsEnabled,
+          order: e.order,
+        })),
       };
       return reply(view, 200);
     }

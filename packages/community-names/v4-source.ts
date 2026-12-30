@@ -713,3 +713,28 @@ export async function verifySharedSourceV4(options: SharedV4SourceOptions) {
     }),
   };
 }
+
+const ERC20_DECIMALS_ABI = [
+  {
+    type: "function",
+    name: "decimals",
+    stateMutability: "view",
+    inputs: [],
+    outputs: [{ name: "", type: "uint8" }],
+  },
+] as const;
+
+/** Read and validate ERC-20 `decimals()` at a pinned canonical block (0..18). */
+export async function readVerifiedPaymentTokenDecimals(
+  reader: PinnedV4Reader,
+  tokenAddress: Address,
+): Promise<number> {
+  const raw = (await reader.read(getAddress(tokenAddress), ERC20_DECIMALS_ABI, "decimals")) as number | bigint;
+  const decimals = Number(raw);
+  requireV4(
+    Number.isSafeInteger(decimals) && decimals >= 0 && decimals <= 18,
+    "invalid_payment_token_decimals",
+    "payment token decimals must be an integer between 0 and 18",
+  );
+  return decimals;
+}

@@ -343,8 +343,8 @@ test("Slice 2: multi-TLD claim server, persistent pirate_v4_tlds across restart,
       assert.deepEqual(tldsBody, {
         schema: "pirate.v4-name-tlds/1",
         tlds: [
-          { tld: "testtld", claimsEnabled: true, order: 0 },
-          { tld: "secondtld", claimsEnabled: true, order: 1 },
+          { tld: "testtld", shownTld: "testtld", claimsEnabled: true, order: 0 },
+          { tld: "secondtld", shownTld: "secondtld", claimsEnabled: true, order: 1 },
         ],
       });
 

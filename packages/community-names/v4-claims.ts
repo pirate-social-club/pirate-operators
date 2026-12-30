@@ -43,6 +43,7 @@ import {
   type DnsType,
 } from "./v4-codec.ts";
 import {
+  readVerifiedPaymentTokenDecimals,
   verifySharedSourceV4,
   type PinnedBlock,
   type SharedRegistrySourceV4,
@@ -141,6 +142,7 @@ export interface SharedV4QuoteSnapshot {
   authority: Omit<AuthorityStateV4, "tld">;
   externalValidUntil: { namespace: bigint; scope: bigint };
   scope: ScopeStateV4;
+  paymentTokenDecimals: number;
   quote: {
     authorityRevision: bigint;
     policyRevision: bigint;
@@ -533,13 +535,14 @@ export async function quoteScopeClaim(
     "V5 namespace issuance authority unavailable",
   );
   assertBeforeExpiry(v.checkTime(), authority.validUntil);
-  const [scope, quote, policy, authorizationHash] = await Promise.all([
+  const [scope, quote, policy, authorizationHash, paymentTokenDecimals] = await Promise.all([
     readV4<ScopeStateV4>(v, "scope", [namespaceId, authorization.communityId]),
     readV4<SharedV4QuoteSnapshot["quote"]>(v, "quote", [namespaceId, authorization.communityId, label]),
     readV4<{ totalClaimLimit: bigint; totalClaims: bigint; revision: bigint; minFreeLabelLength: number; configured: boolean }>(
       v, "policy", [namespaceId],
     ),
     readV4<Hex>(v, "scopeAuthorizationHash", [authorization]),
+    readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken),
   ]);
   requireV4(
     authorizationHash !== ZERO_DIGEST &&
@@ -585,6 +588,7 @@ export async function quoteScopeClaim(
     authority,
     externalValidUntil: { namespace: ns.proofValidUntil, scope: scopeProof.validUntil },
     scope: { ...scope, submitter: getAddress(scope.submitter), grantSigner: getAddress(scope.grantSigner) },
+    paymentTokenDecimals,
     quote,
   };
   return {

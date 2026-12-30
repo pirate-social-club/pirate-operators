@@ -20,7 +20,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
 import { createHsdIssuanceScopeProofPort } from "../packages/community-names/hns-binding.ts";
-import { parseTldLabel } from "../packages/community-names/name-label.ts";
+import { formatShownTld, parseTldLabel } from "../packages/community-names/name-label.ts";
 import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
@@ -81,6 +81,12 @@ import {
   type VerifiedOperatorActor,
 } from "./pirate-operator-auth.ts";
 import {
+  createLoopbackOperatorRecheck,
+  parseOperatorRecheckClientConfig,
+  type OperatorRecheckClientConfig,
+  type OperatorRecheckResult,
+} from "./pirate-operator-recheck-client.ts";
+import {
   operatorClaimsApi,
   type OperatorClaimsAuthResult,
   type OperatorClaimsPricingState,
@@ -109,6 +115,8 @@ export const DEFAULT_INDEXER_INTERVAL_SECONDS = 15;
 const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
+  createLoopbackOperatorRecheck,
+  parseOperatorRecheckClientConfig,
   signEd25519ClaimAuthToken,
   signEd25519OperatorAuthToken,
   type ClaimAuthConfig,
@@ -116,6 +124,8 @@ export {
   type ClaimTokenIssuerConfig,
   type OperatorAuthConfig,
   type OperatorAuthTokenPayload,
+  type OperatorRecheckClientConfig,
+  type OperatorRecheckResult,
   type PirateNamesExtensionRoute,
   type VerifiedOperatorActor,
 };
@@ -301,6 +311,11 @@ export interface PirateClaimServerTldConfig {
   suggestRateLimit?: SuggestRateLimitConfig;
 }
 
+export interface PirateClaimServerOperatorClaimsConfig {
+  trustedOrigin: string;
+  recheck: OperatorRecheckClientConfig;
+}
+
 export interface PirateClaimServerConfig {
   host: string;
   port: number;
@@ -321,6 +336,7 @@ export interface PirateClaimServerConfig {
   submitterPrivateKey?: Hex;
   auth?: ClaimAuthConfig;
   operatorAuth?: OperatorAuthConfig;
+  operatorClaims?: PirateClaimServerOperatorClaimsConfig;
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
@@ -637,6 +653,38 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     operatorAuth = { audience, maxTokenLifetimeSeconds, clockSkewSeconds, issuers };
   }
 
+  let operatorClaims: PirateClaimServerOperatorClaimsConfig | undefined;
+  if (obj.operatorClaims !== undefined) {
+    const rawOpClaims = assertObject(obj.operatorClaims, "operatorClaims");
+    const trustedOrigin = typeof rawOpClaims.trustedOrigin === "string" ? rawOpClaims.trustedOrigin.trim() : "";
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(trustedOrigin);
+    } catch {
+      throw new Error("invalid_config: operatorClaims.trustedOrigin must be a valid http(s) origin");
+    }
+    if (parsedOrigin.origin !== trustedOrigin || (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:")) {
+      throw new Error("invalid_config: operatorClaims.trustedOrigin must be a canonical http(s) origin");
+    }
+    const rawRecheck = assertObject(rawOpClaims.recheck, "operatorClaims.recheck");
+    const recheckInput: OperatorRecheckClientConfig = {
+      upstreamUrl: String(rawRecheck.upstreamUrl ?? ""),
+      ...(typeof rawRecheck.upstreamCaFile === "string" ? { upstreamCaFile: rawRecheck.upstreamCaFile } : {}),
+      ...(typeof rawRecheck.upstreamCaPem === "string" ? { upstreamCaPem: rawRecheck.upstreamCaPem } : {}),
+      ...(typeof rawRecheck.caPem === "string" ? { caPem: rawRecheck.caPem } : {}),
+      upstreamServerName: String(rawRecheck.upstreamServerName ?? ""),
+      communityHost:
+        typeof rawRecheck.communityHost === "string" && rawRecheck.communityHost.trim()
+          ? rawRecheck.communityHost.trim()
+          : parsedOrigin.host,
+      serviceAuthToken: String(rawRecheck.serviceAuthToken ?? ""),
+      ...(typeof rawRecheck.path === "string" ? { path: rawRecheck.path } : {}),
+      ...(rawRecheck.timeoutMs !== undefined ? { timeoutMs: Number(rawRecheck.timeoutMs) } : {}),
+    };
+    parseOperatorRecheckClientConfig(recheckInput);
+    operatorClaims = { trustedOrigin, recheck: recheckInput };
+  }
+
   let hsd: HsdProofConfig | undefined;
   if (obj.hsd !== undefined) {
     hsd = parseHsd(obj.hsd, "hsd");
@@ -726,6 +774,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
     ...(auth ? { auth } : {}),
     ...(operatorAuth ? { operatorAuth } : {}),
+    ...(operatorClaims ? { operatorClaims } : {}),
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
@@ -763,11 +812,13 @@ export interface PirateOperatorClaimsServerOptions {
   auth?: OperatorAuthConfig;
   /** Optional custom operator authenticator (defaults to `createEd25519OperatorTokenVerifier`). */
   authenticate?: (request: Request) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
-  /** Required live permission recheck callback invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
-  recheckAuthorization: (
+  /** Private loopback HTTPS recheck client configuration (alternative to supplying `recheckAuthorization` directly). */
+  recheck?: OperatorRecheckClientConfig;
+  /** Required live permission recheck callback (or constructed from `recheck`) invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
+  recheckAuthorization?: (
     actor: VerifiedOperatorActor,
     request: Request,
-  ) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
+  ) => Promise<OperatorClaimsAuthResult | OperatorRecheckResult> | OperatorClaimsAuthResult | OperatorRecheckResult;
   /** Optional pricing state reader for GET responses (defaults to `"unknown"`). */
   readPricingState?: (
     tld: string,
@@ -896,7 +947,15 @@ export interface RunningClaimServer {
 
 export async function startPirateNameClaimServer(options: StartClaimServerOptions): Promise<RunningClaimServer> {
   const config = parseClaimServerConfig(options.config);
-  if (options.operatorClaims) {
+  const resolvedOperatorClaimsOpts: PirateOperatorClaimsServerOptions | undefined =
+    options.operatorClaims ??
+    (config.operatorClaims
+      ? {
+          trustedOrigin: config.operatorClaims.trustedOrigin,
+          recheck: config.operatorClaims.recheck,
+        }
+      : undefined);
+  if (resolvedOperatorClaimsOpts) {
     if (options.db) {
       throw new Error(
         "invalid_config: operatorClaims cannot be combined with an injected db; use a server-owned file-backed sqlitePath",
@@ -905,8 +964,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     if (!config.sqlitePath || config.sqlitePath === ":memory:") {
       throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
     }
-    if (typeof options.operatorClaims.recheckAuthorization !== "function") {
-      throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+    const hasCallback = typeof resolvedOperatorClaimsOpts.recheckAuthorization === "function";
+    const hasRecheckCfg = resolvedOperatorClaimsOpts.recheck !== undefined;
+    if (!hasCallback && !hasRecheckCfg) {
+      throw new Error("invalid_config: operatorClaims.recheck or operatorClaims.recheckAuthorization is required");
+    }
+    if (hasRecheckCfg) {
+      parseOperatorRecheckClientConfig(resolvedOperatorClaimsOpts.recheck!);
     }
   }
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
@@ -1452,13 +1516,18 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     };
 
     let operatorClaimsHandler: ((request: Request) => Promise<Response | null>) | undefined;
-    if (options.operatorClaims) {
+    if (resolvedOperatorClaimsOpts) {
       if (!fileBackedClaimsDbPath) {
         throw new Error("invalid_config: operatorClaims requires a server-owned file-backed sqlitePath");
       }
-      const opOpts = options.operatorClaims;
-      if (typeof opOpts.recheckAuthorization !== "function") {
-        throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+      const opOpts = resolvedOperatorClaimsOpts;
+      const recheckFn =
+        opOpts.recheckAuthorization ??
+        (opOpts.recheck
+          ? createLoopbackOperatorRecheck(opOpts.recheck, config.authorization.communityId)
+          : undefined);
+      if (typeof recheckFn !== "function") {
+        throw new Error("invalid_config: operatorClaims.recheck or operatorClaims.recheckAuthorization is required");
       }
       const resolvedOperatorAuth =
         opOpts.auth ??
@@ -1499,6 +1568,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 status: "authenticated",
                 actorId: verified.actorId,
                 rawActorId: verified.actorId,
+                sessionHash: "",
+                bindingId: "",
                 issuer: "",
                 role: verified.role,
                 ...(verified.delegatedTlds ? { delegatedTlds: verified.delegatedTlds } : {}),
@@ -1508,7 +1579,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 iat: nowSec(),
                 exp: nowSec() + 60,
               };
-        const rechecked = await opOpts.recheckAuthorization(actor, request);
+        const rechecked = await recheckFn(actor, request);
         if (rechecked.status !== "authenticated") return rechecked;
         // Re-verify token expiry after the async live permission recheck returns so a token
         // that expired while queued or during a slow recheck fails closed before BEGIN IMMEDIATE.
@@ -1725,7 +1796,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       service,
       services: servicesMap,
       claimWriter,
-      listTlds: () => tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
+      listTlds: () =>
+        tldEntries.map((e) => ({
+          tld: e.tld,
+          shownTld: formatShownTld(e.tld),
+          claimsEnabled: e.claimsEnabled,
+          order: e.order,
+        })),
       async setClaimsEnabled(targetTld: string, enabled: boolean) {
         return enqueueTldWrite(async () => {
           const normalized = targetTld.trim().toLowerCase();
@@ -1798,6 +1875,23 @@ async function runCli(): Promise<void> {
   };
   if (merged.hsd && typeof merged.hsd === "object" && !Array.isArray(merged.hsd) && process.env.PIRATE_CLAIM_HSD_API_KEY) {
     merged.hsd = { ...(merged.hsd as Record<string, unknown>), apiKey: process.env.PIRATE_CLAIM_HSD_API_KEY };
+  }
+  if (
+    merged.operatorClaims &&
+    typeof merged.operatorClaims === "object" &&
+    !Array.isArray(merged.operatorClaims) &&
+    process.env.PIRATE_OPERATOR_RECHECK_TOKEN
+  ) {
+    const rawOp = merged.operatorClaims as Record<string, unknown>;
+    if (rawOp.recheck && typeof rawOp.recheck === "object" && !Array.isArray(rawOp.recheck)) {
+      merged.operatorClaims = {
+        ...rawOp,
+        recheck: {
+          ...(rawOp.recheck as Record<string, unknown>),
+          serviceAuthToken: process.env.PIRATE_OPERATOR_RECHECK_TOKEN,
+        },
+      };
+    }
   }
   const config = parseClaimServerConfig(merged);
   const running = await startPirateNameClaimServer({ config });
