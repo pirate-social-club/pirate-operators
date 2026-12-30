@@ -3890,7 +3890,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         },
       ] satisfies OperatorPendingHashDelivery[]),
     );
-    const fetchR5_2 = vi.fn(async (input: RequestInfo | URL) => {
+    const reconciledPlans: string[] = [];
+    const fetchR5_2 = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
@@ -3901,6 +3902,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse(makeOverrides({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        reconciledPlans.push((JSON.parse(String(init?.body)) as OperatorWriteResumeRequest).planId);
         return jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409);
       }
       return jsonResponse({ error: "not_found" }, 404);
@@ -3926,6 +3928,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.textContent).toContain("Saved");
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain("att-tabB-live");
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain(tabBHash);
+    expect(reconciledPlans).not.toContain(tabBPlan);
     expect(readSave(sharedStorage).unacked).toEqual([expect.objectContaining({ transactionHash: tabBHash })]);
     expect(sharedStorage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
@@ -6060,7 +6063,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(signer.sendSpy).toHaveBeenCalledTimes(1);
     });
 
-    test.each(["preview", "decline"])("replacement chain stops when the original wallet returns during %s", async (phase) => {
+    test.each(["preview", "decline", "after decline"])("replacement chain stops when the original wallet returns during %s", async (phase) => {
       vi.useFakeTimers();
       const { state, mount, previews, writeStorage } = editor();
       let first!: (result: OperatorWalletSendResult) => void;
@@ -6079,10 +6082,15 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       await settle();
       findButtonByText(document.body, /^Save again$/u).click();
       await settle();
+      if (phase === "after decline") {
+        second({ status: "rejected" });
+        await settle();
+      }
       first({ status: "sent", transactionHash: TX_HASH_1 });
       await settle();
       if (phase === "preview") ready(jsonResponse(makeReady({ planId: TX_HASH_2 })));
-      else second({ status: "rejected" });
+      else if (phase === "decline") second({ status: "rejected" });
+      else findButtonByText(document.body, /^Save again$/u).click();
       await settle();
       expect(signer.sendSpy).toHaveBeenCalledTimes(phase === "preview" ? 1 : 2);
       expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: PLAN_ID, transactionHash: TX_HASH_1 });

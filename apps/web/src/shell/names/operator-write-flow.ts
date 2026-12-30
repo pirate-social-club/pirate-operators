@@ -881,6 +881,7 @@ export class OperatorWriteController {
     const uncertainReq = s.initialRequest;
     const uncertainPlanId = s.planId ?? s.supersededPlanId;
     const confirmedStep = s.saved;
+    const reviewedAttempt = s.run.prior;
 
     // Immediately supersede any previous run (cancels old prompt, switch, Check again, and poll).
     const run = this.newRun(s);
@@ -923,7 +924,7 @@ export class OperatorWriteController {
           stored.stepIndex === confirmedStep;
         const confirm = action.kind === "confirm" && sameStep && stored.state === "next_part";
         const replace = action.kind === "again" && sameStep && againReview && stored.request &&
-          (stored.state === "pending_send" || stored.state === "conflict") && !hasPendingReceipt(stored) &&
+          (stored.state === "pending_send" || stored.state === "conflict") && sameAttempt(stored, reviewedAttempt) &&
           sameBinding(againReview, stored.request.review) &&
           isStrictlyNewerBlock(againReview.safeBlockNumber,
             maxBlockNumber(stored.checkedBlockNumber, stored.request.review.safeBlockNumber));
@@ -1232,12 +1233,13 @@ export class OperatorWriteController {
       return;
     }
     if (this.deliveryTimers.has(tld)) return;
-    const active = this.sessions.get(tld);
-    const activeOwnedAttemptId =
-      active && active.pendingHash !== null && active.activeAttemptId !== null
-        ? active.activeAttemptId
-        : null;
-    const pending = this.store.inspect(tld).unacked.filter((d) => d.attemptId !== activeOwnedAttemptId);
+    const session = this.sessions.get(tld);
+    const { active, unacked } = this.store.inspect(tld);
+    // An unrelated observer cannot take over the current submitter's POST.
+    // A late wallet answer from our own session still needs immediate delivery.
+    const pending = unacked.filter((item) =>
+      item.attemptId !== active?.attemptId ||
+      (session?.activeAttemptId === item.attemptId && session.pendingHash === null));
     if (pending.length === 0) return;
 
     this.drainingTlds.add(tld);
@@ -1348,10 +1350,13 @@ export class OperatorWriteController {
     if (!request) return;
     this.callbacks.onSnapshot?.(s.tld, fresh);
     const check = validateReplacementSnapshot(request, fresh, s.stepCheckedBlock, s.baseline);
+    s.run.prior = this.store.inspect(s.tld).active;
     // Legacy data may still be checked explicitly, but never authorizes a new wallet call.
-    const applied = check.status === "applied" && (manual || Boolean(s.baseline));
-    s.newerReviewForAgain = check.status === "eligible" ? check.review : null;
-    s.newerChangesForAgain = check.status === "eligible" ? check.remainingChanges : null;
+    const awaitingReceipt = s.run.prior && s.run.prior.attemptId === s.activeAttemptId && hasPendingReceipt(s.run.prior);
+    const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
+    const eligible = check.status === "eligible" && !awaitingReceipt;
+    s.newerReviewForAgain = eligible ? check.review : null;
+    s.newerChangesForAgain = eligible ? check.remainingChanges : null;
     s.snapshotReadFailed = check.status === "incomplete";
     if (!applied && check.status !== "binding_changed") {
       this.callbacks.onStateChange();

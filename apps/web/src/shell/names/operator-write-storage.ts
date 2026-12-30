@@ -197,8 +197,10 @@ export class OperatorSaveStore {
 
   inspect(tld: string): SaveRecord {
     try {
-      const { raw, record, legacy } = this.read(tld);
-      if (legacy && (raw || record.active || record.unacked.length)) {
+      const { record, legacy } = this.read(tld);
+      // A lone pre-hash legacy attempt already occupies one key. Leave it
+      // untouched until its first transition, including while another tab owns it.
+      if (legacy && (record.unacked.length || this.storage.getItem(writeDeliveryQueueKey(tld)))) {
         try {
           if (this.persist(tld, record, false)) this.storage.removeItem(writeDeliveryQueueKey(tld));
         } catch { /* The legacy evidence is still readable. */ }
