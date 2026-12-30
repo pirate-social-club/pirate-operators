@@ -2036,7 +2036,9 @@ for (const [outcome, hops] of packedScanCases) {
       await expect(up).toHaveAttribute("aria-pressed", "true");
       await expect(votesGroup).toContainText("66");
     } else if (outcome === "opening-hangs") {
-      await page.clock.fastForward(901_000);
+      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+      await page.clock.fastForward(36_000);
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(up).toBeEnabled();
       await expect(votesGroup).toContainText("42");

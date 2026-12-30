@@ -190,8 +190,12 @@ test("second scan started while .eth marker is rotated still attaches retained l
     }
   });
   const signals: AbortSignal[] = [];
-  const verify = vi.fn((scope: { signal: AbortSignal }) => {
+  const cs: string[] = [];
+  let finishFirst!: (ok: boolean) => void;
+  const verify = vi.fn((scope: { signal: AbortSignal; csrf: string }) => {
     signals.push(scope.signal);
+    cs.push(scope.csrf);
+    if (signals.length === 1) return new Promise<boolean>(resolve => { finishFirst = resolve; });
     return new Promise<boolean>(() => {});
   });
 
@@ -207,11 +211,19 @@ test("second scan started while .eth marker is rotated still attaches retained l
 
   const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
   await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  // First scan starts and ends cleanly.
+  up()!.click();
+  await vi.waitFor(() => expect(signals).toHaveLength(1));
+  expect(cs[0]).toBe(firstCsrf);
+  finishFirst(false);
+  await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  // Rotate .eth marker before starting the SECOND scan.
   memberService.resumeNamedSession();
   expect(memberService.namedChatLease(firstCsrf)).toBeUndefined();
   up()!.click();
-  await vi.waitFor(() => expect(signals).toHaveLength(1));
-  expect(signals[0]!.aborted).toBe(false);
+  await vi.waitFor(() => expect(signals).toHaveLength(2));
+  expect(cs[1]).not.toBe(firstCsrf);
+  expect(signals[1]!.aborted).toBe(false);
   memberService.forgetNamedSession();
-  expect(signals[0]!.aborted).toBe(true);
+  expect(signals[1]!.aborted).toBe(true);
 });

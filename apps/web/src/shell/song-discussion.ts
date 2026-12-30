@@ -41,6 +41,8 @@ function raceAbort(promise: Promise<void>, signal: AbortSignal, limitMs: number)
   });
 }
 const actionLimit = 120_000;
+/** Answer limit for post-success read-back and retry preparation. */
+const readLimit = 35_000;
 const recheckLimit = 10_000;
 /** The server gives a scan fifteen minutes. The client ends and offers Try again at the same limit. */
 const scanLimit = 900_000;
@@ -63,7 +65,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type ScanEnd = (outcome: "done" | "ended" | "deadline" | "session" | "aborted", endedNotice?: string) => void;
   type Scope = {
     key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
-    attempting?: boolean; scanEnd?: ScanEnd; hidden?: boolean; restoreScanRead?: boolean;
+    attempting?: boolean; scanEnd?: ScanEnd; inScan?: boolean; readingBack?: boolean;
+    hidden?: boolean; restoreScanRead?: boolean;
     approved?: { command: Command; until: number };
   };
   let current: Scope | undefined;
@@ -195,6 +198,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       scope.stop.signal.removeEventListener("abort", onScopeAbort);
       stop.abort(reason);
       scope.attempting = false;
+      scope.inScan = false;
+      scope.readingBack = false;
       setBusy(scope, false);
     };
     const onScopeAbort = () => {
@@ -210,6 +215,16 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
       if (active(scope)) {
         scope.approved = undefined;
+        if (scope.readingBack) {
+          scope.readingBack = false;
+          setData(undefined);
+          setVotesUnavailable(false);
+          if (!draft().uncertain?.length && !feedback().offPageId)
+            setNotice("This action expired. Please try again.");
+          else setNotice(readFailure());
+          finish("deadline");
+          return;
+        }
         // A vote expires outright. Keep a composer scoped to this sign-in
         // so a fresh read can still find its parent without authorizing a send.
         if (guest?.intent.kind === "vote" && joining === guest) {
@@ -229,12 +244,20 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         scope.scanEnd("aborted");
         return;
       }
+      if (scope.readingBack) {
+        scope.readingBack = false;
+        setData(undefined);
+        setVotesUnavailable(false);
+        expire();
+        return;
+      }
       if (guest || !songVote() || draft().readback) expire();
       else finish("aborted");
     };
     const hideAttempt = () => {
-      // Switching to the verifier app can fire pagehide on mobile browsers; keep an active scan alive.
-      if (!scope.scanEnd) cancel();
+      // Switching to the verifier app can fire pagehide on mobile browsers; keep an active scan alive,
+      // but end pre-scan preparation on Back/pagehide through the same endScan.
+      if (!scope.inScan) cancel();
     };
     const current = () => {
       if (signal.aborted || !active(scope)) return false;
@@ -596,7 +619,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const hide = () => {
         if (!active(scope)) return;
         scope.hidden = true;
-        if (scope.scanEnd) return;
+        if (scope.inScan) return;
         const hadView = !!songVote() || votesHeld();
         const idle = !scope.attempting;
         scope.approved = undefined;
@@ -628,7 +651,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const reveal = () => {
         if (document.visibilityState === "hidden") return;
         scope.hidden = false;
-        if (scope.restoreScanRead && active(scope) && !scope.attempting && !scope.scanEnd && !busy() && !songVote() && !votesHeld()) {
+        if (scope.restoreScanRead && active(scope) && !scope.attempting && !scope.scanEnd && !busy()) {
           scope.restoreScanRead = false;
           startBoundedRefresh(scope);
         }
@@ -809,7 +832,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     return pending ?? Object.freeze({ ...action, communityId, authorId, requestId: storedId ?? crypto.randomUUID() });
   };
 
-  async function authorize(attempt: Attempt, next: Command, rerun?: () => Promise<void>) {
+  async function authorize(attempt: Attempt, next: Command, rerun?: (nextAttempt: Attempt) => Promise<void>) {
     const { scope, current, signal } = attempt;
     const verify = props.integrations?.verifySongEngagement;
     if (!verify) return verified();
@@ -843,11 +866,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (scanDone) return;
       scanDone = true;
       if (scope.scanEnd === endScan) scope.scanEnd = undefined;
+      scope.inScan = false;
       leaseSignal?.removeEventListener("abort", onLeaseAbort);
       scope.approved = undefined;
       if (outcome === "done") {
-        // Keep the mounted form while refreshAction reads back fresh server state and sends.
-        attempt.allow(actionLimit);
+        // Keep the mounted form while refreshAction reads back fresh server state (bounded to 35 s).
+        scope.readingBack = true;
+        attempt.allow(readLimit);
         return;
       }
       setData(undefined);
@@ -860,16 +885,52 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
     };
 
-    const retry = rerun ? async () => {
-      if (!active(scope)) return;
+    const retry = rerun ? async (retrySignal?: AbortSignal) => {
+      if (!active(scope) || busy() || scope.attempting || scope.scanEnd || retrySignal?.aborted) return;
       flush();
       setNotice("");
-      if (!songVote()) {
-        await load("retry");
-        flush();
+      const nextAttempt = begin(scope, Date.now() + readLimit);
+      let prepDone = false;
+      const endPrep: ScanEnd = (outcome, endedNotice) => {
+        if (prepDone) return;
+        prepDone = true;
+        if (scope.scanEnd === endPrep) scope.scanEnd = undefined;
+        retrySignal?.removeEventListener("abort", onPrepCancel);
+        scope.approved = undefined;
+        setData(undefined);
+        setVotesUnavailable(false);
+        if (endedNotice && active(scope)) setNotice(endedNotice);
+        nextAttempt.finish(outcome);
+        if (outcome !== "session" && active(scope)) {
+          if (scope.hidden || document.visibilityState === "hidden") scope.restoreScanRead = true;
+          startBoundedRefresh(scope, endedNotice);
+        }
+      };
+      const onPrepCancel = () => {
+        if (scope.scanEnd) scope.scanEnd("aborted");
+        else endPrep("aborted");
+      };
+      scope.scanEnd = endPrep;
+      retrySignal?.addEventListener("abort", onPrepCancel, { once: true });
+      try {
+        if (!songVote()) {
+          await read(scope, "retry", false, nextAttempt);
+          flush();
+        }
+        if (!nextAttempt.current() || retrySignal?.aborted) {
+          endPrep("aborted");
+          return;
+        }
+        if (!songVote()) {
+          nextAttempt.finish("ended");
+          return;
+        }
+        await rerun(nextAttempt);
+      } finally {
+        retrySignal?.removeEventListener("abort", onPrepCancel);
+        if (scope.scanEnd === endPrep) scope.scanEnd = undefined;
+        nextAttempt.finish();
       }
-      if (!active(scope) || !songVote()) return;
-      await rerun();
     } : undefined;
     const onDismiss = () => {
       if (!active(scope) || scope.attempting || scope.scanEnd) return;
@@ -889,6 +950,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           return false;
         }
       }
+      scope.inScan = true;
       const checked = await verify(Object.freeze({
         communityId: next.communityId, postId: post()!, authorId: next.authorId,
         get csrf() { return props.session?.csrf ?? session.csrf; },
@@ -904,7 +966,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       }
       endScan("done");
       const fresh = await refreshAction(attempt, next);
+      scope.readingBack = false;
       if (!fresh || !current()) return false;
+      attempt.allow(actionLimit);
       if (verified()) return true;
     } catch (error) {
       if (!current()) {
@@ -960,15 +1024,17 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     },
   );
 
-  async function request(intent?: Intent, until = Date.now() + actionLimit) {
+  async function request(intent?: Intent, until = Date.now() + actionLimit, existing?: Attempt) {
     const scope = current;
-    if (!scope || !active(scope) || !songVote() || busy()) return;
+    if (!scope || !active(scope) || !songVote() || (!existing && busy())) return;
     if (!thread() && !(intent?.kind === "vote" && intent.commentId === null)) return;
     // A fresh tap may arrive before the interrupted sign-in callback.
     if (joining && (Date.now() >= joining.until || (joining.interrupted && props.session))) joining = undefined;
     if (joining) return;
+    const actionLocked = (existing ? false : busy()) || props.sessionPending || props.settling ||
+      !!props.session?.blocked || (!verified() && !canJoin());
     // Verification may unlock the current draft. Only Send can submit it.
-    if (intent ? locked() : !pendingComment() || missingParent() || !canJoin()) return;
+    if (intent ? actionLocked : !pendingComment() || missingParent() || !canJoin()) return;
     if (!props.session) {
       if (!intent) return;
       const attempt: Join = { song: song(), intent, pages: scope.pages, until };
@@ -981,13 +1047,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       return;
     }
     scope.approved = undefined;
-    const attempt = begin(scope, until);
+    const attempt = existing ?? begin(scope, until);
     try {
       if (!attempt.current()) return;
       if (!intent) {
         const pending = pendingComment();
-        if (pending && await authorize(attempt, pending, () => request()) && attempt.current() &&
-            pendingComment() === pending && permitted(pending))
+        if (pending && await authorize(attempt, pending, nextAttempt => request(undefined, undefined, nextAttempt)) &&
+            attempt.current() && pendingComment() === pending && permitted(pending))
           scope.approved = { command: pending, until: Date.now() + actionLimit };
         return;
       }
@@ -999,7 +1065,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return;
       }
       const next = intent.kind === "vote" ? command({ ...intent, version: before.voteVersion }) : undefined;
-      if (next && (!await authorize(attempt, next, () => request(intent)) || !attempt.current())) return;
+      if (next && (!await authorize(attempt, next, nextAttempt => request(intent, undefined, nextAttempt)) || !attempt.current())) return;
       // Only Cancel can leave a saved reply whose parent has disappeared.
       if (intent.kind === "compose" && missingParent() && text()) return;
       const fresh = row();
@@ -1010,17 +1076,22 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         focus();
       } else if (next?.kind === "vote") {
         if (fresh.voteVersion !== next.version) setNotice("Your vote has changed since this request.");
-        else if (fresh.viewerVote !== next.vote) await send(attempt, next);
+        else if (fresh.viewerVote !== next.vote) {
+          if (existing) attempt.allow(actionLimit);
+          await send(attempt, next);
+        }
       }
     } finally {
-      attempt.finish();
+      if (!existing) attempt.finish();
     }
   }
-  async function change(action: Action) {
+  async function change(action: Action, existing?: Attempt) {
     const scope = current;
-    if (!scope || !active(scope) || locked() || !canDraft()) return;
+    const actionLocked = (existing ? false : busy()) || props.sessionPending || props.settling ||
+      !!props.session?.blocked || (!verified() && !canJoin());
+    if (!scope || !active(scope) || actionLocked || !canDraft()) return;
     if (!verified() && (action.kind !== "comment" || pendingComment())) return;
-    const attempt = begin(scope, Date.now() + actionLimit);
+    const attempt = existing ?? begin(scope, Date.now() + actionLimit);
     try {
       const slot = action.kind === "comment"
         ? await pendingCommentSlot(props.communityId, post()!, props.session!.authorId, action) : undefined;
@@ -1036,16 +1107,17 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       // A separate Verify tap unlocks only this exact retry. It never sends.
       const approved = scope.approved?.command === next && Date.now() < scope.approved.until;
       scope.approved = undefined;
-      if ((!approved && !await authorize(attempt, next, () => change(action))) || !attempt.current()) return;
+      if ((!approved && !await authorize(attempt, next, nextAttempt => change(action, nextAttempt))) || !attempt.current()) return;
       // An earlier Verify tap cannot vouch for membership at the later Send.
       // Without a hook, refresh reply and moderation targets before retrying.
       const needsRow = next.kind === "comment" ? next.parentId !== null : next.kind !== "vote";
       if (retrying && (approved || (needsRow && !props.integrations?.verifySongEngagement)) &&
           !await refreshAction(attempt, next)) return;
       if (!attempt.current() || (pending && !draft().uncertain?.includes(next))) return;
+      if (existing) attempt.allow(actionLimit);
       await send(attempt, next, slot);
     } finally {
-      attempt.finish();
+      if (!existing) attempt.finish();
     }
   }
   return {

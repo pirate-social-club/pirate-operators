@@ -107,8 +107,8 @@ export interface ShellIntegrations {
     current: () => boolean;
     /** Aborts when the member leaves the song, signs out, is blocked, or changes account. */
     pageSignal?: AbortSignal;
-    /** Re-runs the member's original action under a fresh bounded attempt. */
-    retry?: () => Promise<void>;
+    /** Re-runs the member's original action under one bounded attempt from the first moment. */
+    retry?: (signal?: AbortSignal) => Promise<void>;
     /** Refreshes the song when a lingering expired or refused sheet is dismissed. */
     onDismiss?: () => void;
   }>) => Promise<boolean>;

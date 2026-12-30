@@ -27,6 +27,20 @@ const scanLimit = 900_000;
 /** An app that opens covers the page well before this, as for a prize. */
 const appOpenLimit = 2500;
 
+class OpenRefused extends Error {}
+
+function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 async function renderQr(url: string) {
   const { default: QRCode } = await import("qrcode");
   return QRCode.toDataURL(url, { width: 672, margin: 2 });
@@ -107,6 +121,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     // The submitting tap owns the deadline, including lazy loading and readback.
     let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelUntil = Infinity;
+    let openedOnServer = false;
     let settled = false;
 
     const cleanupActive = () => {
@@ -155,11 +170,18 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       settled = true;
       cleanupActive();
       const sheetStop = new AbortController();
+      let prepStop: AbortController | undefined;
       const close = () => {
         if (lingering?.close !== close) return;
+        prepStop?.abort();
+        prepStop = undefined;
         closeSheet();
       };
-      const detach = () => { sheetStop.abort(); };
+      const detach = () => {
+        // Handing off to the new verify(): detach lingering listeners without aborting the retry attempt.
+        prepStop = undefined;
+        sheetStop.abort();
+      };
       lingering = { detach, close };
       scope.pageSignal?.addEventListener("abort", close, { once: true, signal: sheetStop.signal });
       if (source === "member") window.addEventListener("pirate-address-lost", close, { once: true, signal: sheetStop.signal });
@@ -172,13 +194,28 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         scope.onDismiss?.();
       };
       const retryLingering = () => {
-        if (lingering?.close !== close) return;
+        if (lingering?.close !== close || activeScan || prepStop) return;
         const attemptToken = ++retryToken;
+        const stop = prepStop = new AbortController();
         setShowingCode(false);
         setStep("waiting");
         setSheetGen(value => value + 1);
+        const cancelPrep = () => {
+          stop.abort();
+          if (lingering?.close === close) close();
+        };
+        // Cancel during retry preparation aborts the retry attempt through endScan, never calling onDismiss().
+        handlers = {
+          cancel: cancelPrep,
+          dismiss: cancelPrep,
+          retry: noop,
+          showCode: noop,
+          hideCode: noop,
+          canOpen: () => false,
+        };
         if (scope.retry) {
-          void scope.retry().finally(() => {
+          void scope.retry(stop.signal).finally(() => {
+            if (prepStop === stop) prepStop = undefined;
             if (retryToken === attemptToken && !activeScan && lingering?.close === close) close();
           });
         } else {
@@ -235,6 +272,10 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
 
     const cancel = () => {
       if (settled || controller.signal.aborted) return;
+      if (!openedOnServer) {
+        abandon();
+        return;
+      }
       controller.abort();
       clearTimeout(poll);
       clearTimeout(roundTimer);
@@ -296,9 +337,11 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       if (asking !== question || controller.signal.aborted || !scope.current()) return;
       if (status === 401) return fail(new DiscussionSessionExpired());
       if (status === 200 && body?.state === "complete") return complete();
-      const pending = status === 200 && body?.state === "pending";
-      const unanswered = !body || status >= 500 || [408, 425, 429].includes(status) ||
-        (status === 409 && body.error === "verification_pending");
+      const pending = status === 200 && body?.state === "complete" ? false : status === 200 && body?.state === "pending";
+      const permanent = status >= 400 && status < 500 && ![408, 425, 429].includes(status) &&
+        !(status === 409 && body?.error === "verification_pending");
+      const unanswered = !permanent && (!body || status >= 500 || [408, 425, 429].includes(status) ||
+        (status === 409 && body?.error === "verification_pending"));
       if (!pending && !unanswered) {
         if (body?.error === "verification_changed") return holdSheet("expired", false);
         if (body?.error === "verification_refused") return holdSheet("unchecked", true);
@@ -309,22 +352,55 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     };
 
     const open = async () => {
-      if (!await ensureMarker(controller.signal)) {
-        if (controller.signal.aborted || !scope.current()) return;
-        throw new Error("Verification unavailable");
+      let openSettled = false;
+      const sheetPromise = waiting()
+        ? Promise.resolve(waiting()!)
+        : import("../verification/verify-sheet.tsx").then(({ VerifySheet }) => ({ VerifySheet }));
+      if (!waiting()) {
+        void sheetPromise.then(loaded => {
+          if (!openSettled && !controller.signal.aborted && scope.current() && !waiting()) {
+            setScan(undefined);
+            setQrSrc(undefined);
+            setShowingCode(false);
+            setStep("waiting");
+            setSheetGen(value => value + 1);
+            setWaiting(loaded);
+          }
+        }, () => {});
       }
-      const response = await request("open", controller.signal);
-      if (controller.signal.aborted || !scope.current()) return;
-      if (response.status === 401) throw new DiscussionSessionExpired();
-      if (response.status !== 200)
-        throw await commentWait(response) ?? new Error("Verification unavailable");
-      const result = await response.json();
+      const openStop = new AbortController();
+      const abortOpen = () => openStop.abort();
+      controller.signal.addEventListener("abort", abortOpen, { once: true });
+      const openTimer = setTimeout(() => openStop.abort("timeout"), answerLimit);
+      let result: { state?: unknown; launchUrl?: unknown };
+      try {
+        if (!await ensureMarker(openStop.signal)) {
+          if (controller.signal.aborted || !scope.current()) return;
+          throw new Error("Verification unavailable");
+        }
+        const response = await raceSignal(request("open", openStop.signal), openStop.signal);
+        if (controller.signal.aborted || !scope.current()) return;
+        if (response.status === 401) throw new DiscussionSessionExpired();
+        if (response.status !== 200) {
+          const wait = await commentWait(response);
+          if (wait) throw wait;
+          if (response.status >= 400 && response.status < 500 && ![408, 425, 429].includes(response.status))
+            throw new OpenRefused("Verification refused");
+          throw new Error("Verification unavailable");
+        }
+        result = await raceSignal(response.json(), openStop.signal);
+      } finally {
+        openSettled = true;
+        clearTimeout(openTimer);
+        controller.signal.removeEventListener("abort", abortOpen);
+      }
       if (controller.signal.aborted || !scope.current()) return;
       // An active membership completes at open, without showing a scan or polling.
       if (result.state === "complete") return complete();
       if (result.state !== "pending") throw new Error("Invalid verification response");
+      openedOnServer = true;
       const [{ VerifySheet }, presentation] = await Promise.all([
-        import("../verification/verify-sheet.tsx"),
+        sheetPromise,
         fixture?.simulateOpenApp && import("./song-scan.ts"),
       ]);
       if (controller.signal.aborted || !scope.current()) return;
@@ -361,7 +437,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     };
     void open().catch((error: unknown) => {
       if (controller.signal.aborted) return;
-      if (hadSheet && !(error instanceof DiscussionSessionExpired) && !(error instanceof CommentWait)) {
+      if (hadSheet && !(error instanceof DiscussionSessionExpired) && !(error instanceof CommentWait) && !(error instanceof OpenRefused)) {
         holdSheet("unchecked", true);
         return;
       }
@@ -423,8 +499,10 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
           if (currentStep === "expired" || currentStep === "unchecked") return { step: currentStep };
           return { step: currentStep, method: "palm" };
         };
+        const defaultDevice = (): VerifyDevice =>
+          fixture?.device ?? (!deviceRunsVerifierApp() ? "desktop" : verifierAppStore() === "google" ? "android" : "iphone");
         return (
-          <VerifySheet device={scan()?.device ?? fixture?.device ?? "desktop"} qrSrc={qrSrc()}
+          <VerifySheet device={scan()?.device ?? defaultDevice()} qrSrc={qrSrc()}
             locale={liveStatusLocale()} state={sheetState()}
             gettingApp={gettingApp()} onGetApp={getApp}
             showingCode={showingCode()} onShowCode={scan() ? () => handlers.showCode() : undefined}

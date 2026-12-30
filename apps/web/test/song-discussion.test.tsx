@@ -1396,3 +1396,368 @@ test.each(["pending-read", "failed-read"] as const)(
     }
   },
 );
+
+test("Cancel during Try again preparation stops the attempt and never sends afterwards", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0, opens = 0;
+    let releasePrepRead!: () => void;
+    const prepRead = new Promise<void>(resolve => { releasePrepRead = resolve; });
+    const writes: Record<string, unknown>[] = [];
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") {
+          opens++;
+          return Response.json(opens === 1
+            ? { state: "pending", launchUrl: "veros://verify?action=verify" }
+            : { state: "complete" });
+        }
+        if (body.verification === "poll")
+          return Response.json({ error: "verification_changed" }, { status: 409 });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        return Response.json({ requestId: body.requestId, targetId: postId });
+      }
+      reads++;
+      if (reads === 2) return new Response(null, { status: 502 });
+      if (reads === 3) {
+        // Deliberately ignore abort signal to prove late resolution after Cancel never sends.
+        await prepRead;
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verified" },
+          score: 12, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: 12, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+    await vi.waitFor(() => expect(reads).toBe(2));
+    dialogButton("Try again")!.click();
+    await vi.waitFor(() => expect(reads).toBe(3));
+    await vi.waitFor(() => expect(dialogButton("Cancel")).toBeTruthy());
+    dialogButton("Cancel")!.click();
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    releasePrepRead();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(opens).toBe(1);
+    expect(writes).toEqual([]);
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["cancel", "back", "deadline"] as const)(
+  "%s during Try again preparation frees the action without permanent lock", async mode => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      let reads = 0, opens = 0;
+      const writes: Record<string, unknown>[] = [];
+      const transport: typeof fetch = async (_path, options) => {
+        if (options?.method === "POST") {
+          const body = JSON.parse(String(options.body));
+          if (body.verification === "open") {
+            opens++;
+            return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+          }
+          if (body.verification === "poll")
+            return Response.json({ error: "verification_changed" }, { status: 409 });
+          if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+          writes.push(body);
+          return Response.json({ requestId: body.requestId, targetId: postId });
+        }
+        reads++;
+        if (reads === 2) return new Response(null, { status: 502 });
+        if (reads === 3) {
+          return new Promise<Response>((_resolve, reject) => {
+            options?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+          });
+        }
+        return Response.json({
+          communityId, postId, viewer: { authorId, access: "verify" },
+          score: reads === 1 ? 10 : 55, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+        });
+      };
+      vi.stubGlobal("fetch", transport);
+      const host = document.body.appendChild(document.createElement("div"));
+      dispose = render(() => {
+        const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+        return <>
+          <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+            feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+            study karaoke publisher={false} canSignIn rewards={false} offers={null}
+            session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+            integrations={{ version: 1, verifySongEngagement: verification.verify }}
+            context={() => { throw new Error("unexpected feature"); }}
+            onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+          <verification.Sheet />
+        </>;
+      }, host);
+      const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+      const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+        .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+      await vi.waitFor(() => expect(reads).toBe(2));
+      dialogButton("Try again")!.click();
+      await vi.waitFor(() => expect(reads).toBe(3));
+      await vi.waitFor(() => expect(dialogButton("Cancel")).toBeTruthy());
+      if (mode === "cancel") {
+        dialogButton("Cancel")!.click();
+      } else if (mode === "back") {
+        window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+        window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      } else {
+        await vi.advanceTimersByTimeAsync(35_000);
+      }
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain("55");
+      expect(opens).toBe(1);
+      expect(writes).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("open() shows Cancel at once while hanging and frees the action after 35 seconds or Cancel", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let opens = 0;
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") {
+          opens++;
+          return new Promise<Response>(() => {});
+        }
+        return Response.json({ state: "cancelled" });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: 14, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    // Round 1: Cancel appears at once while open() hangs; 35s timeout closes sheet and frees action.
+    up()!.click();
+    await vi.waitFor(() => expect(dialogButton("Cancel")).toBeTruthy());
+    expect(opens).toBe(1);
+    await vi.advanceTimersByTimeAsync(35_000);
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    // Round 2: tapping Cancel while open() hangs closes sheet and frees action immediately.
+    up()!.click();
+    await vi.waitFor(() => expect(dialogButton("Cancel")).toBeTruthy());
+    expect(opens).toBe(2);
+    dialogButton("Cancel")!.click();
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["account_blocked", "membership_inactive"] as const)(
+  "403 %s on Try again open() closes the sheet at once", async code => {
+    let opens = 0, blocked = false;
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") {
+          opens++;
+          if (opens === 1) return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+          blocked = true;
+          return Response.json({ error: code }, { status: 403 });
+        }
+        if (body.verification === "poll") return Response.json({ error: "verification_changed" }, { status: 409 });
+        return Response.json({ state: "cancelled" });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: blocked ? "blocked" : "verify" },
+        score: 8, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+    dialogButton("Try again")!.click();
+    await vi.waitFor(() => expect(opens).toBe(2));
+    await vi.waitFor(() => expect(dialog()).toBeNull());
+    await vi.waitFor(() => expect(host.textContent).toContain("You can’t vote or comment here."));
+  },
+);
+
+test("stalled read-back after scan success ends after 35 seconds with notice, freed action, and no stale scores", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    const writes: Record<string, unknown>[] = [];
+    vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+      if (options.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        writes.push(body);
+        return Response.json({ requestId: body.requestId, targetId: postId });
+      }
+      reads++;
+      if (reads === 2) {
+        return new Promise<Response>((_resolve, reject) => {
+          options.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: reads === 1 ? "verify" : "verified" },
+        score: reads === 1 ? 10 : 88, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+        integrations={{ version: 1, verifySongEngagement: async () => true }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const retryComments = () => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(button => button.textContent?.trim() === "Retry comments");
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(reads).toBe(2));
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(() => expect(retryComments()?.disabled).toBe(false));
+    expect(up()).toBeNull();
+    expect(host.textContent).toContain("This action expired. Please try again.");
+    expect(writes).toEqual([]);
+    retryComments()!.click();
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("88");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("scan ended while hidden re-reads on return by visibilitychange even after hidden read succeeded", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => visibility });
+  try {
+    let reads = 0;
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+        return Response.json({ state: "pending" });
+      }
+      reads++;
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: reads === 1 ? 7 : reads === 2 ? 44 : 99, viewerVote: null, voteVersion: 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    // Scan expires while hidden and hidden background refresh succeeds with score 44.
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(900_000);
+    await vi.waitFor(() => expect(reads).toBe(2));
+    await vi.waitFor(() => expect(host.textContent).toContain("44"));
+    // Returning by visibilitychange alone must still read fresh (score 99).
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(reads).toBe(3));
+    await vi.waitFor(() => expect(host.textContent).toContain("99"));
+  } finally {
+    delete (document as unknown as { visibilityState?: DocumentVisibilityState }).visibilityState;
+    vi.useRealTimers();
+  }
+});
