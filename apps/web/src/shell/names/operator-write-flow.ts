@@ -53,6 +53,78 @@ export interface OperatorWriteBaseline {
   }[];
 }
 
+export function buildWriteBaseline(
+  changes: OperatorWritePreviewRequest["changes"],
+  policy: OperatorPolicyResponse | null,
+  overrides: OperatorOverridesResponse | null,
+): OperatorWriteBaseline {
+  const baseline: {
+    royaltyBps?: number | null;
+    salesEnabled?: boolean | null;
+    tiers?: readonly {
+      readonly length: number;
+      readonly primaryPrice: string;
+      readonly annualRenewalPrice: string;
+    }[];
+    premiums?: readonly {
+      readonly label: string;
+      readonly hasPremiumPrice: boolean;
+      readonly primaryPrice: string | null;
+      readonly annualRenewalPrice: string | null;
+      readonly isBlocked: boolean;
+      readonly reservedFor: string | null;
+    }[];
+    reservations?: readonly {
+      readonly label: string;
+      readonly isBlocked: boolean;
+      readonly reservedFor: string | null;
+      readonly hasPremiumPrice: boolean;
+    }[];
+  } = {};
+  if (changes.royaltyBps !== undefined) {
+    baseline.royaltyBps = policy?.royaltyBps ?? null;
+  }
+  if (changes.salesEnabled !== undefined) {
+    baseline.salesEnabled = policy?.salesEnabled ?? null;
+  }
+  if (changes.tiers !== undefined && policy?.lengthPrices) {
+    baseline.tiers = policy.lengthPrices.map((p) => ({
+      length: p.length,
+      primaryPrice: p.primaryPrice,
+      annualRenewalPrice: p.annualRenewalPrice,
+    }));
+  }
+  if (changes.premiums && changes.premiums.length > 0) {
+    baseline.premiums = changes.premiums.map((p) => {
+      const orig = overrides?.overrides.find(
+        (o) => o.label.toLowerCase() === p.label.toLowerCase(),
+      );
+      return {
+        label: p.label,
+        hasPremiumPrice: orig?.hasPremiumPrice ?? false,
+        primaryPrice: orig?.primaryPrice ?? null,
+        annualRenewalPrice: orig?.annualRenewalPrice ?? null,
+        isBlocked: orig?.isBlocked ?? false,
+        reservedFor: orig?.reservedFor ?? null,
+      };
+    });
+  }
+  if (changes.reservations && changes.reservations.length > 0) {
+    baseline.reservations = changes.reservations.map((r) => {
+      const orig = overrides?.overrides.find(
+        (o) => o.label.toLowerCase() === r.label.toLowerCase(),
+      );
+      return {
+        label: r.label,
+        isBlocked: orig?.isBlocked ?? false,
+        reservedFor: orig?.reservedFor ?? null,
+        hasPremiumPrice: orig?.hasPremiumPrice ?? false,
+      };
+    });
+  }
+  return baseline;
+}
+
 export interface OperatorCurrentAttemptRecord {
   readonly attemptId: string;
   readonly tld: string;
@@ -124,7 +196,9 @@ export interface OperatorWriteControllerOptions {
   readonly readFreshSnapshot?: (tld: string) => Promise<FreshTldSnapshot>;
   readonly onSnapshot?: (tld: string, snapshot: FreshTldSnapshot) => void;
   readonly onStateChange: () => void;
-  readonly onSaveCompleted: (tld: string, request: OperatorWritePreviewRequest | null) => void;
+  readonly onSaveCompleted: (
+    tld: string, request: OperatorWritePreviewRequest | null, confirmedBaseline?: OperatorWriteBaseline,
+  ) => void;
   readonly onSaveConflict: (tld: string) => void;
   readonly onBlockedPrice: (
     tld: string,
@@ -439,6 +513,13 @@ function areTouchedFieldsStillCompatible(
         curHasPremium === orig.hasPremiumPrice;
       if (matchesOrig) continue;
       const reqClaimant = reqRes.claimant?.toLowerCase() ?? null;
+      // Removing a blocked operator hold clears the block before releasing the same label.
+      if (reqClaimant === null && orig.isBlocked && orig.hasPremiumPrice &&
+          origReserved === request.review.operator.toLowerCase() && curReserved === origReserved &&
+          !curBlocked && !curHasPremium && cur?.primaryPrice === null && cur.annualRenewalPrice === null &&
+          request.changes.premiums?.some((p) => p.label.toLowerCase() === orig.label.toLowerCase() && p.price === null)) {
+        continue;
+      }
       const matchesReq =
         curReserved === reqClaimant &&
         curHasPremium === orig.hasPremiumPrice &&
@@ -585,8 +666,7 @@ interface TldSaveSession {
   /** Plan ID that Save again must NOT reuse (Rule 4). */
   supersededPlanId: string | null;
   /** Fresh review on a strictly newer safe block of the same binding, enabling Save again (Clarification A). */
-  newerReviewForAgain: OperatorWriteReview | null;
-  newerChangesForAgain: OperatorWritePreviewRequest["changes"] | null;
+  replacement: (OperatorWritePreviewRequest & { baseline: OperatorWriteBaseline }) | null;
   /** Actual server checkedBlock.number for the current/uncertain step (floor for Save again). */
   stepCheckedBlock: string | null;
   snapshotReadFailed: boolean;
@@ -668,7 +748,7 @@ export class OperatorWriteController {
       saved: s.saved,
       wallet: s.walletLabel,
       banner,
-      canSaveAgain: s.phase === "unsure" && s.newerReviewForAgain !== null && s.initialRequest !== null,
+      canSaveAgain: s.phase === "unsure" && s.replacement !== null && s.initialRequest !== null,
       snapshotReadFailed: s.phase === "unsure" && s.snapshotReadFailed,
     };
   }
@@ -678,7 +758,7 @@ export class OperatorWriteController {
     if (!s) return;
     s.sheetOpen = true;
     this.callbacks.onStateChange();
-    if (s.phase === "unsure" && s.newerReviewForAgain === null && s.unsureSnapshotTimer === undefined) {
+    if (s.phase === "unsure" && s.replacement === null && s.unsureSnapshotTimer === undefined) {
       void this.pollUnsureSnapshot(s, s.run, 0);
     }
   }
@@ -854,7 +934,7 @@ export class OperatorWriteController {
       ) {
         s.sheetOpen = true;
         this.callbacks.onStateChange();
-        if (s.phase === "unsure" && s.newerReviewForAgain === null && s.unsureSnapshotTimer === undefined) {
+        if (s.phase === "unsure" && s.replacement === null && s.unsureSnapshotTimer === undefined) {
           void this.pollUnsureSnapshot(s, s.run, 0);
         }
         return;
@@ -863,7 +943,7 @@ export class OperatorWriteController {
     } else if (action.kind === "confirm") {
       if (!s || s.phase !== "next" || !s.planId) return;
     } else if (action.kind === "again") {
-      if (!s || s.phase !== "unsure" || !s.newerReviewForAgain || !s.initialRequest) return;
+      if (!s || s.phase !== "unsure" || !s.replacement || !s.initialRequest) return;
     } else {
       if (!s || this.hasPostSendActivity(s)) return;
     }
@@ -876,9 +956,8 @@ export class OperatorWriteController {
     }
 
     const expectedAttemptId = s.activeAttemptId;
-    const againReview = action.kind === "again" ? s.newerReviewForAgain : null;
-    const againChanges = action.kind === "again" ? s.newerChangesForAgain : null;
-    const uncertainReq = s.initialRequest;
+    const replacement = action.kind === "again" ? s.replacement : null;
+    const againReview = replacement?.review;
     const uncertainPlanId = s.planId ?? s.supersededPlanId;
     const confirmedStep = s.saved;
     const reviewedAttempt = s.run.prior;
@@ -892,7 +971,7 @@ export class OperatorWriteController {
     s.sheetOpen = true;
     s.phase = "preparing";
     if (action.kind === "again") {
-      s.newerReviewForAgain = null;
+      s.replacement = null;
       s.unsureStepIndex = null;
       s.pendingHash = null;
       s.pendingStepIndex = null;
@@ -940,13 +1019,14 @@ export class OperatorWriteController {
       }
 
       if (action.kind === "again") {
-        if (!againReview || !uncertainReq) {
+        if (!againReview || !replacement) {
           this.releaseSaveLock(s);
           s.phase = "changed";
           this.callbacks.onStateChange();
           return;
         }
-        s.initialRequest = { review: againReview, changes: againChanges ?? uncertainReq.changes };
+        s.initialRequest = { review: againReview, changes: replacement.changes };
+        s.baseline = replacement.baseline;
         s.supersededPlanId = uncertainPlanId ?? s.supersededPlanId;
         s.planId = null;
         await this.runPreview(s, run);
@@ -1053,8 +1133,7 @@ export class OperatorWriteController {
       planId: null,
       activeAttemptId: null,
       supersededPlanId: null,
-      newerReviewForAgain: null,
-      newerChangesForAgain: null,
+      replacement: null,
       stepCheckedBlock: null,
       snapshotReadFailed: false,
       steps: 1,
@@ -1099,19 +1178,18 @@ export class OperatorWriteController {
     s.controller = undefined;
   }
 
-  // Only a response to this attempt's hash can acknowledge its delivery.
-  private reconcileDeliveryOutcome(
-    item: HashDelivery,
-    outcome: "complete" | "noop" | "receipt_unconfirmed" | "step_advanced" | "conflict",
-    ready?: Extract<OperatorWriteResponse, { status: "ready" }>,
-  ): void {
-    if (outcome === "step_advanced") {
-      if (ready) this.store.apply(item.tld, {
-        kind: "advance", id: item.attemptId, planId: ready.planId, step: ready.completed,
-        total: ready.effects.length, block: ready.checkedBlock?.number, item,
+  // A hash POST and a later read of its acknowledged receipt use the same transition.
+  private reconcileDeliveryOutcome(item: HashDelivery, response: OperatorWriteResponse): void {
+    if (response.planId && response.planId !== item.planId) return;
+    if (response.status === "ready" && response.completed > item.stepIndex) {
+      this.store.apply(item.tld, {
+        kind: "advance", id: item.attemptId, planId: response.planId, step: response.completed,
+        total: response.effects.length, block: response.checkedBlock?.number, item,
       });
-    } else {
-      this.store.apply(item.tld, { kind: "ack", item, outcome });
+    } else if (response.status === "complete" || response.status === "noop" || response.status === "conflict") {
+      this.store.apply(item.tld, { kind: "ack", item, outcome: response.status });
+    } else if (response.status === "waiting" && response.httpStatus !== 503 && response.reason === "receipt_unconfirmed") {
+      this.store.apply(item.tld, { kind: "ack", item, outcome: "receipt_unconfirmed" });
     }
   }
 
@@ -1136,29 +1214,14 @@ export class OperatorWriteController {
           transactionHash: item.transactionHash,
         });
         if (this.forbidden) return { kind: "forbidden" };
-        if (res.status === "conflict") {
-          this.reconcileDeliveryOutcome(item, "conflict");
-          return { kind: "response", response: res };
-        }
-        if (res.status === "complete" || res.status === "noop") {
-          this.reconcileDeliveryOutcome(item, res.status);
-          return { kind: "response", response: res };
-        }
-        if (res.status === "waiting" && res.httpStatus !== 503 && res.reason === "receipt_unconfirmed") {
-          this.reconcileDeliveryOutcome(item, "receipt_unconfirmed");
-          return { kind: "response", response: res };
-        }
-        if (res.status === "ready" && res.completed > item.stepIndex) {
-          this.reconcileDeliveryOutcome(item, "step_advanced", res);
-          return { kind: "response", response: res };
-        }
+        this.reconcileDeliveryOutcome(item, res);
         return { kind: "response", response: res };
       } catch (error: unknown) {
         if (error instanceof OperatorNamesError && error.status === 403) {
           return { kind: "forbidden" };
         }
         if (error instanceof OperatorNamesError && error.status === 409) {
-          this.reconcileDeliveryOutcome(item, "conflict");
+          this.reconcileDeliveryOutcome(item, { status: "conflict", error: error.code });
           return { kind: "conflict" };
         }
         return { kind: "error", error };
@@ -1332,7 +1395,7 @@ export class OperatorWriteController {
    * until a strictly newer safe block of the same binding is read (`canSaveAgain = true`). */
   private enterUnsure(s: TldSaveSession, run: SaveRun): void {
     s.phase = "unsure";
-    s.newerReviewForAgain = null;
+    s.replacement = null;
     s.snapshotReadFailed = false;
     if (s.unsureSnapshotTimer !== undefined) {
       clearTimeout(s.unsureSnapshotTimer);
@@ -1355,8 +1418,11 @@ export class OperatorWriteController {
     const awaitingReceipt = s.run.prior && s.run.prior.attemptId === s.activeAttemptId && hasPendingReceipt(s.run.prior);
     const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
     const eligible = check.status === "eligible" && !awaitingReceipt;
-    s.newerReviewForAgain = eligible ? check.review : null;
-    s.newerChangesForAgain = eligible ? check.remainingChanges : null;
+    s.replacement = eligible ? {
+      review: check.review,
+      changes: check.remainingChanges,
+      baseline: buildWriteBaseline(check.remainingChanges, fresh.policy, fresh.overrides),
+    } : null;
     s.snapshotReadFailed = check.status === "incomplete";
     if (!applied && check.status !== "binding_changed") {
       this.callbacks.onStateChange();
@@ -1408,7 +1474,7 @@ export class OperatorWriteController {
         return;
       }
       if (!isSameUnsureOwner()) return;
-      s.newerReviewForAgain = null;
+      s.replacement = null;
       s.snapshotReadFailed = true;
       this.callbacks.onStateChange();
       scheduleNext();
@@ -1418,7 +1484,7 @@ export class OperatorWriteController {
     if (this.adoptLatePersistedHashIfPresent(s, checkedAttemptId)) return;
 
     this.applyUnsureSnapshot(s, fresh, false);
-    if (!s.newerReviewForAgain) scheduleNext();
+    if (!s.replacement) scheduleNext();
   }
 
   /** Rule 2: Waiting tab shows "Confirm in your wallet", waits for lock, reconciles storage & delivery
@@ -1437,6 +1503,19 @@ export class OperatorWriteController {
       this.endSession(s);
       this.callbacks.onStateChange();
     });
+  }
+
+  // The earlier wallet can return a hash after its replacement was prompted.
+  // Read that receipt by plan only, keeping the unanswered prompt in charge.
+  private async checkFallbackReceipt(s: TldSaveSession, stillCurrent: () => boolean): Promise<void> {
+    const current = this.store.inspect(s.tld).active;
+    if (!current || current.attemptId !== s.activeAttemptId) return;
+    let prior = current.fallback;
+    while (prior && prior.state !== "confirming") prior = prior.fallback;
+    if (!prior?.transactionHash) return;
+    const response = await this.client.writeResume(s.tld, { planId: prior.planId });
+    if (!stillCurrent() || this.store.inspect(s.tld).active?.attemptId !== current.attemptId) return;
+    this.reconcileDeliveryOutcome({ ...prior, transactionHash: prior.transactionHash }, response);
   }
 
   private async runUnsureCheck(
@@ -1461,6 +1540,8 @@ export class OperatorWriteController {
     if (!isSameUnsureOwner()) return;
     if (s.planId) {
       try {
+        await this.checkFallbackReceipt(s, isSameUnsureOwner);
+        if (!isSameUnsureOwner() || this.adoptLatePersistedHashIfPresent(s, checkedAttemptId)) return;
         const res = await this.client.writeResume(s.tld, { planId: s.planId });
         if (!isSameUnsureOwner()) return;
         if (res.status === "complete" || res.status === "noop") {
@@ -1489,7 +1570,7 @@ export class OperatorWriteController {
         if (!isSameUnsureOwner()) return;
         if (this.adoptLatePersistedHashIfPresent(s, checkedAttemptId)) return;
         this.applyUnsureSnapshot(s, fresh, true);
-        if (!s.newerReviewForAgain) restartBoundedPoll();
+        if (!s.replacement) restartBoundedPoll();
       } catch (error: unknown) {
         if (error instanceof OperatorNamesError && error.status === 403) {
           this.enterForbidden();
@@ -1497,7 +1578,7 @@ export class OperatorWriteController {
           return;
         }
         if (!isSameUnsureOwner()) return;
-        s.newerReviewForAgain = null;
+        s.replacement = null;
         s.snapshotReadFailed = true;
         this.callbacks.onStateChange();
         restartBoundedPoll();
@@ -1709,6 +1790,8 @@ export class OperatorWriteController {
     if (!this.isActiveRun(s, run)) return;
 
     if (response.status === "complete" || response.status === "noop") {
+      const confirmedBaseline = response.status === "complete" && response.planId === s.planId &&
+        s.pendingHash && response.completed > s.saved ? s.baseline ?? undefined : undefined;
       this.newRun(s);
       this.clearTimers(s);
       if (!s.pendingHash && s.activeAttemptId) {
@@ -1721,13 +1804,13 @@ export class OperatorWriteController {
       s.pendingHash = null;
       s.pendingStepIndex = null;
       s.unsureStepIndex = null;
-      s.newerReviewForAgain = null;
+      s.replacement = null;
       s.walletDeadlineMonoMs = null;
       s.hasInvokedSendTransaction = false;
       s.preSendWaiting = false;
       s.phase = "done";
       this.callbacks.onStateChange();
-      this.callbacks.onSaveCompleted(s.tld, s.initialRequest);
+      this.callbacks.onSaveCompleted(s.tld, s.initialRequest, confirmedBaseline);
       return;
     }
 
@@ -1761,8 +1844,10 @@ export class OperatorWriteController {
         this.enterUnsure(s, run);
         return;
       }
-      if (!hadSubmittedHash && s.supersededPlanId !== null) {
-        if (s.activeAttemptId) this.store.apply(s.tld, { kind: "finish", id: s.activeAttemptId });
+      const refusedContinuation = run.prior?.state === "next_part" && run.prior.planId === s.planId &&
+        run.prior.stepIndex === s.saved && (!response.planId || response.planId === s.planId);
+      if (!hadSubmittedHash && s.activeAttemptId && (s.supersededPlanId !== null || refusedContinuation)) {
+        this.store.apply(s.tld, { kind: "finish", id: s.activeAttemptId, expected: run.prior });
       }
       this.releaseSaveLock(s);
       s.pendingHash = null;

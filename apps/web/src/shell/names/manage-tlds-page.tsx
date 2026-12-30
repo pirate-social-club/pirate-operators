@@ -45,14 +45,15 @@ import {
   buildPriceChanges,
   buildReservedChanges,
   buildWriteReview,
+  doesSafeSnapshotMatchRequest,
   snapshotContainsChanges,
   isPricePolicyEditable,
   mapBlockedPriceToLengthRow,
 } from "./operator-write-codec.ts";
 import {
   OperatorWriteController,
+  buildWriteBaseline,
   remainingDraftChanges,
-  type OperatorWriteBaseline,
   type OperatorWriteLock,
   type OperatorWriteStorage,
   type OperatorWriteViewState,
@@ -312,7 +313,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     key: string;
     policy: OperatorPolicyResponse;
     overrides: OperatorOverridesResponse | null;
-    completed?: OperatorWritePreviewRequest;
+    completed?: { request: OperatorWritePreviewRequest; restored: boolean };
+    reviewed?: Pick<Draft, "policy" | "overrides">;
   };
   let draft: Draft | null = null;
   let submittedDraft: Draft | null = null;
@@ -334,20 +336,22 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   // Advance only the fields that this save actually changed. Other rows still
   // belong to the original form, including rows added elsewhere during the save.
   const reconcileDraft = () => {
-    const request = draft?.completed;
+    const completion = draft?.completed;
+    const request = completion?.request;
     const policy = appliedPolicy?.data;
     const overrides = appliedOverrides?.data;
-    if (!draft || !request || !policy || draft.policy.tld !== policy.tld ||
+    if (!draft || !completion || !request || !policy || draft.policy.tld !== policy.tld ||
         policy.operator?.toLowerCase() !== request.review.operator.toLowerCase() ||
         policy.enrollmentEpoch !== request.review.enrollmentEpoch ||
-        !snapshotContainsChanges(request.changes, policy, overrides)) return;
+        !(completion.restored ? doesSafeSnapshotMatchRequest(request, policy, overrides)
+          : snapshotContainsChanges(request.changes, policy, overrides))) return;
     const { tiers, royaltyBps, premiums, reservations } = request.changes;
     const labels = new Set([...(premiums ?? []), ...(reservations ?? [])].map((item) => item.label));
-    const before = draft.overrides;
-    draft = {
-      key: draft.key,
+    const previous = draft.reviewed ?? draft;
+    const before = previous.overrides;
+    const advanced = {
       policy: {
-        ...draft.policy,
+        ...previous.policy,
         ...(tiers ? { lengthPrices: policy.lengthPrices } : {}),
         ...(royaltyBps !== undefined ? { royaltyBps: policy.royaltyBps } : {}),
       },
@@ -359,6 +363,14 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         ],
       } : before,
     };
+    if (completion.restored) {
+      // Controls on a remounted form never included the earlier submission.
+      // Advance validation only, so untouched controls cannot undo that save.
+      draft.reviewed = advanced;
+      delete draft.completed;
+      return;
+    }
+    draft = { key: draft.key, ...advanced };
     setFormDraft(draft);
   };
 
@@ -1214,78 +1226,6 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
   };
 
-  const buildWriteBaseline = (
-    changes: Parameters<typeof props.client.writePreview>[1]["changes"],
-    policy: OperatorPolicyResponse | null,
-    overrides: OperatorOverridesResponse | null,
-  ): OperatorWriteBaseline => {
-    const baseline: {
-      royaltyBps?: number | null;
-      salesEnabled?: boolean | null;
-      tiers?: readonly {
-        readonly length: number;
-        readonly primaryPrice: string;
-        readonly annualRenewalPrice: string;
-      }[];
-      premiums?: readonly {
-        readonly label: string;
-        readonly hasPremiumPrice: boolean;
-        readonly primaryPrice: string | null;
-        readonly annualRenewalPrice: string | null;
-        readonly isBlocked: boolean;
-        readonly reservedFor: string | null;
-      }[];
-      reservations?: readonly {
-        readonly label: string;
-        readonly isBlocked: boolean;
-        readonly reservedFor: string | null;
-        readonly hasPremiumPrice: boolean;
-      }[];
-    } = {};
-    if (changes.royaltyBps !== undefined) {
-      baseline.royaltyBps = policy?.royaltyBps ?? null;
-    }
-    if (changes.salesEnabled !== undefined) {
-      baseline.salesEnabled = policy?.salesEnabled ?? null;
-    }
-    if (changes.tiers !== undefined && policy?.lengthPrices) {
-      baseline.tiers = policy.lengthPrices.map((p) => ({
-        length: p.length,
-        primaryPrice: p.primaryPrice,
-        annualRenewalPrice: p.annualRenewalPrice,
-      }));
-    }
-    if (changes.premiums && changes.premiums.length > 0) {
-      baseline.premiums = changes.premiums.map((p) => {
-        const orig = overrides?.overrides.find(
-          (o) => o.label.toLowerCase() === p.label.toLowerCase(),
-        );
-        return {
-          label: p.label,
-          hasPremiumPrice: orig?.hasPremiumPrice ?? false,
-          primaryPrice: orig?.primaryPrice ?? null,
-          annualRenewalPrice: orig?.annualRenewalPrice ?? null,
-          isBlocked: orig?.isBlocked ?? false,
-          reservedFor: orig?.reservedFor ?? null,
-        };
-      });
-    }
-    if (changes.reservations && changes.reservations.length > 0) {
-      baseline.reservations = changes.reservations.map((r) => {
-        const orig = overrides?.overrides.find(
-          (o) => o.label.toLowerCase() === r.label.toLowerCase(),
-        );
-        return {
-          label: r.label,
-          isBlocked: orig?.isBlocked ?? false,
-          reservedFor: orig?.reservedFor ?? null,
-          hasPremiumPrice: orig?.hasPremiumPrice ?? false,
-        };
-      });
-    }
-    return baseline;
-  };
-
   const startWriteForCurrentTld = (
     changes: Parameters<typeof props.client.writePreview>[1]["changes"],
   ) => {
@@ -1315,10 +1255,11 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const overrides = appliedOverrides?.tld === wireTld ? appliedOverrides.data : null;
     if (draft && (draft.policy !== policy || draft.overrides !== overrides)) {
       const original = buildWriteReview(draft.policy);
+      const reviewed = draft.reviewed ?? draft;
       const remaining = original && policy?.paymentTokenDecimals === draft.policy.paymentTokenDecimals && remainingDraftChanges(
         { review: original, changes },
         { policy, overrides },
-        buildWriteBaseline(changes, draft.policy, draft.overrides),
+        buildWriteBaseline(changes, reviewed.policy, reviewed.overrides),
       );
       if (!remaining || !Object.keys(remaining).length) {
         setSaveFormError({ tld: wireTld, page: currentView.page, message: "Something changed. Reopen the page and review the changes." });
@@ -1491,10 +1432,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               reconcilePolicyOverridesPins(wireTld);
             },
             onStateChange: () => setWriteTick((n) => n + 1),
-            onSaveCompleted: (wireTld, request) => {
-              if (draft && draft === submittedDraft && draft.policy.tld === wireTld && request) {
-                draft.completed = request;
-                reconcileDraft();
+            onSaveCompleted: (wireTld, request, confirmedBaseline) => {
+              if (draft && draft.policy.tld === wireTld && request) {
+                const restored = draft !== submittedDraft;
+                if (!restored || (confirmedBaseline && remainingDraftChanges(request, draft, confirmedBaseline))) {
+                  draft.completed = { request, restored };
+                  reconcileDraft();
+                }
               }
               if (submittedDraft?.policy.tld === wireTld) submittedDraft = null;
               if (blockedPriceAlert()?.tld === wireTld) {

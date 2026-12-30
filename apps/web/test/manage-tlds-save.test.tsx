@@ -6212,7 +6212,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
 
     test("a cleared block with its operator hold still present retries only that release", async () => {
       vi.useFakeTimers();
-      const { state, mount, previews } = editor();
+      const { state, mount, previews, writeStorage } = editor();
       const held = { ...blocked, reservedFor: OPERATOR_ADDR };
       state.overrides = makeOverrides({ overrides: [held] });
       const effects = [{ method: "clearPremiumPrices" }, { method: "releaseReservations" }];
@@ -6241,6 +6241,18 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       findButtonByText(document.body, /^Save again$/u).click();
       await settle();
       expect(previews[1]).toEqual({ review: { ...makeStoredAttempt().request.review, ...newer }, changes: { reservations: release } });
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(3);
+      expect(readSave(writeStorage).active?.baseline?.reservations).toEqual([
+        { label: "stage", isBlocked: false, hasPremiumPrice: false, reservedFor: OPERATOR_ADDR },
+      ]);
+      disposers.pop()!();
+      const next = { safeBlockNumber: "102", safeBlockHash: TX_HASH_2 };
+      state.policy = makePolicy(next);
+      state.overrides = makeOverrides({ ...next, overrides: state.overrides.overrides });
+      const restored = await mount(wallet);
+      findButtonByText(restored, /Saving…/u).click();
+      await settle();
+      expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
       expect(wallet.sendSpy).toHaveBeenCalledTimes(3);
     });
 

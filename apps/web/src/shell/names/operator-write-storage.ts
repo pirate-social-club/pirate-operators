@@ -27,7 +27,8 @@ interface SaveRecord {
 
 type Event =
   | { kind: "reserve"; expected: ActiveSave | null; attempt: OperatorCurrentAttemptRecord }
-  | { kind: "decline" | "finish"; id: string }
+  | { kind: "decline"; id: string }
+  | { kind: "finish"; id: string; expected?: ActiveSave | null }
   | { kind: "hash"; item: HashDelivery }
   | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
   | { kind: "advance"; id: string; planId: string; step: number; total: number; block?: string; item?: HashDelivery };
@@ -102,7 +103,10 @@ function transition(active: ActiveSave, event: Event): ActiveSave | null {
     return { ...active, fallback: transition(active.fallback, event) ?? undefined };
   }
   if (event.kind === "decline") return active.state === "pending_send" ? active.fallback ?? null : active;
-  if (event.kind === "finish") return hasPendingReceipt(active) ? active : null;
+  if (event.kind === "finish") {
+    if (event.expected !== undefined && !sameAttempt(active, event.expected)) return active;
+    return hasPendingReceipt(active) ? active : null;
+  }
   if (active.state === "conflict") return active;
   if (event.kind === "advance") {
     if (active.planId !== event.planId || event.step <= active.stepIndex) return active;
