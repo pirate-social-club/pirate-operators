@@ -246,6 +246,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
   let disposed = false;
   let active = false;
+  let sessionRunId = 0;
   let activeRequestId: string | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
@@ -281,6 +282,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     controller = undefined;
     activeRequestId = null;
     active = false;
+    sessionRunId += 1;
   };
 
   const armSlowTimer = () => {
@@ -402,6 +404,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     priorExpiredRequestId: string | null,
   ) => {
     if (disposed || !active) return;
+    const runId = sessionRunId;
     let current: AbortController | undefined;
     const readMine = (): Promise<MemberNameMineView> => {
       if (options.refresh) {
@@ -415,7 +418,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
     void readMine()
       .then((mine) => {
-        if (disposed || !active || (current && controller !== current)) return;
+        if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
         if (!options.refresh) {
           options.onMineObserved?.(mine);
         }
@@ -438,7 +441,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         }, pollIntervalMs());
       })
       .catch((error: unknown) => {
-        if (disposed || !active || controller !== current) return;
+        if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         pollTimer = setTimeout(() => {
           recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId);

@@ -89,6 +89,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
   let disposed = false;
   let switching = false;
+  let needsPostSaveRefresh = false;
   let optimisticShown: string | null = null;
   let lastNotKeptTarget: string | null = null;
   let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
@@ -121,13 +122,16 @@ export function HandlesPage(props: HandlesPageProps) {
       }, ms);
     });
 
-  const scheduleCatchUpIfNeeded = (snapshot: MemberNamesSnapshot) => {
+  const scheduleCatchUpIfNeeded = () => {
     clearCatchUpTimer();
     if (disposed) return;
-    const trailing = consumedClaimsFromMine(snapshot.mine).some((claim) =>
-      needsIndexCatchUp(snapshot.holdings, claim),
-    );
-    if (!trailing) return;
+    const mine = mineView();
+    const holdings = holdingsView();
+    const trailing =
+      mine !== null &&
+      holdings !== null &&
+      consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim));
+    if (!trailing && !needsPostSaveRefresh) return;
     const interval = props.pollIntervalMs ?? 1500;
     catchUpTimer = setTimeout(() => {
       catchUpTimer = undefined;
@@ -161,6 +165,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
         if (!run.invalidated) {
           appliedSnapshot = { tlds: tldsView.tlds, mine, holdings };
+          needsPostSaveRefresh = false;
           setTlds(tldsView.tlds);
           setMineView(mine);
           setHoldingsView(holdings);
@@ -198,8 +203,9 @@ export function HandlesPage(props: HandlesPageProps) {
           const next = queuedFollowUp;
           queuedFollowUp = null;
           void startRefreshRun(next);
-        } else if (appliedSnapshot) {
-          scheduleCatchUpIfNeeded(appliedSnapshot);
+        } else {
+          // Preserve catch-up / post-save refresh obligations even across transient read failures.
+          scheduleCatchUpIfNeeded();
         }
       }
 
@@ -315,15 +321,23 @@ export function HandlesPage(props: HandlesPageProps) {
     });
   });
 
+  const isTargetConfirmedInState = (target: MemberHoldingItemV5): boolean => {
+    const view = holdingsView();
+    if (!view) return false;
+    return (
+      (view.primary?.tld === target.tld && view.primary?.label === target.label) ||
+      chosenNameOf(view) === target.shownName
+    );
+  };
+
   const handleShow = (targetShownName: string) => {
     if (switching) return;
-    const current = holdingsView();
-    if (!current) return;
-    const target = current.holdings.find((item) => item.shownName === targetShownName);
-    if (!target || !target.selectable || target.status === "grace") return;
+    const initial = holdingsView();
+    if (!initial) return;
+    const initialTarget = initial.holdings.find((item) => item.shownName === targetShownName);
+    if (!initialTarget || !initialTarget.selectable || initialTarget.status === "grace") return;
     if (shown() === targetShownName) return;
 
-    const prePutRevision = current.selectionRevision;
     switching = true;
     optimisticShown = targetShownName;
     lastNotKeptTarget = null;
@@ -334,28 +348,62 @@ export function HandlesPage(props: HandlesPageProps) {
     const controller = new AbortController();
     switchController = controller;
 
-    void props.client
-      .setPrimary(
-        {
-          tld: target.tld,
-          label: target.label,
-          expectedSelectionRevision: prePutRevision,
-        },
-        controller.signal,
-      )
-      .then(async () => {
+    void (async () => {
+      let current = initial;
+      let target = initialTarget;
+
+      // If a previous PUT 200's follow-up refresh failed, recover the authoritative revision first
+      // so we never send a stale expectedSelectionRevision.
+      if (needsPostSaveRefresh) {
+        try {
+          const synced = await refresh({ invalidate: true });
+          if (disposed || switchController !== controller) return;
+          current = synced.holdings;
+          const refreshedTarget = current.holdings.find((item) => item.shownName === targetShownName);
+          if (!refreshedTarget || !refreshedTarget.selectable || refreshedTarget.status === "grace") {
+            optimisticShown = null;
+            setShown(chosenNameOf(current));
+            setNotKept(true);
+            return;
+          }
+          if (chosenNameOf(current) === targetShownName) {
+            optimisticShown = null;
+            setShown(targetShownName);
+            setNotKept(false);
+            return;
+          }
+          target = refreshedTarget;
+        } catch {
+          if (disposed || switchController !== controller) return;
+          optimisticShown = null;
+          setShown(chosenNameOf(holdingsView()));
+          setNotKept(true);
+          return;
+        }
+      }
+
+      const prePutRevision = current.selectionRevision;
+      try {
+        await props.client.setPrimary(
+          {
+            tld: target.tld,
+            label: target.label,
+            expectedSelectionRevision: prePutRevision,
+          },
+          controller.signal,
+        );
         if (disposed || switchController !== controller) return;
+        needsPostSaveRefresh = true;
         optimisticShown = null;
         try {
           await refresh({ invalidate: true });
         } catch {
-          // Keep current state if follow-up refresh fails transiently; PUT already succeeded.
+          // needsPostSaveRefresh remains true so background retry / next switch recovers authoritative revision.
         }
         if (!disposed && switchController === controller) {
           setNotKept(false);
         }
-      })
-      .catch(async (error: unknown) => {
+      } catch (error: unknown) {
         if (disposed || switchController !== controller) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         optimisticShown = null;
@@ -366,9 +414,19 @@ export function HandlesPage(props: HandlesPageProps) {
         const totalAttempts = 1 + backoff.length;
 
         for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+          if (isTargetConfirmedInState(target)) {
+            lastNotKeptTarget = null;
+            setNotKept(false);
+            return;
+          }
           if (attempt > 0) {
             await waitDelay(backoff[attempt - 1]!);
             if (disposed || switchController !== controller) return;
+            if (isTargetConfirmedInState(target)) {
+              lastNotKeptTarget = null;
+              setNotKept(false);
+              return;
+            }
           }
           try {
             const snap = await refresh({ invalidate: true });
@@ -389,17 +447,22 @@ export function HandlesPage(props: HandlesPageProps) {
         }
 
         if (!disposed && switchController === controller) {
+          if (isTargetConfirmedInState(target)) {
+            lastNotKeptTarget = null;
+            setNotKept(false);
+            return;
+          }
           lastNotKeptTarget = targetShownName;
           setShown(chosenNameOf(holdingsView()));
           setNotKept(true);
         }
-      })
-      .finally(() => {
-        if (switchController === controller) {
-          optimisticShown = null;
-          switching = false;
-        }
-      });
+      }
+    })().finally(() => {
+      if (switchController === controller) {
+        optimisticShown = null;
+        switching = false;
+      }
+    });
   };
 
   const localeAttrs = () => liveStatusLocaleAttrs(liveStatusLocale());
