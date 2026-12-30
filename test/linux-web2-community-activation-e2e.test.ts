@@ -47,7 +47,6 @@ import test from "node:test";
 import {
   createPublicClient,
   createWalletClient,
-  defineChain,
   http,
   keccak256,
   zeroAddress,
@@ -282,19 +281,12 @@ const communityKaraokeSignerAccount = privateKeyToAccount(
   communityKaraokeSignerKey,
 );
 
-const web2ChainDef = defineChain({
+const web2ChainDef = {
   id: CHAIN_ID,
   name: "local-web2-activation-anvil",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1"] } },
-  fees: {
-    async estimateFeesPerGas({ block, type }) {
-      if (type === "legacy") return null;
-      const base = block.baseFeePerGas ?? 1_000_000n;
-      return { maxFeePerGas: base * 2n + 1_000_000n, maxPriorityFeePerGas: 0n };
-    },
-  },
-});
+} as const;
 
 const OVERLAYS = [
   "packages/community/catalog-phase-rebuild.sql",
@@ -1344,7 +1336,7 @@ test(
         args: readonly unknown[],
       ) => {
         const txHash = await adminWallet.deployContract({
-          ...(mounted ? { maxPriorityFeePerGas: 0n } : {}),
+          maxPriorityFeePerGas: 0n,
           abi: art.abi,
           bytecode: art.bytecode.object,
           args,
@@ -1373,7 +1365,7 @@ test(
       const blockNow = (await anvil.client.getBlock({ blockTag: "latest" }))
         .timestamp;
       const cfgRegTx = await adminWallet.writeContract({
-        ...(mounted ? { maxPriorityFeePerGas: 0n } : {}),
+        maxPriorityFeePerGas: 0n,
         address: directory.address,
         abi: dirArt.abi,
         functionName: "configureRegistrar",
@@ -3580,6 +3572,7 @@ test(
         };
         const songPin = await pinJson(songManifest);
         const pubSongTx = await publisherWallet.writeContract({
+          maxPriorityFeePerGas: 0n,
           address: posts.address,
           abi: postsArt.abi,
           functionName: "publishRevision",

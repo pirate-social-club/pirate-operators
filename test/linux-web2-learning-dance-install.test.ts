@@ -70,7 +70,6 @@ import {
   createPublicClient,
   createWalletClient,
   custom,
-  defineChain,
   encodeAbiParameters,
   http,
   keccak256,
@@ -259,19 +258,12 @@ const CHAIN_ID = 6343;
 const ORIGIN = "https://community.web2.example";
 const SIM_API_KEY = "sk_community_fixture_elevenlabs_key_v1";
 
-const web2ChainDef = defineChain({
+const web2ChainDef = {
   id: CHAIN_ID,
   name: "local-web2-anvil",
   nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: ["http://127.0.0.1"] } },
-  fees: {
-    async estimateFeesPerGas({ block, type }) {
-      if (type === "legacy") return null;
-      const base = block.baseFeePerGas ?? 1_000_000n;
-      return { maxFeePerGas: base * 2n + 1_000_000n, maxPriorityFeePerGas: 0n };
-    },
-  },
-});
+} as const;
 
 type SplitMigrationRow = {
   name: string;
@@ -1107,6 +1099,7 @@ async function deployWeb2ContractsOnAnvil(
     args: readonly unknown[],
   ) {
     const hash = await wallet.deployContract({
+      maxPriorityFeePerGas: 0n,
       abi: art.abi,
       bytecode: art.bytecode.object,
       args,
@@ -1137,6 +1130,7 @@ async function deployWeb2ContractsOnAnvil(
 
   const blockNow = (await client.getBlock({ blockTag: "latest" })).timestamp;
   const configRegHash = await adminWallet.writeContract({
+    maxPriorityFeePerGas: 0n,
     address: directory.address,
     abi: dirArt.abi,
     functionName: "configureRegistrar",
@@ -1223,6 +1217,7 @@ async function deployWeb2ContractsOnAnvil(
   );
   const originDigest = hashText(ORIGIN);
   const regTx = await registrarWallet.sendTransaction({
+    maxPriorityFeePerGas: 0n,
     to: regPlan.profile.directory,
     data: regPlan.data,
     type: "eip1559",
@@ -1232,6 +1227,7 @@ async function deployWeb2ContractsOnAnvil(
 
   // Controller advances community to configurationRevision 2 binding LearningResultsV5.
   const rev2Tx = await controllerWallet.writeContract({
+    maxPriorityFeePerGas: 0n,
     address: directory.address,
     abi: dirArt.abi,
     functionName: "configureHostedCommunity",
@@ -1298,6 +1294,7 @@ async function deployWeb2ContractsOnAnvil(
     1n,
   );
   const rotatedRegTx = await registrarWallet.sendTransaction({
+    maxPriorityFeePerGas: 0n,
     to: rotatedRegPlan.profile.directory,
     data: rotatedRegPlan.data,
     type: "eip1559",
@@ -1307,6 +1304,7 @@ async function deployWeb2ContractsOnAnvil(
   });
   assert.equal(rotatedRegReceipt.status, "success");
   const rotatedRev2Tx = await controllerWallet.writeContract({
+    maxPriorityFeePerGas: 0n,
     address: directory.address,
     abi: dirArt.abi,
     functionName: "configureHostedCommunity",
@@ -1388,6 +1386,7 @@ async function deployWeb2ContractsOnAnvil(
     },
   );
   const cfgOwnerTx = await controllerWallet.sendTransaction({
+    maxPriorityFeePerGas: 0n,
     to: dance.address,
     data: cfgOwnerCmd.data,
   });
@@ -1410,6 +1409,7 @@ async function deployWeb2ContractsOnAnvil(
     },
   );
   const grantReviewerTx = await controllerWallet.sendTransaction({
+    maxPriorityFeePerGas: 0n,
     to: dance.address,
     data: grantReviewerCmd.data,
   });
@@ -1567,6 +1567,7 @@ async function deployWeb2ContractsOnAnvil(
   };
   const songPin = await pinJson(songManifest);
   const pubTx = await publisherWallet.writeContract({
+    maxPriorityFeePerGas: 0n,
     address: posts.address,
     abi: postsArt.abi,
     functionName: "publishRevision",
