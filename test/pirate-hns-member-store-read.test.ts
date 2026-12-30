@@ -169,19 +169,24 @@ test("member Store discovery and exact terms on disposable V5", { timeout: 90_00
     await sync();
     assert.deepEqual((await read(list)).items, []);
     assert.equal((await read(terms("xn--qg8h"))).status, "taken");
-    for (const [days, revision] of [[366, 1], [31, 2]]) {
-      await stack.testClient.increaseTime({ seconds: days * 86400 });
-      await settle();
-      assert.equal((await read(list)).status, "disabled");
-      const now = await stack.currentNow();
-      const refresh = { ...attestation, action: 2 as const, observedAt: now, expectedRevision: BigInt(revision),
-        validUntil: now + 7n * 86400n, submitBy: now + 3600n };
-      await stack.writeReg(1, "refreshNamespace", [refresh, await stack.signAttestation(refresh)]);
-      await settle();
-      const result = await read(list);
-      assert.equal(result.items.length, revision - 1);
-      assert.equal((await read(terms("xn--qg8h"))).status, revision === 1 ? "taken" : "for_sale");
-    }
+    await stack.testClient.increaseTime({ seconds: 394 * 86400 });
+    await settle();
+    assert.equal((await read(list)).status, "disabled");
+    const now = await stack.currentNow();
+    const refresh = { ...attestation, action: 2 as const, observedAt: now, expectedRevision: 1n,
+      validUntil: now + 7n * 86400n, submitBy: now + 3600n };
+    await stack.writeReg(1, "refreshNamespace", [refresh, await stack.signAttestation(refresh)]);
+    await settle();
+    assert.deepEqual((await read(list)).items, []);
+    assert.equal((await read(terms("xn--qg8h"))).status, "taken");
+
+    // Cross the end of grace with no new policy event, transaction or replay.
+    await stack.testClient.increaseTime({ seconds: 2 * 86400 });
+    await settle();
+    const released = await read(list);
+    assert.equal(released.items.length, 1);
+    assert.equal(released.items[0].label, "xn--qg8h");
+    assert.equal((await read(terms("xn--qg8h"))).status, "for_sale");
     db.exec("UPDATE pirate_v4_tlds SET enrollment_epoch=3");
     await read(list, 503);
     const changed = { entrancePolicy: () => ({ enrollmentEpoch: 3, label: "club" }) };
