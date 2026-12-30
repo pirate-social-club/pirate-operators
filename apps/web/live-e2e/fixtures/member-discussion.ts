@@ -83,15 +83,31 @@ export async function memberDiscussion(
         Date.now = () => now() + 121000;
       });
       release();
-    } else await page.clock.fastForward(121000);
+    } else await page.clock.fastForward(vote ? 36000 : 121000);
     const retry = reply ? button("Send reply again") : submit;
-    await expect(retry).toBeEnabled();
-    await expect(input).toHaveValue(reply ? "Reply draft" : "Root draft");
-    if (!reply) await expect(input).toBeEditable();
-    release();
-    await expect(page.locator("body")).toHaveAttribute("data-resumed", "yes");
-    await button("Refresh comments").tap();
-    await expect(retry).toBeEnabled();
+    if (vote || cancel) {
+      // TASK-SCAN.md drops stale scores/choices while the post-end read hangs, then offers Retry comments within 35 s.
+      await expect(up).toHaveCount(0);
+      if (cancel) {
+        await expect(submit).toHaveCount(0);
+        await page.clock.fastForward(31000);
+      }
+      await expect(button("Retry comments")).toBeEnabled();
+      release();
+      await expect(page.locator("body")).toHaveAttribute("data-resumed", "yes");
+      await button("Retry comments").tap();
+      await expect(retry).toBeEnabled();
+      await expect(input).toHaveValue("Root draft");
+      await expect(input).toBeEditable();
+    } else {
+      await expect(retry).toBeEnabled();
+      await expect(input).toHaveValue(reply ? "Reply draft" : "Root draft");
+      if (!reply) await expect(input).toBeEditable();
+      release();
+      await expect(page.locator("body")).toHaveAttribute("data-resumed", "yes");
+      await button("Refresh comments").tap();
+      await expect(retry).toBeEnabled();
+    }
     expect(steps).toEqual(["open", ...(!vote && !cancel ? ["read"] : []), ...(reply ? ["write"] : []), "read"]);
     if (cancel) return;
     await retry.tap();

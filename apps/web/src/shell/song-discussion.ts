@@ -590,7 +590,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   };
   const startBoundedRefresh = (scope: Scope, endedNotice?: string) => {
     if (!active(scope)) return;
-    void read(scope, "refresh", false, undefined, { boundMs: actionLimit, endedNotice });
+    void read(scope, "refresh", false, undefined, { boundMs: readLimit, endedNotice });
   };
 
   createEffect(identity, key => {

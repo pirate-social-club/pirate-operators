@@ -1046,8 +1046,8 @@ test("post-end fresh read drops old score immediately, never holds the action, a
     expect(host.textContent).not.toContain("14");
     expect(retry()?.disabled).toBe(false);
     expect(hungSignal?.aborted).toBe(false);
-    // Bounded at actionLimit (120s).
-    await vi.advanceTimersByTimeAsync(120_000);
+    // Bounded at readLimit (35s).
+    await vi.advanceTimersByTimeAsync(35_000);
     flush();
     expect(hungSignal?.aborted).toBe(true);
     expect(retry()?.disabled).toBe(false);
