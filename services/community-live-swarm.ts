@@ -1027,6 +1027,13 @@ export function createSwarmLiveTransport(
       : bee.file.upload(batch, bytes, name, { contentType }, request);
     const request = runtime && requestIO(runtime);
     if (request) {
+      if (runtime!.slice!.live) {
+        const remaining = Math.max(0, runtime!.slice!.expires - SETTLE_MS - Date.now());
+        return within(remaining, async signal => upload({ signal }), request.signal).catch(error => {
+          if (errorMessage(error) === "swarm_call_timeout") throw new Error(LEASE_LOST);
+          throw error;
+        });
+      }
       return scheduled
         ? within(Math.max(0, runtime!.slice!.expires - SETTLE_MS - Date.now()), async signal => upload({ signal }), request.signal)
         : upload(request);

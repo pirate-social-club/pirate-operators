@@ -3610,3 +3610,122 @@ test("paid media attempts: lost D1 reply to startMediaUpload spends at most one 
   assert.equal(init.status,"confirmed");
   assert.equal(init.attempts,1,"lost D1 reply must not double-count an attempt in a running live slice");
 });
+
+test("paid media hang: a signal-ignoring upload in a running live slice ends at settlement and retries on the next turn",async t=>{
+  const f=await start(t);
+  const clock=leaseClock(t), hang=f.gate(Infinity);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  await f.interrupt(0);
+  let hung=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2) && hung===0){
+      hung++;
+      await hang.promise;
+    }
+  };
+  const first=f.installed();
+  await f.put(segment(2),segment(2),first.writer);
+  await f.put(segment(3),segment(3),first.writer);
+  await f.put("live.m3u8",manifest(3,true),first.writer);
+  await until(()=>hung===1 && f.bee.ack.includes(digest(3)));
+  clock.run(20_500);
+  await finishesWithin(Promise.all(first.jobs),5_000,"hanging media upload wedged the paid slice");
+  assert.equal((await leaseState(f)).owner,null,"slice must release its lease after ending a hanging upload");
+  const next=f.installed();
+  await f.put(segment(2),segment(2),next.writer);
+  await finishesWithin(Promise.all(next.jobs),5_000,"retry turn did not finish after hang");
+  await replay(f,render(manifest(3,true)));
+  assert.ok(f.bee.ack.includes(digest(2)) && f.bee.ack.includes(digest(3)));
+});
+
+test("paid media hang: sliced within timeout before slice.signal treats media and indirect playlist as LEASE_LOST",{timeout:60_000},async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  const clock=leaseClock(t), hang=f.gate(Infinity);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.drain();
+  const indirect=manifest(1).replace("#EXTINF","#"+"p".repeat(4_000)+"\n#EXTINF");
+  const indirectDigest=sha(bytes(render(indirect)));
+  f.bee.control.beforeFile=async key=>{if(key===digest(2) || key===indirectDigest) throw new Error("fixture_seed");};
+  await f.put(segment(2));
+  await f.put("live.m3u8",indirect);
+  await f.drain();
+  await f.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) "+
+    "WHERE community_id=? AND broadcast_id=?").bind(Date.now(),...f.scope).run();
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=23,reference=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+  await f.db.prepare("UPDATE live_swarm_publication_events SET status='pending',attempts=2,reference=NULL,feed_index=NULL,payload_sha256=NULL,error=NULL "+
+    "WHERE community_id=? AND broadcast_id=? AND path='live.m3u8'").bind(...f.scope).run();
+  let aged=false, hungFiles=0;
+  const pacedMedia=new Proxy(f.media,{
+    get(target,prop){
+      if(prop==="get") return async (...args:Parameters<R2Bucket["get"]>)=>{
+        const key=String(args[0]);
+        if(!aged && (key.endsWith("/"+segment(2)) || key.endsWith("/live.m3u8"))){
+          aged=true;
+          clock.age(5_950);
+        }
+        return target.get(...args);
+      };
+      const value=Reflect.get(target,prop);
+      return typeof value==="function" ? value.bind(target) : value;
+    },
+  });
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2) || key===indirectDigest){
+      if(++hungFiles===2) clock.age(4_500);
+      await hang.promise;
+    }
+  };
+  const jobs:Promise<unknown>[]=[];
+  const sliced=createSwarmLiveTransport(f.db,pacedMedia,f.config,{
+    recoverOnStart:false,waitUntil(p){jobs.push(p);},
+  });
+  t.after(()=>sliced.close());
+  // Both segment-2 (attempts=23) and indirect live.m3u8 (attempts=2) enter within(14_050 ms) while slice.signal.aborted stays false.
+  await sliced.accept({
+    broadcast:(await f.state()).current,captureId:f.capture,orderedCapture:true,
+    path:segment(2),bytes:bytes(segment(2)),contentType:"video/mp4",
+    segmentTiming:"2,"+time(2),captureCompletedAtMs:Date.now(),
+  });
+  await finishesWithin(Promise.all(jobs),25_000,"within timeout did not settle the hanging uploads");
+  assert.equal(hungFiles,2);
+  assert.equal((await leaseState(f)).owner,null);
+  const seg2=(await f.journal()).find(r=>r.path===segment(2))!;
+  const pl=(await f.journal()).find(r=>r.path==="live.m3u8")!;
+  assert.equal(seg2.status,"uploading","sliced within timeout must not mark segment-2 failed at attempt 24");
+  assert.equal(pl.status,"uploading","sliced within timeout must not mark indirect playlist failed at attempt 3");
+  // Next turn confirms both cleanly.
+  f.bee.control.beforeFile=async()=>{};
+  await f.drain();
+  assert.equal((await f.journal()).find(r=>r.path===segment(2))!.status,"confirmed");
+  assert.equal((await f.journal()).find(r=>r.path==="live.m3u8")!.status,"confirmed");
+});
+
+test("paid media hang: a slow 30 s living upload still succeeds in non-sliced mode",{timeout:60_000},async t=>{
+  const { createSwarmLiveTransport } = await import("../services/community-live-swarm.ts");
+  const f=await start(t);
+  await f.put("init.m4s");
+  await f.put(segment(1));
+  await f.play(1);
+  await f.drain();
+  let tries=0;
+  f.bee.control.beforeFile=async key=>{
+    if(key===digest(2)){
+      tries++;
+      await pause(30_000);
+    }
+  };
+  const cold=createSwarmLiveTransport(f.db,f.media,f.config,{recoverOnStart:false});
+  t.after(()=>cold.close());
+  await f.put(segment(2),segment(2),cold);
+  await f.put("live.m3u8",manifest(2,true),cold);
+  await cold.drain(f.view);
+  assert.equal(tries,1,"a slow 30 s living upload must succeed on its first try");
+  await f.interrupt(0);
+  await replay(f,render(manifest(2,true)));
+});
