@@ -9,6 +9,7 @@ import {
   IconCheckCircle,
   IconCopy,
   IconPlus,
+  IconWarningCircle,
   IconX,
   Spinner,
   cn,
@@ -63,8 +64,14 @@ function OnOff(props: { label: string; checked: boolean; onChange: (on: boolean)
 export interface SetupTld {
   /** Without the dot. */
   name: string;
-  state: "working" | "confirming";
+  state: "working" | "confirming" | "not-working" | "unknown";
 }
+const STATE_WORDS: Record<SetupTld["state"], string> = {
+  working: "Free from 8 characters",
+  confirming: "Confirming",
+  "not-working": "Not working",
+  unknown: "Couldn’t check",
+};
 
 export function UsernamesPage(props: {
   tlds: readonly SetupTld[];
@@ -95,14 +102,15 @@ export function UsernamesPage(props: {
                   <li>
                     <button class={lineButton} onClick={() => props.onOpen?.(tld.name)} type="button">
                       <span class="grid size-6 shrink-0 place-items-center">
-                        <Show when={tld.state === "working"} fallback={<Spinner class="size-5" />}>
-                          <IconCheckCircle class="size-5 text-success" />
-                        </Show>
+                        <Show when={tld.state === "working"}><IconCheckCircle class="size-5 text-success" /></Show>
+                        <Show when={tld.state === "confirming"}><Spinner class="size-5" /></Show>
+                        <Show when={tld.state === "not-working"}><IconWarningCircle class="size-5 text-warning" /></Show>
+                        <Show when={tld.state === "unknown"}><IconWarningCircle class="size-5 text-muted-foreground" /></Show>
                       </span>
                       <span class="flex min-w-0 flex-1 flex-col">
                         <bdi class="font-medium">.{tld.name}</bdi>
-                        <span class="text-sm text-muted-foreground">
-                          {tld.state === "working" ? "Free from 8 characters" : "Confirming"}
+                        <span class={cn("text-sm", tld.state === "not-working" ? "text-warning" : "text-muted-foreground")}>
+                          {STATE_WORDS[tld.state]}
                         </span>
                       </span>
                       <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
@@ -296,7 +304,17 @@ export function UsernameLengthPage(props: {
               <OnOff checked={!price().off} label="Available" onChange={(on) => setPrice((now) => ({ ...now, off: !on }))} />
             </li>
           </Show>
-          <Show when={!price().off}>
+          <Show when={free()}>
+            <li class={row}>
+              <span class="flex min-h-11 min-w-0 flex-1 items-center font-medium">First year</span>
+              <span class="text-muted-foreground">Free</span>
+            </li>
+            <li class={row}>
+              <span class="min-w-0 flex-1 font-medium">Every year after</span>
+              {field("Every year after", () => price().after ?? "0", (after) => setPrice({ first: "0", after }))}
+            </li>
+          </Show>
+          <Show when={!free() && !price().off}>
             <li class={row}>
               <span class="min-w-0 flex-1 font-medium">{same() ? "Price per year" : "First year"}</span>
               {field("First year", () => price().first, (first) => setPrice((now) => ({ ...now, first })))}
@@ -383,12 +401,15 @@ export function AddUsernameTldPage(props: { value: string; onInput?: (value: str
   );
 }
 
+/** The record that ties the TLD to its names is about 240 characters long. Copy takes all of it. */
+const shown = (value: string): string => value.startsWith("names-v5=") ? `${value.slice(0, 28)}…${value.slice(-8)}` : formatHandshakeDisplayValue(value);
+
 function Record(props: { record: HandshakeConnectRecord }) {
   const { status, copy } = createClipboardCopy(() => props.record.value);
   return (
     <li class="flex items-center gap-3 py-2 ps-4 pe-2">
       <span class="w-14 shrink-0 text-sm text-muted-foreground">{props.record.type}</span>
-      <span class="min-w-0 flex-1 break-all font-mono text-sm" dir="ltr">{formatHandshakeDisplayValue(props.record.value)}</span>
+      <span class="min-w-0 flex-1 break-all font-mono text-sm" dir="ltr">{shown(props.record.value)}</span>
       <IconButton aria-label={status() === "copied" ? `${props.record.type} copied` : `Copy ${props.record.type}`} onClick={copy} variant="ghost">
         <IconCopy class="size-[18px] text-muted-foreground" />
       </IconButton>

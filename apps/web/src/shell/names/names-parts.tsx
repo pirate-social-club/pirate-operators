@@ -3,14 +3,17 @@
 import type { JSX } from "@solidjs/web";
 import { For, Show, createUniqueId } from "solid-js";
 import {
+  Button,
   IconArrowLeft,
   IconButton,
   IconCaretRight,
   Input,
   MobilePageHeader,
+  ModalTitle,
   Type,
   cn,
 } from "../../design-system.ts";
+import { StatusGlyph } from "../../ui/error-state.tsx";
 
 const focusRing =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring";
@@ -43,12 +46,12 @@ export function Group(props: { label: string; children: JSX.Element }) {
   );
 }
 
-function RowText(props: { label: string; detail?: string }) {
+function RowText(props: { label: string; detail?: string; tone?: "warning" }) {
   return (
     <span class="flex min-w-0 flex-1 flex-col text-start">
       <span class="break-words font-medium"><bdi>{props.label}</bdi></span>
       <Show when={props.detail}>
-        <span class="text-sm text-muted-foreground">{props.detail}</span>
+        <span class={cn("text-sm", props.tone === "warning" ? "text-warning" : "text-muted-foreground")}>{props.detail}</span>
       </Show>
     </span>
   );
@@ -117,6 +120,10 @@ export function ChoiceRow(props: {
   detail?: string;
   left?: JSX.Element;
   right?: JSX.Element;
+  /** The detail needs attention. */
+  detailTone?: "warning";
+  /** A button at the end, outside the choice itself. */
+  action?: JSX.Element;
   checked: boolean;
   disabled?: boolean;
   /** One line high, inside a sheet. */
@@ -124,10 +131,10 @@ export function ChoiceRow(props: {
   onChoose: () => void;
 }) {
   return (
-    <li>
+    <li class="flex items-center">
       <label
         class={cn(
-          "flex items-center gap-3 px-4",
+          "flex min-w-0 flex-1 items-center gap-3 px-4",
           props.compact ? "min-h-12 py-2.5" : "min-h-16 py-3",
           props.disabled ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer hover:bg-muted/60",
         )}
@@ -150,9 +157,10 @@ export function ChoiceRow(props: {
           <Show when={props.checked}><span class="size-2.5 rounded-full bg-primary" /></Show>
         </span>
         {props.left}
-        <RowText label={props.label} detail={props.detail} />
+        <RowText label={props.label} detail={props.detail} tone={props.detailTone} />
         {props.right}
       </label>
+      <Show when={props.action}><span class="shrink-0 pe-2">{props.action}</span></Show>
     </li>
   );
 }
@@ -245,15 +253,24 @@ export interface Recipient {
   readonly name?: string;
   readonly wallet: string;
 }
-/** `null` when nobody has that username, `undefined` while it is not complete. */
-export type FindRecipient = (typed: string) => Recipient | null | undefined;
+/** `null` when nobody has that username, `undefined` while it is not complete.
+ * "unavailable" when the lookup did not answer, which says nothing about the name. */
+export type FindRecipient = (typed: string) => Recipient | "checking" | "unavailable" | null | undefined;
+
+export const isRecipient = (found: ReturnType<FindRecipient>): found is Recipient => typeof found === "object" && found !== null;
 
 /** Who gets the name. The line below shows the other half of what was typed. */
 export function GiftTo(props: { value: string; find: FindRecipient; onInput: (value: string) => void }) {
   const id = createUniqueId();
   const found = () => props.find(props.value.trim());
   const byWallet = () => props.value.trim().toLowerCase().startsWith("0x");
-  const line = () => found() === null ? "Nobody has that username." : byWallet() ? found()?.name : found()?.wallet;
+  const line = () => {
+    const now = found();
+    if (now === null) return "Nobody has that username.";
+    if (now === "checking") return "Checking…";
+    if (now === "unavailable") return "Couldn’t check. Try again.";
+    return byWallet() ? now?.name : now?.wallet;
+  };
   return (
     <div class="flex flex-col gap-1.5">
       <span class="flex items-center justify-between gap-3">
@@ -298,6 +315,32 @@ export function NamesPage(props: { title: string; onBack: () => void; children: 
         </div>
         {props.children}
       </main>
+    </div>
+  );
+}
+
+/** One centred message in a sheet: waiting, done or failed. Without `onRetry` a failure only closes. */
+export function SheetMessage(props: {
+  kind: "waiting" | "done" | "failed";
+  title: string;
+  line: string;
+  onRetry?: () => void;
+  onClose: () => void;
+}) {
+  const retry = () => props.kind === "failed" && props.onRetry;
+  return (
+    <div class="flex flex-col items-center text-center">
+      <div class="flex max-w-full flex-col items-center" role={props.kind === "failed" ? "alert" : "status"}
+        aria-busy={props.kind === "waiting" ? "true" : undefined}>
+        <StatusGlyph kind={props.kind} class={props.kind === "waiting" ? "text-primary" : undefined} />
+        <ModalTitle class="mt-4 max-w-full break-words text-center text-xl font-semibold leading-7"><bdi>{props.title}</bdi></ModalTitle>
+        <p class="mt-2 max-w-full break-words text-muted-foreground"><bdi>{props.line}</bdi></p>
+      </div>
+      <Show when={props.kind !== "waiting"}>
+        <Button class="mt-6 w-full" size="lg" onClick={() => (retry() ? props.onRetry?.() : props.onClose())}>
+          {retry() ? "Try again" : "Done"}
+        </Button>
+      </Show>
     </div>
   );
 }
