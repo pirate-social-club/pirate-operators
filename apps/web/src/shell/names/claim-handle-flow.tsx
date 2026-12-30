@@ -490,6 +490,9 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     },
     resumePending(claim, tlds) {
       if (active && activeRequestId === claim.requestId) return;
+      // This session's own claim, found again after a lost answer: recovery follows it, the slow timer keeps running.
+      const own = untrack(activeDisplay);
+      if (active && activeRequestId === null && own?.tld === claim.tld && own.label === displayLabelFromClaim(claim, tlds)) return;
       stopWork();
       active = true;
       setActiveDisplay({ label: displayLabelFromClaim(claim, tlds), tld: claim.tld });

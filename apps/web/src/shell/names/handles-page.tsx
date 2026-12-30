@@ -202,7 +202,7 @@ export function HandlesPage(props: HandlesPageProps) {
         } else if (queuedFollowUp) {
           const next = queuedFollowUp;
           queuedFollowUp = null;
-          void startRefreshRun(next);
+          void startRefreshRun(next).catch(() => {});
         } else {
           // Preserve catch-up / post-save refresh obligations even across transient read failures.
           scheduleCatchUpIfNeeded();
@@ -406,7 +406,13 @@ export function HandlesPage(props: HandlesPageProps) {
       } catch (error: unknown) {
         if (disposed || switchController !== controller) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
-        optimisticShown = null;
+        // Keep the mark steady on the picked name until the server's choice is known.
+        const settle = (kept: boolean) => {
+          optimisticShown = null;
+          lastNotKeptTarget = kept ? null : targetShownName;
+          setShown(chosenNameOf(holdingsView()));
+          setNotKept(!kept);
+        };
 
         const isClear409 = error instanceof MemberNamesError && error.status === 409;
         const isLostAnswer = !(error instanceof MemberNamesError && error.status >= 400 && error.status < 500);
@@ -415,16 +421,14 @@ export function HandlesPage(props: HandlesPageProps) {
 
         for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
           if (isTargetConfirmedInState(target)) {
-            lastNotKeptTarget = null;
-            setNotKept(false);
+            settle(true);
             return;
           }
           if (attempt > 0) {
             await waitDelay(backoff[attempt - 1]!);
             if (disposed || switchController !== controller) return;
             if (isTargetConfirmedInState(target)) {
-              lastNotKeptTarget = null;
-              setNotKept(false);
+              settle(true);
               return;
             }
           }
@@ -432,13 +436,11 @@ export function HandlesPage(props: HandlesPageProps) {
             const snap = await refresh({ invalidate: true });
             if (disposed || switchController !== controller) return;
             if (chosenNameOf(snap.holdings) === targetShownName) {
-              lastNotKeptTarget = null;
-              setNotKept(false);
+              settle(true);
               return;
             }
             if (isClear409 || (snap.holdings.indexUpToDate && snap.holdings.selectionRevision > prePutRevision)) {
-              lastNotKeptTarget = targetShownName;
-              setNotKept(true);
+              settle(false);
               return;
             }
           } catch {
@@ -448,13 +450,10 @@ export function HandlesPage(props: HandlesPageProps) {
 
         if (!disposed && switchController === controller) {
           if (isTargetConfirmedInState(target)) {
-            lastNotKeptTarget = null;
-            setNotKept(false);
+            settle(true);
             return;
           }
-          lastNotKeptTarget = targetShownName;
-          setShown(chosenNameOf(holdingsView()));
-          setNotKept(true);
+          settle(false);
         }
       }
     })().finally(() => {
