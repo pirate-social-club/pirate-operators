@@ -178,12 +178,14 @@ export function HandlesPage(props: HandlesPageProps) {
         // committed by /mine on the server.
         const [tldsView, mine] = await Promise.all([
           props.client.tlds(controller.signal),
-          props.client.mine(controller.signal),
+          props.client.mine(controller.signal).then((fetchedMine) => {
+            if (!disposed && !run.invalidated) {
+              claimSession.observeMine?.(fetchedMine);
+            }
+            return fetchedMine;
+          }),
         ]);
         if (disposed) throw new MemberNamesError("aborted", 0);
-        if (!run.invalidated) {
-          claimSession.observeMine?.(mine);
-        }
         const holdings = await props.client.holdings(controller.signal);
         if (disposed) throw new MemberNamesError("aborted", 0);
 

@@ -363,7 +363,11 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
       throw invalidResponse();
     }
   }
-  return value as unknown as MemberNameClaimView;
+  const decoded = value as unknown as MemberNameClaimView;
+  return {
+    ...decoded,
+    transactionHash: decoded.transactionHash ?? null,
+  };
 }
 
 export function decodeMineView(value: unknown): MemberNameMineView {
@@ -378,12 +382,11 @@ export function decodeMineView(value: unknown): MemberNameMineView {
   if (!validEmpty && !isNonEmptyString(value.tld)) {
     throw invalidResponse();
   }
-  if (value.claim !== null) {
-    decodeClaimView(value.claim);
-  }
+  const claim = value.claim !== null ? decodeClaimView(value.claim) : null;
+  let tlds: MemberNameMineTldEntry[] | undefined;
   if (value.tlds !== undefined) {
     if (!Array.isArray(value.tlds)) throw invalidResponse();
-    for (const entry of value.tlds) {
+    tlds = value.tlds.map((entry) => {
       if (
         !isRecord(entry) ||
         !isNonEmptyString(entry.tld) ||
@@ -391,12 +394,19 @@ export function decodeMineView(value: unknown): MemberNameMineView {
       ) {
         throw invalidResponse();
       }
-      if (entry.claim !== null) {
-        decodeClaimView(entry.claim);
-      }
-    }
+      return {
+        tld: entry.tld,
+        claimsEnabled: entry.claimsEnabled,
+        claim: entry.claim !== null ? decodeClaimView(entry.claim) : null,
+      };
+    });
   }
-  return value as unknown as MemberNameMineView;
+  return {
+    schema: "pirate.v4-name-mine/1",
+    tld: value.tld as string,
+    claim,
+    ...(tlds !== undefined ? { tlds } : {}),
+  };
 }
 
 function decodePrimarySelection(value: unknown): MemberPrimarySelectionViewV5 {

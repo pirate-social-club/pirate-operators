@@ -211,7 +211,11 @@ function isClearClaimRefusal(error: unknown): boolean {
 }
 
 function isUnsignedPending(claim: MemberNameClaimView): boolean {
-  return claim.state === "pending" && claim.transactionHash === null;
+  return claim.state === "pending" && !claim.transactionHash;
+}
+
+function hasTransactionHash(claim: MemberNameClaimView): boolean {
+  return typeof claim.transactionHash === "string" && claim.transactionHash.length > 0;
 }
 
 function isTerminalResume4xx(error: unknown): boolean {
@@ -329,7 +333,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     if (claim.state === "consumed") {
       observedSignedClaimKeys.add(key);
       observedConsumedByKey.set(key, claim);
-    } else if (claim.state === "pending" && claim.transactionHash !== null) {
+    } else if (claim.state === "pending" && hasTransactionHash(claim)) {
       observedSignedClaimKeys.add(key);
     }
   };
@@ -625,7 +629,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           waitForIndexedHoldings(found, false);
           return;
         }
-        if (found.state === "pending" && found.transactionHash !== null) {
+        if (found.state === "pending" && hasTransactionHash(found)) {
           startStatusPolling(found, runId);
           return;
         }
@@ -698,7 +702,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
             handleObservedExpired(latest, runId);
             return;
           }
-          if (latest.transactionHash !== null) {
+          if (hasTransactionHash(latest)) {
             startStatusPolling(latest, runId);
             return;
           }
@@ -741,7 +745,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
                     handleObservedExpired(found, runId);
                     return;
                   }
-                  if (found.transactionHash !== null) {
+                  if (hasTransactionHash(found)) {
                     startStatusPolling(found, runId);
                     return;
                   }
@@ -789,7 +793,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
                   handleObservedExpired(found, runId);
                   return;
                 }
-                if (found.transactionHash !== null) {
+                if (hasTransactionHash(found)) {
                   startStatusPolling(found, runId);
                   return;
                 }
@@ -962,7 +966,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         return;
       }
       if (active && activeRequestId === claim.requestId) {
-        if (followingUnsigned && claim.state === "pending" && claim.transactionHash !== null) {
+        if (followingUnsigned && claim.state === "pending" && hasTransactionHash(claim)) {
           startStatusPolling(claim, sessionRunId);
         }
         return;
@@ -998,7 +1002,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
             waitForIndexedHoldings(found, false);
             return;
           }
-          if (found.state === "pending" && found.transactionHash !== null) {
+          if (found.state === "pending" && hasTransactionHash(found)) {
             startStatusPolling(found, pendingRefusal.runId);
             return;
           }
@@ -1030,7 +1034,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         handleObservedExpired(found, sessionRunId);
         return;
       }
-      if (found.state === "pending" && followingUnsigned && found.transactionHash !== null) {
+      if (found.state === "pending" && followingUnsigned && hasTransactionHash(found)) {
         startStatusPolling(found, sessionRunId);
       }
     },
