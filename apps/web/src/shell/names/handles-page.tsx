@@ -320,6 +320,7 @@ export function HandlesPage(props: HandlesPageProps) {
   // Page owns the active claim session and polling; claim events trigger serialized refresh().
   const claimSession = createMemberClaimSession({
     client: props.client,
+    tlds,
     refresh,
     onTransferredAway: () => setClaimOpen(false),
     pollIntervalMs: props.pollIntervalMs,

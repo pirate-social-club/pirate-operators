@@ -64,6 +64,7 @@ export function pendingForSession(
 
 export interface MemberClaimSessionOptions {
   readonly client: MemberNamesClient;
+  readonly tlds?: () => readonly MemberNameTld[];
   /** Single serialized page refresh() when mounted inside HandlesPage. */
   readonly refresh?: RefreshMemberNames;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
@@ -628,7 +629,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         return;
       }
       if (found && found.requestId !== requestId && (found.state === "consumed" || found.state === "pending")) {
-        setActiveDisplay({ tld, label: displayLabelFromClaim(found, []) });
+        setActiveDisplay({ tld, label: displayLabelFromClaim(found, options.tlds?.() ?? []) });
       }
       if (found?.state === "consumed") {
         waitForIndexedHoldings(found, false);
@@ -943,7 +944,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         const accountWinner = priorRequestId !== null && (found?.state === "consumed" || found?.state === "pending");
         if (found && !isPrior && (found.label === input.label || accountWinner)) {
           if (found.label !== input.label) {
-            setActiveDisplay({ tld: found.tld, label: displayLabelFromClaim(found, []) });
+            setActiveDisplay({ tld: found.tld, label: displayLabelFromClaim(found, options.tlds?.() ?? []) });
           }
           followClaim(found);
           return;
@@ -1104,6 +1105,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     ? undefined
     : createMemberClaimSession({
         client: props.client,
+        tlds: () => props.tlds,
         refresh: props.refresh,
         onClaimed: (holdings) => props.onClaimed?.(holdings),
         onTransferredAway: () => props.onClose(),
@@ -1448,15 +1450,15 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const handleRetryAfterFailure = () => {
     const previous = session.activeDisplay();
-    session.resetTerminal();
     if (previous) {
       session.explicitTld = previous.tld;
       setSelectedTld(previous.tld);
-      if (claimForTld(untrack(mineView), previous.tld)?.state === "superseded") {
+      if (!currentTypedLabel) {
         currentTypedLabel = previous.label;
         setLabel(previous.label);
       }
     }
+    session.resetTerminal();
     // /mine may have settled before the rest of the page snapshot. Never
     // re-enable a stale quote while the current account claim is unknown.
     refreshMineForOpen();

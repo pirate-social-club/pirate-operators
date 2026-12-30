@@ -4009,6 +4009,7 @@ describe("HandlesPage", () => {
       disposers.pop()!();
       document.body.replaceChildren();
       await open();
+      if (outcome === "edit") edit.delayHoldings = true;
       await advance(1000);
     }
     return {
@@ -4114,6 +4115,112 @@ describe("HandlesPage", () => {
     expect(page.posts()[1].body).toMatchObject({ label: "wavecrest", tld: "harbor", maxRoyaltyBps: 600 });
     expect(page.resumes()).toHaveLength(0);
     expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+  });
+
+  test.each(["nightowl", "wavecrest"])(
+    "retry before holdings settle keeps a reloaded or edited handle available for recheck (%s)",
+    async (label) => {
+      const page = await mountPolicyChange("edit");
+      expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+      page.edit.pending = true;
+      await page.click("tryAgain");
+      if (label !== "nightowl") setInputValue(page.input()!, label);
+      page.edit.release();
+      await page.advance(5000);
+      expect(page.input()?.value).toBe(label);
+      expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))?.disabled).toBe(false);
+      expect(page.quotes()).toHaveLength(1);
+
+      page.edit.pending = false;
+      await page.click("tryAgain");
+      await page.advance(5000);
+      expect(page.input()?.value).toBe(label);
+      expect(page.quotes()).toHaveLength(2);
+      const params = new URLSearchParams(page.quotes()[1].url.split("?")[1]);
+      expect(params.get("tld")).toBe("harbor");
+      expect(params.get("label")).toBe(label);
+      expect(page.resumes()).toHaveLength(1);
+      expect(page.posts()).toHaveLength(1);
+      await page.click("claim");
+      expect(page.posts()).toHaveLength(2);
+      expect(page.posts()[1].body).toMatchObject({ tld: "harbor", label });
+      const keys = page.posts().map((r) => (r.body as { idempotencyKey: string }).idempotencyKey);
+      expect(keys[1]).toBeTruthy();
+      expect(keys[1]).not.toBe(keys[0]);
+      expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    },
+  );
+
+  test("an emoji handle on an emoji TLD stays editable after pending proof recovers", async () => {
+    vi.useFakeTimers();
+    const tld = "xn--qg8h";
+    const wire = { tld, label: "xn--nightowl-ex15g", shownName: "🌊nightowl.🌊" };
+    let claim: MemberNameClaimView | null = null;
+    let readsAfterRefusal = 0;
+    const { fetchMock, requests } = createTransport((req) => {
+      const [path, query] = req.url.split("?");
+      if (path.endsWith("/tlds")) {
+        return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds: [{ tld, shownTld: "🌊", claimsEnabled: true, order: 0 }] });
+      }
+      if (path.endsWith("/mine")) {
+        if (claim?.state === "pending" && ++readsAfterRefusal === 2) {
+          claim = makeClaim({ ...wire, state: "superseded" });
+        }
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld, claim });
+      }
+      if (path.endsWith("/holdings")) {
+        return jsonResponse(makeHoldings(claim?.state === "consumed" ? [makeHolding(wire)] : [], {
+          indexUpToDate: claim?.state !== "pending",
+        }));
+      }
+      if (path.endsWith("/quote")) {
+        if (new URLSearchParams(query).get("label") !== "🌊nightowl") return jsonResponse({ error: "invalid_label" }, 422);
+        return jsonResponse(makeQuote(wire));
+      }
+      if (path.endsWith("/claims")) {
+        if (!claim) {
+          claim = makeClaim({ ...wire, transactionHash: null });
+          return jsonResponse({ error: "policy_changed" }, 409);
+        }
+        claim = makeClaim({ ...wire, requestId: "0x" + "78".repeat(32), state: "consumed" });
+        return jsonResponse(claim);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(render(
+      () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+      host,
+    ));
+    const advance = async (ms = 10) => {
+      flush();
+      await vi.advanceTimersByTimeAsync(ms);
+      flush();
+    };
+    await advance();
+    [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(nameText("add", {}, "en")))!.click();
+    await advance();
+    const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+    setInputValue(input()!, "🌊nightowl");
+    await advance();
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await advance(1500);
+    expect(readsAfterRefusal).toBe(2);
+    expect(document.body.textContent).not.toContain("xn--");
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+    await advance(3000);
+    expect(input()?.value).toBe("🌊nightowl");
+    expect(requests.filter((r) => r.url.includes("/quote?"))).toHaveLength(2);
+    expect(requests.filter((r) => r.method === "POST")).toHaveLength(1);
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await advance();
+    const posts = requests.filter((r) => r.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect(posts[1].body).toMatchObject({ tld, label: wire.label });
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    expect(document.body.textContent).toContain(wire.shownName);
   });
 
   test("opening during delayed holdings never resumes a request already seen as superseded", async () => {
