@@ -1213,7 +1213,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     // Click Check -> button enters busy state ("Checking…", disabled, aria-busy="true") while running
     const checkBtn = findButtonByText(host, /^Check$/u);
     checkBtn.click();
-    await settle(4);
+    await settle();
     expect(recordsCall).toBe(2);
     const busyBtn = findButtonByText(host, /^Checking…$/u);
     expect(busyBtn.disabled).toBe(true);
