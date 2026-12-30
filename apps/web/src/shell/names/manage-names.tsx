@@ -1,7 +1,7 @@
 // Planned. Usernames in Manage, after Paper Names/Manage (a2QCW): one line for
 // each TLD, and behind it its prices, premium names, reserved names and records.
 import type { JSX } from "@solidjs/web";
-import { For, Show, createSignal, untrack } from "solid-js";
+import { For, Match, Show, Switch as Choose, createSignal, untrack } from "solid-js";
 import {
   Button,
   IconButton,
@@ -533,7 +533,7 @@ export function ReservedNamesPage(props: {
   );
 }
 
-export type SavePhase = "preparing" | "wallet" | "saving" | "next" | "done" | "rejected" | "failed" | "part" | "changed" | "wrong-wallet" | "owner";
+export type SavePhase = "preparing" | "wallet" | "saving" | "unsure" | "next" | "done" | "rejected" | "failed" | "part" | "changed" | "wrong-wallet" | "owner";
 
 const SAVE_WORDS = {
   preparing: ["waiting", "One moment…", ""],
@@ -561,26 +561,40 @@ export function SaveSheet(props: {
   forceMobile?: boolean;
   /** Opens the wallet for the next part. */
   onNext: () => void;
+  /** The wallet gave no answer: look once more whether the change arrived. */
+  onCheck?: () => void;
+  /** The moderator saw that the wallet sent nothing: start over with a new preview. */
+  onAgain?: () => void;
   onRetry: () => void;
   onClose: () => void;
 }) {
-  const words = () => (props.phase === "next" ? SAVE_WORDS.preparing : SAVE_WORDS[props.phase]);
+  const words = () => (props.phase === "next" || props.phase === "unsure" ? SAVE_WORDS.preparing : SAVE_WORDS[props.phase]);
   const again = () => ["rejected", "failed", "part", "wrong-wallet"].includes(props.phase);
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
       <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet}
         class="flex min-h-[252px] w-full max-w-[440px] flex-col justify-center px-5 py-8 outline-none max-md:max-w-none">
-        <Show when={props.phase === "next"} fallback={
+        <Choose fallback={
           <SheetMessage kind={words()[0]} title={words()[1]} leave={props.phase === "saving"}
             line={props.phase === "wrong-wallet" && props.wallet ? `Use ${props.wallet}.` : words()[2]}
             onRetry={again() ? () => props.onRetry() : undefined} onClose={() => props.onClose()} />
         }>
-          <div class="flex flex-col items-center text-center">
-            <ModalTitle class="text-center text-xl font-semibold leading-7">{NEXT_PART}</ModalTitle>
-            <p role="status" class="mt-2 text-muted-foreground">{`${props.saved ?? 1} of ${props.steps ?? 2} saved`}</p>
-            <Button size="lg" class="mt-6 w-full" onClick={() => props.onNext()}>Confirm</Button>
-          </div>
-        </Show>
+          <Match when={props.phase === "next"}>
+            <div class="flex flex-col items-center text-center">
+              <ModalTitle class="text-center text-xl font-semibold leading-7">{NEXT_PART}</ModalTitle>
+              <p role="status" class="mt-2 text-muted-foreground">{`${props.saved ?? 1} of ${props.steps ?? 2} saved`}</p>
+              <Button size="lg" class="mt-6 w-full" onClick={() => props.onNext()}>Confirm</Button>
+            </div>
+          </Match>
+          <Match when={props.phase === "unsure"}>
+            <div class="flex flex-col items-center text-center">
+              <ModalTitle class="text-center text-xl font-semibold leading-7">Not confirmed yet</ModalTitle>
+              <p role="status" class="mt-2 text-muted-foreground">Look in your wallet. If nothing was sent or is waiting there, save again.</p>
+              <Button size="lg" class="mt-6 w-full" onClick={() => props.onCheck?.()}>Check again</Button>
+              <Button size="lg" variant="secondary" class="mt-3 w-full" onClick={() => props.onAgain?.()}>Save again</Button>
+            </div>
+          </Match>
+        </Choose>
       </ModalContent>
     </Modal>
   );
