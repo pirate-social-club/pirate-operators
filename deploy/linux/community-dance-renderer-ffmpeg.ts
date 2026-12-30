@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { lstat, open, readdir, readFile, rename, rm, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
@@ -154,30 +154,77 @@ export async function purgeDirectoryContents(directory: string): Promise<void> {
   }
 }
 
+const DISK_ENTRY_RE = /^([0-9a-f]{64})\.audio$/;
+
 export interface HostVerifiedAudioCache {
   has(audioSha256: string): Promise<boolean>;
   read(audioSha256: string): Promise<Uint8Array | null>;
   write(audioSha256: string, bytes: Uint8Array): Promise<void>;
+  pin?(audioSha256: string): () => void;
 }
 
-/** Host-side sha256-keyed verified audio cache (memory LRU + private 0700 disk).
+/** Host-side sha256-keyed verified audio cache (memory LRU + bounded private 0700 disk).
  * Re-verifies SHA-256 on every read so corrupted bytes are never trusted. */
 export function createHostVerifiedAudioCache(options: {
   directory?: string;
   maxMemoryEntries?: number;
   maxMemoryBytes?: number;
+  maxDiskEntries?: number;
+  maxDiskBytes?: number;
 }): HostVerifiedAudioCache {
   const maxEntries = options.maxMemoryEntries ?? 16;
   const maxBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024;
+  const maxDiskEntries = options.maxDiskEntries ?? 64;
+  const maxDiskBytes = options.maxDiskBytes ?? 512 * 1024 * 1024;
+  const dir = options.directory;
   const memory = new Map<string, Uint8Array>();
-  let memoryBytes = 0;
+  const disk = new Map<string, number>();
+  const inUse = new Map<string, number>();
+  const deferred = new Set<string>();
+  let memoryBytes = 0, diskBytes = 0;
+  const diskPath = (key: string) => join(dir!, `${key}.audio`);
+
+  const dropDisk = (k: string) => { const p = disk.get(k); if (p !== undefined) { diskBytes -= p; disk.delete(k); } };
+  const setDisk = (k: string, sz: number) => { dropDisk(k); disk.set(k, sz); diskBytes += sz; };
+  const pruneDisk = async () => {
+    if (!dir) return;
+    deferred.clear();
+    for (const [k, sz] of [...disk]) {
+      if (disk.size <= maxDiskEntries && diskBytes <= maxDiskBytes) break;
+      if (inUse.get(k)) { deferred.add(k); continue; }
+      try { await rm(diskPath(k), { force: true }); } catch { continue; }
+      disk.delete(k); diskBytes -= sz;
+    }
+  };
+  const hold = (k: string) => inUse.set(k, (inUse.get(k) ?? 0) + 1);
+  const release = (k: string) => {
+    const n = (inUse.get(k) ?? 0) - 1;
+    if (n > 0) inUse.set(k, n); else { inUse.delete(k); if (deferred.delete(k)) return pruneDisk(); }
+  };
+  const touchDisk = (k: string) => {
+    const sz = disk.get(k);
+    if (sz !== undefined) { disk.delete(k); disk.set(k, sz); const now = new Date(); return utimes(diskPath(k), now, now).catch(() => {}); }
+  };
+  const initDisk = async () => {
+    await privateDirectory(dir!);
+    const found: [string, number, number][] = [];
+    for (const name of await readdir(dir!)) {
+      if (name.startsWith(".tmp-")) { await rm(join(dir!, name), { force: true }).catch(() => {}); continue; }
+      const m = DISK_ENTRY_RE.exec(name);
+      const info = m && await lstat(join(dir!, name)).catch(() => null);
+      if (m && info?.isFile()) found.push([m[1]!, info.size, info.mtimeMs]);
+    }
+    found.sort((a, b) => a[2] - b[2] || a[0].localeCompare(b[0]));
+    for (const [k, sz] of found) setDisk(k, sz);
+    await pruneDisk();
+  };
+  let diskInit: Promise<void> | null = dir ? initDisk() : null;
+  diskInit?.catch(() => { diskInit = null; });
+  const ready = () => (diskInit ??= initDisk());
 
   const remember = (key: string, bytes: Uint8Array) => {
     const existing = memory.get(key);
-    if (existing) {
-      memoryBytes -= existing.byteLength;
-      memory.delete(key);
-    }
+    if (existing) { memoryBytes -= existing.byteLength; memory.delete(key); }
     if (bytes.byteLength > maxBytes) return;
     memory.set(key, Uint8Array.from(bytes));
     memoryBytes += bytes.byteLength;
@@ -189,73 +236,79 @@ export function createHostVerifiedAudioCache(options: {
     }
   };
 
-  const diskPath = (key: string) => join(options.directory!, `${key}.audio`);
-
   return {
+    pin(audioSha256: string) {
+      if (!DIGEST_HEX_RE.test(audioSha256)) return () => {};
+      let active = true;
+      hold(audioSha256);
+      return () => { if (active) { active = false; void release(audioSha256)?.catch(() => {}); } };
+    },
     async has(audioSha256: string) {
       return (await this.read(audioSha256)) !== null;
     },
     async read(audioSha256: string) {
       if (!DIGEST_HEX_RE.test(audioSha256)) return null;
-      const inMem = memory.get(audioSha256);
-      if (inMem) {
-        if ((await sha256(inMem)) === audioSha256) {
-          memory.delete(audioSha256);
-          memory.set(audioSha256, inMem);
-          return inMem.slice();
-        }
-        memoryBytes -= inMem.byteLength;
-        memory.delete(audioSha256);
-      }
-      if (!options.directory) return null;
+      hold(audioSha256);
       try {
-        await privateDirectory(options.directory);
-        const raw = new Uint8Array(await readFile(diskPath(audioSha256)));
-        if (
-          raw.byteLength > 0 &&
-          raw.byteLength <= MAX_AUDIO_BYTES &&
-          (await sha256(raw)) === audioSha256
-        ) {
-          remember(audioSha256, raw);
-          return raw;
+        if (dir) await ready();
+        const inMem = memory.get(audioSha256);
+        if (inMem) {
+          if ((await sha256(inMem)) === audioSha256) {
+            memory.delete(audioSha256);
+            memory.set(audioSha256, inMem);
+            await touchDisk(audioSha256);
+            return inMem.slice();
+          }
+          memoryBytes -= inMem.byteLength;
+          memory.delete(audioSha256);
         }
-        await rm(diskPath(audioSha256), { force: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          await rm(diskPath(audioSha256), { force: true }).catch(() => {});
+        if (!dir) return null;
+        try {
+          await privateDirectory(dir);
+          const raw = new Uint8Array(await readFile(diskPath(audioSha256)));
+          if (raw.byteLength > 0 && raw.byteLength <= MAX_AUDIO_BYTES && (await sha256(raw)) === audioSha256) {
+            remember(audioSha256, raw);
+            setDisk(audioSha256, raw.byteLength);
+            await touchDisk(audioSha256);
+            return raw;
+          }
+          await rm(diskPath(audioSha256), { force: true });
+          dropDisk(audioSha256);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") dropDisk(audioSha256);
+          else if (await rm(diskPath(audioSha256), { force: true }).then(() => true, () => false)) dropDisk(audioSha256);
         }
+        return null;
+      } finally {
+        await release(audioSha256);
       }
-      return null;
     },
     async write(audioSha256: string, bytes: Uint8Array) {
       requireMedia(
-        DIGEST_HEX_RE.test(audioSha256) &&
-          bytes.byteLength > 0 &&
-          bytes.byteLength <= MAX_AUDIO_BYTES &&
-          (await sha256(bytes)) === audioSha256,
-        "media_song_audio_mismatch",
-        422,
+        DIGEST_HEX_RE.test(audioSha256) && bytes.byteLength > 0 &&
+          bytes.byteLength <= MAX_AUDIO_BYTES && (await sha256(bytes)) === audioSha256,
+        "media_song_audio_mismatch", 422,
       );
       remember(audioSha256, bytes);
-      if (!options.directory) return;
-      await privateDirectory(options.directory);
-      const target = diskPath(audioSha256);
-      const tmp = join(
-        options.directory,
-        `.tmp-${audioSha256.slice(0, 12)}-${randomBytes(8).toString("hex")}`,
-      );
-      const handle = await open(tmp, "wx", 0o600);
+      if (!dir) return;
+      hold(audioSha256);
       try {
-        await handle.writeFile(bytes);
-        await handle.sync();
+        await ready();
+        await privateDirectory(dir);
+        const tmp = join(dir, `.tmp-${audioSha256.slice(0, 12)}-${randomBytes(8).toString("hex")}`);
+        const handle = await open(tmp, "wx", 0o600);
+        try {
+          try { await handle.writeFile(bytes); await handle.sync(); }
+          finally { await handle.close(); }
+          await rename(tmp, diskPath(audioSha256));
+        } catch (error) {
+          await rm(tmp, { force: true }).catch(() => {});
+          throw error;
+        }
+        setDisk(audioSha256, bytes.byteLength);
+        await pruneDisk();
       } finally {
-        await handle.close();
-      }
-      try {
-        await rename(tmp, target);
-      } catch (error) {
-        await rm(tmp, { force: true }).catch(() => {});
-        throw error;
+        await release(audioSha256);
       }
     },
   };

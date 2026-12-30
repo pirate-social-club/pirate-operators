@@ -335,6 +335,7 @@ export function communityDanceRendererService(
     activeRenders = 1;
     const controller = new AbortController();
     activeController = controller;
+    const unpinAudio = audioCache.pin?.(envelope.song.audioSha256);
     try {
       await privateDirectory(input.tempRoot);
       const loadSong = (song: PublishedMediaSong) =>
@@ -373,6 +374,7 @@ export function communityDanceRendererService(
       const status = known ? error.status : 503;
       return Response.json({ error: code }, { status, headers: NO_STORE });
     } finally {
+      unpinAudio?.();
       activeRenders = 0;
       if (activeController === controller) activeController = null;
     }
