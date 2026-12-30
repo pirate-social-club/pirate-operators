@@ -146,9 +146,6 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       props.initialView ??
       (props.initialTld ? ({ page: "tld", tld: props.initialTld } as const) : ({ page: "list" } as const)),
   );
-  // Scoped detail/records entry (e.g. tld_delegate with initialTld or non-list initialView)
-  // reads GET /tlds/:tld directly instead of admin-only GET /tlds.
-  let scopedSingleTld = untrack(() => props.initialTld !== undefined || startView.page !== "list");
   const minConfirmations = () => props.minConfirmations ?? DEFAULT_MIN_CONFIRMATIONS;
 
   // Render-only Solid 2 signals. All control-flow decisions read from the plain variables below.
@@ -203,13 +200,21 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   };
 
   const enterForbidden = () => {
+    if (forbidden) return;
     clearRetryTimer();
     forbidden = true;
     readOwed = false;
     applied = null;
     activeToggle = null;
+    refreshController?.abort();
+    refreshController = undefined;
     toggleController?.abort();
     toggleController = undefined;
+    if (queuedFollowUp) {
+      const abandoned = queuedFollowUp;
+      queuedFollowUp = null;
+      abandoned.reject(new OperatorNamesError("forbidden", 403));
+    }
     setClaimsPendingTld(null);
     setOptimisticClaims(null);
     setClaimsError(null);
@@ -252,74 +257,44 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       try {
         const snapshotView = currentView;
         const requestedTld = snapshotView.page === "list" ? null : snapshotView.tld;
-        let activeTlds: readonly OperatorTldSummary[];
+        const listResponse = await props.client.listTlds(controller.signal);
+        if (disposed || forbidden) {
+          throw new OperatorNamesError(forbidden ? "forbidden" : "aborted", forbidden ? 403 : 0);
+        }
+
+        let activeTlds = listResponse.tlds.filter((item) => !item.retired);
         let selectedTld: string | null = requestedTld;
         let detail: OperatorTldDetailSnapshot | null = null;
         let returnedToList = false;
 
-        if (scopedSingleTld && requestedTld !== null) {
-          // Scoped TLD view: read GET /tlds/:tld, /claims-enabled, and (if on records) /records
-          // without calling admin-only GET /tlds. Abort siblings immediately on any 403.
-          const settled = await settleSiblingsAbortOn403(controller, [
-            props.client.getTld(requestedTld, controller.signal),
-            props.client.getClaimsEnabled(requestedTld, controller.signal),
-            snapshotView.page === "records"
-              ? props.client.getRecords(requestedTld, controller.signal)
-              : Promise.resolve(
-                  applied?.detail?.summary.tld === requestedTld ? applied.detail.records : null,
-                ),
-          ] as const);
-          if (disposed) throw new OperatorNamesError("aborted", 0);
-
-          const tldGone =
-            (settled[0].status === "fulfilled" && settled[0].value.retired) ||
-            settled.some((res) => res.status === "rejected" && isTldGoneError(res.reason));
-
-          if (tldGone) {
-            // Selected TLD is retired or missing: switch to list view and read active TLDs
-            // (admins see remaining TLDs or NoTld; scoped delegates get 403 -> not-found).
-            scopedSingleTld = false;
-            returnedToList = true;
+        if (requestedTld !== null) {
+          const matchedSummary = activeTlds.find((item) => item.tld === requestedTld) ?? null;
+          if (!matchedSummary) {
             selectedTld = null;
             detail = null;
-            const listResponse = await props.client.listTlds(controller.signal);
-            if (disposed) throw new OperatorNamesError("aborted", 0);
-            activeTlds = listResponse.tlds.filter((item) => !item.retired);
+            returnedToList = true;
           } else {
-            const err = firstForbiddenOrError(settled);
-            if (err !== null) throw err;
+            const settled = await settleSiblingsAbortOn403(controller, [
+              props.client.getClaimsEnabled(requestedTld, controller.signal),
+              snapshotView.page === "records"
+                ? props.client.getRecords(requestedTld, controller.signal)
+                : Promise.resolve(
+                    applied?.detail?.summary.tld === requestedTld ? applied.detail.records : null,
+                  ),
+            ] as const);
+            if (disposed || forbidden) {
+              throw new OperatorNamesError(forbidden ? "forbidden" : "aborted", forbidden ? 403 : 0);
+            }
 
-            const summary = (settled[0] as PromiseFulfilledResult<OperatorTldSummary>).value;
-            const claims = (settled[1] as PromiseFulfilledResult<OperatorClaimsEnabledResponse>).value;
-            const records = (settled[2] as PromiseFulfilledResult<OperatorTldRecordsResponse | null>).value;
-            const syncedSummary: OperatorTldSummary = { ...summary, claimsEnabled: claims.claimsEnabled };
-            activeTlds = [syncedSummary];
-            detail = { summary: syncedSummary, claims, records };
-          }
-        } else {
-          const listResponse = await props.client.listTlds(controller.signal);
-          if (disposed) throw new OperatorNamesError("aborted", 0);
-
-          activeTlds = listResponse.tlds.filter((item) => !item.retired);
-
-          if (requestedTld !== null) {
-            const matchedSummary = activeTlds.find((item) => item.tld === requestedTld) ?? null;
-            if (!matchedSummary) {
+            if (settled.some((res) => res.status === "rejected" && isTldGoneError(res.reason))) {
+              // TLD retired or disappeared between listTlds() and detail reads: drop it and return to list.
+              activeTlds = activeTlds.filter((item) => item.tld !== requestedTld);
               selectedTld = null;
               detail = null;
               returnedToList = true;
             } else {
-              const settled = await settleSiblingsAbortOn403(controller, [
-                props.client.getClaimsEnabled(requestedTld, controller.signal),
-                snapshotView.page === "records"
-                  ? props.client.getRecords(requestedTld, controller.signal)
-                  : Promise.resolve(
-                      applied?.detail?.summary.tld === requestedTld ? applied.detail.records : null,
-                    ),
-              ] as const);
               const err = firstForbiddenOrError(settled);
               if (err !== null) throw err;
-              if (disposed) throw new OperatorNamesError("aborted", 0);
 
               const claims = (settled[0] as PromiseFulfilledResult<OperatorClaimsEnabledResponse>).value;
               const records = (settled[1] as PromiseFulfilledResult<OperatorTldRecordsResponse | null>).value;

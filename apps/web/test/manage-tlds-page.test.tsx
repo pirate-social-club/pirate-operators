@@ -194,27 +194,31 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
   test("maps TLD states with unknown priority, recordsStatus+confirmations, unknown counts, omitted sales, and emoji forms", async () => {
     // Pure state priority checks:
-    // 1. Failed chain read (authorityStatus: "unknown") takes priority over missing records => "unknown", NEVER "not-working"
-    expect(deriveOperatorTldState({ recordsStatus: "missing", authorityStatus: "unknown", confirmations: 12 })).toBe(
-      "unknown",
-    );
+    // 1. toRecordsRowStatus depends ONLY on recordsStatus + confirmations (never overridden by authorityStatus)
+    expect(toRecordsRowStatus({ recordsStatus: "ok", confirmations: 12 })).toBe("working");
+    expect(toRecordsRowStatus({ recordsStatus: "missing", confirmations: 12 })).toBe("not-working");
+    expect(toRecordsRowStatus({ recordsStatus: "unknown", confirmations: 12 })).toBe("unknown");
+    expect(toRecordsRowStatus({ recordsStatus: "ok", confirmations: 2 })).toBe("confirming");
+    // 2. toListTldStatus checks confirmed failures (wrong/missing records OR paused/expired authority) BEFORE unknown
     expect(toListTldStatus({ recordsStatus: "missing", authorityStatus: "unknown", confirmations: 12 })).toBe(
-      "unknown",
+      "not-working",
     );
-    // 2. Paused/expired authority with valid OK records: list is "not-working", records row is "working"
+    expect(toListTldStatus({ recordsStatus: "unknown", authorityStatus: "paused", confirmations: 12 })).toBe(
+      "not-working",
+    );
     expect(toListTldStatus({ recordsStatus: "ok", authorityStatus: "paused", confirmations: 12 })).toBe("not-working");
     expect(toListTldStatus({ recordsStatus: "ok", authorityStatus: "expired", confirmations: 12 })).toBe("not-working");
-    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "paused", confirmations: 12 })).toBe("working");
-    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "expired", confirmations: 12 })).toBe("working");
-    // 3. Insufficient confirmations with OK records => "confirming"
-    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "open", confirmations: 2 })).toBe("confirming");
+    // 3. When no confirmed failure is present, unknown records or failed chain read => "unknown", NEVER "not-working"
+    expect(toListTldStatus({ recordsStatus: "ok", authorityStatus: "unknown", confirmations: 12 })).toBe("unknown");
+    expect(toListTldStatus({ recordsStatus: "unknown", authorityStatus: "open", confirmations: 12 })).toBe("unknown");
+    expect(deriveOperatorTldState({ recordsStatus: "ok", confirmations: 12 })).toBe("working");
 
     const requestedUrls: string[] = [];
     const fogSummary = makeSummary({
       tld: "fog",
       displayTld: "fog",
-      recordsStatus: "missing",
-      authorityStatus: "unknown", // failed chain read => unknown, NEVER not-working
+      recordsStatus: "ok",
+      authorityStatus: "unknown", // failed chain read => list is unknown (NEVER not-working), records row stays Correct
       confirmations: 12,
       countsKnown: false,
       activeCount: null, // => omit claimed ("Couldn’t check", never 0)
@@ -293,11 +297,12 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(host.textContent).toContain("Claiming is paused.");
     expect(host.querySelector('[aria-label="Correct"]')).toBeTruthy();
 
-    // Mount directly on `fog` -> unknown state (not "Not working") and "Couldn’t check" for claimed (never "0")
+    // Mount directly on `fog` -> OK records still show Correct even when authorityStatus is unknown,
+    // and Claimed shows "Couldn’t check" (never "0")
     dispose?.();
     document.body.replaceChildren();
     const fogHost = await mountPage({ client, initialView: { page: "tld", tld: "fog" } });
-    expect(fogHost.textContent).toContain("Couldn’t check");
+    expect(fogHost.querySelector('[aria-label="Correct"]')).toBeTruthy();
     expect(fogHost.textContent).not.toContain("Not working");
     const claimedRow = [...fogHost.querySelectorAll("li")].find((li) => li.textContent?.includes("Claimed"));
     expect(claimedRow?.textContent).toContain("Couldn’t check");
@@ -308,8 +313,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     // Part A: confirmed extra DS (status === "wrong", expected === null) -> shows "Remove this one"
     const fetchWrong = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ recordsStatus: "wrong" }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ recordsStatus: "wrong" })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         return jsonResponse(makeClaims());
@@ -368,8 +373,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     document.body.replaceChildren();
     const fetchUnknown = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ recordsStatus: "unknown" }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ recordsStatus: "unknown" })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         return jsonResponse(makeClaims());
@@ -415,8 +420,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: serverClaims }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: serverClaims })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: serverClaims, version: serverVersion }));
@@ -480,8 +485,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let serverVersion = 2001;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: serverClaims }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: serverClaims })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: serverClaims, version: serverVersion }));
@@ -508,8 +513,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
   test("claim switch 409 authority_paused reverts to off and shows refusal alert", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 3001 }));
@@ -535,8 +540,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     // 409 heads_unsettled -> immediate revert + "Couldn’t save. Try again."
     const fetchUnsettled = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 4001 }));
@@ -562,8 +567,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let postCount = 0;
     const fetch503Saved = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: serverClaims }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: serverClaims })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: serverClaims, version: serverClaims ? 4002 : 4001 }));
@@ -590,8 +595,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     document.body.replaceChildren();
     const fetch503Unsaved = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 4001 }));
@@ -616,8 +621,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let postCount = 0;
     const fetchMatch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: serverClaims }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: serverClaims })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: serverClaims, version: serverClaims ? 5002 : 5001 }));
@@ -645,8 +650,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let postCountB = 0;
     const fetchRevert = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 5001 }));
@@ -675,9 +680,9 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let getCount = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
+      if (url === "/api/pirate-names/operator/tlds") {
         getCount += 1;
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 7001 }));
@@ -719,16 +724,18 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let serverClaims = true;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(
-          makeSummary({
-            claimsEnabled: serverClaims,
-            authorityStatus: "unknown",
-            salesEnabled: null,
-            countsKnown: false,
-            activeCount: null,
-          }),
-        );
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [
+            makeSummary({
+              claimsEnabled: serverClaims,
+              authorityStatus: "unknown",
+              salesEnabled: null,
+              countsKnown: false,
+              activeCount: null,
+            }),
+          ],
+        });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(
@@ -819,9 +826,9 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let refreshAttempt = 0;
     const fetchMixed = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
+      if (url === "/api/pirate-names/operator/tlds") {
         refreshAttempt += 1;
-        return jsonResponse(makeSummary());
+        return jsonResponse({ tlds: [makeSummary()] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         if (refreshAttempt >= 2) {
@@ -860,8 +867,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const onNotFoundB = vi.fn();
     const fetchCsrf = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 8001 }));
@@ -886,48 +893,20 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(hostB.textContent).not.toContain("Members can claim");
   });
 
-  test("scoped tld_delegate initialTld mounts directly via GET /tlds/:tld without calling admin-only GET /tlds", async () => {
-    const requestedUrls: string[] = [];
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      requestedUrls.push(url);
-      if (url === "/api/pirate-names/operator/tlds") {
-        return jsonResponse({ error: "forbidden" }, 403);
-      }
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ tld: "harbor", displayTld: "harbor", activeCount: 15 }));
-      }
-      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
-        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: true, version: 9001 }));
-      }
-      return jsonResponse({ error: "not_found" }, 404);
-    });
-
-    const client = createOperatorNamesClient({ fetch: fetchMock });
-    const host = await mountPage({ client, initialTld: "harbor" });
-
-    expect(requestedUrls).not.toContain("/api/pirate-names/operator/tlds");
-    expect(requestedUrls).toContain("/api/pirate-names/operator/tlds/harbor");
-    expect(requestedUrls).toContain("/api/pirate-names/operator/tlds/harbor/claims-enabled");
-    expect(findSwitch(host).checked).toBe(true);
-    expect(host.textContent).toContain("15");
-    expect(host.textContent).not.toContain("Page not found");
-  });
-
   test("later read failure keeps displayed state, marks readOwed, retries with growing backoff, and recovers", async () => {
     vi.useFakeTimers();
     let getCalls = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
+      if (url === "/api/pirate-names/operator/tlds") {
         getCalls += 1;
         if (getCalls === 1) {
-          return jsonResponse(makeSummary({ activeCount: 10 }));
+          return jsonResponse({ tlds: [makeSummary({ activeCount: 10 })] });
         }
         if (getCalls === 2 || getCalls === 3) {
           return jsonResponse({ error: "operator_read_unavailable" }, 503);
         }
-        return jsonResponse(makeSummary({ activeCount: 11 }));
+        return jsonResponse({ tlds: [makeSummary({ activeCount: 11 })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         return jsonResponse(makeClaims());
@@ -978,10 +957,10 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
+      if (url === "/api/pirate-names/operator/tlds") {
         callNumber += 1;
         if (callNumber === 1) {
-          return jsonResponse(makeSummary({ activeCount: 10 }));
+          return jsonResponse({ tlds: [makeSummary({ activeCount: 10 })] });
         }
         if (callNumber === 2) {
           return new Promise<Response>((resolve) => {
@@ -1025,14 +1004,14 @@ describe("ManageTldsPage (Track Q2a)", () => {
     await settle(4);
 
     // Resolve slow read #2 with stale data while #3 is STILL pending -> stale data MUST NOT appear
-    resolveSlowRead(jsonResponse(makeSummary({ activeCount: 1 })));
+    resolveSlowRead(jsonResponse({ tlds: [makeSummary({ activeCount: 1 })] }));
     await settle();
     expect(callNumber).toBe(3);
     expect(host.textContent).toContain("ns1.initial. 203.0.113.1");
     expect(host.textContent).not.toContain("ns1.stale. 192.0.2.1");
 
     // Now resolve replacement #3 -> fresh data renders cleanly
-    resolveReplacementRead(jsonResponse(makeSummary({ activeCount: 99 })));
+    resolveReplacementRead(jsonResponse({ tlds: [makeSummary({ activeCount: 99 })] }));
     await settle();
     expect(host.textContent).toContain("ns1.fresh. 203.0.113.9");
     expect(host.textContent).not.toContain("ns1.stale. 192.0.2.1");
@@ -1045,8 +1024,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: serverClaims }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: serverClaims })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: serverClaims, version: serverClaims ? 1101 : 1102 }));
@@ -1239,8 +1218,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const fetchStalled403Post = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (postSent && init?.method === "GET") getAfterPost += 1;
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ claimsEnabled: false })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
         return jsonResponse(makeClaims({ claimsEnabled: false, version: 9101 }));
@@ -1272,9 +1251,9 @@ describe("ManageTldsPage (Track Q2a)", () => {
     let attempt = 0;
     const fetchHangingSibling = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
+      if (url === "/api/pirate-names/operator/tlds") {
         attempt += 1;
-        return jsonResponse(makeSummary());
+        return jsonResponse({ tlds: [makeSummary()] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         if (attempt >= 2) {
@@ -1311,17 +1290,11 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(hostSibling.textContent).not.toContain("ns1.harbor");
   });
 
-  test("direct entry on retired TLD (200 retired + 409 tld_retired) or missing TLD (404) transitions cleanly to list", async () => {
-    // Part A: 200 retired: true + 409 tld_retired -> returns to active list for admin
+  test("direct entry on retired or missing TLD (in list or mid-read 409/404) transitions cleanly to list or NoTld", async () => {
+    // Part A: retired in listTlds -> returns to remaining active list
     const onViewChangeRetired = vi.fn();
     const fetchRetired = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ tld: "harbor", retired: true }));
-      }
-      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
-        return jsonResponse({ error: "tld_retired" }, 409);
-      }
       if (url === "/api/pirate-names/operator/tlds") {
         return jsonResponse({
           tlds: [
@@ -1343,19 +1316,46 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(hostRetired.textContent).not.toContain(".harbor");
     expect(onViewChangeRetired).toHaveBeenLastCalledWith({ page: "list" });
 
-    // Part B: 404 tld_not_found -> transitions cleanly to active list
+    // Part B: retires between listTlds and claims-enabled (409 tld_retired) with no other active TLDs -> NoTld
+    dispose?.();
+    document.body.replaceChildren();
+    const onViewChangeMidRead = vi.fn();
+    const fetchMidRead = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ tld: "harbor", retired: false })] });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        return jsonResponse({ error: "tld_retired" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientMidRead = createOperatorNamesClient({ fetch: fetchMidRead });
+    const hostMidRead = await mountPage({
+      client: clientMidRead,
+      initialView: { page: "tld", tld: "harbor" },
+      onViewChange: onViewChangeMidRead,
+    });
+    expect(hostMidRead.textContent).toContain("Add a Handshake TLD first");
+    expect(onViewChangeMidRead).toHaveBeenLastCalledWith({ page: "list" });
+
+    // Part C: 404 tld_not_found mid-read -> drops missing TLD and shows remaining active list
     dispose?.();
     document.body.replaceChildren();
     const onViewChangeMissing = vi.fn();
     const fetchMissing = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/ghost" || url === "/api/pirate-names/operator/tlds/ghost/claims-enabled") {
-        return jsonResponse({ error: "tld_not_found" }, 404);
-      }
       if (url === "/api/pirate-names/operator/tlds") {
         return jsonResponse({
-          tlds: [makeSummary({ tld: "lights", displayTld: "lights", activeCount: 3 })],
+          tlds: [
+            makeSummary({ tld: "ghost", displayTld: "ghost" }),
+            makeSummary({ tld: "lights", displayTld: "lights", activeCount: 3 }),
+          ],
         });
+      }
+      if (url === "/api/pirate-names/operator/tlds/ghost/claims-enabled") {
+        return jsonResponse({ error: "tld_not_found" }, 404);
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
@@ -1367,14 +1367,15 @@ describe("ManageTldsPage (Track Q2a)", () => {
       onViewChange: onViewChangeMissing,
     });
     expect(hostMissing.textContent).toContain(".lights");
+    expect(hostMissing.textContent).not.toContain(".ghost");
     expect(onViewChangeMissing).toHaveBeenLastCalledWith({ page: "list" });
   });
 
   test("200 records response with empty records array and recordsStatus unknown shows unavailable check state instead of empty list", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ recordsStatus: "unknown" }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({ tlds: [makeSummary({ recordsStatus: "unknown" })] });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         return jsonResponse(makeClaims());
@@ -1453,10 +1454,22 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
   test("controlled navigation from TLD A records to TLD B records never displays TLD A records while loading or on failure", async () => {
     let resolveLights!: (response: Response) => void;
+    let listCall = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url === "/api/pirate-names/operator/tlds/harbor") {
-        return jsonResponse(makeSummary({ tld: "harbor", displayTld: "harbor" }));
+      if (url === "/api/pirate-names/operator/tlds") {
+        listCall += 1;
+        if (listCall === 1) {
+          return jsonResponse({
+            tlds: [
+              makeSummary({ tld: "harbor", displayTld: "harbor" }),
+              makeSummary({ tld: "lights", displayTld: "lights" }),
+            ],
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveLights = resolve;
+        });
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
         return jsonResponse(makeClaims({ tld: "harbor" }));
@@ -1469,11 +1482,6 @@ describe("ManageTldsPage (Track Q2a)", () => {
             records: [{ type: "GLUE4", expected: "ns1.harbor-only. 203.0.113.7", found: ["ns1.harbor-only. 203.0.113.7"], status: "ok" }],
           }),
         );
-      }
-      if (url === "/api/pirate-names/operator/tlds/lights") {
-        return new Promise<Response>((resolve) => {
-          resolveLights = resolve;
-        });
       }
       if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" || url === "/api/pirate-names/operator/tlds/lights/records") {
         return jsonResponse({ error: "operator_read_unavailable" }, 503);
@@ -1499,5 +1507,81 @@ describe("ManageTldsPage (Track Q2a)", () => {
     await settle();
     expect(host.textContent).toContain("Couldn’t check the records.");
     expect(host.textContent).not.toContain("ns1.harbor-only");
+  });
+
+  test("overlapping POST 403 aborts pending list GET, prevents subsequent claims/records GETs, and invokes onNotFound once", async () => {
+    const onNotFound = vi.fn();
+    let listCallCount = 0;
+    let listAborted = false;
+    let post403Sent = false;
+    let requestsAfter403 = 0;
+    let resolvePendingList!: (response: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (post403Sent) {
+        requestsAfter403 += 1;
+      }
+      if (url === "/api/pirate-names/operator/tlds") {
+        listCallCount += 1;
+        if (listCallCount === 1) {
+          return jsonResponse({ tlds: [makeSummary({ tld: "harbor", claimsEnabled: false })] });
+        }
+        return new Promise<Response>((resolve) => {
+          resolvePendingList = resolve;
+          init?.signal?.addEventListener("abort", () => {
+            listAborted = true;
+          });
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: false, version: 1501 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        post403Sent = true;
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock, csrfToken: "tok" });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "list" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(
+      () => <ManageTldsPage client={client} view={view()} onViewChange={setView} onNotFound={onNotFound} />,
+      host,
+    );
+    await settle();
+
+    // Open harbor -> triggers listCallCount === 2 which hangs; seed gives us harbor switch,
+    // wait for harbor claims-enabled? First let call 2 succeed so claims version is loaded,
+    // then start call 3 (pending list GET) overlapping with POST 403!
+    findButtonByText(host, /^\.harbor/u).click();
+    await settle(4);
+    resolvePendingList(jsonResponse({ tlds: [makeSummary({ tld: "harbor", claimsEnabled: false })] }));
+    await settle();
+
+    // Now trigger another list GET (call 3) by switching to list & back? Even simpler:
+    // toggle switch (POST 403) while a pending list GET (call 3) is active via controlled view!
+    setView({ page: "records", tld: "harbor" });
+    await settle(4);
+    setView({ page: "tld", tld: "harbor" });
+    await settle(4);
+    expect(listCallCount).toBeGreaterThanOrEqual(3);
+
+    // Click switch -> POST returns 403 while call 3's GET /tlds is still pending
+    findSwitch(host).click();
+    await settle();
+
+    expect(listAborted).toBe(true);
+    expect(onNotFound).toHaveBeenCalledTimes(1);
+
+    // Even if the pending GET /tlds resolves after 403, ZERO subsequent claims/records GETs are issued
+    resolvePendingList(jsonResponse({ tlds: [makeSummary({ tld: "harbor", claimsEnabled: false })] }));
+    await settle();
+
+    expect(requestsAfter403).toBe(0);
+    expect(onNotFound).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("Page not found");
   });
 });

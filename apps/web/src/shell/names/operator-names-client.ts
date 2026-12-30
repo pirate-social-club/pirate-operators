@@ -482,15 +482,12 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
 }
 
 /** Derive combined TLD status for the TLD list.
- * Unknown records or a failed chain read map to "unknown" (never "not-working");
- * paused or expired authority maps to "not-working" so a paused TLD never shows a green check. */
+ * Confirmed failures (wrong/missing records or paused/expired authority) take priority over unknown;
+ * unknown records or a failed chain read map to "unknown" when no confirmed failure is present. */
 export function toListTldStatus(
   summary: Pick<OperatorTldSummary, "recordsStatus" | "authorityStatus" | "confirmations">,
   minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
 ): TldState {
-  if (summary.recordsStatus === "unknown" || summary.authorityStatus === "unknown") {
-    return "unknown";
-  }
   if (
     summary.recordsStatus === "wrong" ||
     summary.recordsStatus === "missing" ||
@@ -498,6 +495,9 @@ export function toListTldStatus(
     summary.authorityStatus === "expired"
   ) {
     return "not-working";
+  }
+  if (summary.recordsStatus === "unknown" || summary.authorityStatus === "unknown") {
+    return "unknown";
   }
   if (
     summary.authorityStatus === "unopened" ||
@@ -509,17 +509,16 @@ export function toListTldStatus(
 }
 
 /** Derive Handshake records row status from recordsStatus + confirmations only.
- * Unknown records or a failed chain read map to "unknown" (never "not-working");
- * valid OK Handshake records stay "working" even when claiming authority is paused or expired. */
+ * Never lets authorityStatus override confirmed OK or wrong/missing Handshake records. */
 export function toRecordsRowStatus(
-  summary: Pick<OperatorTldSummary, "recordsStatus" | "authorityStatus" | "confirmations">,
+  summary: Pick<OperatorTldSummary, "recordsStatus" | "confirmations">,
   minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
 ): TldState {
-  if (summary.recordsStatus === "unknown" || summary.authorityStatus === "unknown") {
-    return "unknown";
-  }
   if (summary.recordsStatus === "wrong" || summary.recordsStatus === "missing") {
     return "not-working";
+  }
+  if (summary.recordsStatus === "unknown") {
+    return "unknown";
   }
   if (summary.confirmations !== null && summary.confirmations < minConfirmations) {
     return "confirming";
