@@ -138,8 +138,12 @@ export const LaterYears: Story = {
     await userEvent.clear(after);
     await userEvent.type(after, "60");
     await userEvent.type(after, "$");
+    const done = page.getByRole("button", { name: "Done" });
+    await expect(after).toHaveValue("60$");
+    await expect(done).toBeDisabled();
+    await userEvent.keyboard("{Backspace}");
     await expect(after).toHaveValue("60");
-    await expect(page.getByRole("button", { name: "Done" })).toBeEnabled();
+    await expect(done).toBeEnabled();
   },
 };
 export const FreeNames: Story = { name: "A length that is free", globals: { viewport: { value: "phone", isRotated: false } }, render: () => <Manage page="price" editing={0} /> };

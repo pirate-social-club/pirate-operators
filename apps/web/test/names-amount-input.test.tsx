@@ -168,6 +168,38 @@ test.each([false, true])("typing and paste agree, including ambiguous commas (Ar
   expect(bid.mock.calls).toEqual([["1234.5"]]);
 });
 
+test("Settings restores an ambiguous edit and its question when prices are reopened or copied", async () => {
+  const save = vi.fn();
+  const host = mount(() => <PricePage prices={[{ first: "0" }, { first: "25" }]} editing={1}
+    percents={{ discount: "0", royalty: "0" }} onSave={save} />);
+  const sheet = await dialog();
+  const first = () => sheet.querySelector<HTMLInputElement>('[aria-label="First year, USDm"]');
+  const done = sheet.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const toggle = (label: string) => {
+    sheet.querySelector<HTMLInputElement>('input[aria-label="' + label + '"]')!.click();
+    flush();
+  };
+  paste(first()!, "1,234");
+  toggle("Available");
+  expect(first()).toBeNull();
+  toggle("Available");
+  toggle("Same price every year");
+  const later = sheet.querySelector<HTMLInputElement>('[aria-label="Every year after, USDm"]')!;
+  for (const field of [first()!, later]) {
+    expect(field.value).toBe("1,234");
+    expect(document.getElementById(field.getAttribute("aria-describedby")!)?.textContent).toBe("1234 or 1.234?");
+    expect(done.disabled).toBe(true);
+    field.setSelectionRange(5, 5);
+    edit(field, ".50");
+    expect(field.getAttribute("aria-describedby")).toBeNull();
+  }
+  expect(done.disabled).toBe(false);
+  done.click();
+  flush();
+  [...host.querySelectorAll("button")].find((button) => button.textContent === "Save")!.click();
+  expect(save.mock.calls[0]?.[0][1]).toMatchObject({ first: "1234.50", after: "1234.50" });
+});
+
 test("Settings saves the displayed price and enforces royalty precision", async () => {
   const save = vi.fn();
   const host = mount(() => <PricePage prices={[{ first: "0" }, { first: "1.000" }]} editing={1}
