@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import type { BoundClaimsDbScope } from "./tld-store.ts";
 
-const version = 1;
+const version = 2;
 const state = "pirate_v5_installation_state";
 const retired = "pirate_v5_retired_budgets";
 const scope = "pirate_v5_db_scope";
@@ -28,6 +28,14 @@ const readState = `SELECT generation_id, generation_seq, hold_state FROM ${state
   WHERE i.id=1 AND generation_seq BETWEEN 1 AND 9007199254740991 AND ${generationValid}`;
 const active = readState + " AND hold_state='active'";
 
+const rowidTable = `CREATE TABLE ${retired} (
+    bucket TEXT PRIMARY KEY CHECK(length(bucket)=66 AND substr(bucket,1,2)='0x' AND substr(bucket,3) NOT GLOB '*[^0-9a-f]*'),
+    generation_id TEXT NOT NULL CHECK(${generationValid})
+  ) STRICT`;
+// The bucket must be the only conflict key, including on connections with
+// recursive triggers disabled. REPLACE must never evict a different bucket.
+const retirementTable = rowidTable + ", WITHOUT ROWID";
+
 const migration = [
   `CREATE TABLE ${state} (
     id INTEGER PRIMARY KEY CHECK(id=1),
@@ -36,47 +44,59 @@ const migration = [
     hold_state TEXT NOT NULL CHECK(hold_state IN ('active','installing','held')),
     community_id TEXT NOT NULL, chain_id INTEGER NOT NULL, registry TEXT NOT NULL, deployment_block TEXT NOT NULL
   ) STRICT`,
-  `CREATE TABLE ${retired} (
-    bucket TEXT PRIMARY KEY CHECK(length(bucket)=66 AND substr(bucket,1,2)='0x' AND substr(bucket,3) NOT GLOB '*[^0-9a-f]*'),
-    generation_id TEXT NOT NULL CHECK(${generationValid})
-  ) STRICT`,
+  retirementTable,
 ];
 
-function guard(name: string, table: string, action: string, when = "", error = "restore_hold") {
-  migration.push(`CREATE TRIGGER pirate_hold_${name} BEFORE ${action} ON ${table}${when ? " WHEN " + when : ""}
-    BEGIN SELECT RAISE(ABORT,'${error}'); END`);
+function trigger(name: string, table: string, action: string, when = "", error = "restore_hold") {
+  return `CREATE TRIGGER pirate_hold_${name} BEFORE ${action} ON ${table}${when ? " WHEN " + when : ""}
+    BEGIN SELECT RAISE(ABORT,'${error}'); END`;
 }
 
 // INSERT OR REPLACE can bypass delete triggers. Seal inserts as well.
 for (const action of ["insert", "update", "delete"]) {
-  guard("state_" + action, state, action);
-  for (const table of tables) guard(table + "_" + action, table, action, `NOT EXISTS (${active})`);
+  migration.push(trigger("state_" + action, state, action));
+  for (const table of tables) migration.push(trigger(table + "_" + action, table, action, `NOT EXISTS (${active})`));
 }
-guard("scope_insert", scope, "insert");
-for (const action of ["update", "delete"]) guard("retired_" + action, retired, action, "", "budget_retired");
-guard("retired_insert", retired, "insert", `EXISTS (SELECT 1 FROM ${retired} WHERE bucket=NEW.bucket)`, "budget_retired");
+const retirementGuards = [
+  trigger("retired_update", retired, "update", "", "budget_retired"),
+  trigger("retired_delete", retired, "delete", "", "budget_retired"),
+  trigger("retired_insert", retired, "insert", `EXISTS (SELECT 1 FROM ${retired} WHERE bucket=NEW.bucket)`, "budget_retired"),
+];
+migration.push(trigger("scope_insert", scope, "insert"), ...retirementGuards);
 for (const action of ["insert", "update"]) {
-  guard("budget_" + action, "pirate_v4_claim_budgets", action,
-    `EXISTS (SELECT 1 FROM ${retired} WHERE bucket=lower(NEW.bucket))`, "budget_retired");
+  migration.push(trigger("budget_" + action, "pirate_v4_claim_budgets", action,
+    `EXISTS (SELECT 1 FROM ${retired} WHERE bucket=lower(NEW.bucket))`, "budget_retired"));
 }
 
 type SchemaRow = { name: string; sql: string };
 const inventory = "SELECT name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'";
 
-function migrated(rows: SchemaRow[], marker: unknown): boolean {
+function installationVersion(rows: SchemaRow[], marker: unknown): number {
   if (marker === 0 && !rows.some(r => r.name === state || r.name === retired || r.name.startsWith("pirate_hold_"))) {
-    return false;
+    return 0;
   }
   const definitions = new Set(rows.map(r => r.sql));
-  if (marker !== version || migration.some(sql => !definitions.has(sql))) {
+  if ((marker !== 1 && marker !== version) ||
+      migration.some(sql => !definitions.has(marker === 1 && sql === retirementTable ? rowidTable : sql))) {
     throw new Error("installation_incomplete");
   }
-  return true;
+  return marker;
+}
+
+// The original guards remain necessary while active. SQLite stores the
+// trigger body without IF NOT EXISTS and the final statement terminator.
+function verifyBaseGuards(rows: SchemaRow[], baseSchema: string[]) {
+  const definitions = new Set(rows.map(r => r.sql));
+  for (const statement of baseSchema) {
+    if (!statement.startsWith("CREATE TRIGGER ")) continue;
+    const expected = statement.replace("CREATE TRIGGER IF NOT EXISTS ", "CREATE TRIGGER ").replace(/;$/, "");
+    if (!definitions.has(expected)) throw new Error("claims_schema_outdated: missing or changed claims guard");
+  }
 }
 
 export function inspectInstallation(sqlite: DatabaseSync) {
   const rows = sqlite.prepare(inventory).all() as SchemaRow[];
-  if (!migrated(rows, sqlite.prepare("PRAGMA user_version").get()?.user_version)) return null;
+  if (!installationVersion(rows, sqlite.prepare("PRAGMA user_version").get()?.user_version)) return null;
   const row = sqlite.prepare(readState).get();
   if (!row || !["active", "held", "installing"].includes(String(row.hold_state))) {
     throw new Error("installation_invalid");
@@ -98,13 +118,14 @@ export async function installClaimsBarrier(
   verifyLegacy: () => Promise<void>, nowMs: number,
 ) {
   const rows = (await db.prepare(inventory).all<SchemaRow>()).results;
-  const installed = migrated(rows, await db.prepare("PRAGMA user_version").first("user_version"));
+  const installed = installationVersion(rows, await db.prepare("PRAGMA user_version").first("user_version"));
   const fresh = !rows.length && allowNew;
   if (!fresh) {
     const names = new Set(rows.map(r => r.name));
     if (![scope, ...tables].every(name => names.has(name))) {
       throw new Error("claims_schema_outdated: installation_incomplete");
     }
+    verifyBaseGuards(rows, baseSchema);
     await verifyLegacy();
   }
   if (!installed) {
@@ -126,6 +147,19 @@ export async function installClaimsBarrier(
   const row = await db.prepare(readState).first<{ generation_id: string; hold_state: string }>();
   if (!row) throw new Error("installation_invalid");
   if (row.hold_state !== "active") throw new Error("restore_hold");
+  if (installed === 1) {
+    // Upgrade only an intact active installation. Rebuild in one transaction,
+    // retaining every retirement and the original installation generation.
+    await db.batch([
+      db.prepare(`CREATE TABLE pirate_hold_saved AS SELECT bucket,generation_id FROM ${retired}`),
+      db.prepare(`DROP TABLE ${retired}`),
+      db.prepare(retirementTable),
+      db.prepare(`INSERT INTO ${retired} SELECT bucket,generation_id FROM pirate_hold_saved`),
+      db.prepare("DROP TABLE pirate_hold_saved"),
+      ...retirementGuards.map(sql => db.prepare(sql)),
+      db.prepare("PRAGMA user_version=" + version),
+    ]);
+  }
   const pinned = db.prepare(active + " AND generation_id=?").bind(row.generation_id);
   return { generation: row.generation_id, isActive: async () => Boolean(await pinned.first()) };
 }

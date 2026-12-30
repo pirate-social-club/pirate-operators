@@ -359,3 +359,39 @@ for (const kind of ["fallingAuction", "highestBidAuction", "operatorPolicy", "op
     assert.equal(existsSync(config.sqlitePath), false);
   });
 }
+
+test("upgrading a rowid retirement table preserves the generation, closures and earlier retirements", async t => {
+  const { start, stop, sql, dock, reef, claim } = await fixture(t);
+  const a = gas("prior");
+  const first = await start();
+  await first.addTld({ ...dock, gas: a });
+  await first.setClaimsEnabled("dock", false);
+  await start([reef, { ...dock, gas: gas("replacement") }]);
+  await stop();
+  const generation = sql(installation);
+  // Recreate the prior draft's SQLite table in this disposable file only.
+  const original = sql(db => {
+    const table = "pirate_v5_retired_budgets";
+    const ddl = String(db.prepare("SELECT sql FROM sqlite_master WHERE name=?").get(table)!.sql);
+    const guards = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name=? AND type='trigger'").all(table);
+    const rows = db.prepare("SELECT * FROM pirate_v5_retired_budgets").all();
+    db.exec(`BEGIN IMMEDIATE;
+      DROP TABLE pirate_v5_retired_budgets;
+      ${ddl.replace(/,\s*WITHOUT ROWID$/i, "")};
+      ${guards.map(g => g.sql).join(";")};
+      PRAGMA user_version=1;
+      COMMIT`);
+    for (const row of rows) db.prepare("INSERT INTO pirate_v5_retired_budgets VALUES (?,?)").run(row.bucket, row.generation_id);
+    assert.ok(db.prepare("SELECT rowid FROM pirate_v5_retired_budgets").get());
+    return rows;
+  });
+  const next = await start();
+  assert.equal(next.listTlds().find(r => r.tld === "dock")?.claimsEnabled, false);
+  assert.deepEqual(sql(installation), generation);
+  assert.deepEqual(sql(db => db.prepare("SELECT * FROM pirate_v5_retired_budgets").all()), original);
+  sql(db => assert.throws(() => db.prepare(`INSERT OR REPLACE INTO pirate_v5_retired_budgets(rowid,bucket,generation_id)
+    SELECT rowid,?,generation_id FROM pirate_v5_retired_budgets`).run(gas("other").budgetBucket), /rowid|budget_retired/));
+  await next.setClaimsEnabled("dock", true);
+  await start();
+  assert.equal((await claim()).status, 503);
+});

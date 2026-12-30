@@ -1370,24 +1370,24 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     throw new Error("invalid_config: operatorPolicy and operatorWrite must share one policyDbPath");
   }
   const policyDbPath = policyPath ?? writePolicyPath;
+  // Plans and payments use literal programmatic filenames. Auctions trim
+  // theirs. Pin each path once for both the sibling check and the actual open.
+  const plansDbPath = resolvedOperatorWriteOpts?.plansDbPath;
+  const paymentDbPath = resolvedMemberPaymentOpts?.dbPath;
   if (resolvedOperatorWriteOpts && !resolvedOperatorWriteOpts.plans) {
-    assertFileBackedDbPath(resolvedOperatorWriteOpts.plansDbPath, "operatorWrite.plansDbPath");
+    assertFileBackedDbPath(plansDbPath, "operatorWrite.plansDbPath");
   }
   if (resolvedMemberPaymentOpts && !resolvedMemberPaymentOpts.store) {
-    assertFileBackedDbPath(resolvedMemberPaymentOpts.dbPath, "memberPayment.dbPath");
+    assertFileBackedDbPath(paymentDbPath, "memberPayment.dbPath");
   }
-  if (resolvedFallingAuctionOpts) {
-    requireNonzeroAddress(resolvedFallingAuctionOpts.auctionAddress, "invalid_config");
-    if (!resolvedFallingAuctionOpts.store) {
-      assertFileBackedDbPath(resolvedFallingAuctionOpts.dbPath, "fallingAuction.dbPath");
-    }
-  }
-  if (resolvedHighestBidAuctionOpts) {
-    requireNonzeroAddress(resolvedHighestBidAuctionOpts.auctionAddress, "invalid_config");
-    if (!resolvedHighestBidAuctionOpts.store) {
-      assertFileBackedDbPath(resolvedHighestBidAuctionOpts.dbPath, "highestBidAuction.dbPath");
-    }
-  }
+  const auctionPath = (opts: PirateFallingAuctionServerOptions | PirateHighestBidAuctionServerOptions | undefined,
+    label: string) => {
+    if (!opts) return undefined;
+    requireNonzeroAddress(opts.auctionAddress, "invalid_config");
+    return opts.store ? opts.dbPath?.trim() : assertFileBackedDbPath(opts.dbPath, label);
+  };
+  const fallingDbPath = auctionPath(resolvedFallingAuctionOpts, "fallingAuction.dbPath");
+  const highestBidDbPath = auctionPath(resolvedHighestBidAuctionOpts, "highestBidAuction.dbPath");
   const sharedTrustedOrigin =
     options.trustedOrigin ??
     config.trustedOrigin ??
@@ -1474,8 +1474,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
   const fileExists = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
   const allowNew = !fileBackedClaimsDbPath || !fileExists(fileBackedClaimsDbPath);
   if (fileBackedClaimsDbPath && allowNew) {
-    const siblings = [policyDbPath, resolvedOperatorWriteOpts?.plansDbPath, resolvedMemberPaymentOpts?.dbPath,
-      resolvedFallingAuctionOpts?.dbPath, resolvedHighestBidAuctionOpts?.dbPath];
+    const siblings = [policyDbPath, plansDbPath, paymentDbPath, fallingDbPath, highestBidDbPath];
     const remnants = (path: string) => ["-wal", "-shm", "-journal"].some(suffix => fileExists(path + suffix));
     if (remnants(fileBackedClaimsDbPath) || siblings.some(path => path && (fileExists(path) || remnants(path)))) {
       throw new Error("missing_claims_db");
@@ -2562,7 +2561,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let operatorWriteHandler: ((request: Request) => Promise<Response | null>) | undefined;
     if (resolvedOperatorWriteOpts) {
       const writeOpts = resolvedOperatorWriteOpts;
-      const plans = writeOpts.plans ?? sqliteWritePlans(writeOpts.plansDbPath!);
+      const plans = writeOpts.plans ?? sqliteWritePlans(plansDbPath!);
       operatorWriteHandler = async request =>
         wakeOnPolicyMiss(request, await operatorWriteApi(request, {
           ...await policyOptions(writeOpts),
@@ -2580,7 +2579,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         payOpts.expectedOrigin ?? sharedTrustedOrigin,
         "memberPayment.expectedOrigin",
       );
-      const store = payOpts.store ?? sqliteMemberPaymentStore(payOpts.dbPath!);
+      const store = payOpts.store ?? sqliteMemberPaymentStore(paymentDbPath!);
       const memberAuth = async (request: Request): Promise<MemberAuthResult> => {
         const subject = await resolveMemberSubjectSafe(request);
         if (!subject) return { status: "unauthenticated" };
@@ -2658,7 +2657,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         faOpts.allowedOrigin ?? sharedTrustedOrigin,
         "fallingAuction.allowedOrigin",
       );
-      const store = faOpts.store ?? sqliteFallingAuctionStore(faOpts.dbPath!);
+      const store = faOpts.store ?? sqliteFallingAuctionStore(fallingDbPath!);
       fallingAuctionHandler = async (request: Request) => {
         const authRes = await resolveAuctionAuth(request);
         if (authRes.kind === "reject") return authRes.response;
@@ -2683,7 +2682,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         hbOpts.allowedOrigin ?? sharedTrustedOrigin,
         "highestBidAuction.allowedOrigin",
       );
-      const store = hbOpts.store ?? sqliteHighestBidAuctionStore(hbOpts.dbPath!);
+      const store = hbOpts.store ?? sqliteHighestBidAuctionStore(highestBidDbPath!);
       highestBidAuctionHandler = async (request: Request) => {
         const authRes = await resolveAuctionAuth(request);
         if (authRes.kind === "reject") return authRes.response;

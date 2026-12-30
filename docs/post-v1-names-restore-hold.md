@@ -14,22 +14,32 @@ through the claim endpoint and checks that a direct reservation also fails.
 
 A new installation gets a random generation and a copy of the immutable
 claims scope. A normal upgrade of a complete, bound legacy database preserves
-its enrollments, closures, choices, reservations and signed work. The separate
-migration commits its version, generation and write guards together. Reopening
-requires the same scope, intact migration and active state. Do not delete
-metadata, reset the version, create an empty replacement file or change
-configuration to recover from a refusal.
+its enrollments, closures, choices, reservations and signed work. The server
+checks the original claims triggers before migration and on every restart.
+A missing or changed trigger stops startup even if all tables are present.
+The separate migration commits its version, generation and write guards
+together. Reopening requires the same scope, intact migration and active
+state. Do not delete metadata, reset the version, create an empty replacement
+file or change configuration to recover from a refusal.
 
 A missing claims file alongside a configured surviving policy, plan, payment
-or auction database stops startup. If every trace of an installation is
-missing, the server cannot distinguish that loss from first setup. An intact
-older active snapshot can also look valid in isolation.
+or auction database stops startup. The check uses each store's actual
+filename. For programmatic options, policy and auction paths are trimmed,
+while plan and payment filenames retain literal spaces. If every trace
+of an installation is missing, the server cannot distinguish that loss
+from first setup. An intact older active snapshot can also look valid
+in isolation.
 
 Replacing a stored gas choice with another effective static bucket permanently
 retires the masked bucket, even for a closed TLD. Retirement applies across
 TLDs sharing that bucket. Removing the override or selecting the old bucket
 again cannot fund new reservations. Configure a fresh bucket with the original
 fee caps. Active recovery still uses existing reservations.
+
+The retirement table uses the bucket as its only key. An intact active
+installation from the earlier draft upgrades this table atomically on
+startup, preserving the generation and all prior retirements. A held or
+installing database stays closed and receives no automatic upgrade.
 
 ## Offline boundary
 
