@@ -62,16 +62,31 @@ export function HandlesPage(props: HandlesPageProps) {
 
   let disposed = false;
   let switching = false;
+  let holdingsEpoch = 0;
+  let latestAppliedEpoch = 0;
   let loadController: AbortController | undefined;
   let switchController: AbortController | undefined;
 
-  const applyHoldings = (next: MemberHoldingsViewV5) => {
+  const applyHoldings = (next: MemberHoldingsViewV5, epoch: number): boolean => {
+    if (epoch < latestAppliedEpoch) return false;
+    const current = holdingsView();
+    if (
+      current &&
+      current.indexedBlockNumber !== null &&
+      next.indexedBlockNumber !== null &&
+      BigInt(next.indexedBlockNumber) < BigInt(current.indexedBlockNumber)
+    ) {
+      return false;
+    }
+    latestAppliedEpoch = epoch;
     setHoldingsView(next);
     setShown(chosenNameOf(next));
+    return true;
   };
 
   const handleClaimed = (freshHoldings: MemberHoldingsViewV5) => {
-    applyHoldings(freshHoldings);
+    const epoch = ++holdingsEpoch;
+    applyHoldings(freshHoldings, epoch);
     void props.client
       .mine()
       .then((freshMine) => {
@@ -106,6 +121,7 @@ export function HandlesPage(props: HandlesPageProps) {
     setLoadState("loading");
     setNotKept(false);
 
+    const epoch = ++holdingsEpoch;
     void Promise.all([
       props.client.holdings(controller.signal),
       props.client.tlds(controller.signal),
@@ -113,7 +129,7 @@ export function HandlesPage(props: HandlesPageProps) {
     ])
       .then(([holdings, tldsView, mine]) => {
         if (disposed || loadController !== controller) return;
-        applyHoldings(holdings);
+        applyHoldings(holdings, epoch);
         setTlds(tldsView.tlds);
         setMineView(mine);
         const pending = pendingClaimFromMine(mine);
@@ -170,6 +186,7 @@ export function HandlesPage(props: HandlesPageProps) {
     switchController?.abort();
     const controller = new AbortController();
     switchController = controller;
+    const switchEpoch = ++holdingsEpoch;
 
     void props.client
       .setPrimary(
@@ -180,29 +197,47 @@ export function HandlesPage(props: HandlesPageProps) {
         },
         controller.signal,
       )
-      .then((updated) => {
+      .then(async (updated) => {
         if (disposed || switchController !== controller) return;
+        if (switchEpoch < latestAppliedEpoch) {
+          // A newer holdings update (e.g. background claim completion) landed while PUT was in flight.
+          // Re-read fresh holdings instead of rebuilding from the stale pre-switch snapshot.
+          const freshEpoch = ++holdingsEpoch;
+          try {
+            const fresh = await props.client.holdings(controller.signal);
+            if (!disposed && switchController === controller) {
+              applyHoldings(fresh, freshEpoch);
+            }
+          } catch {
+            // Keep the newer already-applied holdings snapshot intact.
+          }
+          return;
+        }
+        const latest = holdingsView() ?? current;
         const nextHoldings: MemberHoldingsViewV5 = {
-          ...current,
+          ...latest,
           selectionRevision: updated.selectionRevision,
           primary: updated.primary,
-          holdings: current.holdings.map((item) => ({
+          holdings: latest.holdings.map((item) => ({
             ...item,
             isChosen: item.tld === target.tld && item.label === target.label,
           })),
         };
-        applyHoldings(nextHoldings);
+        applyHoldings(nextHoldings, switchEpoch);
       })
       .catch(async (error: unknown) => {
         if (disposed || switchController !== controller) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
+        const readbackEpoch = ++holdingsEpoch;
         try {
           const fresh = await props.client.holdings(controller.signal);
           if (disposed || switchController !== controller) return;
-          applyHoldings(fresh);
+          applyHoldings(fresh, readbackEpoch);
         } catch {
           if (disposed || switchController !== controller) return;
-          setShown(chosenNameOf(current));
+          if (switchEpoch >= latestAppliedEpoch) {
+            setShown(chosenNameOf(holdingsView() ?? current));
+          }
         }
         setNotKept(true);
       })

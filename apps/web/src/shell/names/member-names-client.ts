@@ -119,7 +119,7 @@ export interface MemberHoldingsViewV5 {
 }
 
 export interface MemberPrimaryViewV5 {
-  readonly schema: "pirate.v5-member-primary/1";
+  readonly schema: "pirate.v5-primary-handle/1";
   readonly selectionRevision: number;
   readonly primary: MemberPrimarySelectionViewV5 | null;
 }
@@ -365,7 +365,15 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
 }
 
 export function decodeMineView(value: unknown): MemberNameMineView {
-  if (!isRecord(value) || value.schema !== "pirate.v4-name-mine/1" || !isNonEmptyString(value.tld)) {
+  if (!isRecord(value) || value.schema !== "pirate.v4-name-mine/1") {
+    throw invalidResponse();
+  }
+  const validEmpty =
+    value.tld === "" &&
+    value.claim === null &&
+    Array.isArray(value.tlds) &&
+    value.tlds.length === 0;
+  if (!validEmpty && !isNonEmptyString(value.tld)) {
     throw invalidResponse();
   }
   if (value.claim !== null) {
@@ -460,7 +468,7 @@ export function decodeHoldingsView(value: unknown): MemberHoldingsViewV5 {
 export function decodePrimaryView(value: unknown): MemberPrimaryViewV5 {
   if (
     !isRecord(value) ||
-    value.schema !== "pirate.v5-member-primary/1" ||
+    value.schema !== "pirate.v5-primary-handle/1" ||
     typeof value.selectionRevision !== "number" ||
     !Number.isInteger(value.selectionRevision)
   ) {
