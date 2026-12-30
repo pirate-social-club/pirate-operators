@@ -9,8 +9,8 @@
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { constants, rmSync } from "node:fs";
-import { link, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { copyFiles, databaseWhole, publicKeyArgument, readPublicKey, recipientOf, REPORT, SITE, wholeCopy, type CopyHeader } from "../deploy/linux/community-copy-format.ts";
@@ -172,20 +172,35 @@ export async function pull(input: { server: string; site: string; publicKeyFile:
  * if the copy was changed or cut. It stays if only a database in it is damaged,
  * because that can be all there is of the community. */
 export async function openCopy(input: { copy: string; privateKeyFile: string; folder: string }) {
-  const folder = resolve(input.folder), key = await readFile(input.privateKeyFile);
+  // Resolve the parent once before creating the private destination. Use the
+  // same real path for extraction, cleanup and the canonical file readers.
+  const requested = resolve(input.folder);
+  const folder = join(await realpath(dirname(requested)), basename(requested)), key = await readFile(input.privateKeyFile);
   await mkdir(folder, { mode: 0o700 });
   const stopped = () => { rmSync(folder, { recursive: true, force: true }); process.exit(1); };
   for (const signal of SIGNALS) process.once(signal, stopped);
-  const damaged: string[] = [];
+  const damaged: string[] = [], pageRecords: string[] = [];
+  let pinnedPage = false;
   let files = 0, databases = 0, header: CopyHeader | undefined;
   try {
-    for await (const { path, content } of copyFiles(input.copy, key, value => { header = value; })) {
+    for await (const { path, content, size } of copyFiles(input.copy, key, value => { header = value; })) {
       check(path.split("/").every(part => part && part !== "." && part !== ".." && !part.includes("\0")), "copy_path_invalid");
       const target = join(folder, path);
       await mkdir(dirname(target), { recursive: true, mode: 0o700 });
       const file = await open(target, "wx", 0o600);
-      try { for await (const part of content) await file.writeFile(part); await file.sync(); } finally { await file.close(); }
+      const backend: Buffer[] | undefined = path === "state/service/service-secrets/backend.json" && size <= 16 * 1024 ** 2 ? [] : undefined;
+      try {
+        for await (const part of content) { await file.writeFile(part); backend?.push(part); }
+        await file.sync();
+      } finally { await file.close(); }
+      if (backend) {
+        try { pinnedPage = JSON.parse(Buffer.concat(backend).toString("utf8"))?.bindingPolicy?.body?.ensMirrorAdmissionSha256 !== undefined; }
+        catch { /* Installation damage is reported separately. */ }
+      }
       files++;
+      if (path.endsWith("/backend.json") || path.endsWith("admission.json") ||
+        path === "keys/issuer/issuer-public.json" || path === "state/wizard/ens-mirror/web2-ens-mirror-original.json")
+        pageRecords.push(path);
       if (!/\.(sqlite3?|db)$/.test(path)) continue;
       if (!databaseWhole(target)) damaged.push(path);
       databases++;
@@ -210,6 +225,13 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
   check(!damaged.length, "copy_database_damaged", { ...result, damaged });
   // Without it nobody can tell whether media is missing. The folder stays.
   check(Array.isArray(notComplete) && Array.isArray(leftOut), "copy_report_missing", about);
+  // A clean report can predate page checks. Load service readers only if
+  // the copied backend names a page. Recheck the actual extracted records.
+  if (pinnedPage) {
+    const { openedPageProblems } = await import("../deploy/linux/community-return-names.ts");
+    for (const row of await openedPageProblems(folder, pageRecords))
+      if (!notComplete.some(other => other?.object === row.object)) notComplete.push(row);
+  }
   return { status: "opened", ...result };
 }
 

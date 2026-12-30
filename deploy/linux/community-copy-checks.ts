@@ -17,7 +17,8 @@ import { address } from "../../packages/community/manifest-core.ts";
 import { web2PrivatePracticeActivationBody, web2PrivatePracticeActivationBodyFor, type Web2PrivatePracticeActivation } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { recordedLifetime } from "./container-lifetime.ts";
-import type { CompletedWeb2UpgradeReceipt, UpgradePredecessor } from "./web2-state-preserving-upgrade.ts";
+import { preservedCollector, type CompletedWeb2UpgradeReceipt, type UpgradePredecessor } from "./web2-state-preserving-upgrade.ts";
+import { catalogOwner } from "../../packages/community/owner-policy.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { type Web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -26,7 +27,7 @@ import { rewardAmount, web2RewardProfile } from "../../packages/rewards/validati
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedJournal, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
-import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { canonicalDigest, canonicalPublicKeyIdentity, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import type { PrivatePracticeActivationAppliedReceipt } from "./web2-local-installation.ts";
 import { web2PrivatePracticeRevisionBinding } from "./web2-private-practice-release.ts";
@@ -270,13 +271,31 @@ async function practiceProblems(original: Web2NativeOriginal, active: ActiveUpgr
   // Publishing is written first. Its own signed digest must match even
   // before practice has a receipt. The signed publishing reader parses JSON.
   let publishingDigest: string | undefined;
-  if (requireAdmissions || activation?.length) {
+  let publishing: ReturnType<typeof web2PublishingActivationBody> | undefined;
+  const policy = bindingPolicy.body;
+  const selected = policy.ingress?.tls?.kind === "hns-primary" && catalogOwner(plan.draft.configuration.policies.admission);
+  if (selected || requireAdmissions || activation?.length) {
     try {
       assert(activation?.length && activation.length <= 2 ** 20);
       const record = json(activation) as SignedRecord<unknown>;
-      publishingDigest = canonicalDigest(web2PublishingActivationBody(verifyRecord(record, original.trust), plan));
+      publishing = web2PublishingActivationBody(verifyRecord(record, original.trust), plan);
+      publishingDigest = canonicalDigest(publishing);
     } catch {
       problems.push({ object: PUBLISHING_SIGNED, reason: "the signed publishing activation cannot be verified for this installation" });
+    }
+  }
+  if (selected) {
+    try {
+      const { managedInputsTrust } = json(files.get(BACKEND)!) as { managedInputsTrust: TrustAnchor };
+      const installed = authenticateInstalledWeb2ManagedServiceInputs(
+        JSON.parse(files.get(APPROVED_INPUTS)!.toString("utf8")), managedInputsTrust, policy.installationId);
+      const practice = policy.privatePractice ?? template;
+      const check = preservedCollector(plan.draft.configuration, policy, installed, publishing,
+        practice ? web2PrivatePracticeRevisionBinding(practice).learningContract : undefined);
+      for (const evidence of [plan.enrollment, active?.upgrade.record.body.enrollment])
+        if (evidence?.schema === "pirate.linux-web2-enrollment-evidence/1") check?.(evidence);
+    } catch {
+      problems.push({ object: APPROVED_INPUTS, reason: "the installed collector cannot be verified against the copied publishing activation and registration" });
     }
   }
   let published: PublishingReceipt | undefined;

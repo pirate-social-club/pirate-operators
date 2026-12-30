@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import type { Web2UpgradeJournal } from "./web2-state-preserving-upgrade.ts";
-import { optionalWeb2Record, optionalWeb2RestoreRecord, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import {
+  optionalWeb2Record, optionalWeb2RestoreRecord, requireWeb2CollectorSelection, web2TargetDigest,
+  type Web2RuntimeBindingPolicy,
+} from "./web2-runtime-binding.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
 
@@ -84,6 +87,7 @@ export async function upgradeSigningGuard(
       requireMaintenanceGraph(policy, body.graph as NativeGraph);
       await verifyLiveSigningPolicy(policy, cfg.trust);
       requireLiveGraph(policy, body.graph as NativeGraph);
+      requireWeb2CollectorSelection(policy, body.graph as NativeGraph);
     }
     if (policy.generation === 1) return;
     const current = await readPrivateJSON<unknown>(cfg.bindingPolicyFile, 16 * 1024 ** 2);

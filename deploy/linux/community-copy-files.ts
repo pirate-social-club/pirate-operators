@@ -60,6 +60,11 @@ export function postingRole(agent: Buffer, credential: string) {
  * a return does not follow yet. */
 export const RENEWED = /^(wizard\/web2-renewal-[a-z0-9-]+\.json|plans\/web2-renewal-(promotion|cutover)\.json|plans\/renewal-archives\/.+|service\/service-secrets\/managed-inputs\.json\.renewal)$/;
 
+/** Only the public records used to identify an admitted page and its
+ * predecessors. Older placements nest one level per return. */
+export const PAGE_RECORD = /^(state\/returned\/)*(keys\/ens\/([a-f0-9]{16}\/)?admission\.json|state\/service\/service-secrets\/backend\.json)$|^state\/wizard\/(ens-mirror\/web2-ens-mirror-original|web2-ens-mirror-admission)\.json$/;
+export const PAGE_ARCHIVE = /^(state\/returned\/)*keys\/ens\/([a-f0-9]{16}\/page\/car\/)?site\.car$/;
+
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^phone\/address-ed25519\.pkcs8\.der$/,
@@ -91,7 +96,7 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     /^(redirect|redirects\/[\w.-]+)\/leaf\.(pem|key)$/,
     each(`ens/${HEX}/`, "(admission|receipt)\\.json|page/car/site\\.car"),
     // Signed by the operator, as host-setup.md describes.
-    each("ens/", "admission\\.json"),
+    each("ens/", "admission\\.json|site\\.car"),
     each("names/", "names\\.json"),
     each("agent/handoff/", `web2-(intent|signed|transaction)-${HEX}\\.json`),
     each("signed/", "(bootstrap|binding-policy)\\.json"),

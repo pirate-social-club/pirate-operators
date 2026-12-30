@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { createPublicClient, http, type Address } from "viem";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { catalogOwner } from "../../packages/community/owner-policy.ts";
+import { web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory } from "./backend-state.ts";
 import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
 import { replacePrivate, returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
@@ -14,7 +17,7 @@ import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type Return
 import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import { requireOtherMachine, requireRegistrarPins, requireReturnAddresses } from "./primary-admission.ts";
-import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
+import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import { selectsPaidLive } from "./web2-live-release.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -227,6 +230,17 @@ export async function permitHostReturn(input: { state: string; plans: string; is
   const live = selectsPaidLive(policy.live) ? policy.live : undefined;
   newWriter(prior.live, { ...live?.privateWriter, paidOwner: live?.paidOwner });
   sameVerification(prior, policy);
+  if (policyPrimary(prior) || policy.ingress?.tls?.kind === "hns-primary") {
+    // The signed catalog policy survives even the loss of every managed file.
+    // A silent former host can still poll with the same publisher. Until its
+    // retirement and fresh admission can be established, leave the guard in place.
+    const original = await web2NativeOriginal(plan.original);
+    assert(nativeDigest(original) === plan.digest && canonicalDigest(original.trust) === canonicalDigest(issuer.trust) &&
+      original.record.body.installationId === prior.installationId && original.record.body.draft.origin === prior.origin,
+      "community_return_other_community");
+    assert(!catalogOwner(original.record.body.draft.configuration.policies.admission),
+      "community_return_collector_retirement_required");
+  }
   const file = join(input.plans, "web2-return.json");
   const saved = await readPrivateJSON<SignedRecord<CommunityReturn>>(file).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined;

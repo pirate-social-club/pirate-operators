@@ -60,7 +60,7 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import { hasManualEntrance, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
+import { hasManualEntrance, policyPrimary, reportRedirectDisabled, requireCanonicalTrust, verifySharedBinding } from "./shared-ingress.ts";
 import {
   readVerifiedCompletedWeb2Upgrade,
   type VerifiedCompletedWeb2Upgrade,
@@ -348,6 +348,7 @@ export async function validateWeb2PolicyFeatures(
   archivePlan?: Buffer,
   redirectLeaf: "required" | "restart" = "required",
 ): Promise<string | undefined> {
+  collectorForPolicy(policy);
   let redirectFault: string | undefined;
   if (policy.ingress && hasManualEntrance(policy.ingress)) {
     redirectFault = await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
@@ -486,6 +487,79 @@ export async function validateWeb2SuccessorFeatures(
   const reason = await validateWeb2PolicyFeatures(successor, bootstrap, archivePlan, kept ? "restart" : "required");
   if (redirect && reason) reportRedirectDisabled(redirect.hnsHostname, reason);
 }
+
+// Signed full-release metadata only. A template pins a possible second
+// configuration. It never proves that the installation has activated it.
+export interface Web2CollectorGraph extends NativeGraph {
+  recognitionCollector?: {
+    generation: number;
+    targetDigest: string;
+    expectedLearningRecords?: import("viem").Address;
+    privatePracticeDigest?: Hex;
+  };
+}
+
+function collectorForPolicy(policy: Web2RuntimeBindingPolicy): Web2CollectorGraph["recognitionCollector"] {
+  assert(!Object.hasOwn(policy, "recognitionCollector") &&
+    !Object.hasOwn(policy.graph, "recognitionCollector"), "web2_collector_direct_selection");
+  if (!policyPrimary(policy)) return;
+  const ingress = publicIngressFrom(policy.ingress);
+  assert(requireCanonicalTrust(ingress)?.hostFingerprint === policy.hostFingerprint &&
+    policy.schema === "pirate.web2-runtime-binding-policy/1" &&
+    policy.installationId === policy.graph.installationId && policy.target.installationId === policy.installationId &&
+    Number.isSafeInteger(policy.generation) && policy.generation > 0, "web2_collector_primary_changed");
+  const selected = {
+    generation: policy.generation,
+    targetDigest: web2TargetDigest(policy.target, ingress, policy.nativeRuntimeDirectory),
+  };
+  // Static practice can admit later revisions without an activation. It
+  // cannot authorize the two-slot collector used by this installation.
+  assert(!Object.hasOwn(policy, "privatePractice"), "web2_collector_static_practice");
+  if (!Object.hasOwn(policy, "privatePracticeTemplate")) return selected;
+  const template = policy.privatePracticeTemplate;
+  assert(template && policy.preassignedCommunityKey, "web2_collector_template_required");
+  const community = directoryInstanceId(6343, bytes32(policy.preassignedCommunityKey));
+  const revision = web2PrivatePracticeRevisionBinding(template);
+  assert((!Object.hasOwn(template, "dance") || template.dance) &&
+    (!Object.hasOwn(template, "learning") || template.learning), "web2_collector_practice_changed");
+  if (template.dance)
+    assert(revision.configurationRevision === 2 &&
+      template.dance.source.domain.communityId.toLowerCase() === community &&
+      template.dance.source.pin.learningRecords.toLowerCase() === revision.learningContract,
+      "web2_collector_practice_changed");
+  if (template.learning)
+    assert(template.learning.contract.toLowerCase() === revision.learningContract, "web2_collector_practice_changed");
+  return { ...selected, expectedLearningRecords: revision.learningContract, privatePracticeDigest: hashJson(template) };
+}
+
+// Compare separately against the verified file and the policy held at open.
+// The target digest alone does not cover the practice template.
+export function requireWeb2CollectorSelection(policy: Web2RuntimeBindingPolicy | undefined, graph: NativeGraph) {
+  const expected = policy && collectorForPolicy(policy);
+  if (!expected) {
+    assert(!Object.hasOwn(graph, "recognitionCollector"), "web2_collector_policy_required");
+    return;
+  }
+  assert(Object.hasOwn(graph, "recognitionCollector"), "web2_collector_policy_changed");
+  assert.deepEqual((graph as Web2CollectorGraph).recognitionCollector, expected, "web2_collector_selection_changed");
+  return expected;
+}
+
+export function requireWeb2CollectorGraph(
+  policy: Web2RuntimeBindingPolicy | undefined,
+  graph: NativeGraph,
+  plan: Pick<Web2InstallPlan, "generation" | "hostFingerprint" | "durableScope" | "targetDigest"> | undefined,
+  bootstrap: Pick<Web2BootstrapRelease, "artifactDigest" | "sourceDigest">,
+) {
+  const expected = requireWeb2CollectorSelection(policy, graph);
+  if (!expected) return;
+  assert(policy && plan && policy.generation === plan.generation && policy.hostFingerprint === plan.hostFingerprint &&
+    policy.graph.durableScope === plan.durableScope && graph.durableScope === plan.durableScope &&
+    policy.installationId === graph.installationId && expected.targetDigest === plan.targetDigest &&
+    policy.bootstrapArtifactDigest === bootstrap.artifactDigest && policy.bootstrapSourceDigest === bootstrap.sourceDigest,
+    "web2_collector_policy_changed");
+}
+
 /** Apply every opt-in feature the signed policy selects. A fresh binding, an
  * in-place upgrade and the completed-upgrade check share this, so none of them
  * can silently omit a selected feature. */
@@ -493,7 +567,19 @@ export function applyWeb2PolicyFeatures(
   baseGraph: NativeGraph,
   policy: Web2RuntimeBindingPolicy,
   draft: LinuxWeb2Draft,
-): NativeGraph {
+): Web2CollectorGraph {
+  assert(!Object.hasOwn(baseGraph, "recognitionCollector"), "web2_collector_direct_selection");
+  const recognitionCollector = collectorForPolicy(policy);
+  if (recognitionCollector) {
+    assert(baseGraph.installationId === policy.installationId && baseGraph.durableScope === policy.graph.durableScope &&
+      draft.origin === policy.origin && draft.configuration.configurationRevision === 1 &&
+      draft.configuration.learningRecords === "0x0000000000000000000000000000000000000000",
+      "web2_collector_original_changed");
+    if (recognitionCollector.expectedLearningRecords)
+      assert(draft.enrollment.profile.communityKey === policy.preassignedCommunityKey &&
+        draft.enrollment.communityId === directoryInstanceId(6343, bytes32(policy.preassignedCommunityKey)) &&
+        draft.configuration.communityId === draft.enrollment.communityId, "web2_collector_community_changed");
+  }
   const clock = policyMaintenance(policy);
   validateLiveTarget(policy);
   assert(!Object.hasOwn(baseGraph, "maintenancePredecessorConfiguration"), "web2_maintenance_direct_binding");
@@ -522,7 +608,7 @@ export function applyWeb2PolicyFeatures(
       draft.enrollment.communityId,
       draft.origin,
     ).graph;
-  return graph;
+  return recognitionCollector ? { ...graph, recognitionCollector } : graph;
 }
 export const web2TargetDigest = (
   target: InstalledTarget,

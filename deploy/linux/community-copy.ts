@@ -7,11 +7,12 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
-import { createPrivateKey, createPublicKey, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
-import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, postingRole, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { copiedPageProblems } from "./community-return-names.ts";
+import { PAGE_ARCHIVE, PAGE_RECORD, primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, postingRole, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { AUTHORITY, authorityWhole, BACKEND, damagedTogether, COMPLETED, copiedPredecessor, PRACTICE_FILES, PRACTICE_RESTART, ENS_ADMISSION, IDENTITIES, installationProblems, ISSUER_PUBLIC, READ_ALONE, reads, TOGETHER, type CopiedInstallation, type CopiedSite } from "./community-copy-checks.ts";
 import { agrees, measureBlob, missingStemRows, playable, replayEvent, type AcceptedMedia, type CopiedBlob, type IndexedBlob, type Replay } from "./community-copy-media.ts";
 import { TelegramCopy, TELEGRAM_STATE } from "./community-copy-telegram.ts";
@@ -489,10 +490,13 @@ export async function writeCommunityCopy(input: {
     primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
   let attended = false, manual = false;
   const unread = new Set<string>();
+  const archives = new Map<string, string>();
   const add = (name: string, file: FileHandle, measure?: ReturnType<typeof measureBlob>, parts?: Buffer[]) => reading(file, async (length, content) => {
-    await writer.file(name, length, measure ? (async function* () {
-      for await (const part of content) { measure.update(part); parts?.push(part); yield part; }
+    const page = PAGE_ARCHIVE.test(name) && length > 0 && length <= 64 * 1024 ** 2 ? createHash("sha256") : undefined;
+    await writer.file(name, length, measure || page ? (async function* () {
+      for await (const part of content) { measure?.update(part); page?.update(part); parts?.push(part); yield part; }
     })() : content);
+    if (page) archives.set(name, page.digest("hex"));
     count++;
   });
   const digests = new Map<string, CopiedBlob>();
@@ -517,6 +521,16 @@ export async function writeCommunityCopy(input: {
     const key = known ? { length: known.length, address: known.account && addresses[known.account] }
       : path === drawing?.key ? { length: 66, address: drawing.wallet.toLowerCase() } : undefined;
     const practice = PRACTICE_FILES.has(name) || name === predecessor;
+    // Hash both small and large pages on the stream. Only a failure before
+    // the frame begins can leave a usable copy without this file.
+    if (!key && !input.policy.keys.includes(path) && PAGE_ARCHIVE.test(name)) {
+      const file = await openSource(path).catch((error: NodeJS.ErrnoException) => {
+        if (!["ENOENT", "EACCES", "EPERM", "ELOOP"].includes(error.code ?? "")) throw error;
+        removed.push({ path: name, reason: absent(error) ? REMOVED : "the copy could not read it" });
+      });
+      if (file) await add(name, file);
+      return;
+    }
     const stream = !key && (await size(path)) > 16 * 1024 ** 2;
     if (stream) {
       // A streamed record exceeds the return reader's bound. Keep it for recovery.
@@ -551,6 +565,7 @@ export async function writeCommunityCopy(input: {
       if (!body.length && attempt < 5 && name.startsWith("state/wizard/")) { await pause(250); continue; }
       if (key && !keyWhole(name, key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
       for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
+      if (PAGE_RECORD.test(name)) bytes.set(name, body);
       if (primary && isPrimaryApprovalFile(name) && body.length <= PRIMARY_APPROVAL_MAX_BYTES) bytes.set(name, body);
       if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body)))) unread.add(name);
       if (AGENT.test(name)) {
@@ -770,6 +785,9 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });
       for (const object of unchecked) notComplete.push({ object, reason: "it could not be checked, so pull again" });
       if (nameless) notComplete.push({ object: nameless, reason: "it is missing or damaged, and a return cannot bring the .eth name back with its key" });
+      for (const row of await copiedPageProblems(bytes, async (name, receipt) => {
+        assert(archives.get(name) === receipt.carSha256);
+      })) if (!notComplete.some(other => other.object === row.object)) notComplete.push(row);
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;

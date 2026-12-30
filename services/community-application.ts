@@ -1625,6 +1625,29 @@ export function canonicalCatalog(env: CommunityEnv, config: CommunityConfig,
   return runtime.catalog;
 }
 
+/** The host supplies the verified installation target and its independent pin.
+ * Confirmation owns the first read, its backoff and the lifetime of each check. */
+export function settledCollectorCatalog(
+  env: CommunityEnv, target: CommunityConfig, configurationSha256: string,
+): CollectorPorts {
+  const deployment = deploymentProfile(env);
+  insist(isWeb2Deployment(deployment) && hashJson(target) === configurationSha256,
+    "collector_selection_stale", 409);
+  const timing = new RequestTiming("disabled");
+  const ports = dependencies(env, timing, "settled");
+  const fresh = freshAuthority(ports, deployment);
+  return canonicalCatalog(env, structuredClone(target), timing, {
+    ...ports,
+    async freshConfiguration(check) {
+      insist(check?.signal, "collector_check_required", 503);
+      check();
+      const current = await fresh(check);
+      insist(hashJson(current) === configurationSha256, "collector_selection_stale", 409);
+      return current;
+    },
+  }, deployment);
+}
+
 function freshAuthority(ports: CommunityDependencies, deployment: CommunityDeploymentProfile) {
   if (isWeb2Deployment(deployment)) insist(ports.freshConfiguration, "fresh_community_authority_required", 503);
   return ports.freshConfiguration??ports.configuration;
