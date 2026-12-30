@@ -65,6 +65,7 @@ import {
 import { firstSong } from "../services/first-song-profile.ts";
 import { pirateNamesCommunityProxyApi } from "../services/pirate-name-claim-proxy.ts";
 import {
+  createLoopbackOperatorRecheck,
   parseClaimServerConfig,
   parseOperatorRecheckClientConfig,
   startPirateNameClaimServer,
@@ -857,6 +858,37 @@ test(
       const trailingGarbageCaCfg = baseServerConfig();
       trailingGarbageCaCfg.operatorClaims.recheck.upstreamCaPem = `${loopbackCert.certPem}\n-----BEGIN CERTIFICATE-----\ntruncated`;
       assert.throws(() => parseClaimServerConfig(trailingGarbageCaCfg), /trailing or truncated/);
+
+      // Two PEM certs concatenated without a separating newline are canonicalized into distinct
+      // X509Certificate blocks and loaded cleanly by Node TLS against the live loopback server.
+      const otherKeys = generateProfileHostKeyPair();
+      const otherCert = mintExactNameCertificate({ keyMaterial: otherKeys, hostname: "other.internal" });
+      const noNewlineConcatPem = `${otherCert.certPem.trim()}${loopbackCert.certPem.trim()}`;
+      const parsedConcatCa = parseOperatorRecheckClientConfig({
+        ...baseServerConfig().operatorClaims.recheck,
+        upstreamCaPem: noNewlineConcatPem,
+      });
+      assert.equal(parsedConcatCa.caCerts.length, 2);
+      const concatClient = createLoopbackOperatorRecheck(parsedConcatCa, COMMUNITY_ID);
+      const concatRes = await concatClient(
+        {
+          status: "authenticated",
+          actorId: `${issuerName}:${adminS2.accountId}`,
+          rawActorId: adminS2.accountId,
+          sessionHash: adminS2.sessionHash,
+          bindingId: adminS2.bindingId,
+          issuer: issuerName,
+          role: "community_admin",
+          csrfVerified: false,
+          method: "GET",
+          path: `/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`,
+          iat: Math.floor(Date.now() / 1000),
+          exp: Math.floor(Date.now() / 1000) + 30,
+        },
+        new Request(`${firstSong.origin}/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`),
+      );
+      assert.equal(concatRes.status, "authenticated");
+      assert.equal(concatRes.role, "community_admin");
 
       // Fail closed when getCurrentController() returns null — must NOT fall through to tld_delegate
       const nullControllerRes = await resolveCommunityOperatorRole(

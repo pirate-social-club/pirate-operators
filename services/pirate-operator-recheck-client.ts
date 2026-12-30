@@ -6,6 +6,7 @@
 import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
+import { createSecureContext } from "node:tls";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
 import { isCanonicalTldLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
 import type { VerifiedOperatorActor } from "./pirate-operator-auth.ts";
@@ -43,6 +44,7 @@ export interface ParsedOperatorRecheckClientConfig {
   readonly url: URL;
   readonly host: "127.0.0.1" | "::1";
   readonly caPem: string;
+  readonly caCerts: readonly string[];
   readonly serverName: string;
   readonly communityHost: string;
   readonly serviceAuthToken: string;
@@ -65,7 +67,7 @@ function parseLiteralLoopbackIp(hostname: string): "127.0.0.1" | "::1" | null {
 
 const PEM_CERT_BLOCK_RE = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
 
-function validateCaPem(rawPem: string): string {
+function validateCaPem(rawPem: string): { caCerts: readonly string[]; caPem: string } {
   const trimmed = rawPem.trim();
   if (!trimmed) {
     throw new Error("invalid_recheck_config: valid PEM upstreamCaFile or upstreamCaPem is required");
@@ -78,14 +80,20 @@ function validateCaPem(rawPem: string): string {
   if (remainder.length > 0) {
     throw new Error("invalid_recheck_config: CA PEM contains trailing or truncated certificate data");
   }
+  const canonicalCerts: string[] = [];
   for (const block of blocks) {
     try {
-      new X509Certificate(block);
+      canonicalCerts.push(new X509Certificate(block).toString());
     } catch {
       throw new Error("invalid_recheck_config: CA PEM contains an invalid or truncated X.509 certificate");
     }
   }
-  return trimmed;
+  try {
+    createSecureContext({ ca: canonicalCerts });
+  } catch {
+    throw new Error("invalid_recheck_config: CA PEM could not be loaded by Node TLS");
+  }
+  return { caCerts: canonicalCerts, caPem: canonicalCerts.join("\n") };
 }
 
 export function parseOperatorRecheckClientConfig(
@@ -126,7 +134,7 @@ export function parseOperatorRecheckClientConfig(
         : typeof raw.upstreamCaFile === "string" && raw.upstreamCaFile.trim().length > 0
           ? readFileSync(raw.upstreamCaFile, "utf8")
           : "";
-  const caPem = validateCaPem(rawCaPem);
+  const { caCerts, caPem } = validateCaPem(rawCaPem);
   const path = typeof raw.path === "string" && raw.path.trim().length > 0 ? raw.path.trim() : OPERATOR_RECHECK_PATH;
   if (!path.startsWith("/") || path.includes("?") || path.includes("#")) {
     throw new Error("invalid_recheck_config: path must be a canonical pathname starting with '/'");
@@ -139,6 +147,7 @@ export function parseOperatorRecheckClientConfig(
     url: parsed,
     host,
     caPem,
+    caCerts,
     serverName,
     communityHost,
     serviceAuthToken,
@@ -202,7 +211,7 @@ function postLoopbackHttpsJson(
         port,
         path: `${basePath}${config.path}`,
         method: "POST",
-        ca: config.caPem,
+        ca: [...config.caCerts],
         servername: config.serverName,
         rejectUnauthorized: true,
         signal,
