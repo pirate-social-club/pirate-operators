@@ -41,7 +41,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
   let fork: { hash: Hex; number: Hex; numbered?: boolean } | undefined;
   let omit: { hash: Hex; field: string } | undefined;
   let history: { from: bigint; reads: Set<bigint>; ms: number; replace?: bigint; pauseAt?: bigint;
-    failLogsThrough?: bigint; sever?: bigint; fallback?: bigint; receipts?: Set<Hex>; dropReceipt?: Hex } | undefined;
+    failLogsThrough?: bigint; sever?: bigint; fallback?: bigint; receipts?: Set<Hex>; dropReceipt?: Hex; truncateOnce?: Hex } | undefined;
   let pause: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -90,6 +90,10 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
       if (omit) for (const tx of reply.result.transactions) {
         if (tx.hash === omit.hash) delete tx[omit.field];
       }
+    }
+    if (receipt && history?.truncateOnce && params[0] === history.truncateOnce) {
+      reply.result.logs.pop();
+      history.truncateOnce = undefined;
     }
     if (receipt && fault === "orphan") reply.result.blockHash = communityId;
     if (receipt && fault === "status") delete reply.result.status;
@@ -472,6 +476,34 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const blocked = await resume(plan.planId, undefined, 409);
     assert.equal(blocked.error, "intervening_change");
     assert.equal(plans().get(plan.planId)?.pending, hash);
+  });
+
+  await t.test("a truncated repeated log cannot strand the next settings call", async context => {
+    context.after(() => { history = undefined; });
+    const plan = await preview({ royaltyBps: 354, sellers: [{ address: stack.accounts.memberB.address, allowed: true }] });
+    // Anvil creation code emits two identical LOG0 events. Omitting the
+    // second event leaves the receipt bloom unchanged.
+    const other = await publicClient.request({ method: "eth_sendTransaction",
+      params: [{ from: operator, data: "0x60006000a060006000a000", gas: "0x100000" }] } as never) as Hex;
+    const hash = await send(plan.call.data);
+    await stack.settle();
+    const { blockNumber, logs } = await publicClient.getTransactionReceipt({ hash: other });
+    const royalty = await publicClient.getTransactionReceipt({ hash });
+    assert.equal(royalty.blockNumber, blockNumber);
+    assert.deepEqual(logs.map(log => log.logIndex), [0, 1]);
+    assert.equal(royalty.logs[0].logIndex, 2);
+    await review();
+    const receipts = new Set<Hex>();
+    history = { from: blockNumber, reads: new Set(), ms: 0, fallback: blockNumber, receipts, truncateOnce: other };
+    const held = await resume(plan.planId, hash);
+    assert.equal(held.reason, "incomplete_logs");
+    assert.equal(plans().get(plan.planId)?.pending, hash);
+    assert.equal(history.truncateOnce, undefined);
+    receipts.clear();
+    const ready = await resume(plan.planId);
+    assert.equal(ready.call?.method, "setSeller");
+    assert.equal(ready.confirmed[0].hashTx, hash);
+    assert.ok(receipts.has(other));
   });
 
   await t.test("a busy block can finish via individual receipts across polls", async context => {
