@@ -27,6 +27,7 @@ import {
   encodeTLSA,
   isCanonicalSharedLabel,
   isCanonicalTldLabel,
+  requireV4,
   sharedNamespaceIdFor,
   type DnsType,
 } from "./v4-codec.ts";
@@ -461,11 +462,13 @@ export async function projectV4ClaimsForZone(options: {
   indexedCursorBlock?: bigint;
   indexedCursorBlockHash?: Hex;
   indexedDeltaFromBlock?: bigint;
+  /** Previously hosted labels to reconcile without expanding default profile hosting. */
   extraCoveredLabels?: readonly string[];
   enumerateFromChain?: boolean;
   proofs: V4NamespaceProofPort;
   onAfterOpen?: (block: PinnedBlock) => Promise<void>;
 }): Promise<ZoneProjectionSnapshot> {
+  const dnsTypes: DnsType[] = ["A", "AAAA", "TXT", "CNAME", "TLSA"];
   const resolved = await resolveSharedNamesV4(
     options.sourceOptions,
     {
@@ -476,15 +479,38 @@ export async function projectV4ClaimsForZone(options: {
       indexedCursorBlockHash: options.indexedCursorBlockHash,
       indexedDeltaFromBlock: options.indexedDeltaFromBlock,
       enumerateFromChain: options.enumerateFromChain ?? (options.labels === undefined && options.indexedLabels === undefined),
-      dnsTypes: ["A", "AAAA", "TXT", "CNAME", "TLSA"],
+      dnsTypes,
       onAfterOpen: options.onAfterOpen,
     },
     options.proofs,
   );
-  const coveredSet = new Set<string>(resolved.coveredLabels);
+  const coveredSet = new Set(resolved.coveredLabels);
+  const missing = new Set<string>();
   for (const extra of options.extraCoveredLabels ?? []) {
-    const cleaned = extra.trim().toLowerCase();
-    if (cleaned) coveredSet.add(cleaned);
+    const label = extra.trim().toLowerCase();
+    if (!coveredSet.has(label)) missing.add(label);
+  }
+
+  // Discovery can miss an owner after restore or reorg. Only a verified read at
+  // the same safe block can tell us which records are actually absent.
+  const customOnly: RegistryClaimedRecordInput[] = [];
+  if (missing.size > 0) {
+    const cleanup = await resolveSharedNamesV4(
+      options.sourceOptions,
+      { tld: options.tld, labels: [...missing], dnsTypes },
+      options.proofs,
+    );
+    requireV4(
+      cleanup.source === resolved.source && cleanup.namespaceId === resolved.namespaceId &&
+        cleanup.block.number === resolved.block.number && cleanup.block.hash === resolved.block.hash &&
+        cleanup.block.timestamp === resolved.block.timestamp,
+      "source_unconfirmed",
+      "zone discovery and cleanup must use the same safe block",
+    );
+    for (const label of cleanup.coveredLabels) coveredSet.add(label);
+    requireV4([...missing].every((label) => coveredSet.has(label)), "incomplete_projection");
+    // Include only custom DNS. Without a holder the planner cannot synthesize profile defaults.
+    for (const entry of cleanup.activeEntries) customOnly.push({ label: entry.label, dns: entry.records.dns });
   }
   return {
     tld: resolved.tld,
@@ -494,14 +520,14 @@ export async function projectV4ClaimsForZone(options: {
     blockHash: resolved.block.hash,
     blockTimestamp: resolved.block.timestamp.toString(),
     coveredLabels: Array.from(coveredSet).sort(),
-    records: resolved.activeEntries.map((entry) => ({
+    records: resolved.activeEntries.map<RegistryClaimedRecordInput>((entry) => ({
       label: entry.label,
       dns: entry.records.dns,
       holder: entry.token.holder,
       tokenId: entry.token.tokenId.toString(),
       recordVersion: entry.token.recordVersion.toString(),
       maxTtlSeconds: entry.maxTtlSeconds,
-    })),
+    })).concat(customOnly),
   };
 }
 

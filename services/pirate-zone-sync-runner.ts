@@ -1124,15 +1124,9 @@ export class SignedZoneSyncRunner {
           dbState.indexed.ready &&
           dbState.indexed.cursorBlock !== null &&
           dbState.indexed.cursorBlockHash !== null;
-        const indexedLabels = useIndexed
-          ? Array.from(
-              new Set([
-                ...dbState!.indexed.labels,
-                ...prevPublishedLabels,
-                ...dbState!.selectedHandles.map((h) => h.label),
-              ]),
-            )
-          : undefined;
+        // Only the index and its verified log delta discover hosting candidates. A saved
+        // selection or publication alone must not put an omitted label back in scope.
+        const indexedLabels = useIndexed ? dbState!.indexed.labels : undefined;
         const indexedCursorBlock = useIndexed ? dbState!.indexed.cursorBlock! : undefined;
         const indexedCursorBlockHash = useIndexed ? dbState!.indexed.cursorBlockHash! : undefined;
         const indexedDeltaFromBlock =
