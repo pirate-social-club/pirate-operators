@@ -25,6 +25,7 @@ export interface PirateNamesUnifiedRouterPorts {
 
 const CLAIM_ID_RE = /^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}$/;
 const CLAIM_RECONCILE_RE = /^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}\/reconcile$/;
+const CLAIM_RESUME_RE = /^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}\/resume$/;
 const OPERATOR_CLAIMS_ENABLED_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/claims-enabled$/;
 const OPERATOR_TLD_DETAIL_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+$/;
 const OPERATOR_TLD_RECORDS_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/records$/;
@@ -81,6 +82,7 @@ export function normalizePirateNamesRoute(pathname: string): string {
   }
   if (CLAIM_ID_RE.test(pathname)) return "/api/pirate-names/claims/:requestId";
   if (CLAIM_RECONCILE_RE.test(pathname)) return "/api/pirate-names/claims/:requestId/reconcile";
+  if (CLAIM_RESUME_RE.test(pathname)) return "/api/pirate-names/claims/:requestId/resume";
   if (OPERATOR_CLAIMS_ENABLED_RE.test(pathname)) return "/api/pirate-names/operator/tlds/:tld/claims-enabled";
   if (pathname === "/api/pirate-names/operator/tlds") return pathname;
   if (OPERATOR_TLD_DETAIL_RE.test(pathname)) return "/api/pirate-names/operator/tlds/:tld";
@@ -231,7 +233,7 @@ export function createPirateNamesUnifiedRouter(
       ? MEMBER_EXACT_ROUTES[pathname]
       : CLAIM_ID_RE.test(pathname)
         ? ["GET"]
-        : CLAIM_RECONCILE_RE.test(pathname)
+        : CLAIM_RECONCILE_RE.test(pathname) || CLAIM_RESUME_RE.test(pathname)
           ? ["POST"]
           : undefined;
     if (memberAllowed) {
