@@ -342,13 +342,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     let idleStop: AbortController | undefined;
     let abortIdle: (() => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
-    if (!attempt) {
-      idleStop = new AbortController();
-      abortIdle = () => idleStop!.abort();
-      if (scope.stop.signal.aborted) idleStop.abort();
-      else scope.stop.signal.addEventListener("abort", abortIdle, { once: true });
-      scope.readStop?.abort();
-      scope.readStop = idleStop;
+    const armIdleTimer = () => {
+      if (!idleStop) return;
+      clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         if (scope.readStop !== idleStop) return;
         scope.readStop = undefined;
@@ -362,6 +358,15 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           setNotice(more ? unavailable : readFailure());
         }
       }, readLimit);
+    };
+    if (!attempt) {
+      idleStop = new AbortController();
+      abortIdle = () => idleStop!.abort();
+      if (scope.stop.signal.aborted) idleStop.abort();
+      else scope.stop.signal.addEventListener("abort", abortIdle, { once: true });
+      scope.readStop?.abort();
+      scope.readStop = idleStop;
+      armIdleTimer();
     }
     const request = attempt ?? idleStop!;
     const valid = attempt?.current ?? (() => active(scope) && !idleStop!.signal.aborted && !scope.attempting && !scope.scanEnd);
@@ -395,6 +400,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const receiptStatus = removal && eligible() && removal.authorId === author && removal.communityId === props.communityId &&
         await readReceipt(id, removal, request);
       if (!valid()) return;
+      if (removal) armIdleTimer();
       const skip = new Set(stored?.removed);
       for (const item of receiptable) skip.add(item.commentId);
       const votes = pending.filter(item => item.kind === "vote");
@@ -421,6 +427,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           throw new DiscussionSessionExpired();
         const vote = await readSongVote(props.communityId, id, author, request);
         if (!valid()) return false;
+        armIdleTimer();
         if (vote === "held") {
           if (joining) joining.interrupted = true;
           const saved = draft();
@@ -458,6 +465,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         const page = receiptStatus === "held" ? "held" :
           await readThread(props.communityId, id, author, request, cursor);
         if (!valid()) return;
+        if (receiptStatus !== "held") armIdleTimer();
         if (!page) {
           setData(undefined);
           setVotesUnavailable(false);
@@ -494,6 +502,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           voteCheck.authorId === author && voteCheck.communityId === props.communityId) {
         voteReceipt = await readReceipt(id, voteCheck, request);
         if (!valid()) return;
+        armIdleTimer();
         if (voteReceipt === "held" && !await readHeld()) return;
       }
       // Only check a reply receipt on Retry when its parent is absent from the fresh thread.
@@ -503,6 +512,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
           replyCheck.authorId === author && replyCheck.communityId === props.communityId) {
         replyReceipt = await readReplyReceipt(id, replyCheck, request);
         if (!valid()) return;
+        armIdleTimer();
         if (replyReceipt === "held" && !await readHeld()) return;
       }
       if (!voteOnly) scope.pages = more ? depth : count;
