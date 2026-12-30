@@ -63,6 +63,9 @@ export interface OperatorWriteControllerOptions {
   readonly pollBaseMs?: number;
   readonly maxPollMs?: number;
   readonly unsureAfterMs?: number;
+  /** Monotonic clock for 45s ready-response freshness (defaults to `performance.now`). */
+  readonly monotonicNowMs?: () => number;
+  readonly readyFreshnessMs?: number;
   readonly canPromptWallet?: (tld: string) => boolean;
   readonly readFreshSnapshot?: (tld: string) => Promise<FreshTldSnapshot>;
   readonly onStateChange: () => void;
@@ -82,6 +85,7 @@ const ATTEMPTS_PREFIX = "pirate:operator-names:attempts:";
 const DEFAULT_POLL_BASE_MS = 2_000;
 const DEFAULT_MAX_POLL_MS = 15_000;
 const DEFAULT_UNSURE_AFTER_MS = 120_000;
+const DEFAULT_READY_FRESHNESS_MS = 45_000;
 const MAX_SWITCH_RECHECKS = 2;
 const MAX_EXPIRY_REFRESHES = 2;
 const FULL_HASH_PLACEHOLDER = `0x${"f".repeat(64)}`;
@@ -268,13 +272,10 @@ function parseAttemptList(raw: string | null): OperatorWriteAttemptRecord[] {
   }
 }
 
-function parseExpiresAtSec(value: string | number | undefined): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
-  if (typeof value === "string" && /^\d+$/u.test(value)) {
-    const parsed = Number.parseInt(value, 10);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
-  }
-  return null;
+function defaultMonotonicNowMs(): number {
+  return typeof globalThis.performance?.now === "function"
+    ? globalThis.performance.now()
+    : Date.now();
 }
 
 function isTldGoneError(error: unknown): boolean {
@@ -329,6 +330,8 @@ export class OperatorWriteController {
   private readonly pollBaseMs: number;
   private readonly maxPollMs: number;
   private readonly unsureAfterMs: number;
+  private readonly monotonicNowMs: () => number;
+  private readonly readyFreshnessMs: number;
   private readonly callbacks: OperatorWriteControllerOptions;
   private readonly sessions = new Map<string, TldWriteSession>();
   /** Per-TLD refcounted live Web Lock handles held by this tab (shared across Save again & switches). */
@@ -348,6 +351,8 @@ export class OperatorWriteController {
     this.pollBaseMs = options.pollBaseMs ?? DEFAULT_POLL_BASE_MS;
     this.maxPollMs = options.maxPollMs ?? DEFAULT_MAX_POLL_MS;
     this.unsureAfterMs = options.unsureAfterMs ?? DEFAULT_UNSURE_AFTER_MS;
+    this.monotonicNowMs = options.monotonicNowMs ?? defaultMonotonicNowMs;
+    this.readyFreshnessMs = options.readyFreshnessMs ?? DEFAULT_READY_FRESHNESS_MS;
     this.callbacks = options;
   }
 
@@ -1357,9 +1362,11 @@ export class OperatorWriteController {
     }
 
     session.preSendWaiting = false;
+    const readyArrivedAtMonoMs = this.monotonicNowMs();
     await this.executeWalletCall(session, gen, response, {
       switchCount: opts.switchCount,
       expiryRefreshCount: opts.expiryRefreshCount,
+      readyArrivedAtMonoMs,
     });
   }
 
@@ -1367,7 +1374,11 @@ export class OperatorWriteController {
     session: TldWriteSession,
     gen: number,
     ready: Extract<OperatorWriteResponse, { readonly status: "ready" }>,
-    opts: { readonly switchCount: number; readonly expiryRefreshCount: number },
+    opts: {
+      readonly switchCount: number;
+      readonly expiryRefreshCount: number;
+      readonly readyArrivedAtMonoMs: number;
+    },
   ): Promise<void> {
     if (!this.isCurrent(session, gen)) return;
 
@@ -1512,10 +1523,9 @@ export class OperatorWriteController {
         return;
       }
 
-      // 4. Revalidate `expiresAt` before signing.
-      const expiresAtSec = parseExpiresAtSec(ready.expiresAt);
+      // 4. Revalidate monotonic 45s freshness (never compare server expiresAt with wall clock Date.now()).
       const isExpired = () =>
-        expiresAtSec !== null && Math.floor(this.client.nowMs() / 1000) >= expiresAtSec;
+        this.monotonicNowMs() - opts.readyArrivedAtMonoMs >= this.readyFreshnessMs;
       if (isExpired()) {
         if (opts.expiryRefreshCount >= MAX_EXPIRY_REFRESHES) {
           session.phase = ready.completed > 0 ? "part" : "failed";

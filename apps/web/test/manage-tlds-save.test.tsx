@@ -2172,9 +2172,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(cancelled).toEqual({ status: "cancelled" });
     expect(ethSendSpy).not.toHaveBeenCalled();
 
-    // B. Expired `expiresAt` re-fetches fresh `ready` before calling sendCall!
+    // B. Monotonic 45s freshness: a computer whose wall clock Date.now() is 3m fast STILL saves,
+    // while a slow wallet read that crosses 45s monotonic elapsed time re-fetches a fresh ready!
     const freshCall = makeCall({ data: "0x99999999" });
     let resumeCount = 0;
+    let monoMs = 1_000;
     const fetchExpiry = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
@@ -2182,13 +2184,13 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
       if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
       if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
-        // Already expired (`expiresAt` in the past relative to nowMs = 2_000_000)
+        // Wall-clock expiresAt is 3 minutes behind client Date.now(), but fresh monotonically!
         return jsonResponse(makeReady({ expiresAt: 1_000, call: makeCall({ data: "0xdeadbeef" }) }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         resumeCount += 1;
         if (resumeCount === 1) {
-          return jsonResponse(makeReady({ expiresAt: 9_999_999_999, call: freshCall }));
+          return jsonResponse(makeReady({ expiresAt: 1_000, call: freshCall }));
         }
         return jsonResponse({
           status: "complete",
@@ -2200,19 +2202,30 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
-    const wExpiry = makeWallet();
+    let accountChecks = 0;
+    const wExpiry: OperatorWalletSigner = {
+      getAccount: vi.fn(async () => {
+        accountChecks += 1;
+        // First attempt takes 46s monotonically -> must refresh ready; second attempt is fresh!
+        if (accountChecks === 1) monoMs += 46_000;
+        return OPERATOR_ADDR;
+      }),
+      getChainId: vi.fn(async () => 6343),
+      sendCall: vi.fn(async (_call: OperatorWriteCall) => ({ status: "sent", transactionHash: TX_HASH_1 }) as const),
+    };
     const hostExpiry = await mountPage({
       client: createOperatorNamesClient({ fetch: fetchExpiry, nowMs: () => 2_000_000 }),
-      wallet: wExpiry.wallet,
+      wallet: wExpiry,
+      monotonicNowMs: () => monoMs,
       writeStorage: createMemoryWriteStorage(),
       initialView: { page: "prices", tld: "harbor" },
     });
     setInputValue(hostExpiry.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
     await settle();
     findButtonByText(hostExpiry, /^Save$/u).click();
-    await settle();
-    expect(wExpiry.sendSpy).toHaveBeenCalledTimes(1);
-    expect(wExpiry.sendSpy.mock.calls[0]?.[0]).toEqual(freshCall);
+    await settle(60);
+    expect(wExpiry.sendCall).toHaveBeenCalledTimes(1);
+    expect((wExpiry.sendCall as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toEqual(freshCall);
 
     // C. Mismatched pins (policy at block 100, overrides at block 101) auto-converge via backoff retry!
     vi.useFakeTimers();
@@ -2515,17 +2528,20 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(storedConflict[0]?.status).toBe("conflict");
     expect(storedConflict[0]?.transactionHash).toBe(TX_HASH_1);
 
-    // B. R3 #6: Expiry crossing during eth_accounts/eth_chainId aborts before eth_sendTransaction (and refreshes ready)!
+    // B. R3 #6 + Fail B: Monotonic 45s freshness crossing during eth_accounts/eth_chainId aborts before eth_sendTransaction (and refreshes ready)!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    let clockMs = 1_000_000; // 1000s
+    let monoExpMs = 1_000;
+    let ethAcctCalls = 0;
     let sendTxCount = 0;
     let resumeExpCount = 0;
     const eipWalletExp = createEip1193OperatorWallet({
       request: async ({ method }) => {
         if (method === "eth_accounts") {
-          clockMs = 1_100_000; // Crosses expiresAt = 1050 during wallet read!
+          ethAcctCalls += 1;
+          // Second eth_accounts call is inside sendCall -> cross 45s monotonic threshold right before eth_sendTransaction!
+          if (ethAcctCalls === 2) monoExpMs += 46_000;
           return [OPERATOR_ADDR];
         }
         if (method === "eth_chainId") return "0x18c7";
@@ -2543,11 +2559,12 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
       if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
       if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
-        return jsonResponse(makeReady({ expiresAt: 1_050 }));
+        // Wall-clock expiresAt is in the past (clock skew!), ignored in favor of monotonic 45s window!
+        return jsonResponse(makeReady({ expiresAt: 100 }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         resumeExpCount += 1;
-        if (resumeExpCount === 1) return jsonResponse(makeReady({ expiresAt: 9_999_999 }));
+        if (resumeExpCount === 1) return jsonResponse(makeReady({ expiresAt: 100 }));
         return jsonResponse({
           status: "complete",
           planId: PLAN_ID,
@@ -2559,8 +2576,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       return jsonResponse({ error: "not_found" }, 404);
     });
     const hostExp = await mountPage({
-      client: createOperatorNamesClient({ fetch: fetchExpMid, nowMs: () => clockMs }),
+      client: createOperatorNamesClient({ fetch: fetchExpMid, nowMs: () => 2_000_000 }),
       wallet: eipWalletExp,
+      monotonicNowMs: () => monoExpMs,
       writeStorage: createMemoryWriteStorage(),
       initialView: { page: "prices", tld: "harbor" },
     });
@@ -2568,7 +2586,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(hostExp, /^Save$/u).click();
     await settle(60);
-    // First attempt aborted before eth_sendTransaction due to expiry, refreshed ready, then signed once!
+    // First attempt aborted before eth_sendTransaction due to 45s monotonic expiry, refreshed ready, then signed once!
     expect(resumeExpCount).toBe(2);
     expect(sendTxCount).toBe(1);
 

@@ -82,6 +82,8 @@ export interface ManageTldsPageProps {
   readonly writePollBaseMs?: number;
   readonly writeMaxPollMs?: number;
   readonly unsureAfterMs?: number;
+  readonly monotonicNowMs?: () => number;
+  readonly readyFreshnessMs?: number;
   readonly view?: ManageTldsView;
   readonly initialTld?: string;
   readonly initialView?: ManageTldsView;
@@ -1253,6 +1255,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
             pollBaseMs: props.writePollBaseMs,
             maxPollMs: props.writeMaxPollMs,
             unsureAfterMs: props.unsureAfterMs,
+            monotonicNowMs: props.monotonicNowMs,
+            readyFreshnessMs: props.readyFreshnessMs,
             canPromptWallet: (wireTld) =>
               !disposed &&
               !forbidden &&
