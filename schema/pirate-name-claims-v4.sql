@@ -232,6 +232,42 @@ CREATE INDEX IF NOT EXISTS pirate_v5_tokens_ns_label_idx ON pirate_v5_tokens(nam
 -- @statement
 CREATE INDEX IF NOT EXISTS pirate_v5_tokens_updated_block_idx ON pirate_v5_tokens(updated_block);
 -- @statement
+-- Only the ordered account writer supplies this complete set. Absence of a
+-- snapshot imposes no extra restriction. A later complete set can prove relink.
+CREATE TABLE IF NOT EXISTS pirate_v5_publication_wallets (
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  wallets_json TEXT NOT NULL CHECK(json_valid(wallets_json) AND json_type(wallets_json)='array'),
+  PRIMARY KEY(community_id, subject_id)
+);
+-- @statement
+-- Count wallet changes that did not already advance the selection row.
+-- This keeps the claim revision and shared-wallet tie-break independent.
+CREATE TABLE IF NOT EXISTS pirate_v5_publication_revisions (
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  extra_revision INTEGER NOT NULL CHECK(extra_revision>=0),
+  PRIMARY KEY(community_id, subject_id)
+);
+-- @statement
+-- Existing snapshots without a counter must invalidate pre-update PUTs too.
+INSERT OR IGNORE INTO pirate_v5_publication_revisions(community_id, subject_id, extra_revision)
+  SELECT community_id, subject_id, 1 FROM pirate_v5_publication_wallets;
+-- @statement
+-- A quote is shared by overlapping attempts of the same primary choice.
+-- Withdrawal survives a retry or restart until reservation records the skip.
+CREATE TABLE IF NOT EXISTS pirate_v5_primary_quotes (
+  choice_id TEXT NOT NULL PRIMARY KEY,
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  attempts INTEGER NOT NULL CHECK(attempts>=0),
+  withdrawn INTEGER NOT NULL CHECK(withdrawn IN (0,1))
+);
+-- @statement
+CREATE INDEX IF NOT EXISTS pirate_v5_primary_quotes_subject_idx
+  ON pirate_v5_primary_quotes(community_id, subject_id);
+-- @statement
 -- Table 3 (Delivery 2): each member's explicit chosen primary handle per community.
 -- Intentionally has NO unique key on (namespace_id, label): every member keeps their own wish,
 -- seller rows are never deleted on transfer, eligibility is verified live against safe+latest chain
