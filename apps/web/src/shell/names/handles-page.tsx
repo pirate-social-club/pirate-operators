@@ -342,7 +342,7 @@ export function HandlesPage(props: HandlesPageProps) {
   });
 
   const isTargetConfirmedInState = (target: MemberHoldingItemV5): boolean => {
-    const view = lastAppliedSnapshot?.holdings ?? holdingsView();
+    const view = lastAppliedSnapshot?.holdings ?? null;
     if (!view) return false;
     return (
       (view.primary?.tld === target.tld && view.primary?.label === target.label) ||
@@ -352,7 +352,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
   const handleShow = (targetShownName: string) => {
     if (switching) return;
-    const initial = holdingsView();
+    const initial = lastAppliedSnapshot?.holdings ?? null;
     if (!initial) return;
     const initialTarget = initial.holdings.find((item) => item.shownName === targetShownName);
     if (!initialTarget || !initialTarget.selectable || initialTarget.status === "grace") return;
@@ -395,7 +395,7 @@ export function HandlesPage(props: HandlesPageProps) {
         } catch {
           if (disposed || switchController !== controller) return;
           optimisticShown = null;
-          setShown(chosenNameOf(holdingsView()));
+          setShown(chosenNameOf(lastAppliedSnapshot?.holdings ?? null));
           setNotKept(true);
           return;
         }
@@ -434,7 +434,7 @@ export function HandlesPage(props: HandlesPageProps) {
           clearRecheckTimer();
           optimisticShown = null;
           lastNotKeptTarget = kept ? null : targetShownName;
-          setShown(chosenNameOf(holdingsView()));
+          setShown(chosenNameOf(lastAppliedSnapshot?.holdings ?? null));
           setNotKept(!kept);
         };
         settlePendingSwitchIfConfirmed = (applied) => {
