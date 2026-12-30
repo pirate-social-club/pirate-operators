@@ -55,9 +55,14 @@ import {
   sharedRegistryV4Build,
   sharedSourceSha256V4,
   v4RegistryArtifact,
+  type PinnedBlock,
   type SharedRegistrySourceV4,
   type SharedV4SourceOptions,
 } from "../packages/community-names/v4-source.ts";
+import {
+  writeClaimsEnabledWithAudit,
+  type SerializedClaimsWriterPort,
+} from "../packages/community-names/operator-claims-audit.ts";
 import {
   ClaimAuthError,
   createEd25519TokenVerifier,
@@ -67,6 +72,23 @@ import {
   type ClaimAuthTokenPayload,
   type ClaimTokenIssuerConfig,
 } from "./pirate-name-claim-auth.ts";
+import {
+  createEd25519OperatorTokenVerifier,
+  signEd25519OperatorAuthToken,
+  type OperatorAuthConfig,
+  type OperatorAuthTokenPayload,
+  type VerifiedOperatorActor,
+} from "./pirate-operator-auth.ts";
+import {
+  operatorClaimsApi,
+  type OperatorClaimsAuthResult,
+  type OperatorClaimsPricingState,
+} from "./pirate-operator-claims-api.ts";
+import {
+  createPirateNamesUnifiedRouter,
+  normalizePirateNamesRoute,
+  type PirateNamesExtensionRoute,
+} from "./pirate-names-unified-router.ts";
 import {
   pirateNameClaimApi,
   PirateClaimServiceError,
@@ -87,9 +109,14 @@ const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
   signEd25519ClaimAuthToken,
+  signEd25519OperatorAuthToken,
   type ClaimAuthConfig,
   type ClaimAuthTokenPayload,
   type ClaimTokenIssuerConfig,
+  type OperatorAuthConfig,
+  type OperatorAuthTokenPayload,
+  type PirateNamesExtensionRoute,
+  type VerifiedOperatorActor,
 };
 
 const MAX_REQUEST_BODY_BYTES = 16_384;
@@ -292,6 +319,7 @@ export interface PirateClaimServerConfig {
   grantSignerPrivateKey?: Hex;
   submitterPrivateKey?: Hex;
   auth?: ClaimAuthConfig;
+  operatorAuth?: OperatorAuthConfig;
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
@@ -566,6 +594,48 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     auth = { audience, maxTokenLifetimeSeconds, clockSkewSeconds, issuers };
   }
 
+  let operatorAuth: OperatorAuthConfig | undefined;
+  if (obj.operatorAuth !== undefined) {
+    const rawOpCfg = assertObject(obj.operatorAuth, "operatorAuth");
+    const audience = typeof rawOpCfg.audience === "string" ? rawOpCfg.audience.trim() : "";
+    if (!audience) {
+      throw new Error("invalid_config: operatorAuth.audience must be non-empty");
+    }
+    if (auth && audience === auth.audience) {
+      throw new Error("invalid_config: operatorAuth.audience must be distinct from auth.audience");
+    }
+    const maxTokenLifetimeSeconds = Number(rawOpCfg.maxTokenLifetimeSeconds ?? 60);
+    if (!Number.isSafeInteger(maxTokenLifetimeSeconds) || maxTokenLifetimeSeconds < 1 || maxTokenLifetimeSeconds > 300) {
+      throw new Error("invalid_config: operatorAuth.maxTokenLifetimeSeconds must be between 1 and 300");
+    }
+    const clockSkewSeconds = Number(rawOpCfg.clockSkewSeconds ?? 30);
+    if (!Number.isSafeInteger(clockSkewSeconds) || clockSkewSeconds < 0 || clockSkewSeconds > 60) {
+      throw new Error("invalid_config: operatorAuth.clockSkewSeconds must be between 0 and 60");
+    }
+    if (!Array.isArray(rawOpCfg.issuers) || rawOpCfg.issuers.length === 0) {
+      throw new Error("invalid_config: operatorAuth.issuers must contain at least one Ed25519 issuer");
+    }
+    const seenIssuers = new Set<string>();
+    const issuers: ClaimTokenIssuerConfig[] = rawOpCfg.issuers.map((item, idx) => {
+      const entry = assertObject(item, `operatorAuth.issuers[${idx}]`);
+      const issuer = typeof entry.issuer === "string" ? entry.issuer.trim() : "";
+      const keyId = entry.keyId === undefined ? "default" : String(entry.keyId).trim();
+      if (!issuer || issuer.includes(":") || !keyId) {
+        throw new Error(`invalid_config: operatorAuth.issuers[${idx}] requires non-empty issuer (without ':') and keyId`);
+      }
+      requireNonzeroBytes32(entry.communityId, "invalid_config");
+      const publicKeyPem = typeof entry.publicKeyPem === "string" ? entry.publicKeyPem : "";
+      parseEd25519PublicKeyDer(publicKeyPem, `operatorAuth.issuers[${idx}].publicKeyPem`);
+      const dedupKey = `${issuer}\0${keyId}`;
+      if (seenIssuers.has(dedupKey)) {
+        throw new Error(`invalid_config: duplicate operator issuer/keyId (${issuer}/${keyId})`);
+      }
+      seenIssuers.add(dedupKey);
+      return { issuer, communityId: entry.communityId, publicKeyPem, keyId };
+    });
+    operatorAuth = { audience, maxTokenLifetimeSeconds, clockSkewSeconds, issuers };
+  }
+
   let hsd: HsdProofConfig | undefined;
   if (obj.hsd !== undefined) {
     hsd = parseHsd(obj.hsd, "hsd");
@@ -654,6 +724,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     ...(grantSignerPrivateKey ? { grantSignerPrivateKey } : {}),
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
     ...(auth ? { auth } : {}),
+    ...(operatorAuth ? { operatorAuth } : {}),
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
@@ -684,6 +755,33 @@ export function createHsdScopeProofPort(
   );
 }
 
+export interface PirateOperatorClaimsServerOptions {
+  /** Trusted browser Origin expected on operator POST requests (e.g. "https://community.example"). */
+  trustedOrigin: string;
+  /** Optional explicit Ed25519 operator token auth config (defaults to `config.operatorAuth` or `${config.auth.audience}:operator`). */
+  auth?: OperatorAuthConfig;
+  /** Optional custom operator authenticator (defaults to `createEd25519OperatorTokenVerifier`). */
+  authenticate?: (request: Request) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
+  /** Live permission recheck callback invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
+  recheckAuthorization?: (
+    actor: VerifiedOperatorActor,
+    request: Request,
+  ) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
+  /** Optional pricing state reader for GET responses (defaults to `"unknown"`). */
+  readPricingState?: (
+    tld: string,
+    safeBlock: PinnedBlock | null,
+  ) => Promise<OperatorClaimsPricingState> | OperatorClaimsPricingState;
+  /** Optional signer readiness check before re-opening claims. */
+  verifySignerConfig?: (
+    tld: string,
+  ) => Promise<{ ok: true } | { ok: false; reason?: string }> | { ok: true } | { ok: false; reason?: string };
+  /** Optional expected scope authorization hash resolver. */
+  expectedScopeAuthorizationHash?: (tld: string) => Hex | null;
+  /** Optional sourceOptions override for operator chain checks (defaults to the server's `sourceOptions`). */
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
 export interface StartClaimServerOptions {
   config: PirateClaimServerConfig;
   db?: D1Database;
@@ -693,6 +791,10 @@ export interface StartClaimServerOptions {
   authenticate?: (request: Request) => Promise<PirateClaimSubject | null>;
   /** Optional live wallet-linkage verifier for multi-wallet selection & unlink enforcement. */
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
+  /** Optional mounted operator claims-enabled route (`/api/pirate-names/operator/tlds/:tld/claims-enabled`). */
+  operatorClaims?: PirateOperatorClaimsServerOptions;
+  /** Optional extension route slots mounted on the unified router (for Slice P2). */
+  routerExtensions?: readonly PirateNamesExtensionRoute[];
   signGrant?: (typedData: unknown) => Promise<Hex>;
   submitterAddress?: Address;
   signSubmitterTx?: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
@@ -712,29 +814,6 @@ export interface StartClaimServerOptions {
 }
 
 const SAFE_ERROR_CODE_RE = /^[a-z0-9_:-]{1,64}$/i;
-
-function normalizeClaimRoute(pathname: string): string {
-  switch (pathname) {
-    case "/healthz":
-    case "/api/pirate-names/tlds":
-    case "/api/pirate-names/quote":
-    case "/api/pirate-names/suggest":
-    case "/api/pirate-names/mine":
-    case "/api/pirate-names/holdings":
-    case "/api/pirate-names/received":
-    case "/api/pirate-names/primary":
-    case "/api/pirate-names/claims":
-      return pathname;
-    default:
-      if (/^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}$/.test(pathname)) {
-        return "/api/pirate-names/claims/:requestId";
-      }
-      if (/^\/api\/pirate-names\/claims\/0x[0-9a-f]{64}\/reconcile$/.test(pathname)) {
-        return "/api/pirate-names/claims/:requestId/reconcile";
-      }
-      return "unmatched";
-  }
-}
 
 function sanitizeErrorCode(value: unknown, fallback = "internal_error"): string {
   return typeof value === "string" && SAFE_ERROR_CODE_RE.test(value) ? value : fallback;
@@ -795,6 +874,7 @@ export interface RunningClaimServer {
   url: string;
   service: PirateNameClaimService;
   services: ReadonlyMap<string, PirateNameClaimService>;
+  claimWriter: SerializedClaimsWriterPort;
   listTlds: () => PirateTldSummaryView[];
   setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
   retireTld: (tld: string) => Promise<void>;
@@ -1307,13 +1387,136 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       res.end(body);
     };
 
+    // Sole serialized TLD write queue shared by `operatorClaimsApi`, `setClaimsEnabled`,
+    // `retireTld`, and `addTld` so `pirate_v4_tlds` and `operator_claims_audit` commit
+    // atomically and the in-memory `tldEntries` cache stays coherent without a second DB write.
+    let tldWriteTail: Promise<void> = Promise.resolve();
+    const enqueueTldWrite = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = tldWriteTail.then(fn, fn);
+      tldWriteTail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    };
+
+    const fileBackedClaimsDbPath =
+      config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
+    const claimWriter: SerializedClaimsWriterPort = {
+      async setClaimsEnabled(input) {
+        if (!fileBackedClaimsDbPath) {
+          throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+        }
+        return enqueueTldWrite(async () => {
+          const result = await writeClaimsEnabledWithAudit(
+            fileBackedClaimsDbPath,
+            input,
+            () => options.nowMs?.() ?? Date.now(),
+          );
+          if (result.ok) {
+            const entry = tldEntries.find((e) => e.tld === input.tld);
+            if (entry) entry.claimsEnabled = result.claimsEnabled;
+          }
+          return result;
+        });
+      },
+    };
+
+    let operatorClaimsHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (options.operatorClaims) {
+      if (!fileBackedClaimsDbPath) {
+        throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+      }
+      const opOpts = options.operatorClaims;
+      const resolvedOperatorAuth =
+        opOpts.auth ??
+        config.operatorAuth ??
+        (config.auth
+          ? {
+              audience: `${config.auth.audience}:operator`,
+              maxTokenLifetimeSeconds: Math.min(config.auth.maxTokenLifetimeSeconds ?? 60, 60),
+              clockSkewSeconds: config.auth.clockSkewSeconds,
+              issuers: config.auth.issuers,
+            }
+          : undefined);
+      if (!opOpts.authenticate) {
+        if (!resolvedOperatorAuth) {
+          throw new Error(
+            "invalid_config: operatorClaims requires operator auth config or an authenticate callback",
+          );
+        }
+        if (config.auth && resolvedOperatorAuth.audience === config.auth.audience) {
+          throw new Error("invalid_config: operatorAuth.audience must be distinct from auth.audience");
+        }
+      }
+      const baseOperatorAuth =
+        opOpts.authenticate ??
+        createEd25519OperatorTokenVerifier(
+          resolvedOperatorAuth!,
+          config.authorization.communityId,
+          () => Math.floor((options.nowMs?.() ?? Date.now()) / 1000),
+        );
+      const operatorAuthCheck = async (request: Request): Promise<OperatorClaimsAuthResult> => {
+        const verified = await baseOperatorAuth(request);
+        if (verified.status !== "authenticated") return verified;
+        if (opOpts.recheckAuthorization) {
+          const actor: VerifiedOperatorActor =
+            "rawActorId" in verified
+              ? (verified as VerifiedOperatorActor)
+              : {
+                  status: "authenticated",
+                  actorId: verified.actorId,
+                  rawActorId: verified.actorId,
+                  issuer: "",
+                  role: verified.role,
+                  ...(verified.delegatedTlds ? { delegatedTlds: verified.delegatedTlds } : {}),
+                  csrfVerified: verified.csrfVerified === true,
+                  method: request.method.toUpperCase() as "GET" | "POST" | "PUT" | "DELETE",
+                  path: new URL(request.url).pathname,
+                };
+          return opOpts.recheckAuthorization(actor, request);
+        }
+        return verified;
+      };
+      const operatorSourceOptions = opOpts.sourceOptions ?? defaultSourceOptions;
+      operatorClaimsHandler = async (request: Request) =>
+        operatorClaimsApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath,
+          communityId: config.authorization.communityId,
+          sourceOptions: await operatorSourceOptions(),
+          trustedOrigin: opOpts.trustedOrigin,
+          claimWriter,
+          authenticate: operatorAuthCheck,
+          recheckAuthorization: operatorAuthCheck,
+          ...(opOpts.expectedScopeAuthorizationHash
+            ? { expectedScopeAuthorizationHash: opOpts.expectedScopeAuthorizationHash }
+            : {}),
+          readPricingState: opOpts.readPricingState ?? (() => "unknown"),
+          verifySignerConfig:
+            opOpts.verifySignerConfig ??
+            ((tld) => (servicesMap.has(tld) ? { ok: true } : { ok: false, reason: "signer_not_ready" })),
+          nowMs: options.nowMs,
+        });
+    }
+
+    const unifiedRouter = createPirateNamesUnifiedRouter({
+      memberClaims: (webRequest) =>
+        pirateNameClaimApi(webRequest, {
+          getTlds: () => tldEntries,
+          handles: handlesPort,
+          authenticate,
+        }),
+      ...(operatorClaimsHandler ? { operatorClaimsEnabled: operatorClaimsHandler } : {}),
+      ...(options.routerExtensions ? { extensions: options.routerExtensions } : {}),
+    });
+
     const server = createServer(async (req, res) => {
       inFlight += 1;
       let route = "unmatched";
       try {
         const hostHeader = req.headers.host ?? `${config.host}:${config.port}`;
         const url = new URL(req.url ?? "/", `http://${hostHeader}`);
-        route = normalizeClaimRoute(url.pathname);
+        route = normalizePirateNamesRoute(url.pathname);
         if (url.pathname === "/healthz") {
           if (req.method !== "GET" && req.method !== "HEAD") {
             await sendResponse(
@@ -1372,11 +1575,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           headers: reqHeaders,
           ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}),
         });
-        const response = await pirateNameClaimApi(webRequest, {
-          getTlds: () => tldEntries,
-          handles: handlesPort,
-          authenticate,
-        });
+        const response = await unifiedRouter(webRequest);
         if (!response) {
           await sendResponse(
             res,
@@ -1473,6 +1672,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         }
         server.closeAllConnections();
         await serverClosed;
+        await tldWriteTail.catch(() => {});
         ownedSqlite?.close();
       })();
       return closePromise;
@@ -1485,20 +1685,25 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       url: `http://${address.address}:${address.port}`,
       service,
       services: servicesMap,
+      claimWriter,
       listTlds: () => tldEntries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
       async setClaimsEnabled(targetTld: string, enabled: boolean) {
-        const normalized = targetTld.trim().toLowerCase();
-        const entry = tldEntries.find((e) => e.tld === normalized);
-        if (!entry) throw new Error(`unknown_tld: ${targetTld}`);
-        await setStoredTldClaimsEnabled(db, normalized, enabled, options.nowMs?.() ?? Date.now());
-        entry.claimsEnabled = enabled;
+        return enqueueTldWrite(async () => {
+          const normalized = targetTld.trim().toLowerCase();
+          const entry = tldEntries.find((e) => e.tld === normalized);
+          if (!entry) throw new Error(`unknown_tld: ${targetTld}`);
+          await setStoredTldClaimsEnabled(db, normalized, enabled, options.nowMs?.() ?? Date.now());
+          entry.claimsEnabled = enabled;
+        });
       },
       async retireTld(targetTld: string) {
-        const normalized = targetTld.trim().toLowerCase();
-        await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
-        const idx = tldEntries.findIndex((e) => e.tld === normalized);
-        if (idx >= 0) tldEntries.splice(idx, 1);
-        servicesMap.delete(normalized);
+        return enqueueTldWrite(async () => {
+          const normalized = targetTld.trim().toLowerCase();
+          await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+          const idx = tldEntries.findIndex((e) => e.tld === normalized);
+          if (idx >= 0) tldEntries.splice(idx, 1);
+          servicesMap.delete(normalized);
+        });
       },
       syncHoldingsIndex,
       reconcilePendingPrimaryChoices,
@@ -1513,25 +1718,27 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         tldConfig: PirateClaimServerTldConfig,
         overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
       ) {
-        requireNonzeroBytes32(tldConfig.authorization.communityId, "invalid_config");
-        if (tldConfig.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
-          throw new V4RegistryError(
-            "indexer_scope_mismatch",
-            `authorization.communityId for .${tldConfig.tld} does not match this server's communityId`,
-          );
-        }
-        const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
-        const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
-        await upsertStoredTld(db, {
-          tld: tldConfig.tld,
-          sortOrder: nextOrder,
-          claimsEnabled: tldConfig.claimsEnabled ?? true,
-          retired: false,
-          authorizationJson: serializeAuthForStore(tldConfig.authorization),
-          specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
-          nowMs: options.nowMs?.() ?? Date.now(),
+        return enqueueTldWrite(async () => {
+          requireNonzeroBytes32(tldConfig.authorization.communityId, "invalid_config");
+          if (tldConfig.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
+            throw new V4RegistryError(
+              "indexer_scope_mismatch",
+              `authorization.communityId for .${tldConfig.tld} does not match this server's communityId`,
+            );
+          }
+          const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
+          const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+          await upsertStoredTld(db, {
+            tld: tldConfig.tld,
+            sortOrder: nextOrder,
+            claimsEnabled: tldConfig.claimsEnabled ?? true,
+            retired: false,
+            authorizationJson: serializeAuthForStore(tldConfig.authorization),
+            specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
+            nowMs: options.nowMs?.() ?? Date.now(),
+          });
+          return svc;
         });
-        return svc;
       },
       close,
     };
