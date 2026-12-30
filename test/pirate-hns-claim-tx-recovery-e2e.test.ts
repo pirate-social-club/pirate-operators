@@ -31,7 +31,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
 import type { V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
-import { sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
+import { sharedNameKeyFor, sharedTokenIdFor } from "../packages/community-names/v4-codec.ts";
 import { sharedRegistryV4Abi } from "../packages/community-names/v4-source.ts";
 import {
   signEd25519ClaimAuthToken,
@@ -152,19 +152,18 @@ function makeTestAuthHelper(communityId: Hex, audience: string) {
     audience,
     issuers: [{ issuer: "community-test", communityId, publicKeyPem: issuerPubPem, keyId: "k1" }],
   };
-  const tokenFor = (subjectId: string, recipient: Address) =>
+  const tokenFor = async (subjectId: string, recipient: Address): Promise<string> =>
     signEd25519ClaimAuthToken(
+      issuerPrivPem,
       {
         iss: "community-test",
         aud: audience,
-        sub: subjectId,
         communityId,
+        subjectId,
         recipient,
         iat: Math.floor(Date.now() / 1000) - 5,
         exp: Math.floor(Date.now() / 1000) + 240,
-        jti: `jti-${subjectId}-${Math.random().toString(36).slice(2)}`,
       },
-      issuerPrivPem,
       "k1",
     );
   return { authConfig, tokenFor };
@@ -197,8 +196,8 @@ test(
         },
       });
       const proofsByTld = {
-        testtld: makeProofs(tld1.namespaceAuthHash, tld1.scopeEvidenceHash),
-        secondtld: makeProofs(tld2.namespaceAuthHash, tld2.scopeEvidenceHash),
+        testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
+        secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
       };
       const sourceOptions = async () => {
         const base = await stack.sourceOptions();
@@ -249,6 +248,7 @@ test(
           budgetLimitWei: 50_000_000_000_000_000n,
         },
         auth: authConfig,
+        suggestMaxAttempts: 8,
       };
 
       const startServer = (startIndexerOnLaunch: boolean) =>
@@ -276,7 +276,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-a", memberA.address)}`,
+            authorization: `Bearer ${await tokenFor("member-a", memberA.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "recovery-member-a-claim-0001",
@@ -331,7 +331,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-b", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("member-b", memberB.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "recovery-member-b-claim-0002",
@@ -412,8 +412,8 @@ test(
           assert.deepEqual(postSnapshot.budgets, preRestartSnapshot.budgets);
 
           // Verify on-chain ownership for both names.
-          const tokenA = sharedTokenIdFor(tld1.namespaceId, "sailor0001", 1n);
-          const tokenB = sharedTokenIdFor(tld2.namespaceId, "harbor0002", 1n);
+          const tokenA = sharedTokenIdFor(sharedNameKeyFor(tld1.namespaceId, "sailor0001"), 1n);
+          const tokenB = sharedTokenIdFor(sharedNameKeyFor(tld2.namespaceId, "harbor0002"), 1n);
           const ownerA = (await stack.publicClient.readContract({
             address: stack.source.registry,
             abi: sharedRegistryV4Abi,
@@ -431,7 +431,7 @@ test(
 
           // Verify `/mine` for both members reports consumed with the exact expected transaction hashes.
           const mineARes = await fetch(`${server2.url}/api/pirate-names/mine?tld=testtld`, {
-            headers: { authorization: `Bearer ${tokenFor("member-a", memberA.address)}` },
+            headers: { authorization: `Bearer ${await tokenFor("member-a", memberA.address)}` },
           });
           assert.equal(mineARes.status, 200);
           const mineA = (await mineARes.json()) as PirateNameMineView;
@@ -440,7 +440,7 @@ test(
           assert.equal(mineA.claim?.receipt?.transactionHash.toLowerCase(), origTxHashA.toLowerCase());
 
           const mineBRes = await fetch(`${server2.url}/api/pirate-names/mine?tld=secondtld`, {
-            headers: { authorization: `Bearer ${tokenFor("member-b", memberB.address)}` },
+            headers: { authorization: `Bearer ${await tokenFor("member-b", memberB.address)}` },
           });
           assert.equal(mineBRes.status, 200);
           const mineB = (await mineBRes.json()) as PirateNameMineView;
@@ -455,7 +455,7 @@ test(
       }
     } finally {
       await rpcProxy.close();
-      await stack.close();
+      await stack.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   },
@@ -533,10 +533,11 @@ test(
             budgetLimitWei: 50_000_000_000_000_000n,
           },
           auth: authConfig,
+          suggestMaxAttempts: 8,
         },
         proofsByTld: {
-          testtld: makeProofs(tld1.namespaceAuthHash, tld1.scopeEvidenceHash),
-          secondtld: makeProofs(tld2.namespaceAuthHash, tld2.scopeEvidenceHash),
+          testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
+          secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
         },
         sourceOptions: async () => {
           const base = await stack.sourceOptions();
@@ -559,7 +560,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-c", memberA.address)}`,
+            authorization: `Bearer ${await tokenFor("member-c", memberA.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "contention-member-a-0001",
@@ -600,7 +601,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-d", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("member-d", memberB.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "contention-member-b-0002",
@@ -618,7 +619,7 @@ test(
         await claimAPromise;
 
         const mineARes = await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
-          headers: { authorization: `Bearer ${tokenFor("member-c", memberA.address)}` },
+          headers: { authorization: `Bearer ${await tokenFor("member-c", memberA.address)}` },
         });
         assert.equal(mineARes.status, 200);
         const mineA = (await mineARes.json()) as PirateNameMineView;
@@ -631,7 +632,7 @@ test(
       }
     } finally {
       await rpcProxy.close();
-      await stack.close();
+      await stack.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   },
@@ -722,10 +723,11 @@ test(
             budgetLimitWei: 50_000_000_000_000_000n,
           },
           auth: authConfig,
+          suggestMaxAttempts: 8,
         },
         proofsByTld: {
-          testtld: makeProofs(tld1.namespaceAuthHash, tld1.scopeEvidenceHash),
-          secondtld: makeProofs(tld2.namespaceAuthHash, tld2.scopeEvidenceHash),
+          testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
+          secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
         },
         sourceOptions: async () => {
           const base = await stack.sourceOptions();
@@ -753,7 +755,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-e", memberA.address)}`,
+            authorization: `Bearer ${await tokenFor("member-e", memberA.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "guard-uncertain-member-a-001",
@@ -822,7 +824,7 @@ test(
 
         const mineAAfterExpiry = (await (
           await fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
-            headers: { authorization: `Bearer ${tokenFor("member-e", memberA.address)}` },
+            headers: { authorization: `Bearer ${await tokenFor("member-e", memberA.address)}` },
           })
         ).json()) as PirateNameMineView;
         assert.equal(mineAAfterExpiry.claim?.state, "expired-unconsumed");
@@ -832,7 +834,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-f", memberB.address)}`,
+            authorization: `Bearer ${await tokenFor("member-f", memberB.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "guard-after-expiry-member-b-002",
@@ -852,7 +854,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-g", memberC.address)}`,
+            authorization: `Bearer ${await tokenFor("member-g", memberC.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "guard-superseded-member-c-003",
@@ -915,7 +917,7 @@ test(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: `Bearer ${tokenFor("member-g", memberC.address)}`,
+            authorization: `Bearer ${await tokenFor("member-g", memberC.address)}`,
           },
           body: JSON.stringify({
             idempotencyKey: "guard-superseded-member-c-003",
@@ -940,7 +942,7 @@ test(
       }
     } finally {
       await rpcProxy.close();
-      await stack.close();
+      await stack.dispose();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   },
