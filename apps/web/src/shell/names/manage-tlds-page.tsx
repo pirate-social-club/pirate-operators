@@ -1292,39 +1292,70 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 !policy.retired &&
                 policy.authorityStatus !== "unknown" &&
                 mapOperatorPolicyToScreen(policy) !== null;
-              if (isValidPolicy && currentView.page !== "list" && currentView.tld === wireTld) {
-                const policyChanged =
-                  !appliedPolicy ||
-                  appliedPolicy.tld !== wireTld ||
-                  appliedPolicy.data.safeBlockNumber !== policy.safeBlockNumber ||
-                  appliedPolicy.data.safeBlockHash !== policy.safeBlockHash ||
-                  appliedPolicy.data.enrollmentEpoch !== policy.enrollmentEpoch;
-                appliedPolicy = { tld: wireTld, data: policy };
-                setPolicySignal(appliedPolicy);
-                setPolicyPhase("ready");
-                // Preserve unsaved form draft during active unsure polling (Finding 5).
-                if (policyChanged && !hasActiveSaveBanner) {
-                  setPolicyRevisionTick((n) => n + 1);
+              const isValidOverrides =
+                overrides !== null && !overrides.retired && overrides.snapshotReady;
+              const hasCoherentPair =
+                isValidPolicy && isValidOverrides && overridesMatchPolicySnapshot(policy, overrides);
+              const bothLoaded =
+                appliedPolicy?.tld === wireTld && appliedOverrides?.tld === wireTld;
+
+              // R8: When both sides are already loaded during an active save, apply coherent policy + overrides
+              // together so a split read never flips writability or discards Reserved/Premium/Royalty drafts!
+              if (hasActiveSaveBanner && bothLoaded) {
+                if (hasCoherentPair && currentView.page !== "list" && currentView.tld === wireTld) {
+                  appliedPolicy = { tld: wireTld, data: policy };
+                  setPolicySignal(appliedPolicy);
+                  setPolicyPhase("ready");
+                  appliedOverrides = { tld: wireTld, data: overrides };
+                  setOverridesSignal(appliedOverrides);
+                  setOverridesPhase("ready");
+                } else if (
+                  isValidPolicy &&
+                  isValidOverrides &&
+                  !overridesMatchPolicySnapshot(policy, overrides) &&
+                  policy.safeBlockNumber !== null &&
+                  overrides.safeBlockNumber !== null
+                ) {
+                  try {
+                    const pNum = BigInt(policy.safeBlockNumber);
+                    const oNum = BigInt(overrides.safeBlockNumber);
+                    if (oNum < pNum && overridesRetryTimer === undefined && !overridesController) {
+                      scheduleOverridesRetry(wireTld, overridesGen);
+                    } else if (pNum < oNum && policyRetryTimer === undefined && !policyController) {
+                      schedulePolicyRetry(wireTld, policyGen);
+                    }
+                  } catch {
+                    // Ignore non-numeric block strings.
+                  }
                 }
-              }
-              if (
-                overrides &&
-                !overrides.retired &&
-                overrides.snapshotReady &&
-                currentView.page !== "list" &&
-                currentView.tld === wireTld
-              ) {
-                const overridesChanged =
-                  !appliedOverrides ||
-                  appliedOverrides.tld !== wireTld ||
-                  appliedOverrides.data.safeBlockNumber !== overrides.safeBlockNumber ||
-                  appliedOverrides.data.safeBlockHash !== overrides.safeBlockHash ||
-                  appliedOverrides.data.enrollmentEpoch !== overrides.enrollmentEpoch;
-                appliedOverrides = { tld: wireTld, data: overrides };
-                setOverridesSignal(appliedOverrides);
-                setOverridesPhase("ready");
-                if (overridesChanged && !hasActiveSaveBanner) {
-                  setOverridesRevisionTick((n) => n + 1);
+              } else {
+                if (isValidPolicy && currentView.page !== "list" && currentView.tld === wireTld) {
+                  const policyChanged =
+                    !appliedPolicy ||
+                    appliedPolicy.tld !== wireTld ||
+                    appliedPolicy.data.safeBlockNumber !== policy.safeBlockNumber ||
+                    appliedPolicy.data.safeBlockHash !== policy.safeBlockHash ||
+                    appliedPolicy.data.enrollmentEpoch !== policy.enrollmentEpoch;
+                  appliedPolicy = { tld: wireTld, data: policy };
+                  setPolicySignal(appliedPolicy);
+                  setPolicyPhase("ready");
+                  if (policyChanged && !hasActiveSaveBanner) {
+                    setPolicyRevisionTick((n) => n + 1);
+                  }
+                }
+                if (isValidOverrides && currentView.page !== "list" && currentView.tld === wireTld) {
+                  const overridesChanged =
+                    !appliedOverrides ||
+                    appliedOverrides.tld !== wireTld ||
+                    appliedOverrides.data.safeBlockNumber !== overrides.safeBlockNumber ||
+                    appliedOverrides.data.safeBlockHash !== overrides.safeBlockHash ||
+                    appliedOverrides.data.enrollmentEpoch !== overrides.enrollmentEpoch;
+                  appliedOverrides = { tld: wireTld, data: overrides };
+                  setOverridesSignal(appliedOverrides);
+                  setOverridesPhase("ready");
+                  if (overridesChanged && !hasActiveSaveBanner) {
+                    setOverridesRevisionTick((n) => n + 1);
+                  }
                 }
               }
               reconcilePolicyOverridesPins(wireTld);
@@ -1514,18 +1545,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
 
   const priceFormKey = createMemo<string | null>(() => {
     if (!mappedPolicy()) return null;
-    return `${activeTld() ?? ""}:${policyRevisionTick()}:${canSavePriceCurrentTld() ? "w" : "r"}`;
+    return `${activeTld() ?? ""}:${policyRevisionTick()}`;
   });
 
   const premiumFormKey = createMemo<string | null>(() => {
     const overrides = mappedOverrides();
     if (!overrides || overrides.premium === null) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveOverridesCurrentTld() ? "w" : "r"}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}`;
   });
 
   const reservedFormKey = createMemo<string | null>(() => {
     if (!mappedOverrides()) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${canSaveOverridesCurrentTld() ? "w" : "r"}:${entranceOpen() ? "open" : "ok"}`;
+    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${entranceOpen() ? "open" : "ok"}`;
   });
 
   return (

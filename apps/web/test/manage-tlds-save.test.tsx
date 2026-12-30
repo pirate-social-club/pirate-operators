@@ -3280,6 +3280,73 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
     expect(hostPartial.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!.value).toBe("5");
+
+    // R8 #4: Reserved names draft survives split read (policy=unknown, overrides=101 -> policy=101) without remounting!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let resPolicyMode: "initial" | "unknown" | "block101" = "initial";
+    let resOverridesBlock = "100";
+    const fetchResSplit = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        if (resPolicyMode === "unknown") {
+          return jsonResponse(makePolicy({ authorityStatus: "unknown", lengthPrices: null, safeBlockNumber: null, safeBlockHash: null }));
+        }
+        if (resPolicyMode === "block101") {
+          return jsonResponse(makePolicy({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
+        }
+        return jsonResponse(makePolicy({ safeBlockNumber: "100", safeBlockHash: BLOCK_HASH }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(
+          makeOverrides({
+            safeBlockNumber: resOverridesBlock,
+            safeBlockHash: resOverridesBlock === "101" ? TX_HASH_1 : BLOCK_HASH,
+            overrides: [
+              {
+                label: "ownhold",
+                primaryPrice: "0",
+                annualRenewalPrice: "0",
+                claimant: OPERATOR_ADDR,
+                claimantIsSeller: false,
+                protectedEntrance: false,
+              },
+            ],
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostResSplit = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchResSplit }),
+      wallet: makeWallet({ sendCall: () => new Promise<OperatorWalletSendResult>(() => {}) }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 2_000,
+      retryBaseMs: 500,
+      initialView: { page: "reserved", tld: "harbor" },
+    });
+    hostResSplit.querySelector<HTMLButtonElement>('button[aria-label="Remove ownhold.harbor"]')!.click();
+    await settle();
+    findButtonByText(hostResSplit, /^Save$/u).click();
+    await settle();
+    resPolicyMode = "unknown";
+    resOverridesBlock = "101";
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(40);
+    resPolicyMode = "block101";
+    await vi.advanceTimersByTimeAsync(600);
+    await settle(40);
+    const closeResBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    if (closeResBtn) closeResBtn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    // Removed row MUST stay removed (not reset to server data!) and Save MUST remain enabled!
+    expect(hostResSplit.querySelector('button[aria-label="Remove ownhold.harbor"]')).toBeNull();
+    expect(findButtonByText(hostResSplit, /^Save$/u).disabled).toBe(false);
     vi.useRealTimers();
   });
 
@@ -4367,13 +4434,15 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(resumeCountB).toBe(1);
 
-    // C. Post-unmount transient failure schedules retry timer; remount resolves 409 first -> old timer fires and sends ZERO replay!
+    // C. R8 #2: Post-unmount offline failure schedules 500ms timer; remount holds 2nd response past 500ms ->
+    // old timer joins the SAME in-flight promise (STILL exact count 2, zero concurrent duplicate!), then 409 marks conflict!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
     const storageTimer = createMemoryWriteStorage();
     let resumeCountC = 0;
     let resolveWalletC!: (res: OperatorWalletSendResult) => void;
+    let resolveSecondResumeC!: (res: Response) => void;
     const fetchTimer = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
@@ -4384,7 +4453,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         resumeCountC += 1;
         if (resumeCountC === 1) throw new TypeError("offline");
-        return jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409);
+        return new Promise<Response>((resolve) => { resolveSecondResumeC = resolve; });
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
@@ -4402,7 +4471,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(hostC, /^Save$/u).click();
     await settle();
-    // Unmount -> wallet resolves (WITHOUT manually deleting current record!) -> first post-unmount delivery fails offline and schedules 500ms retry timer!
+    // Unmount -> wallet resolves -> first post-unmount delivery fails offline and schedules 500ms retry timer!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
@@ -4410,7 +4479,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(resumeCountC).toBe(1);
 
-    // Remount BEFORE the 500ms timer fires -> single unified delivery gets 409 (EXACT count 2, no duplicate!), marks conflict: true & clears current record!
+    // Remount BEFORE 500ms -> starts 2nd POST (held); advance 500ms WHILE 2nd POST is still held -> MUST join same promise (still 2)!
     await mountPage({
       client: createOperatorNamesClient({ fetch: fetchTimer }),
       wallet: makeWallet().wallet,
@@ -4420,13 +4489,124 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
     await settle(40);
     expect(resumeCountC).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    await settle(40);
+    expect(resumeCountC).toBe(2);
+    // Now resolve the held 2nd POST with 409 -> marks conflict: true & clears current record!
+    resolveSecondResumeC(jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409));
+    await settle(40);
     expect(storageTimer.getItem(writeStorageKey("harbor"))).toBeNull();
     expect(storageTimer.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
-
-    // Old post-unmount 500ms timer fires -> re-checks pending list -> ZERO third request!
     await vi.advanceTimersByTimeAsync(1_000);
     await settle(40);
     expect(resumeCountC).toBe(2);
+
+    // E. R8 #1: Repeated leave/remount/leave while offline MUST NEVER delete an adopted unacknowledged hash!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageRepeatExit = createMemoryWriteStorage();
+    let offlineExit = true;
+    const fetchRepeatExit = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        if (offlineExit) return new Promise<Response>(() => {});
+        return jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostExit1 = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRepeatExit }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageRepeatExit,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostExit1.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostExit1, /^Save$/u).click();
+    await settle(40);
+    expect(storageRepeatExit.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    // Leave 1 -> remount while offline -> Leave 2!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRepeatExit }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageRepeatExit,
+      initialView: { page: "list" },
+    });
+    await settle(40);
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    expect(storageRepeatExit.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
+    offlineExit = false;
+
+    // F. R8 #3: Delivery-only hash held across unmount + remount fails offline -> remounted controller propagates retry!
+    const storageHandoff = createMemoryWriteStorage();
+    storageHandoff.setItem(
+      writeDeliveryQueueKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-retry-handoff",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          transactionHash: TX_HASH_1,
+          conflict: false,
+        },
+      ] satisfies OperatorPendingHashDelivery[]),
+    );
+    let rejectHeldDelivery!: (err: unknown) => void;
+    let handoffCalls = 0;
+    const fetchHandoff = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        handoffCalls += 1;
+        if (handoffCalls === 1) {
+          return new Promise<Response>((_res, rej) => { rejectHeldDelivery = rej; });
+        }
+        return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchHandoff }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageHandoff,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    expect(handoffCalls).toBe(1);
+    // Unmount while delivery POST 1 is held, then remount (joins the held promise!)
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchHandoff }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageHandoff,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    expect(handoffCalls).toBe(1);
+    // Held POST 1 fails offline -> remounted controller MUST schedule retry and deliver POST 2!
+    rejectHeldDelivery(new TypeError("offline"));
+    await settle(40);
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(40);
+    expect(handoffCalls).toBe(2);
+    expect(storageHandoff.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
     // D. R7 #1: Delayed 200 receipt_unconfirmed returning AFTER a 409 conflict MUST NEVER erase the marked conflict!
     for (const d of disposers) d();

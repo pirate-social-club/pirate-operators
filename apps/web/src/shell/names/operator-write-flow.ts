@@ -140,7 +140,16 @@ const memoryDeliveriesByStorage = new WeakMap<
   Map<string, OperatorPendingHashDelivery>
 >();
 
-const inFlightDeliveriesByStorage = new WeakMap<OperatorWriteStorage, Set<string>>();
+type HashPostResult =
+  | { readonly kind: "response"; readonly response: OperatorWriteResponse }
+  | { readonly kind: "forbidden" }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "error"; readonly error: unknown };
+
+const inFlightHashPostsByStorage = new WeakMap<
+  OperatorWriteStorage,
+  Map<string, Promise<HashPostResult>>
+>();
 
 function getMemoryDeliveries(storage: OperatorWriteStorage): Map<string, OperatorPendingHashDelivery> {
   let map = memoryDeliveriesByStorage.get(storage);
@@ -151,13 +160,17 @@ function getMemoryDeliveries(storage: OperatorWriteStorage): Map<string, Operato
   return map;
 }
 
-function getInFlightDeliveries(storage: OperatorWriteStorage): Set<string> {
-  let set = inFlightDeliveriesByStorage.get(storage);
-  if (!set) {
-    set = new Set<string>();
-    inFlightDeliveriesByStorage.set(storage, set);
+function getInFlightHashPosts(storage: OperatorWriteStorage): Map<string, Promise<HashPostResult>> {
+  let map = inFlightHashPostsByStorage.get(storage);
+  if (!map) {
+    map = new Map<string, Promise<HashPostResult>>();
+    inFlightHashPostsByStorage.set(storage, map);
   }
-  return set;
+  return map;
+}
+
+function hashPostKey(tld: string, attemptId: string, transactionHash: string): string {
+  return `${tld.toLowerCase()}::${attemptId}::${transactionHash.toLowerCase()}`;
 }
 
 export function createBrowserWriteStorage(): OperatorWriteStorage {
@@ -437,6 +450,8 @@ interface SaveRun {
   readonly id: number;
   cancelled: boolean;
   promptCancelled: boolean;
+  /** Run-local capability for an unissued pre-send reservation; cleared synchronously at provider call. */
+  unissuedReservationId: string | null;
 }
 
 type StartRunAction =
@@ -503,7 +518,7 @@ export class OperatorWriteController {
   private readonly deliveryAttempts = new Map<string, number>();
   private readonly drainingTlds = new Set<string>();
   private readonly drainAgainTlds = new Set<string>();
-  private readonly inFlightDeliveries: Set<string>;
+  private readonly inFlightHashPosts: Map<string, Promise<HashPostResult>>;
   private nextRunId = 0;
   private nextAttemptSeq = 0;
   private disposed = false;
@@ -514,7 +529,7 @@ export class OperatorWriteController {
     this.wallet = options.wallet;
     this.storage = options.storage ?? createBrowserWriteStorage();
     this.memoryDeliveries = getMemoryDeliveries(this.storage);
-    this.inFlightDeliveries = getInFlightDeliveries(this.storage);
+    this.inFlightHashPosts = getInFlightHashPosts(this.storage);
     this.lock = options.lock === undefined ? createWebWriteLock() : options.lock;
     this.pollBaseMs = options.pollBaseMs ?? DEFAULT_POLL_BASE_MS;
     this.maxPollMs = options.maxPollMs ?? DEFAULT_MAX_POLL_MS;
@@ -593,11 +608,12 @@ export class OperatorWriteController {
     s.run.promptCancelled = true;
     if (this.hasPostSendActivity(s)) return;
     if (s.phase === "preparing" || s.phase === "wallet") {
-      // R7: Cancel any unsent pre-send reservation by exact ID BEFORE releasing its lock!
-      const unsentAttemptId = !s.hasInvokedSendTransaction ? s.activeAttemptId : null;
-      if (unsentAttemptId !== null) {
-        this.removeCurrentAttempt(s.tld, unsentAttemptId);
-        s.activeAttemptId = null;
+      // R8: Only clear THIS run's unissued reservation capability (never inferred from !hasInvokedSendTransaction!).
+      if (s.run.unissuedReservationId !== null) {
+        const unsentId = s.run.unissuedReservationId;
+        s.run.unissuedReservationId = null;
+        this.removeCurrentAttempt(s.tld, unsentId);
+        if (s.activeAttemptId === unsentId) s.activeAttemptId = null;
       }
       this.clearTimers(s);
       s.walletDeadlineMonoMs = null;
@@ -699,9 +715,12 @@ export class OperatorWriteController {
     if (this.disposed) return;
     this.disposed = true;
     for (const s of [...this.sessions.values()]) {
-      if (!s.hasInvokedSendTransaction && s.activeAttemptId !== null) {
-        this.removeCurrentAttempt(s.tld, s.activeAttemptId);
-        s.activeAttemptId = null;
+      // R8: Only clear THIS run's unissued reservation capability — NEVER remove adopted null or known-hash work!
+      if (s.run.unissuedReservationId !== null) {
+        const unsentId = s.run.unissuedReservationId;
+        s.run.unissuedReservationId = null;
+        this.removeCurrentAttempt(s.tld, unsentId);
+        if (s.activeAttemptId === unsentId) s.activeAttemptId = null;
       }
       this.endSession(s);
     }
@@ -868,7 +887,7 @@ export class OperatorWriteController {
   // --- Run & session helpers ---
 
   private createRun(): SaveRun {
-    return { id: ++this.nextRunId, cancelled: false, promptCancelled: false };
+    return { id: ++this.nextRunId, cancelled: false, promptCancelled: false, unissuedReservationId: null };
   }
 
   private newRun(s: TldSaveSession): SaveRun {
@@ -1144,72 +1163,110 @@ export class OperatorWriteController {
     this.removeDelivery(item.tld, item.attemptId);
   }
 
-  /** Shared delivery response handler serialized by attemptId and decoupled from page lifecycle. */
+  /** Single shared per-attempt hash POST operation across runResume, mounted drain, and post-unmount retries (R8).
+   * Joins any in-flight promise for the same (tld, attemptId, transactionHash) and propagates retry/conflict to all callers. */
+  private postAttemptHashOnce(item: OperatorPendingHashDelivery): Promise<HashPostResult> {
+    if (this.forbidden) return Promise.resolve({ kind: "forbidden" });
+    const key = hashPostKey(item.tld, item.attemptId, item.transactionHash);
+    const existingPromise = this.inFlightHashPosts.get(key);
+    if (existingPromise) return existingPromise;
+
+    const existingDelivery = this.readDeliveries(item.tld).find((d) => d.attemptId === item.attemptId);
+    if (existingDelivery?.conflict) {
+      this.removeCurrentAttempt(item.tld, item.attemptId);
+      return Promise.resolve({ kind: "conflict" });
+    }
+
+    const promise: Promise<HashPostResult> = (async () => {
+      try {
+        const res = await this.client.writeResume(item.tld, {
+          planId: item.planId,
+          transactionHash: item.transactionHash,
+        });
+        if (this.forbidden) return { kind: "forbidden" };
+        if (res.status === "conflict") {
+          this.reconcileDeliveryOutcome(item, "conflict");
+          return { kind: "response", response: res };
+        }
+        if (res.status === "complete" || res.status === "noop") {
+          this.reconcileDeliveryOutcome(item, res.status);
+          return { kind: "response", response: res };
+        }
+        if (res.status === "waiting" && res.httpStatus !== 503 && res.reason === "receipt_unconfirmed") {
+          this.reconcileDeliveryOutcome(item, "receipt_unconfirmed");
+          return { kind: "response", response: res };
+        }
+        if (res.status === "ready" && res.completed > item.stepIndex) {
+          this.reconcileDeliveryOutcome(item, "step_advanced");
+          return { kind: "response", response: res };
+        }
+        return { kind: "response", response: res };
+      } catch (error: unknown) {
+        if (error instanceof OperatorNamesError && error.status === 403) {
+          return { kind: "forbidden" };
+        }
+        if (error instanceof OperatorNamesError && error.status === 409) {
+          this.reconcileDeliveryOutcome(item, "conflict");
+          return { kind: "conflict" };
+        }
+        return { kind: "error", error };
+      } finally {
+        if (this.inFlightHashPosts.get(key) === promise) {
+          this.inFlightHashPosts.delete(key);
+        }
+      }
+    })();
+
+    this.inFlightHashPosts.set(key, promise);
+    return promise;
+  }
+
+  /** Shared delivery response handler backed by `postAttemptHashOnce` so remounts join in-flight POSTs and propagate retries. */
   private async deliverOneEntry(item: OperatorPendingHashDelivery): Promise<"done" | "conflict" | "retry"> {
-    if (this.forbidden || this.inFlightDeliveries.has(item.attemptId)) return "done";
+    if (this.forbidden) return "done";
     const stillPending = this.readDeliveries(item.tld).find(
       (d) => d.attemptId === item.attemptId && !d.conflict,
     );
     if (!stillPending) return "done";
 
-    this.inFlightDeliveries.add(item.attemptId);
-    try {
-      const res = await this.client.writeResume(item.tld, {
-        planId: stillPending.planId,
-        transactionHash: stillPending.transactionHash,
-      });
-      if (this.forbidden) return "done";
-      if (res.status === "conflict") {
-        this.reconcileDeliveryOutcome(stillPending, "conflict");
-        if (!this.disposed) {
-          const active = this.sessions.get(item.tld);
-          if (active && active.activeAttemptId === item.attemptId) {
-            this.clearTimers(active);
-            active.pendingHash = null;
-            active.walletDeadlineMonoMs = null;
-            active.conflictDeliveryId = item.attemptId;
-            this.enterUnsure(active, active.run);
-          } else if (!active) {
-            this.adoptConflictDelivery({ ...stillPending, conflict: true }, { openSheet: false });
-          }
-        }
-        return "conflict";
+    const result = await this.postAttemptHashOnce(stillPending);
+    if (this.forbidden) return "done";
+    if (result.kind === "forbidden") {
+      if (!this.disposed) {
+        this.enterForbidden();
+        this.callbacks.onForbidden();
       }
-      if (res.status === "complete" || res.status === "noop") {
-        this.reconcileDeliveryOutcome(stillPending, res.status);
-        this.deliveryAttempts.delete(item.tld);
-        return "done";
-      }
-      if (res.status === "waiting" && res.httpStatus !== 503 && res.reason === "receipt_unconfirmed") {
-        this.reconcileDeliveryOutcome(stillPending, "receipt_unconfirmed");
-        this.deliveryAttempts.delete(item.tld);
-        return "done";
-      }
-      if (res.status === "ready" && res.completed > stillPending.stepIndex) {
-        this.reconcileDeliveryOutcome(stillPending, "step_advanced");
-        this.deliveryAttempts.delete(item.tld);
-        return "done";
-      }
-      return "retry";
-    } catch (error: unknown) {
-      if (error instanceof OperatorNamesError && error.status === 403) {
-        if (!this.disposed) {
-          this.enterForbidden();
-          this.callbacks.onForbidden();
-        }
-        return "done";
-      }
-      if (error instanceof OperatorNamesError && error.status === 409) {
-        this.reconcileDeliveryOutcome(stillPending, "conflict");
-        if (!this.disposed && !this.sessions.get(item.tld)) {
+      return "done";
+    }
+    if (result.kind === "conflict" || (result.kind === "response" && result.response.status === "conflict")) {
+      if (!this.disposed) {
+        const active = this.sessions.get(item.tld);
+        if (active && active.activeAttemptId === item.attemptId) {
+          this.clearTimers(active);
+          active.pendingHash = null;
+          active.walletDeadlineMonoMs = null;
+          active.conflictDeliveryId = item.attemptId;
+          this.enterUnsure(active, active.run);
+        } else if (!active) {
           this.adoptConflictDelivery({ ...stillPending, conflict: true }, { openSheet: false });
         }
-        return "conflict";
       }
-      return "retry";
-    } finally {
-      this.inFlightDeliveries.delete(item.attemptId);
+      return "conflict";
     }
+    if (result.kind === "error") {
+      return "retry";
+    }
+    const res = result.response;
+    if (
+      res.status === "complete" ||
+      res.status === "noop" ||
+      (res.status === "waiting" && res.httpStatus !== 503 && res.reason === "receipt_unconfirmed") ||
+      (res.status === "ready" && res.completed > stillPending.stepIndex)
+    ) {
+      this.deliveryAttempts.delete(item.tld);
+      return "done";
+    }
+    return "retry";
   }
 
   private async deliverPostUnmount(item: OperatorPendingHashDelivery, attempt: number): Promise<void> {
@@ -1687,7 +1744,8 @@ export class OperatorWriteController {
       if (!this.isActiveRun(s, run) || s.pendingHash !== null) return;
       if (s.phase === "wallet" || s.phase === "saving" || s.phase === "preparing") {
         if (!s.hasInvokedSendTransaction) {
-          const preSendAttemptId = s.activeAttemptId;
+          const preSendAttemptId = run.unissuedReservationId;
+          run.unissuedReservationId = null;
           const nextRun = this.newRun(s);
           this.clearTimers(s);
           if (preSendAttemptId !== null) this.removeCurrentAttempt(s.tld, preSendAttemptId);
@@ -1749,16 +1807,71 @@ export class OperatorWriteController {
     opts: { readonly userTriggeredNext: boolean; readonly switchCount: number; readonly expiryRefreshCount: number },
   ): Promise<void> {
     if (!this.isActiveRun(s, run) || !s.planId) return;
+    const requestStartedAtMonoMs = this.monotonicNowMs();
+
+    // R8: Every route posting a hash uses the ONE shared `postAttemptHashOnce` operation!
+    if (s.pendingHash !== null && s.activeAttemptId !== null) {
+      const attemptId = s.activeAttemptId;
+      const result = await this.postAttemptHashOnce({
+        attemptId,
+        tld: s.tld,
+        planId: s.planId,
+        stepIndex: s.pendingStepIndex ?? s.saved,
+        transactionHash: s.pendingHash,
+        conflict: false,
+        ...(s.stepCheckedBlock ? { checkedBlockNumber: s.stepCheckedBlock } : {}),
+        ...(s.initialRequest ? { request: s.initialRequest } : {}),
+      });
+      if (!this.isActiveRun(s, run)) return;
+      if (result.kind === "forbidden") {
+        this.enterForbidden();
+        this.callbacks.onForbidden();
+        return;
+      }
+      if (result.kind === "conflict") {
+        this.clearTimers(s);
+        this.releaseSaveLock(s);
+        s.pendingHash = null;
+        s.pendingStepIndex = null;
+        s.walletDeadlineMonoMs = null;
+        s.conflictDeliveryId = attemptId;
+        this.enterUnsure(s, run);
+        this.callbacks.onSaveConflict(s.tld);
+        return;
+      }
+      if (result.kind === "error") {
+        this.handleTransportError(s, run, result.error, "resume");
+        return;
+      }
+      // Recheck conflict state before continuing a waiting response so a marked conflict is NEVER replayed!
+      const markedConflict = this.readDeliveries(s.tld).some(
+        (d) => d.attemptId === attemptId && d.conflict,
+      );
+      if (markedConflict && result.response.status === "waiting") {
+        this.clearTimers(s);
+        this.releaseSaveLock(s);
+        s.pendingHash = null;
+        s.pendingStepIndex = null;
+        s.walletDeadlineMonoMs = null;
+        s.conflictDeliveryId = attemptId;
+        this.enterUnsure(s, run);
+        return;
+      }
+      await this.handleServerResponse(s, run, result.response, {
+        allowImmediateWallet: opts.userTriggeredNext,
+        userTriggeredNext: opts.userTriggeredNext,
+        switchCount: opts.switchCount,
+        expiryRefreshCount: opts.expiryRefreshCount,
+        requestStartedAtMonoMs,
+      });
+      return;
+    }
+
     s.controller?.abort();
     const controller = new AbortController();
     s.controller = controller;
-    const requestStartedAtMonoMs = this.monotonicNowMs();
-    const body =
-      s.pendingHash !== null
-        ? { planId: s.planId, transactionHash: s.pendingHash }
-        : { planId: s.planId };
     try {
-      const response = await this.client.writeResume(s.tld, body, controller.signal);
+      const response = await this.client.writeResume(s.tld, { planId: s.planId }, controller.signal);
       if (!this.isActiveRun(s, run)) return;
       await this.handleServerResponse(s, run, response, {
         allowImmediateWallet: opts.userTriggeredNext,
@@ -2284,10 +2397,11 @@ export class OperatorWriteController {
     }
 
     s.activeAttemptId = attemptId;
+    run.unissuedReservationId = attemptId;
     s.phase = "wallet";
-    // R6 Rule 1: when using the real EIP-1193 adapter, mark hasInvokedSendTransaction ONLY at the actual
-    // eth_sendTransaction boundary (after adapter eth_accounts/eth_chainId preflight completes!).
+    // R6/R8: Clear unissuedReservationId synchronously at the exact eth_sendTransaction boundary!
     if (!this.wallet.reportsSendBoundary) {
+      run.unissuedReservationId = null;
       s.hasInvokedSendTransaction = true;
     }
     this.ensureUnsureDeadlineTimer(s, run);
@@ -2310,6 +2424,7 @@ export class OperatorWriteController {
           return true;
         },
         onBeforeSendTransaction: () => {
+          run.unissuedReservationId = null;
           s.hasInvokedSendTransaction = true;
         },
       });
@@ -2318,6 +2433,7 @@ export class OperatorWriteController {
         ? { status: "rejected" }
         : { status: "ambiguous", reason: error instanceof Error ? error.message : "wallet_error" };
     }
+    run.unissuedReservationId = null;
 
     const isStillActiveRun = this.isActiveRun(s, run) && s.activeAttemptId === attemptId;
 
