@@ -28,7 +28,9 @@ token and its decimals, and exact amounts as decimal integer strings.
 starts at the highest ID and works down. Use the first occurrence of a label
 within its namespace for the newest listing. Earlier lots remain in the history.
 Pass `nextCursor` as `cursor` with the same filter until `nextCursor` is null,
-even if a page returns no lots. Every page checks authentication and enrollment
+even if a page returns no lots. The community proxy accepts only `tld`, `limit`
+and `cursor` on this listing, each at most once.
+Every page checks authentication and enrollment
 again. A continuation reads the original canonical block even if the safe head
 advances. Restart from the first page on `409 auction_pin_changed`, including
 after a change in scope, a replaced block or expiry of the source freshness
@@ -47,7 +49,10 @@ collection only when `refund.status` is `credited`. The contract collects all
 outstanding credits together. Each wallet-wide `RefundClaimed` clears earlier
 credits in log order. The lot's `pendingAmount` and `collectedAmount` count
 only its credits. `lastPaidAmount` is the latest direct `RefundPaid` amount
-or null. With no open credit the status is `collected` for a previously
+or null. When the winner uses `refundExpiredTo`, a matching `LotRefunded` and
+`RefundClaimed` in the same transaction supply `expiredBidAmount` separately
+from the older credits included in `collectedAmount`.
+With no open credit the status is `collected` for a previously
 collected credit, then `paid` for a direct payment, otherwise `none`.
 
 The listing queries at most the last 10,000 blocks in three filtered log
@@ -55,7 +60,10 @@ requests. It accepts up to 128 logs per request and 64 distinct event blocks
 per page. Missing or inconsistent evidence can leave completion unknown and
 `refund.status` at `unknown` with no amounts. In particular, a missing wallet,
 incomplete bid history or unreconciled wallet balance cannot prove a per-lot
-refund. A new page does not extend the block window.
+refund. The reader checks displaced bids even on other lots in the wallet's
+bounded history. A missing payment or credit can make the wallet's per-lot
+attribution unknown while the pinned `pendingRefund` remains available.
+A new page does not extend the block window.
 
 ### `POST /api/pirate-names/operator/tlds/:tld/highest-bid-auctions/create`
 

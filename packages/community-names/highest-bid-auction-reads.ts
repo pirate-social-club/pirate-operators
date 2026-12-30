@@ -34,7 +34,7 @@ async function pageReader(safe: PinnedV4Reader, cursor: AuctionCursor | null): P
 
 const selectors = new Map(abi.filter((item) => item.type === "event").map((event) => [event.name, toEventSelector(event)]));
 type Event = {
-  name: string; timestamp: bigint; args: {
+  name: string; timestamp: bigint; tx: Hex; args: {
     lotId: bigint; bidder: Address; amount: bigint; price: bigint; tokenId: bigint;
   };
 };
@@ -49,7 +49,7 @@ async function pageEvents(reader: Reader, auction: Address, deployment: bigint, 
     }] } as never) as RpcLog[];
     requireV4(result.length <= 128, "auction_history_limit");
     for (const log of result) {
-      requireV4(!log.removed && getAddress(log.address) === auction && log.blockNumber && log.blockHash && log.logIndex &&
+      requireV4(!log.removed && getAddress(log.address) === auction && log.blockNumber && log.blockHash && log.logIndex && log.transactionHash && log.transactionIndex &&
         BigInt(log.blockNumber) >= from && BigInt(log.blockNumber) <= to &&
         filter.every((topic, i) => topic === null || (Array.isArray(topic) ? topic.includes(log.topics[i]) : topic === log.topics[i])),
       "auction_log_mismatch");
@@ -57,14 +57,20 @@ async function pageEvents(reader: Reader, auction: Address, deployment: bigint, 
     return result;
   };
   const bidder = wallet && pad(wallet.toLowerCase() as Hex, { size: 32 });
-  const rows = (await Promise.all([
-    logs(["LotCancelled", "LotSettled", "LotRefunded", "BidPlaced"], ids),
-    bidder ? logs(["RefundPaid", "RefundCredited"], null, bidder) : [],
+  // An outbid on another page can replace a swept credit with the same amount.
+  // Include those lots in the bounded evidence query, never in the returned page.
+  const [activity, claims] = await Promise.all([
+    bidder ? logs(["BidPlaced", "LotRefunded", "RefundPaid", "RefundCredited"], null, bidder) : [],
     bidder ? logs(["RefundClaimed"], bidder) : [],
-  ])).flat();
+  ]);
+  const tracked = new Set(ids);
+  for (const log of activity) tracked.add(log.topics[1]!);
+  const history = await logs(["LotCancelled", "LotSettled", "LotRefunded", "BidPlaced"], [...tracked]);
+  const payments = activity.filter((log) => log.topics[0] === selectors.get("RefundPaid") || log.topics[0] === selectors.get("RefundCredited"));
+  const rows = [...history, ...payments, ...claims];
   const heights = [...new Set(rows.map((r) => BigInt(r.blockNumber!)))];
   requireV4(heights.length <= 64, "auction_history_limit");
-  const headers = new Map<bigint, { hash: Hex; timestamp: bigint }>();
+  const headers = new Map<bigint, { hash: Hex; timestamp: bigint; transactions: readonly Hex[] }>();
   for (let i = 0; i < heights.length; i += 8) {
     await Promise.all(heights.slice(i, i + 8).map(async (blockNumber) => {
       const header = await reader.client.getBlock({ blockNumber });
@@ -75,40 +81,75 @@ async function pageEvents(reader: Reader, auction: Address, deployment: bigint, 
   rows.sort((a, b) => Number(BigInt(a.blockNumber!) - BigInt(b.blockNumber!) || BigInt(a.logIndex!) - BigInt(b.logIndex!)));
   return rows.map((log, i): Event => {
     const header = headers.get(BigInt(log.blockNumber!))!;
-    requireV4(header.hash === log.blockHash && !(i && rows[i - 1].blockHash === log.blockHash && rows[i - 1].logIndex === log.logIndex),
+    requireV4(header.hash === log.blockHash && header.transactions[Number(log.transactionIndex)] === log.transactionHash &&
+      !(i && rows[i - 1].blockHash === log.blockHash && rows[i - 1].logIndex === log.logIndex),
       "auction_log_mismatch");
     const decoded = decodeEventLog({ abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-    return { name: decoded.eventName!, timestamp: header.timestamp, args: decoded.args as unknown as Event["args"] };
+    return { name: decoded.eventName!, tx: log.transactionHash!, timestamp: header.timestamp, args: decoded.args as unknown as Event["args"] };
   });
 }
 
 const unknown = { status: "unknown" } as const;
-function walletRefund(lot: OnChainHighestBidLot, wallet: Address, pending: bigint, events: Event[]) {
-  // Claims sweep the wallet across all lots, including those outside this page.
-  let outstanding = 0n, pendingAmount = 0n, collectedAmount = 0n, lastPaidAmount: bigint | null = null;
-  const refunded: bigint[] = [];
-  for (const { name, args } of events) {
-    if (name === "RefundClaimed") {
-      if (args.amount < outstanding) return unknown;
+type Refund = { pendingAmount: bigint; collectedAmount: bigint; lastPaidAmount: bigint | null; expiredBidAmount?: bigint };
+function walletRefunds(lots: OnChainHighestBidLot[], wallet: Address, pending: bigint, events: Event[]) {
+  const refunds = new Map<bigint, Refund>();
+  const bids = new Map<bigint, Event[]>();
+  const payments = events.filter((e) => e.name === "RefundPaid" || e.name === "RefundCredited");
+  const expiries = events.filter((e) => e.name === "LotRefunded" && getAddress(e.args.bidder) === wallet);
+  const matches = (payment: Event, event: Event) => payment.tx === event.tx && payment.args.lotId === event.args.lotId;
+  const refundFor = (id: bigint) => {
+    if (!refunds.has(id)) refunds.set(id, { pendingAmount: 0n, collectedAmount: 0n, lastPaidAmount: null });
+    return refunds.get(id)!;
+  };
+
+  let outstanding = 0n;
+  for (const event of events) {
+    const { name, args } = event;
+    if (name === "BidPlaced") {
+      const history = bids.get(args.lotId) ?? [];
+      const prior = history.at(-1);
+      if (prior && getAddress(prior.args.bidder) === wallet) {
+        const outbid = payments.filter((p) => matches(p, event));
+        if (outbid.length !== 1 || outbid[0].args.amount !== prior.args.amount) return null;
+      }
+      history.push(event);
+      bids.set(args.lotId, history);
+    } else if (name === "RefundPaid" || name === "RefundCredited") {
+      if (getAddress(args.bidder) !== wallet || args.amount <= 0n) return null;
+      const refund = refundFor(args.lotId);
+      if (name === "RefundCredited") {
+        outstanding += args.amount;
+        refund.pendingAmount += args.amount;
+      } else refund.lastPaidAmount = args.amount;
+    } else if (name === "RefundClaimed") {
+      // refundExpiredTo sweeps the winning bid alongside all older wallet credits.
+      const expired = expiries.filter((e) => e.tx === event.tx && !payments.some((p) => matches(p, e)));
+      if (expired.length > 1 || args.amount !== outstanding + (expired[0]?.args.amount ?? 0n)) return null;
+      if (expired.length) refundFor(expired[0].args.lotId).expiredBidAmount = expired[0].args.amount;
       outstanding = 0n;
-      collectedAmount += pendingAmount;
-      pendingAmount = 0n;
-    } else if (name === "RefundCredited" || name === "RefundPaid") {
-      if (getAddress(args.bidder) !== wallet || args.amount <= 0n) return unknown;
-      if (name === "RefundCredited") outstanding += args.amount;
-      if (args.lotId !== lot.lotId) continue;
-      refunded.push(args.amount);
-      if (name === "RefundCredited") pendingAmount += args.amount;
-      else lastPaidAmount = args.amount;
+      for (const refund of refunds.values()) {
+        refund.collectedAmount += refund.pendingAmount;
+        refund.pendingAmount = 0n;
+      }
     }
   }
-  if (outstanding !== pending) return unknown;
-  const bids = events.filter((e) => e.name === "BidPlaced" && e.args.lotId === lot.lotId);
-  if (BigInt(bids.length) !== lot.bidCount) return unknown;
-  const due = bids.filter((e, i) => getAddress(e.args.bidder) === wallet && (i < bids.length - 1 || lot.status === LOT_STATUS.Refunded));
-  if (due.length !== refunded.length || due.some((e, i) => e.args.amount !== refunded[i])) return unknown;
-  const status = pendingAmount ? "credited" : collectedAmount ? "collected" : lastPaidAmount ? "paid" : "none";
-  return { status, pendingAmount, collectedAmount, lastPaidAmount };
+  if (outstanding !== pending) return null;
+  for (const expiry of expiries) {
+    const paid = payments.filter((p) => matches(p, expiry));
+    const amount = paid.length ? paid[0].args.amount : refunds.get(expiry.args.lotId)?.expiredBidAmount;
+    if (paid.length > 1 || amount !== expiry.args.amount) return null;
+  }
+  for (const lot of lots) {
+    const history = bids.get(lot.lotId) ?? [];
+    if (BigInt(history.length) !== lot.bidCount) return null;
+    const expected = history.filter((e, i) => getAddress(e.args.bidder) === wallet &&
+      (i < history.length - 1 || lot.status === LOT_STATUS.Refunded));
+    const refund = refundFor(lot.lotId);
+    const amounts = payments.filter((p) => p.args.lotId === lot.lotId).map((p) => p.args.amount);
+    if (refund.expiredBidAmount !== undefined) amounts.push(refund.expiredBidAmount);
+    if (expected.length !== amounts.length || expected.some((e, i) => e.args.amount !== amounts[i])) return null;
+  }
+  return refunds;
 }
 
 export async function highestBidPage(
@@ -131,7 +172,10 @@ export async function highestBidPage(
     if (lot.status !== LOT_STATUS.None && tlds.has(lot.namespaceId)) raw.push(lot);
   }
   const events = raw.length ? await pageEvents(reader, auction, deployment, raw, wallet).catch(() => null) : [];
+  const refunds = wallet && events && pendingRefund !== null ? walletRefunds(raw, wallet, pendingRefund, events) : null;
   const lots = raw.map((lot) => {
+    const refund = refunds?.get(lot.lotId);
+    const status = refund?.pendingAmount ? "credited" : refund?.collectedAmount ? "collected" : refund?.lastPaidAmount ? "paid" : "none";
     const { tld, enrollmentEpoch } = tlds.get(lot.namespaceId)!;
     const terminal = events?.filter((e) => e.args.lotId === lot.lotId && e.name.startsWith("Lot"));
     const event = terminal?.length === 1 ? terminal[0] : null;
@@ -144,7 +188,7 @@ export async function highestBidPage(
       enrollmentEpoch,
       completedAt: completed ? event!.timestamp : null,
       ...(sold ? { settledPrice: event.args.price, settledTokenId: event.args.tokenId } : {}),
-      refund: wallet && events && pendingRefund !== null ? walletRefund(lot, wallet, pendingRefund, events) : unknown,
+      refund: refund ? { status, ...refund } : unknown,
     };
   });
   if (cursor) {
