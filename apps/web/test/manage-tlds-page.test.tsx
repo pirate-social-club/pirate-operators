@@ -104,7 +104,7 @@ function makeRecords(overrides: Partial<OperatorTldRecordsResponse> = {}): Opera
   };
 }
 
-async function settle(ticks = 6): Promise<void> {
+async function settle(ticks = 25): Promise<void> {
   for (let i = 0; i < ticks; i += 1) {
     await Promise.resolve();
     flush();
@@ -402,7 +402,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
         auditId: "audit-1",
       }),
     );
-    await settle(8);
+    await settle();
 
     expect(sw.checked).toBe(true);
     expect(sw.disabled).toBe(false);
@@ -432,7 +432,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const host = await mountPage({ client, initialView: { page: "tld", tld: "harbor" } });
     const sw = findSwitch(host);
     sw.click();
-    await settle(8);
+    await settle();
 
     expect(sw.checked).toBe(true);
     expect(sw.disabled).toBe(false);
@@ -458,7 +458,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const host = await mountPage({ client, initialView: { page: "tld", tld: "harbor" } });
     const sw = findSwitch(host);
     sw.click();
-    await settle(8);
+    await settle();
 
     expect(sw.checked).toBe(false);
     expect(sw.disabled).toBe(false);
@@ -490,7 +490,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
       const host = await mountPage({ client, initialView: { page: "tld", tld: "harbor" } });
       const sw = findSwitch(host);
       sw.click();
-      await settle(8);
+      await settle();
 
       expect(sw.checked).toBe(false);
       expect(host.querySelector('[role="alert"]')?.textContent).toBe("Couldn’t save. Try again.");
@@ -521,7 +521,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const hostA = await mountPage({ client: clientA, initialView: { page: "tld", tld: "harbor" } });
     const swA = findSwitch(hostA);
     swA.click();
-    await settle(10);
+    await settle();
 
     expect(postCount).toBe(1);
     expect(swA.checked).toBe(true);
@@ -550,7 +550,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const hostB = await mountPage({ client: clientB, initialView: { page: "tld", tld: "harbor" } });
     const swB = findSwitch(hostB);
     swB.click();
-    await settle(10);
+    await settle();
 
     expect(postCountB).toBe(1);
     expect(swB.checked).toBe(false);
@@ -609,7 +609,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(sw.disabled).toBe(false);
 
     sw.click();
-    await settle(8);
+    await settle();
 
     expect(sw.checked).toBe(false);
     expect(host.querySelector('[role="alert"]')).toBeNull();
@@ -712,7 +712,7 @@ describe("ManageTldsPage (Track Q2a)", () => {
 
     // Resolve slow read #2 with stale data -> must be dropped and trigger #3
     resolveSlowRead(jsonResponse({ tlds: [makeSummary({ activeCount: 1 })] }));
-    await settle(10);
+    await settle();
 
     expect(callNumber).toBe(3);
     expect(host.textContent).toContain("ns1.fresh. 203.0.113.9");
