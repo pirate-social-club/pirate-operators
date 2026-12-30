@@ -10,7 +10,7 @@ import { check, evidence, WriteIssue, type Intent, type Pair } from "./operator-
 import type { StoredTldRecord } from "./tld-store.ts";
 import type { ScopeStateV4 } from "./v4-claims.ts";
 import { sharedNameKeyFor, sharedTokenIdFor } from "./v4-codec.ts";
-import { PinnedV4Reader } from "./v4-source.ts";
+import { PinnedV4Reader, readVerifiedPaymentTokenDecimals } from "./v4-source.ts";
 
 export function localBinding(options: PolicyOptions, row: StoredTldRecord, intent: Intent) {
   const recipient = intent.gift?.recipient;
@@ -89,14 +89,22 @@ async function readState(v: Verified, row: StoredTldRecord, binding: Binding, in
 // Member claims consume quota without revising the operator's policy. Only
 // gift previews depend on that remaining capacity.
 type ChainState = Awaited<ReturnType<typeof readState>>["state"];
-export function matchesState(expected: ChainState, actual: ChainState, intent: Intent) {
-  if (intent.gift) return isDeepStrictEqual(expected, actual);
-  if (actual.policy.totalClaims < expected.policy.totalClaims ||
-      actual.scope.totalClaims < expected.scope.totalClaims) return false;
-  return isDeepStrictEqual(expected, {
+type ComparableState = ChainState & { paymentToken?: Address; paymentTokenDecimals?: number };
+export function matchesState(expected: ComparableState, actual: ComparableState, intent: Intent) {
+  const normalizedExpected =
+    expected.paymentTokenDecimals === undefined &&
+    actual.paymentTokenDecimals !== undefined &&
+    expected.paymentToken !== undefined &&
+    expected.paymentToken === actual.paymentToken
+      ? { ...expected, paymentTokenDecimals: actual.paymentTokenDecimals }
+      : expected;
+  if (intent.gift) return isDeepStrictEqual(normalizedExpected, actual);
+  if (actual.policy.totalClaims < normalizedExpected.policy.totalClaims ||
+      actual.scope.totalClaims < normalizedExpected.scope.totalClaims) return false;
+  return isDeepStrictEqual(normalizedExpected, {
     ...actual,
-    policy: { ...actual.policy, totalClaims: expected.policy.totalClaims },
-    scope: { ...actual.scope, totalClaims: expected.scope.totalClaims },
+    policy: { ...actual.policy, totalClaims: normalizedExpected.policy.totalClaims },
+    scope: { ...actual.scope, totalClaims: normalizedExpected.scope.totalClaims },
   });
 }
 
@@ -111,17 +119,18 @@ export async function observe(options: PolicyOptions, v: Verified, row: StoredTl
   const safe = v.reader.block;
   evidence(latest.block.number >= safe.number && latest.block.timestamp >= safe.timestamp &&
     (latest.block.number !== safe.number || latest.block.hash === safe.hash), "heads_unsettled");
-  const [a, b, recipient] = await Promise.all([
+  const [a, b, recipient, paymentTokenDecimals] = await Promise.all([
     readState(v, row, binding, intent, index.sellers),
     readState({ ...v, reader: latest }, row, binding, intent, index.sellers),
     recipientState(options, binding, intent),
+    readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken),
   ]);
   if (!isDeepStrictEqual(a.state.sellers, index.sellers.sort())) throw new WriteIssue(503, "seller_index_mismatch");
   evidence(matchesState(a.state, b.state, intent), "heads_unsettled");
   await checkLatestHistory({ ...v, reader: latest }, row.namespaceId, safe);
   const validUntil = a.validUntil < b.validUntil ? a.validUntil : b.validUntil;
   return { latest, validUntil, state: { ...a.state, recipient, overrideEpoch: index.overrideEpoch,
-    paymentToken: v.source.constructor.paymentToken } };
+    paymentToken: v.source.constructor.paymentToken, paymentTokenDecimals } };
 }
 
 export type State = Awaited<ReturnType<typeof observe>>["state"];

@@ -3,7 +3,7 @@ import { observeLiveNameSafeAndLatestV5, resolveWinningSelectedHandleV5, type Li
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { readOperatorOverrides } from "../packages/community-names/operator-policy-index.ts";
 import {
-  enrollment, readOperatorPolicy, stillEnrolled, withClaims, type PolicyOptions,
+  enrollment, policyScope, readOperatorPolicy, stillEnrolled, withClaims, type PolicyOptions,
 } from "../packages/community-names/operator-policy-read.ts";
 import { sharedNamespaceIdFor, V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import type { OperatorNamesReadApiOptions } from "./pirate-operator-names-read-api.ts";
@@ -120,6 +120,7 @@ export async function operatorPolicyApi(request: Request, options: OperatorPolic
     if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
     if (auth !== "operator") return json({ error: "forbidden" }, 403);
     if (request.method !== method) return json({ error: "method_not_allowed" }, 405, method);
+    policyScope(options);
     if (method === "POST") {
       const query = await giftQuery(request);
       if (query === null || url.search) return json({ status: "invalid" }, 400);
@@ -146,7 +147,9 @@ export async function operatorPolicyApi(request: Request, options: OperatorPolic
     return json(result);
   } catch (error) {
     if (error instanceof V4RegistryError) {
-      if (error.code === "indexer_scope_mismatch") return json({ error: error.code }, 503);
+      if (error.code === "indexer_scope_mismatch" || error.code === "invalid_config") {
+        return json({ error: error.code }, 503);
+      }
       if (error.code === "snapshot_changed") return json({ error: error.code }, 409);
       if (["invalid_limit", "invalid_cursor"].includes(error.code)) return json({ error: error.code }, 400);
     }

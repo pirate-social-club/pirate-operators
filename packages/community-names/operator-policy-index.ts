@@ -9,7 +9,7 @@ import {
 } from "./operator-policy-read.ts";
 import type { StoredTldRecord } from "./tld-store.ts";
 import { requireV4, sharedNameKeyFor, V4RegistryError } from "./v4-codec.ts";
-import { verifySharedSourceV4 } from "./v4-source.ts";
+import { readVerifiedPaymentTokenDecimals, verifySharedSourceV4 } from "./v4-source.ts";
 
 const tracked = new Set([
   "NamespaceOpened", "NamespaceRebound", "NamespaceOperatorReplaced", "NamespaceOperatorHandoverAccepted",
@@ -253,6 +253,7 @@ function parseCursor(cursor: string) {
 
 const unavailable = {
   safeBlockNumber: null, safeBlockHash: null, indexedBlockNumber: null, overrideEpoch: null,
+  paymentTokenDecimals: null,
   indexUpToDate: false, snapshotReady: false, countsKnown: false, totalOverrides: null, pricedCount: null,
   blockedCount: null, claimantReservedCount: null, reservedCount: null, sellers: null, overrides: [], nextCursor: null,
 };
@@ -267,9 +268,13 @@ export async function readOperatorOverrides(options: PolicyOptions, row: StoredT
   const local = localPolicy(options, row);
   const ns = row.namespaceId;
   let v: Verified | undefined;
+  let paymentTokenDecimals: number | null = null;
   try {
     const verified = await verifySharedSourceV4(options.sourceOptions);
-    await readAuthority(verified, row);
+    [, paymentTokenDecimals] = await Promise.all([
+      readAuthority(verified, row),
+      readVerifiedPaymentTokenDecimals(verified.reader, verified.source.constructor.paymentToken),
+    ]);
     await verified.finish();
     v = verified;
   } catch {
@@ -278,7 +283,7 @@ export async function readOperatorOverrides(options: PolicyOptions, row: StoredT
   const safe = v?.reader.block;
   if (fields && safe) requireV4(fields[0] === ns && fields[1] === row.enrollmentEpoch &&
     fields[2] === String(safe.number) && fields[3] === safe.hash, "snapshot_changed");
-  const empty = { ...local, ...unavailable, safeBlockNumber: safe?.number ?? null, safeBlockHash: safe?.hash ?? null };
+  const empty = { ...local, ...unavailable, safeBlockNumber: safe?.number ?? null, safeBlockHash: safe?.hash ?? null, paymentTokenDecimals };
   if (!existsSync(options.policyDbPath)) return empty;
   const db = openIndex(options, true);
   try {
@@ -313,6 +318,7 @@ export async function readOperatorOverrides(options: PolicyOptions, row: StoredT
     });
     return {
       ...local, ...counts, safeBlockNumber: safe.number, safeBlockHash: safe.hash, overrideEpoch: tip.override_epoch,
+      paymentTokenDecimals,
       indexUpToDate: true, indexedBlockNumber: tip.block_number, countsKnown: true, snapshotReady: true,
       sellers: sellersFor(db, ns), overrides,
       nextCursor: page.length > limit ? cursorFor(tip, row, overrides[limit - 1].label) : null,
