@@ -1,8 +1,8 @@
 // Dedicated SQLite store for Small C3 member Buy and 5-argument Renew intents.
 // One durable record per accepted intent with atomic versioned updates and a
 // permanent unique `(chain_id, tx_hash)` claim table for final register/renew
-// transactions only. No approval proofs/claims, no claim release, no holds,
-// watermarks, or sibling scans.
+// transactions only. Approval submissions live in progress JSON, never in
+// the settlement table or the final transaction queue.
 import { DatabaseSync } from "node:sqlite";
 import type { Hex } from "viem";
 import type {
@@ -14,7 +14,18 @@ import type {
 export type MemberPaymentStatus = "open" | "settled" | "reverted" | "expired" | "conflict";
 export const MAX_PENDING_TX_HASHES = 8;
 
+// Keep even handouts with no submissions. New writes bind hashes only
+// after receipt verification. Older rows can also contain unclassified
+// submissions in the group current at arrival.
+export interface ApprovalAttempt {
+  readonly step: UnsignedPaymentStep;
+  readonly hashes: readonly Hex[];
+  readonly pins: Pick<MemberPaymentIntentRecord, "pinnedBlockNumber" | "pinnedBlockHash" | "latestPin">;
+}
+
 export interface MemberPaymentProgress {
+  readonly approvalAttempts?: readonly ApprovalAttempt[];
+  readonly unclassifiedTxHashes?: readonly Hex[];
   readonly handedOutStep: UnsignedPaymentStep | null;
   readonly claimedPaymentTxHash: Hex | null;
   readonly pendingTxHashes: readonly Hex[];
@@ -72,10 +83,16 @@ function normalizeProgress(raw: MemberPaymentProgress & { pendingTxHash?: Hex | 
       deduped.push(key as Hex);
     }
   }
+  // Before there was an unclassified queue, a late token hash could be
+  // saved as a pending debit. Recheck both kinds on the next resume.
+  const pending = deduped.slice(0, MAX_PENDING_TX_HASHES);
+  const reclassify = raw.unclassifiedTxHashes === undefined && raw.approvalAttempts?.length && !raw.claimedPaymentTxHash;
   return {
     handedOutStep: raw.handedOutStep,
+    approvalAttempts: raw.approvalAttempts ?? [],
+    unclassifiedTxHashes: reclassify ? pending : raw.unclassifiedTxHashes ?? [],
     claimedPaymentTxHash: raw.claimedPaymentTxHash ? (raw.claimedPaymentTxHash.toLowerCase() as Hex) : null,
-    pendingTxHashes: deduped.slice(0, MAX_PENDING_TX_HASHES),
+    pendingTxHashes: reclassify ? [] : pending,
     confirmedSteps: raw.confirmedSteps ?? [],
     status: raw.status,
     conflictReason: raw.conflictReason ?? null,
