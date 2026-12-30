@@ -59,12 +59,17 @@ async function fixture(t: TestContext) {
   }
   const reef = await admit("reef");
   const dock = await admit("dock");
+  let quoteHook: (() => Promise<void>) | undefined;
+  const duringQuote = (hook: () => Promise<void>) => { quoteHook = hook; };
   const proofsByTld = Object.fromEntries([reef, dock].map(({ tld, authorization }) => [tld, {
     async verifyNamespace() {
       return { namespaceAuthorizationHash: authorization.namespaceAuthorizationHash,
         validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
     },
     async verifyScope() {
+      const hook = quoteHook;
+      quoteHook = undefined;
+      await hook?.();
       return { evidenceHash: authorization.evidenceHash, validUntil: await stack.currentNow() + 3600n, finish: async () => {} };
     },
   }]));
@@ -125,7 +130,7 @@ async function fixture(t: TestContext) {
   const consumed = async (id: Hex) => Boolean(await server!.service.config.db.prepare(
     "SELECT 1 FROM pirate_v4_claim_observations WHERE request_id=? AND state='consumed'",
   ).bind(id).first());
-  return { start, member, first, second, claim, delayed, mine, request, decision, consumed,
+  return { start, member, first, second, claim, delayed, mine, request, decision, consumed, duringQuote,
     stack, sqlitePath, dir, communityId, proofsByTld };
 }
 
@@ -313,4 +318,73 @@ test("unlink before settlement survives restart, relink and index catch-up witho
   assert.equal(cleared.selectionRevision, selected.selectionRevision + 1);
   assert.equal(cleared.primary, null);
   await checkPublication(false);
+});
+
+test("unlink during the quote fences only the removed wallet before reservation", async t => {
+  const { start, member, first, second, claim, mine, request, decision, duringQuote } = await fixture(t);
+  const server = await start();
+  const subject = member(first);
+  duringQuote(async () => {
+    assert.equal(await server.service.config.db.prepare("SELECT 1 FROM pirate_v4_claims").first(), null);
+    assert.equal((await request(subject, "primary")).selectionRevision, 0);
+    await server.reconcileWalletUnlink("member", [second]);
+  });
+  const removed = await claim(subject, "anchor08");
+  assert.equal(removed.state, "consumed");
+  assert.equal(await decision(removed.requestId), "skipped");
+  await server.reconcileWalletUnlink("member", [first, second]);
+  assert.equal((await mine(subject)).claim.state, "consumed");
+  await server.syncHoldingsIndex();
+  assert.equal((await request(subject, "primary")).primary, null);
+
+  duringQuote(async () => {
+    await server.reconcileWalletUnlink("other", []);
+    await server.reconcileWalletUnlink("member", [second]);
+  });
+  const surviving = await claim(member(second), "anchor09", "dock");
+  assert.equal(await decision(surviving.requestId), "applied");
+  await server.syncHoldingsIndex();
+  const selected = await request(member(second), "primary");
+  assert.equal(selected.primary?.name, "anchor09.dock");
+  duringQuote(async () => {
+    await server.reconcileWalletUnlink("member", [second]);
+  });
+  const unrelated = await claim(member(first, "other"), "anchor10", "dock");
+  assert.equal(await decision(unrelated.requestId), "applied");
+  await server.syncHoldingsIndex();
+  const retained = await request(member(second), "primary");
+  assert.equal(retained.selectionRevision, selected.selectionRevision);
+  assert.deepEqual(retained.primary, selected.primary);
+});
+
+test("one wallet denial retires the delayed wish even if the next check would allow it", async t => {
+  const { start, member, first, second, claim, delayed, decision, request } = await fixture(t);
+  let evidence = "linked";
+  const server = await start(async (subject, wallet) => {
+    if (subject === "other") return wallet === second;
+    if (subject !== "member" || wallet !== first) return false;
+    if (evidence === "offline") throw new Error("link reader offline");
+    if (evidence === "denied") {
+      evidence = "linked";
+      return false;
+    }
+    return true;
+  });
+  const subject = member(first);
+  const original = await claim(subject, "anchor11");
+  assert.equal(await decision(original.requestId), "applied");
+  const later = await delayed(subject, "anchor12", "dock");
+  evidence = "offline";
+  await server.reconcilePendingPrimaryChoices();
+  assert.equal(await decision(later.requestId), null);
+  evidence = "denied";
+  await server.reconcilePendingPrimaryChoices();
+  assert.equal(await decision(later.requestId), "skipped");
+  await request(subject, "mine?tld=dock");
+  const other = await claim(member(second, "other"), "anchor13");
+  assert.equal(await decision(other.requestId), "applied");
+  await server.syncHoldingsIndex();
+  const retained = await request(subject, "primary");
+  assert.equal(retained.primary?.name, "anchor11.reef");
+  assert.equal(retained.selectionRevision, 1);
 });
