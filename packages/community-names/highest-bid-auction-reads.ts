@@ -66,6 +66,18 @@ async function pageEvents(reader: Reader, auction: Address, deployment: bigint, 
   const tracked = new Set(ids);
   for (const log of activity) tracked.add(log.topics[1]!);
   const history = await logs(["LotCancelled", "LotSettled", "LotRefunded", "BidPlaced"], [...tracked]);
+  // Both queries must report the same wallet bids and expiries, including on
+  // filtered-out lots. Compare the raw events before discarding duplicate copies.
+  if (bidder) {
+    const overlap = (rows: RpcLog[]) => rows
+      .filter((log) => log.topics[2] === bidder &&
+        (log.topics[0] === selectors.get("BidPlaced") || log.topics[0] === selectors.get("LotRefunded")))
+      .map((log) => JSON.stringify([log.blockHash, log.blockNumber, log.transactionHash, log.transactionIndex,
+        log.logIndex, log.topics, log.data]))
+      .sort();
+    const walletLogs = overlap(activity), lotLogs = overlap(history);
+    requireV4(walletLogs.length === lotLogs.length && walletLogs.every((log, i) => log === lotLogs[i]), "auction_log_mismatch");
+  }
   const payments = activity.filter((log) => log.topics[0] === selectors.get("RefundPaid") || log.topics[0] === selectors.get("RefundCredited"));
   const rows = [...history, ...payments, ...claims];
   const heights = [...new Set(rows.map((r) => BigInt(r.blockNumber!)))];
