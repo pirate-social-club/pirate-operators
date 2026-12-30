@@ -2794,6 +2794,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       JSON.stringify(makeStoredAttempt({ attemptId: "att-epoch1-b", transactionHash: null })),
     );
     policyEpoch = 2;
+    overridesBlock = "101";
+    overridesHash = TX_HASH_1;
     const hostEpoch = await mountPage({
       client: createOperatorNamesClient({ fetch: fetchMock }),
       wallet: makeWallet().wallet,
