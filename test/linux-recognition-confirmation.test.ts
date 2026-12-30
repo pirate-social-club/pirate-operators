@@ -3,6 +3,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
 import { Miniflare, Response as LocalResponse } from "miniflare";
+import type { EIP1193Parameters, PublicRpcSchema } from "viem";
 import { bytesToHex, ContractFunctionExecutionError, HttpRequestError, LimitExceededRpcError, RpcRequestError, TimeoutError, zeroAddress } from "viem";
 import { BATCH_ANSWER_BYTES, batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { canonical, CommunityError, hashJson, hashText, publicId } from "../packages/community/common.ts";
@@ -79,7 +80,7 @@ test("guarded cold Directory reads split only on explicit log limits", async () 
         if (BigInt(toBlock) - BigInt(fromBlock) >= 10_000n)
           return Response.json({ jsonrpc: "2.0", id: body.id, error }, { status: 400 });
       }
-      const answer = async (call: RpcCall & Parameters<typeof f.client.request>[0]) =>
+      const answer = async (call: RpcCall & EIP1193Parameters<PublicRpcSchema>) =>
         ({ id: call.id, jsonrpc: "2.0", result: await f.client.request(call) });
       return Response.json(Array.isArray(body) ? await Promise.all(body.map(answer)) : await answer(body));
     });

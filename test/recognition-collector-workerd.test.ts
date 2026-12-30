@@ -191,10 +191,17 @@ async function exercise(t: TestContext, fault: Fault) {
     const canceled = new AbortController();
     res.once("close", () => { if (!res.writableEnded) canceled.abort(); });
     const aborted = AbortSignal.any([signal, canceled.signal]);
+    // A client can abandon the relay after headers arrive but before the body drains.
+    function abandoned(error: unknown, phase: "headers" | "body") {
+      if (!canceled.signal.aborted || aborted.reason !== canceled.signal.reason || error !== canceled.signal.reason) throw error;
+      t.diagnostic("Relay client disconnected during response " + phase);
+    }
     const response = await worker.raw(route, headers, bytes.length ? new Uint8Array(bytes) : undefined, aborted)
-      .catch(error => { if (!aborted.aborted) throw error; });
+      .catch(error => abandoned(error, "headers"));
     if (!response) return;
-    const data = Buffer.from(await response.arrayBuffer());
+    const payload = await response.arrayBuffer().catch(error => abandoned(error, "body"));
+    if (!payload) return;
+    const data = Buffer.from(payload);
     if (response.status === 403) refusals++;
     if (route === "/collect" && response.status === 200) {
       const { wire, generation } = JSON.parse(data.toString());
