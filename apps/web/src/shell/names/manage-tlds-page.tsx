@@ -206,6 +206,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   // Separate plain state for Q2b policy & overrides reads (strictly isolated from Q2a refresh/switch).
   let policyGen = 0;
   let policyController: AbortController | undefined;
+  let policyRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let policyRetryAttempt = 0;
   let appliedPolicy: { readonly tld: string; readonly data: OperatorPolicyResponse } | null = null;
 
   let overridesGen = 0;
@@ -221,6 +223,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
   };
 
+  const clearPolicyRetryTimer = () => {
+    if (policyRetryTimer !== undefined) {
+      clearTimeout(policyRetryTimer);
+      policyRetryTimer = undefined;
+    }
+  };
+
   const clearOverridesRetryTimer = () => {
     if (overridesRetryTimer !== undefined) {
       clearTimeout(overridesRetryTimer);
@@ -229,6 +238,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   };
 
   const abortPolicyAndOverrides = () => {
+    clearPolicyRetryTimer();
     clearOverridesRetryTimer();
     policyGen += 1;
     overridesGen += 1;
@@ -323,8 +333,36 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
   };
 
-  const loadPolicyForTld = async (wireTld: string) => {
+  const schedulePolicyRetry = (wireTld: string, expectedGen: number) => {
+    clearPolicyRetryTimer();
+    if (disposed || forbidden || policyGen !== expectedGen) return;
+    const baseMs = props.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
+    const maxMs = props.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;
+    const delayMs = Math.min(baseMs * 2 ** Math.min(policyRetryAttempt, 3), maxMs);
+    policyRetryAttempt += 1;
+    policyRetryTimer = setTimeout(() => {
+      policyRetryTimer = undefined;
+      if (
+        !disposed &&
+        !forbidden &&
+        policyGen === expectedGen &&
+        currentView.page !== "list" &&
+        currentView.tld === wireTld
+      ) {
+        void loadPolicyForTld(wireTld, { resetRetry: false });
+      }
+    }, delayMs);
+  };
+
+  const loadPolicyForTld = async (
+    wireTld: string,
+    options: { readonly resetRetry?: boolean } = {},
+  ) => {
     if (disposed || forbidden) return;
+    clearPolicyRetryTimer();
+    if (options.resetRetry) {
+      policyRetryAttempt = 0;
+    }
     policyController?.abort();
     const controller = new AbortController();
     policyController = controller;
@@ -344,6 +382,20 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         handleTldGone(wireTld, { triggerRefresh: true });
         return;
       }
+      // Treat a 200 policy response whose chain fields are unavailable as a failed read so
+      // it never wipes a previously good reading of the same TLD and always retries.
+      if (
+        response.lengthPrices === null ||
+        response.paymentTokenDecimals === null ||
+        response.authorityStatus === "unknown"
+      ) {
+        if (appliedPolicy?.tld !== wireTld) {
+          setPolicyPhase("failed");
+        }
+        schedulePolicyRetry(wireTld, myGen);
+        return;
+      }
+      policyRetryAttempt = 0;
       appliedPolicy = { tld: wireTld, data: response };
       setPolicySignal(appliedPolicy);
       setPolicyPhase("ready");
@@ -360,6 +412,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       }
       if (appliedPolicy?.tld !== wireTld) {
         setPolicyPhase("failed");
+      }
+      if (!(error instanceof OperatorNamesError && error.status === 401)) {
+        schedulePolicyRetry(wireTld, myGen);
       }
     } finally {
       if (policyController === controller) {
@@ -426,6 +481,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           scheduleOverridesRetry(wireTld, myGen);
         } else {
           setOverridesPhase("failed");
+          scheduleOverridesRetry(wireTld, myGen);
         }
         return;
       }
@@ -446,6 +502,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       }
       if (appliedOverrides?.tld !== wireTld) {
         setOverridesPhase("failed");
+      }
+      if (!(error instanceof OperatorNamesError && error.status === 401)) {
+        scheduleOverridesRetry(wireTld, myGen);
       }
     } finally {
       if (overridesController === controller) {
@@ -472,15 +531,16 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       setOverridesPhase("idle");
     }
     if (view.page === "tld") {
-      void loadPolicyForTld(wireTld);
+      void loadPolicyForTld(wireTld, { resetRetry: true });
       void loadOverridesForTld(wireTld, { resetRetry: true });
     } else if (view.page === "prices") {
       clearOverridesRetryTimer();
       overridesGen += 1;
       overridesController?.abort();
       overridesController = undefined;
-      void loadPolicyForTld(wireTld);
+      void loadPolicyForTld(wireTld, { resetRetry: true });
     } else if (view.page === "premium" || view.page === "reserved") {
+      clearPolicyRetryTimer();
       policyGen += 1;
       policyController?.abort();
       policyController = undefined;
@@ -1106,7 +1166,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 onClick: () => {
                   const view = currentView;
                   if (view.page !== "list") {
-                    void loadPolicyForTld(view.tld);
+                    void loadPolicyForTld(view.tld, { resetRetry: true });
                   }
                 },
               }}

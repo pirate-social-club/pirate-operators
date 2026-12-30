@@ -234,11 +234,11 @@ describe("Track Q2b pure formatters and mappers", () => {
     expect(formatTokenAmount("25000000", 6)).toBe("25");
     expect(formatTokenAmount("42", 0)).toBe("42");
 
-    // Null or out-of-bounds decimals -> null (never show wrong/blank amounts)
+    // Null or out-of-bounds decimals (outside 0..18) -> null (never show wrong/blank amounts)
     expect(formatTokenAmount("25000000000000000000", null)).toBeNull();
     expect(formatTokenAmount("25000000000000000000", -1)).toBeNull();
     expect(formatTokenAmount("25000000000000000000", 18.5)).toBeNull();
-    expect(formatTokenAmount("25000000000000000000", 37)).toBeNull();
+    expect(formatTokenAmount("25000000000000000000", 19)).toBeNull();
     expect(formatTokenAmount("not_for_sale", 18)).toBeNull();
   });
 
@@ -272,10 +272,31 @@ describe("Track Q2b pure formatters and mappers", () => {
       { first: "0", off: true }, // 1: not_for_sale -> Off
     ]);
 
-    // minFreeLabelLength !== 8 -> Varies on first row and priceSummary
-    const minFree7 = mapOperatorPolicyToScreen(makePolicy({ minFreeLabelLength: 7 }));
-    expect(minFree7!.prices[0]).toEqual({ first: "0", varies: true });
-    expect(minFree7!.priceSummary).toBe("Varies");
+    // minFreeLabelLength === 7 -> lengths >= 7 (both 8+ and 7) are Free + renewal even when primaryPrice is not_for_sale
+    const minFree7 = mapOperatorPolicyToScreen(
+      makePolicy({
+        minFreeLabelLength: 7,
+        lengthPrices: makeDefaultLengthPrices().map((tier) =>
+          tier.length === 7 ? { ...tier, primaryPrice: "not_for_sale", annualRenewalPrice: E18("3") } : tier,
+        ),
+      }),
+    );
+    expect(minFree7).not.toBeNull();
+    expect(minFree7!.prices[0]).toEqual({ first: "0", after: "1" });
+    expect(minFree7!.prices[1]).toEqual({ first: "0", after: "3" });
+    expect(minFree7!.prices[2]).toEqual({ first: "5" });
+    expect(minFree7!.priceSummary).toBe("Free–$100");
+
+    // minFreeLabelLength > 8 -> 8+ row is Varies and shorter rows keep their prices
+    const minFree9 = mapOperatorPolicyToScreen(makePolicy({ minFreeLabelLength: 9 }));
+    expect(minFree9).not.toBeNull();
+    expect(minFree9!.prices[0]).toEqual({ first: "0", varies: true });
+    expect(minFree9!.prices[1]).toEqual({ first: "5" });
+    expect(minFree9!.prices[7]).toEqual({ first: "0", off: true });
+    expect(minFree9!.priceSummary).toBe("Varies");
+
+    // minFreeLabelLength === null -> no prices ("Couldn’t check")
+    expect(mapOperatorPolicyToScreen(makePolicy({ minFreeLabelLength: null }))).toBeNull();
 
     // distinctLongRenewals: true -> Varies on first row and priceSummary
     const distinctLong = mapOperatorPolicyToScreen(makePolicy({ distinctLongRenewals: true }));
@@ -897,5 +918,159 @@ describe("ManageTldsPage (Track Q2b read-only prices, premium, and reserved name
     expect(onViewChange).toHaveBeenLastCalledWith({ page: "list" });
     expect(hostRetired.textContent).toContain(".lights");
     expect(hostRetired.textContent).not.toContain(".harbor");
+  });
+
+  test("good policy and overrides followed by 503 or 200-null-chain keep good reading and auto-retry with growing pauses", async () => {
+    vi.useFakeTimers();
+    let policyCall = 0;
+    let overridesCall = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        policyCall += 1;
+        if (policyCall === 1) return jsonResponse(makePolicy({ royaltyBps: 250 }));
+        if (policyCall === 2) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        if (policyCall === 3) {
+          return jsonResponse(
+            makePolicy({
+              authorityStatus: "unknown",
+              lengthPrices: null,
+              paymentTokenDecimals: null,
+              royaltyBps: null,
+              minFreeLabelLength: null,
+            }),
+          );
+        }
+        return jsonResponse(makePolicy({ royaltyBps: 500 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        overridesCall += 1;
+        if (overridesCall === 1) return jsonResponse(makeOverrides());
+        if (overridesCall === 2) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse(
+          makeOverrides({
+            pricedCount: 1,
+            overrides: [
+              {
+                label: "recovered",
+                displayLabel: "recovered",
+                visibleLength: 9,
+                hasPremiumPrice: true,
+                primaryPrice: E18("75"),
+                annualRenewalPrice: E18("75"),
+                isBlocked: false,
+                reservedFor: null,
+                isCommunityEntrance: false,
+              },
+            ],
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "tld", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(
+      () => <ManageTldsPage client={client} view={view()} onViewChange={setView} retryBaseMs={100} maxRetryMs={400} />,
+      host,
+    );
+    await settle();
+    expect(policyCall).toBe(1);
+    expect(overridesCall).toBe(1);
+
+    // Open Price -> call #2 fails 503: keeps 2.5% good policy shown and schedules 100ms retry
+    setView({ page: "prices", tld: "harbor" });
+    await settle();
+    expect(policyCall).toBe(2);
+    expect(host.textContent).toContain("2.5%");
+    expect(host.textContent).not.toContain("Couldn’t check");
+
+    // 100ms retry -> call #3 returns 200 with null chain fields: STILL keeps 2.5% good policy shown and schedules 200ms retry
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(policyCall).toBe(3);
+    expect(host.textContent).toContain("2.5%");
+    expect(host.textContent).not.toContain("Couldn’t check");
+
+    // At +100ms (before 200ms growing pause) -> no premature retry
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(policyCall).toBe(3);
+
+    // At +200ms -> call #4 recovers with 5%
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(policyCall).toBe(4);
+    expect(host.textContent).toContain("5%");
+
+    // Open Premium -> call #2 fails 503: keeps dj.harbor good overrides shown and auto-retries at 100ms
+    setView({ page: "premium", tld: "harbor" });
+    await settle();
+    expect(overridesCall).toBe(2);
+    expect(host.textContent).toContain("dj.harbor");
+    expect(host.textContent).not.toContain("Couldn’t check");
+
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(overridesCall).toBe(3);
+    expect(host.textContent).toContain("recovered.harbor");
+  });
+
+  test("initial policy and overrides failures show Couldn’t check with Try again while auto-retrying until recovery", async () => {
+    vi.useFakeTimers();
+    let policyCall = 0;
+    let overridesCall = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        policyCall += 1;
+        if (policyCall === 1) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse(makePolicy({ royaltyBps: 250 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        overridesCall += 1;
+        if (overridesCall === 1) return jsonResponse({ error: "operator_read_unavailable" }, 503);
+        return jsonResponse(makeOverrides());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "prices", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(
+      () => <ManageTldsPage client={client} view={view()} onViewChange={setView} retryBaseMs={100} maxRetryMs={400} />,
+      host,
+    );
+    await settle();
+
+    // Initial policy failure shows Couldn’t check + Try again
+    expect(policyCall).toBe(1);
+    expect(host.textContent).toContain("Couldn’t check");
+    expect(findButtonByText(host, /^Try again$/u)).toBeTruthy();
+
+    // Auto-retry after 100ms recovers without user clicking Try again
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(policyCall).toBe(2);
+    expect(host.textContent).toContain("2.5%");
+
+    // Switch to premium -> initial overrides failure shows Couldn’t check + Try again, then auto-retries
+    setView({ page: "premium", tld: "harbor" });
+    await settle();
+    expect(overridesCall).toBe(1);
+    expect(host.textContent).toContain("Couldn’t check");
+    expect(findButtonByText(host, /^Try again$/u)).toBeTruthy();
+
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(overridesCall).toBe(2);
+    expect(host.textContent).toContain("dj.harbor");
   });
 });

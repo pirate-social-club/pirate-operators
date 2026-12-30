@@ -226,7 +226,7 @@ export const DEFAULT_MIN_CONFIRMATIONS = 6;
 const OVERRIDES_PAGE_LIMIT = 100;
 const MAX_OVERRIDES_RESTARTS = 3;
 const MAX_OVERRIDES_PAGES = 500;
-const MAX_TOKEN_DECIMALS = 36;
+const MAX_TOKEN_DECIMALS = 18;
 
 const RECORD_TYPES = new Set<string>(["TXT", "NS", "GLUE4", "GLUE6", "DS"]);
 const RECORD_STATUSES = new Set<string>(["ok", "wrong", "missing", "unknown"]);
@@ -978,9 +978,15 @@ export function formatShortAddress(address: string): string {
 }
 
 /** Map server policy response to PricePage props and TldPage price summary.
- * Returns null if decimals, length prices, or royalty cannot be formatted reliably. */
+ * Returns null if decimals, length prices, minFreeLabelLength, or royalty cannot be formatted reliably. */
 export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): MappedOperatorPolicy | null {
-  if (policy.paymentTokenDecimals === null || policy.lengthPrices === null) {
+  if (
+    policy.paymentTokenDecimals === null ||
+    policy.lengthPrices === null ||
+    policy.minFreeLabelLength === null ||
+    !Number.isInteger(policy.minFreeLabelLength) ||
+    policy.minFreeLabelLength < 1
+  ) {
     return null;
   }
   const royalty = formatRoyaltyPercent(policy.royaltyBps);
@@ -991,6 +997,7 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
     return null;
   }
 
+  const minFree = policy.minFreeLabelLength;
   const byLength = new Map<number, OperatorLengthPrice>();
   for (const tier of policy.lengthPrices) {
     byLength.set(tier.length, tier);
@@ -999,8 +1006,8 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
   const prices: NamePrice[] = [];
   const tier8 = byLength.get(8);
   if (
+    minFree > 8 ||
     policy.lengthPrices.length < 8 ||
-    policy.minFreeLabelLength !== 8 ||
     policy.distinctLongRenewals === true ||
     !tier8
   ) {
@@ -1015,6 +1022,12 @@ export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): Mappe
     const tier = byLength.get(len);
     if (!tier) {
       prices.push({ first: "0", varies: true });
+      continue;
+    }
+    if (len >= minFree) {
+      const renewal = formatTokenAmount(tier.annualRenewalPrice, policy.paymentTokenDecimals);
+      if (renewal === null) return null;
+      prices.push(renewal === "0" ? { first: "0" } : { first: "0", after: renewal });
       continue;
     }
     if (tier.primaryPrice === "not_for_sale") {
