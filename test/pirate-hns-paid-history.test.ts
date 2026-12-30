@@ -59,7 +59,7 @@ test("paid history follows only the original account, wallet, enrollment and can
       entranceLabel: () => "club", authenticate: session(both), ...options,
     });
     assert.ok(response);
-    return JSON.parse(await response.text());
+    return { ...JSON.parse(await response.text()), httpStatus: response.status };
   }
   const buy = (label: string, deadlineSeconds = 600) =>
     post("quote", { action: "buy", tld: "fleet", label, years: 1, signerWallet: memberA.address, deadlineSeconds });
@@ -196,6 +196,30 @@ test("paid history follows only the original account, wallet, enrollment and can
     assert.equal(missing.call, undefined);
     assert.equal(payments().get(quote.quoteId)!.progress.claimedPaymentTxHash, hash);
   }
+
+  // The entrance lookup can retire and even re-enroll the same TLD before quote creation.
+  const audit = new DatabaseSync(join(dir, "payments.sqlite"), { readOnly: true });
+  const quoteRaces = [];
+  try {
+    const count = audit.prepare("SELECT COUNT(*) AS total FROM member_payment_intent");
+    for (const reenroll of [false, true]) {
+      const before = Number(count.get()!.total);
+      const answer = await post("quote", {
+        action: "buy", tld: "fleet", label: "harbor", years: 1, signerWallet: memberA.address, deadlineSeconds: 1200,
+      }, { entranceLabel: () => {
+        retire();
+        if (reenroll) enroll();
+        return "club";
+      } });
+      quoteRaces.push([answer.httpStatus, answer.error, answer.quoteId !== undefined, answer.call !== undefined, Number(count.get()!.total) - before]);
+      if (!reenroll) enroll();
+    }
+  } finally { audit.close(); }
+  assert.deepEqual(quoteRaces, [
+    [409, "tld_retired", false, false, 0],
+    [409, "enrollment_changed", false, false, 0],
+  ]);
+
   // Retire after the initial enrollment read but before resume can return a call.
   const fresh = await buy("harbor", 1200);
   assert.equal(fresh.call.kind, "register");
