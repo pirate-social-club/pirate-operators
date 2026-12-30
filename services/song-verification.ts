@@ -187,9 +187,7 @@ export function songVerification(
     let ended = opening;
     held.inFlight = (held.inFlight ?? 0) + 1;
     if (held.inFlight === 1) {
-      const { promise, resolve } = Promise.withResolvers<void>();
-      held.settled = promise;
-      held.resolveSettled = resolve;
+      held.settled = new Promise<void>(resolve => { held.resolveSettled = resolve; });
     }
     if (opening) signal.addEventListener("abort", invalidate, { once: true });
     try {
