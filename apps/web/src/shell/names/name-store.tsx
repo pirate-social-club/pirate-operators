@@ -3,8 +3,13 @@
 import type { JSX } from "@solidjs/web";
 import { For, Show, createSignal, createUniqueId, untrack } from "solid-js";
 import { Button, IconPlus, Modal, ModalContent, ModalTitle } from "../../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { PageActions } from "../management/page-actions.tsx";
+import { nameText } from "./names-locale.ts";
+import { storeText, storeValue } from "./name-store-locale.ts";
 import { AmountInput, ChoiceRow, Group, Lines, NameField, Row, Rows, SheetMessage, focusSheet } from "./names-parts.tsx";
+
+const language = () => liveStatusLocaleAttrs(liveStatusLocale());
 
 export interface NameForSale {
   readonly name: string;
@@ -17,8 +22,8 @@ export interface NameForSale {
 function Refund(props: { amount?: string; disabled?: boolean; onCollect?: () => void }) {
   return (
     <Show when={props.amount}>
-      {(amount) => <Rows><Row label="Refund available" detail={amount()}
-        right={<Button size="sm" variant="outline" disabled={props.disabled} onClick={() => props.onCollect?.()}>Collect</Button>} /></Rows>}
+      {(amount) => <Rows><Row label={storeText("refundAvailable")} detail={storeValue(amount())}
+        right={<Button size="sm" variant="outline" disabled={props.disabled} onClick={() => props.onCollect?.()}>{storeText("collect")}</Button>} /></Rows>}
     </Show>
   );
 }
@@ -34,17 +39,17 @@ export function NamesForSale(props: {
   const [search, setSearch] = createSignal("");
   const found = () => props.names.filter((item) => item.name.includes(search().trim().toLowerCase()));
   return (
-    <>
+    <div {...language()} class="contents">
       <Refund amount={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
-      <NameField label="Search names" placeholder="Search names" value={search()} onInput={setSearch} />
-      <Group label="For sale">
-        <Rows label="Names for sale">
+      <NameField label={storeText("searchNames")} placeholder={storeText("searchNames")} value={search()} onInput={setSearch} />
+      <Group label={storeText("forSale")}>
+        <Rows label={storeText("namesForSale")}>
           <For each={found()}>
-            {(item) => <Row label={item.name} detail={item.detail} value={item.price} onOpen={() => props.onOpen(item.name)} />}
+            {(item) => <Row label={item.name} detail={item.detail} value={<bdi dir="ltr">{item.price}</bdi>} onOpen={() => props.onOpen(item.name)} />}
           </For>
         </Rows>
       </Group>
-    </>
+    </div>
   );
 }
 
@@ -70,10 +75,10 @@ export function BuyName(props: {
   const group = createUniqueId();
   const ready = () => props.tokens.some((token) => token.symbol === props.chosen && token.enough);
   return (
-    <>
+    <div {...language()} class="contents">
       <Lines lines={props.facts} />
-      <Group label="Pay on MegaETH">
-        <Rows label="Pay with">
+      <Group label={storeText("payOn", { network: "MegaETH" })}>
+        <Rows label={storeText("payWith")}>
           <For each={props.tokens}>
             {(token) => (
               <ChoiceRow
@@ -85,8 +90,8 @@ export function BuyName(props: {
                 left={<span class="size-10 shrink-0 overflow-hidden rounded-full">{token.icon}</span>}
                 right={
                   <span class="flex shrink-0 flex-col text-end">
-                    <span class="font-medium">{token.amount}</span>
-                    <span class="text-sm text-muted-foreground">{token.enough ? token.worth : "Not enough"}</span>
+                    <span class="font-medium"><bdi dir="ltr">{token.amount}</bdi></span>
+                    <span class="text-sm text-muted-foreground">{token.enough ? storeValue(token.worth) : nameText("notEnough")}</span>
                   </span>
                 }
                 onChoose={() => props.onChoose(token.symbol)}
@@ -96,13 +101,21 @@ export function BuyName(props: {
         </Rows>
       </Group>
       <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onBuy()}>Buy</Button>
+        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onBuy()}>{storeText("buy")}</Button>
       </PageActions>
-    </>
+    </div>
   );
 }
 
-/** One page for every kind of auction. The facts always say when money comes back. */
+const actions = {
+  Bid: "bid", Buy: "buy", "Get name": "getName", "Get refund": "getRefund", "Cancel auction": "cancelAuction",
+} as const;
+
+function actionLabel(action: keyof typeof actions | "Handles"): string {
+  return action === "Handles" ? nameText("handles") : storeText(actions[action]);
+}
+
+/** Facts, captions and results are supplied in the member's language. */
 export function NameAuction(props: {
   amount: string;
   caption: string;
@@ -116,19 +129,19 @@ export function NameAuction(props: {
   refundDisabled?: boolean;
   onRefund?: () => void;
   /** None once it has ended, except for whoever won. */
-  action?: "Bid" | "Buy" | "Get name" | "Get refund" | "Handles" | "Cancel auction";
+  action?: keyof typeof actions | "Handles";
   /** The money is not enough, or an earlier press is still running. */
   disabled?: boolean;
   onAction?: () => void;
 }) {
   return (
-    <>
+    <div {...language()} class="contents">
       <div class="flex flex-col items-center gap-1 py-10 text-center">
-        <p class="text-5xl font-semibold leading-[56px] tracking-[-0.025em]">{props.amount}</p>
+        <p class="text-5xl font-semibold leading-[56px] tracking-[-0.025em]"><bdi>{storeValue(props.amount)}</bdi></p>
         <p class="text-muted-foreground">{props.caption}</p>
       </div>
       <Show when={props.outbid}>
-        {(line) => <div role="status"><Rows><Row label="You were outbid" detail={line()} /></Rows></div>}
+        {(line) => <div role="status"><Rows><Row label={storeText("outbid")} detail={line()} /></Rows></div>}
       </Show>
       <Show when={props.result}>
         {(result) => <div role="status"><Rows><Row label={result().label} detail={result().detail} /></Rows></div>}
@@ -139,37 +152,41 @@ export function NameAuction(props: {
         {(action) => (
           <PageActions>
             <Button size="lg" variant={action() === "Cancel auction" ? "outline" : undefined} class="w-full md:w-auto md:px-7"
-              disabled={props.disabled} onClick={() => props.onAction?.()}>{action()}</Button>
+              disabled={props.disabled} onClick={() => props.onAction?.()}>{actionLabel(action())}</Button>
           </PageActions>
         )}
       </Show>
-    </>
+    </div>
   );
 }
 
-const BUYING = {
-  waiting: { kind: "waiting", title: "Buying…" },
-  done: { kind: "done", line: "It’s yours." },
-  late: { kind: "failed", title: "Too late", line: "Someone else bought it. You paid nothing." },
-  failed: { kind: "failed", title: "Couldn’t buy", line: "You paid nothing." },
-} as const;
+type BuyingPhase = "waiting" | "done" | "late" | "failed";
+
+function receipt(phase: BuyingPhase, name: string) {
+  switch (phase) {
+    case "waiting": return { kind: "waiting", title: storeText("buying"), line: name } as const;
+    case "done": return { kind: "done", title: name, line: storeText("purchased") } as const;
+    case "late": return { kind: "failed", title: storeText("tooLate"), line: storeText("boughtByAnother") } as const;
+    case "failed": return { kind: "failed", title: storeText("buyFailed"), line: name } as const;
+  }
+}
 
 /** After Buy: waiting, bought, somebody was faster, or it failed. */
 export function BuyingSheet(props: {
   open: boolean;
   name: string;
-  phase: keyof typeof BUYING;
+  phase: BuyingPhase;
   /** Stories only. */
   forceMobile?: boolean;
   onRetry: () => void;
   onClose: () => void;
 }) {
-  const now = (): { kind: "waiting" | "done" | "failed"; title?: string; line?: string } => BUYING[props.phase];
+  const now = () => receipt(props.phase, props.name);
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
-      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet}
+      <ModalContent {...language()} mobileSide="bottom" hideCloseButtonOnMobile onOpenAutoFocus={focusSheet}
         class="flex min-h-[252px] w-full max-w-[440px] flex-col justify-center px-5 py-8 outline-none max-md:max-w-none">
-        <SheetMessage kind={now().kind} title={now().title ?? props.name} line={now().line ?? props.name}
+        <SheetMessage kind={now().kind} title={now().title} line={now().line}
           onRetry={props.phase === "failed" ? () => props.onRetry() : undefined} onClose={() => props.onClose()} />
       </ModalContent>
     </Modal>
@@ -179,12 +196,14 @@ export function BuyingSheet(props: {
 /** The moderator's auctions on one TLD. */
 export function AuctionList(props: { auctions: readonly NameForSale[]; onOpen: (name: string) => void; onAdd: () => void }) {
   return (
-    <Rows label="Auctions">
-      <For each={props.auctions}>
-        {(item) => <Row label={item.name} detail={item.detail} value={item.price} onOpen={() => props.onOpen(item.name)} />}
-      </For>
-      <Row label="New auction" left={<IconPlus class="mx-0.5 size-5 shrink-0" />} noArrow onOpen={() => props.onAdd()} />
-    </Rows>
+    <div {...language()} class="contents">
+      <Rows label={storeText("auctions")}>
+        <For each={props.auctions}>
+          {(item) => <Row label={item.name} detail={item.detail} value={<bdi dir="ltr">{item.price}</bdi>} onOpen={() => props.onOpen(item.name)} />}
+        </For>
+        <Row label={storeText("newAuction")} left={<IconPlus class="mx-0.5 size-5 shrink-0" />} noArrow onOpen={() => props.onAdd()} />
+      </Rows>
+    </div>
   );
 }
 
@@ -204,16 +223,16 @@ export function BidSheet(props: {
   const ready = () => Number(bid()) >= props.least && Number(bid()) <= props.most;
   return (
     <Modal open={props.open} forceMobile={props.forceMobile} onOpenChange={(open) => { if (!open) props.onClose(); }}>
-      <ModalContent mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
-        <ModalTitle class="text-start text-xl font-semibold leading-7">Bid on <bdi>{props.name}</bdi></ModalTitle>
+      <ModalContent {...language()} mobileSide="bottom" hideCloseButtonOnMobile class="flex w-full max-w-[440px] flex-col gap-5 px-5 py-8 max-md:max-w-none">
+        <ModalTitle class="text-start text-xl font-semibold leading-7">{storeText("bidOn", { name: props.name })}</ModalTitle>
         <form class="flex flex-col gap-5" onSubmit={(event) => { event.preventDefault(); if (ready()) props.onBid(bid()); }}>
           <div class="flex flex-col gap-1.5">
             <Rows framed>
-              <Row label="Amount" detail={`${props.available} available`} right={<AmountInput label="Amount, USDm" dollar value={bid()} onInput={setBid} />} />
+              <Row label={storeText("amount")} detail={storeText("available", { amount: props.available })} right={<AmountInput label={storeText("amountToken", { token: "USDm" })} dollar value={bid()} onInput={setBid} />} />
             </Rows>
-            <p class="text-muted-foreground">At least ${props.least}.</p>
+            <p class="text-muted-foreground">{storeText("minimum", { amount: `$${props.least}` })}</p>
           </div>
-          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>Bid</Button>
+          <Button size="lg" type="submit" class="w-full" disabled={!ready()}>{storeText("bid")}</Button>
         </form>
       </ModalContent>
     </Modal>
@@ -221,11 +240,11 @@ export function BidSheet(props: {
 }
 
 export type AuctionKind = "highest" | "drops" | "sealed";
-const KINDS: readonly { kind: AuctionKind; label: string; detail: string }[] = [
-  { kind: "highest", label: "Highest bid wins", detail: "Others get their money back right away" },
-  { kind: "drops", label: "Price drops until sold", detail: "The first to buy gets it" },
-  { kind: "sealed", label: "Sealed bids", detail: "Others get their money back at the end" },
-];
+const KINDS = [
+  { kind: "highest", label: "highestWins", detail: "refundMayNeedCollection" },
+  { kind: "drops", label: "drops", detail: "firstBuyer" },
+  { kind: "sealed", label: "sealed", detail: "hiddenBids" },
+] as const;
 
 export interface NewAuctionTerms {
   readonly kind: AuctionKind;
@@ -259,39 +278,39 @@ export function NewAuction(props: {
     && (kind() !== "drops" || (Number(lowest()) > 0 && Number(lowest()) <= Number(start())));
   const [days, setDays] = createSignal("7");
   return (
-    <>
+    <div {...language()} class="contents">
       <div class="flex flex-col gap-1.5">
-        <span aria-hidden="true" class="font-medium">Username</span>
-        <NameField label="Username" placeholder="name" value={label()} tld={props.tld} invalid={!!props.problem} describedBy={props.problem ? id : undefined}
+        <span aria-hidden="true" class="font-medium">{storeText("username")}</span>
+        <NameField label={storeText("username")} placeholder={storeText("namePlaceholder")} value={label()} tld={props.tld} invalid={!!props.problem} describedBy={props.problem ? id : undefined}
           onInput={(next) => { setLabel(next); props.onLabel?.(next); }} />
         <Show when={props.problem}>{(line) => <p id={id} role="alert" class="text-destructive-text">{line()}</p>}</Show>
       </div>
       <Show when={kinds().length > 1}>
-        <Group label="Type">
-          <Rows label="Type">
+        <Group label={storeText("type")}>
+          <Rows label={storeText("type")}>
             <For each={kinds()}>
               {(item) => (
-                <ChoiceRow group={group} label={item.label} detail={item.detail} checked={item.kind === kind()}
+                <ChoiceRow group={group} label={storeText(item.label)} detail={storeText(item.detail)} checked={item.kind === kind()}
                   onChoose={() => setKind(item.kind)} />
               )}
             </For>
           </Rows>
         </Group>
       </Show>
-      <Group label="In $USDm">
+      <Group label={storeText("inToken", { token: "$USDm" })}>
         <Rows>
-          <Row label="Starts at" right={<AmountInput label="Starts at, USDm" dollar value={start()} onInput={setStart} />} />
+          <Row label={storeText("startsAt")} right={<AmountInput label={storeText("startsAtToken", { token: "USDm" })} dollar value={start()} onInput={setStart} />} />
           <Show when={kind() === "drops"}>
-            <Row label="Lowest price" right={<AmountInput label="Lowest price, USDm" dollar value={lowest()} onInput={setLowest} />} />
+            <Row label={storeText("lowestPrice")} right={<AmountInput label={storeText("lowestPriceToken", { token: "USDm" })} dollar value={lowest()} onInput={setLowest} />} />
           </Show>
         </Rows>
       </Group>
       <Rows>
-        <Row label="Days" right={<AmountInput label="Days" value={days()} onInput={setDays} />} />
+        <Row label={storeText("days")} right={<AmountInput label={storeText("days")} value={days()} onInput={setDays} />} />
       </Rows>
       <PageActions>
-        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onStart({ kind: kind(), label: label().trim(), start: start(), days: days(), ...(kind() === "drops" ? { lowest: lowest() } : {}) })}>Start</Button>
+        <Button size="lg" class="w-full md:w-auto md:px-7" disabled={!ready()} onClick={() => props.onStart({ kind: kind(), label: label().trim(), start: start(), days: days(), ...(kind() === "drops" ? { lowest: lowest() } : {}) })}>{storeText("start")}</Button>
       </PageActions>
-    </>
+    </div>
   );
 }

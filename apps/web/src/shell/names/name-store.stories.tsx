@@ -5,6 +5,9 @@ import { expect, userEvent, within } from "storybook/test";
 import { TokenETH } from "../../design-system.ts";
 import { ManagementShell, type ManagementSection } from "../management/management-shell.tsx";
 import { AuctionList, BidSheet, BuyName, BuyingSheet, NameAuction, NamesForSale, NewAuction, type NameForSale } from "./name-store.tsx";
+import { inArabic } from "../../../test/story-language.ts";
+import { nameDay, nameText } from "./names-locale.ts";
+import { daysLeft, endsIn, storeText as t, storeValue } from "./name-store-locale.ts";
 import { NamesPage } from "./names-parts.tsx";
 import harborCoin from "./pictures/harbor-coin.svg";
 import usdm from "./pictures/usdm.svg";
@@ -16,32 +19,36 @@ const meta = {
     layout: "fullscreen",
     viewport: { options: { phone: { name: "Phone", styles: { width: "390px", height: "844px" } } } },
     docs: { description: { component:
-      "Paper Names/Store. Later, after free names work. Made-up prices; no wallet, contract or payment runs here. Every auction says when the money comes back." } },
+      "Paper Names/Store. Later, after free names work. Made-up prices; no wallet, contract or payment runs here." } },
   },
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-const NAMES: readonly NameForSale[] = [
+const names = (): readonly NameForSale[] => [
   { name: "dj.harbor", price: "$250" },
-  { name: "echo.harbor", price: "$120", detail: "Auction, 2 days left" },
+  { name: "echo.harbor", price: "$120", detail: t("auctionLeft", { remaining: daysLeft(2) }) },
   { name: "radio.harbor", price: "$90" },
   { name: "tide.lights", price: "$60" },
 ];
-const RENEWAL = ["Renewal", "$25 per year"] as const;
-const PAID_IN = ["Paid in", "$USDm"] as const;
+const renewal = (price = "$25") => [t("renewal"), t("annual", { price })] as const;
+const paidIn = () => [nameText("paidIn"), storeValue("$USDm")] as const;
+const endDate = (day = 30) => [t("ended"), nameDay(Date.UTC(2026, 11, day))] as const;
+const expires = (day = 28) => [nameText("expires"), nameDay(Date.UTC(2027, 11, day))] as const;
+const insufficient = () => ({ label: t("insufficientToken", { token: "$USDm" }), detail: t("yourBalance", { amount: "$60" }) });
+const outbidTerms = () => [t("outbidCondition"), t("refundMayNeedCollection")] as const;
 const image = (src: string) => <img src={src} alt="" class="size-full" />;
 const tokens = () => [
   { symbol: "$USDm", amount: "25", worth: "$25.00", enough: true, icon: image(usdm) },
   { symbol: "$ETH", amount: "0.0164", worth: "$25.00", enough: false, icon: <TokenETH class="size-full" /> },
-  { symbol: "$HARBOR", note: "10% off", amount: "22M", worth: "$22.50", enough: true, icon: image(harborCoin) },
+  { symbol: "$HARBOR", note: t("discount", { rate: "10%" }), amount: "22M", worth: "$22.50", enough: true, icon: image(harborCoin) },
 ];
 
 function Buy(props: { name: string }) {
   const [token, setToken] = createSignal("$USDm");
   return (
     <NamesPage title={props.name} onBack={() => {}}>
-      <BuyName facts={[["Expires", "28 Dec 2027"], RENEWAL]} tokens={tokens()} chosen={token()} onChoose={setToken} onBuy={() => {}} />
+      <BuyName facts={[expires(), renewal()]} tokens={tokens()} chosen={token()} onChoose={setToken} onBuy={() => {}} />
     </NamesPage>
   );
 }
@@ -51,11 +58,11 @@ function Highest(props: { bidding?: boolean; outbid?: boolean }) {
   const [open, setOpen] = createSignal(start.bidding);
   const [top, setTop] = createSignal(start.outbid ? 140 : 120);
   const [bids, setBids] = createSignal(start.outbid ? 11 : 9);
-  const [outbid, setOutbid] = createSignal(start.outbid ? "$130 is back in your wallet" : undefined);
+  const [outbid, setOutbid] = createSignal(start.outbid ? t("returnedToWallet", { amount: "$130" }) : undefined);
   return (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount={"$" + top()} caption="Highest bid" outbid={outbid()} action="Bid" onAction={() => setOpen(true)}
-        facts={[["Bids", String(bids())], ["Ends in", start.outbid ? "1 day" : "2 days"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
+      <NameAuction amount={"$" + top()} caption={t("highestBid")} outbid={outbid()} action="Bid" onAction={() => setOpen(true)}
+        facts={[[t("bids"), String(bids())], [t("endsIn"), endsIn(start.outbid ? 1 : 2, "day")], outbidTerms(), renewal(), paidIn()]} />
       <BidSheet open={open()} name="echo.harbor" least={top() + 5} most={412.4} available="$412.40" onClose={() => setOpen(false)}
         onBid={(amount) => { setTop(Number(amount)); setBids((count) => count + 1); setOutbid(undefined); setOpen(false); }} />
     </NamesPage>
@@ -65,8 +72,8 @@ function Highest(props: { bidding?: boolean; outbid?: boolean }) {
 function Store() {
   const [open, setOpen] = createSignal<string | null>(null);
   return <>{open() === null
-    ? <NamesPage title="Names" onBack={() => {}}>
-        <NamesForSale names={NAMES} onOpen={setOpen} />
+    ? <NamesPage title={t("names")} onBack={() => {}}>
+        <NamesForSale names={names()} onOpen={setOpen} />
       </NamesPage>
     : open() === "echo.harbor" ? <Highest /> : <Buy name={open()!} />}</>;
 }
@@ -87,7 +94,7 @@ export const NotEnough: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => (
     <NamesPage title="a.harbor" onBack={() => {}}>
-      <BuyName facts={[["Expires", "28 Dec 2027"], ["Renewal", "$1,000 per year"]]} chosen="$USDm" onChoose={() => {}} onBuy={() => {}}
+      <BuyName facts={[expires(), renewal("$1,000")]} chosen="$USDm" onChoose={() => {}} onBuy={() => {}}
         tokens={[{ symbol: "$USDm", amount: "500", worth: "$500.00", enough: false, icon: image(usdm) }]} />
     </NamesPage>
   ),
@@ -121,18 +128,18 @@ export const PriceDrops: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount="$340" caption="Price now" action="Buy" onAction={() => {}}
-        facts={[["In 2 hours", "$300"], ["Lowest price", "$20"], ["If you’re too late", "You pay nothing"], RENEWAL, PAID_IN]} />
+      <NameAuction amount="$340" caption={t("priceNow")} action="Buy" onAction={() => {}}
+        facts={dropFacts()} />
     </NamesPage>
   ),
 };
-const DROP_FACTS = [["In 2 hours", "$300"], ["Lowest price", "$20"], ["If you’re too late", "You pay nothing"], RENEWAL, PAID_IN] as const;
+const dropFacts = () => [[t("inTwoHours"), storeValue("$300")], [t("lowestPrice"), storeValue("$20")], [t("tooLateCondition"), t("checkPurchase")], renewal(), paidIn()] as const;
 function Dropping(props: { phase: "waiting" | "done" | "late" | "failed" }) {
   const [open, setOpen] = createSignal(true);
   const [phase, setPhase] = createSignal(untrack(() => props.phase));
   return (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount="$340" caption="Price now" action="Buy" facts={DROP_FACTS} onAction={() => { setPhase("waiting"); setOpen(true); }} />
+      <NameAuction amount="$340" caption={t("priceNow")} action="Buy" facts={dropFacts()} onAction={() => { setPhase("waiting"); setOpen(true); }} />
       <BuyingSheet open={open()} name="echo.harbor" phase={phase()} onRetry={() => setPhase("waiting")} onClose={() => setOpen(false)} />
     </NamesPage>
   );
@@ -152,41 +159,41 @@ function Ended(props: { amount: string; caption: string; facts: readonly (readon
   );
 }
 export const Won: Story = { name: "Auction ended: you won", globals: phone, render: () => (
-  <Ended won amount="$160" caption="You won" facts={[["Bids", "14"], ["Expires", "30 Dec 2027"], RENEWAL, PAID_IN]} />) };
+  <Ended won amount="$160" caption={t("won")} facts={[[t("bids"), "14"], expires(30), renewal(), paidIn()]} />) };
 export const Lost: Story = { name: "Auction ended: somebody else won", globals: phone, render: () => (
-  <Ended amount="$160" caption="Sold" result={{ label: "You were outbid", detail: "$140 is back in your wallet" }} facts={[["Bids", "14"], ["Ended", "30 Dec 2026"]]} />) };
+  <Ended amount="$160" caption={t("sold")} result={{ label: t("outbid"), detail: t("returnedToWallet", { amount: "$140" }) }} facts={[[t("bids"), "14"], endDate()]} />) };
 export const NotSold: Story = { name: "Auction ended: not sold", globals: phone, render: () => (
-  <Ended amount="$20" caption="Not sold" facts={[["Ended", "30 Dec 2026"]]} />) };
+  <Ended amount="$20" caption={t("unsold")} facts={[endDate()]} />) };
 export const Stopped: Story = { name: "Auction ended: cancelled", globals: phone, render: () => (
-  <Ended amount="$140" caption="Cancelled" result={{ label: "Your bid came back", detail: "$140 is back in your wallet" }} facts={[["Bids", "11"], ["Ended", "30 Dec 2026"]]} />) };
+  <Ended amount="$140" caption={t("cancelled")} result={{ label: t("bidReturned"), detail: t("returnedToWallet", { amount: "$140" }) }} facts={[[t("bids"), "11"], endDate()]} />) };
 export const DropNotEnough: Story = { name: "Auction: not enough money", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$340" caption="Price now" action="Buy" disabled facts={DROP_FACTS} result={{ label: "Not enough $USDm", detail: "You have $60" }} />
+    <NameAuction amount="$340" caption={t("priceNow")} action="Buy" disabled facts={dropFacts()} result={insufficient()} />
   </NamesPage>) };
 export const LastMinutes: Story = { name: "Auction: last minutes", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption="Highest bid" action="Bid"
-      facts={[["Bids", "11"], ["Ends in", "8 minutes"], ["After a new bid", "10 minutes left"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
+    <NameAuction amount="$140" caption={t("highestBid")} action="Bid"
+      facts={[[t("bids"), "11"], [t("endsIn"), endsIn(8, "minute")], [t("afterBid"), t("tenMinutesLeft")], outbidTerms(), renewal(), paidIn()]} />
   </NamesPage>) };
 export const GetName: Story = { name: "Auction ended: get your name", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption="You won" action="Get name" facts={[["Get it by", "7 Jan 2027"], ["After that", "Money back"], RENEWAL, PAID_IN]} />
+    <NameAuction amount="$140" caption={t("won")} action="Get name" facts={[[t("getBy"), nameDay(Date.UTC(2027, 0, 7))], [t("afterThat"), t("checkRefund")], renewal(), paidIn()]} />
   </NamesPage>) };
 export const NotCollected: Story = { name: "Auction ended: winner gets a refund", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption="Not sold" action="Get refund" facts={[PAID_IN, ["Ended", "31 Dec 2026"]]} />
+    <NameAuction amount="$140" caption={t("unsold")} action="Get refund" facts={[paidIn(), endDate(31)]} />
   </NamesPage>) };
 export const RefundInList: Story = { name: "Names for sale: refund to collect", globals: phone, render: () => (
-  <NamesPage title="Names" onBack={() => {}}><NamesForSale names={NAMES} refund="$130" onOpen={() => {}} /></NamesPage>) };
+  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={names()} refund="$130" onOpen={() => {}} /></NamesPage>) };
 export const BidTooHigh: Story = { name: "Auction: not enough for a bid", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption="Highest bid" action="Bid" disabled result={{ label: "Not enough $USDm", detail: "You have $60" }}
-      facts={[["Bids", "11"], ["Ends in", "1 day"], ["If you’re outbid", "Money back right away"], RENEWAL, PAID_IN]} />
+    <NameAuction amount="$140" caption={t("highestBid")} action="Bid" disabled result={insufficient()}
+      facts={[[t("bids"), "11"], [t("endsIn"), endsIn(1, "day")], outbidTerms(), renewal(), paidIn()]} />
   </NamesPage>) };
 export const RefundWaiting: Story = { name: "Auction: outbid, refund to collect", globals: phone, render: () => (
   <NamesPage title="echo.harbor" onBack={() => {}}>
-    <NameAuction amount="$140" caption="Highest bid" refund="$130" action="Bid"
-      facts={[["Bids", "11"], ["Ends in", "1 day"], RENEWAL, PAID_IN]} />
+    <NameAuction amount="$140" caption={t("highestBid")} refund="$130" action="Bid"
+      facts={[[t("bids"), "11"], [t("endsIn"), endsIn(1, "day")], renewal(), paidIn()]} />
   </NamesPage>),
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
@@ -197,8 +204,8 @@ export const Sealed: Story = {
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => (
     <NamesPage title="echo.harbor" onBack={() => {}}>
-      <NameAuction amount="9 bids" caption="Hidden until 30 Dec" action="Bid" onAction={() => {}}
-        facts={[["Lowest bid", "$20"], ["Ends in", "2 days"], ["If you lose", "Money back on 30 Dec"], RENEWAL, PAID_IN]} />
+      <NameAuction amount={t("bidCount", { count: "9" })} caption={t("hiddenUntil", { date: nameDay(Date.UTC(2026, 11, 30), false) })} action="Bid" onAction={() => {}}
+        facts={[[t("lowestBid"), storeValue("$20")], [t("endsIn"), endsIn(2, "day")], [t("ifLost"), t("checkRefund")], renewal(), paidIn()]} />
     </NamesPage>
   ),
 };
@@ -207,32 +214,38 @@ export const StartAuction: Story = {
   name: "For the moderator: new auction",
   globals: { viewport: { value: "phone", isRotated: false } },
   render: () => (
-    <ManagementShell communityId="harbor-collective" communityName="Harbor Collective" active={USERNAMES} title="New auction"
-      groups={[{ label: "Community", items: [{ id: USERNAMES, label: "Usernames" }] }]}
-      onSection={() => {}} onBack={() => {}} onExit={() => {}}>
-      <NewAuction tld="harbor" label="echo" onStart={() => {}} />
-    </ManagementShell>
+    <Manage title={t("newAuction")}><NewAuction tld="harbor" label="echo" onStart={() => {}} /></Manage>
   ),
 };
 function Manage(props: { title: string; children: JSX.Element }) {
   return (
     <ManagementShell communityId="harbor-collective" communityName="Harbor Collective" active={USERNAMES} title={props.title}
-      groups={[{ label: "Community", items: [{ id: USERNAMES, label: "Usernames" }] }]}
+      groups={[{ label: t("community"), items: [{ id: USERNAMES, label: t("usernames") }] }]}
       onSection={() => {}} onBack={() => {}} onExit={() => {}}>{props.children}</ManagementShell>
   );
 }
 export const StartDropping: Story = { name: "For the moderator: new auction, price drops", globals: phone, render: () => (
-  <Manage title="New auction"><NewAuction kind="drops" tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+  <Manage title={t("newAuction")}><NewAuction kind="drops" tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
 export const OnlyDropping: Story = { name: "For the moderator: only the price can drop", globals: phone, render: () => (
-  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
+  <Manage title={t("newAuction")}><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
 export const TakenName: Story = { name: "For the moderator: the name is taken", globals: phone, render: () => (
-  <Manage title="New auction"><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="nightowls" problem="Taken" onStart={() => {}} /></Manage>) };
+  <Manage title={t("newAuction")}><NewAuction kind="drops" kinds={["drops"]} tld="harbor" label="nightowls" problem={nameText("markTaken")} onStart={() => {}} /></Manage>) };
 export const Auctions: Story = { name: "For the moderator: auctions", globals: phone, render: () => (
-  <Manage title="Auctions"><AuctionList onOpen={() => {}} onAdd={() => {}} auctions={[
-    { name: "echo.harbor", price: "$340", detail: "Price drops, 2 days left" },
-    { name: "wave.harbor", price: "$120", detail: "Highest bid, 5 days left" },
-    { name: "salt.harbor", price: "$20", detail: "Not sold" },
+  <Manage title={t("auctions")}><AuctionList onOpen={() => {}} onAdd={() => {}} auctions={[
+    { name: "echo.harbor", price: "$340", detail: t("dropsLeft", { remaining: daysLeft(2) }) },
+    { name: "wave.harbor", price: "$120", detail: t("highestLeft", { remaining: daysLeft(5) }) },
+    { name: "salt.harbor", price: "$20", detail: t("unsold") },
   ]} /></Manage>) };
 export const OwnAuction: Story = { name: "For the moderator: one auction", globals: phone, render: () => (
-  <Manage title="echo.harbor"><NameAuction amount="$340" caption="Price now" action="Cancel auction" onAction={() => {}}
-    facts={[["Lowest price", "$20"], ["Ends in", "2 days"], RENEWAL, PAID_IN]} /></Manage>) };
+  <Manage title="echo.harbor"><NameAuction amount="$340" caption={t("priceNow")} action="Cancel auction" onAction={() => {}}
+    facts={[[t("lowestPrice"), storeValue("$20")], [t("endsIn"), endsIn(2, "day")], renewal(), paidIn()]} /></Manage>) };
+
+const arabic = { globals: { ...phone, locale: "ar", direction: "rtl" }, beforeEach: inArabic } as const;
+export const ArabicStore: Story = { ...arabic, name: "Arabic: names for sale", render: () => <Store /> };
+export const ArabicRefund: Story = { ...arabic, name: "Arabic: refund with no listings", render: () => (
+  <NamesPage title={t("names")} onBack={() => {}}><NamesForSale names={[]} refund="$130" onOpen={() => {}} /></NamesPage>) };
+export const ArabicBid: Story = { ...arabic, name: "Arabic: placing a bid", render: () => <Highest bidding /> };
+export const ArabicOutbid: Story = { ...arabic, name: "Arabic: outbid", render: () => <Highest outbid /> };
+export const ArabicBuy: Story = { ...arabic, name: "Arabic: buying a name", render: () => <Buy name="tidal.harbor" /> };
+export const ArabicAuction: Story = { ...arabic, name: "Arabic: new auction", render: () => (
+  <Manage title={t("newAuction")}><NewAuction kind="drops" tld="harbor" label="echo" onStart={() => {}} /></Manage>) };
