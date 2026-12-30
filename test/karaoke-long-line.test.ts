@@ -75,7 +75,7 @@ async function timedSong(lasting: Record<number, number>) {
   const alignment: SimulatedAlignment = { ...DEFAULT_ALIGNMENT, lasting };
   const live = await karaokeLive({
     evm,
-    now: 1800000000,
+    now: Math.max(1800000000, Math.floor(Date.now() / 1000)),
     streams: [],
     alignment,
     stemMs: STEM_MS,

@@ -27,7 +27,7 @@ const sung = firstSongFixture.lyrics.lines.filter(
 ) as { lineId: string; text: string }[];
 
 test("authenticated instrumental playback serves exact byte ranges and rejects invalid ranges", async () => {
-  const live = await karaokeLive({ evm, now: 1800000000, streams: [] });
+  const live = await karaokeLive({ evm, now: Math.max(1800000000, Math.floor(Date.now() / 1000)), streams: [] });
   try {
     const {
       instrumental: { bytes: instrumental },
@@ -114,7 +114,7 @@ for (const mode of ["words", "characters", "unbound"] as const) {
   test(`one signed alignment times every published line (${mode} provider response)`, async () => {
     const live = await karaokeLive({
       evm,
-      now: 1800000000,
+      now: Math.max(1800000000, Math.floor(Date.now() / 1000)),
       streams: [],
       alignment: {
         mode,
@@ -196,7 +196,7 @@ for (const mode of ["words", "characters", "unbound"] as const) {
 }
 
 test("only the controller's unexpired request for the current lyrics and vocal buys alignment", async () => {
-  const live = await karaokeLive({ evm, now: 1800000000, streams: [] });
+  const live = await karaokeLive({ evm, now: Math.max(1800000000, Math.floor(Date.now() / 1000)), streams: [] });
   try {
     await live.publish();
     const stranger = privateKeyToAccount(`0x${"14".repeat(32)}`);
@@ -231,7 +231,7 @@ test("only the controller's unexpired request for the current lyrics and vocal b
 test("without Pirate's provider key alignment is unavailable and nothing is sent", async () => {
   const live = await karaokeLive({
     evm,
-    now: 1800000000,
+    now: Math.max(1800000000, Math.floor(Date.now() / 1000)),
     streams: [],
     providerKey: null,
   });
@@ -249,7 +249,7 @@ test("without Pirate's provider key alignment is unavailable and nothing is sent
 });
 
 test("configuring a records successor keeps songs from earlier public configurations readable", async () => {
-  const live = await karaokeLive({ evm, now: 1800000000, streams: [] });
+  const live = await karaokeLive({ evm, now: Math.max(1800000000, Math.floor(Date.now() / 1000)), streams: [] });
   try {
     await live.publish();
     const previous = structuredClone(live.config);

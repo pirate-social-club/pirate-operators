@@ -276,7 +276,7 @@ test("communityNotificationsApi exposes fee_balance_low only to controller and s
   const runtime = await communityRuntime({ installed: true });
   try {
     const db = runtime.db;
-    const now = Date.UTC(2026, 11, 30, 9, 0, 0);
+    const now = Date.now();
     const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
 
     await checkOwnerFeeBalances({
