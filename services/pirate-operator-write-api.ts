@@ -50,11 +50,11 @@ function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: numbe
   const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
   const code = error instanceof WriteIssue ? error.status : 503;
   const resolvedDecimals = paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals;
-  // A source outage can still return stored details with HTTP 503. Only a
-  // verified settings checkpoint can turn a later policy issue into success.
-  const outage = error instanceof V4RegistryError && error.code === "rpc_error";
-  if (plan && code !== 403 && (verified || outage || plan.intent.gift) && completed(plan)) {
-    return json({ status: "complete", planId: plan.planId, scope: plan.scope,
+  // Clients act on the body even on HTTP 503. Retain the saved details
+  // during an outage without acknowledging the settings transaction.
+  const canComplete = !!plan?.intent.gift || (verified && code !== 503);
+  if (plan && code !== 403 && (canComplete || code === 503) && completed(plan)) {
+    return json({ status: canComplete ? "complete" : "waiting", planId: plan.planId, scope: plan.scope,
       ...(resolvedDecimals !== undefined
         ? {
             paymentTokenDecimals: resolvedDecimals,
