@@ -3,7 +3,7 @@
 // provides an atomic SQLite/D1 storage adapter with schema bootstrap for
 // `schema/pirate-name-claims-v4.sql`, explicit typed configuration validation,
 // asymmetric Ed25519 per-community bearer authentication, and graceful shutdown.
-import { mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -43,6 +43,10 @@ import {
   type SyncHoldingsIndexResult,
 } from "../packages/community-names/holdings-indexer.ts";
 import {
+  assertActiveReader, installClaimsBarrier, isRetiredBucket, retireMaskedBucket,
+} from "../packages/community-names/restore-hold.ts";
+import {
+  assertClaimsDbScopeMatches,
   assertClaimsSchemaUpToDate,
   ensureClaimsDbScopeBound,
   listStoredTlds,
@@ -1467,17 +1471,33 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     }
   }
 
+  const fileExists = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
+  const allowNew = !fileBackedClaimsDbPath || !fileExists(fileBackedClaimsDbPath);
+  if (fileBackedClaimsDbPath && allowNew) {
+    const siblings = [policyDbPath, resolvedOperatorWriteOpts?.plansDbPath, resolvedMemberPaymentOpts?.dbPath,
+      resolvedFallingAuctionOpts?.dbPath, resolvedHighestBidAuctionOpts?.dbPath];
+    const remnants = (path: string) => ["-wal", "-shm", "-journal"].some(suffix => fileExists(path + suffix));
+    if (remnants(fileBackedClaimsDbPath) || siblings.some(path => path && (fileExists(path) || remnants(path)))) {
+      throw new Error("missing_claims_db");
+    }
+  }
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
   const db = options.db ?? ownedSqlite!.db;
   try {
-    await bootstrapClaimsSchema(db);
-    // Review-13 point 6: durably bind & verify (communityId, chainId, registry, deploymentBlock)
-    // at process startup, refusing to start immediately on any mismatch.
-    await ensureClaimsDbScopeBound(
-      db,
-      { communityId: config.authorization.communityId, ...dbScope },
-      options.nowMs?.() ?? Date.now(),
-    );
+    const expected = { communityId: config.authorization.communityId, ...dbScope,
+      deploymentBlock: String(dbScope.deploymentBlock) };
+    const installation = await installClaimsBarrier(db, expected, allowNew, loadClaimsSchemaStatements(), async () => {
+      await assertClaimsSchemaUpToDate(db);
+      if (!await assertClaimsDbScopeMatches(db, expected)) throw new Error("claims_scope_unbound");
+    }, options.nowMs?.() ?? Date.now());
+    const requireActive = async () => {
+      if (!await installation.isActive()) throw new Error("restore_hold");
+    };
+    const requireDispatch = async () => {
+      try { await requireActive(); } catch {
+        throw new PirateClaimServiceError("service_unavailable", 503, "restore_hold");
+      }
+    };
     const authenticate =
       options.authenticate ??
       (config.auth
@@ -1602,17 +1622,32 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         timing: config.timing,
         gas: entryCfg.gas ?? config.gas,
         blockNewReservations: overrides?.blockNewReservations,
-        beforeGasReservation: checkLegacyRecovery,
+        async beforeGasReservation() {
+          await requireDispatch();
+          if (await isRetiredBucket(db, (entryCfg.gas ?? config.gas).budgetBucket)) {
+            throw new PirateClaimServiceError("service_unavailable", 503, "budget_retired");
+          }
+          await checkLegacyRecovery();
+        },
         onGasReserved: allowance.inspect,
-        signGrant,
+        async signGrant(data) {
+          await requireDispatch();
+          return signGrant(data);
+        },
         submitterAddress,
-        signSubmitterTx,
+        async signSubmitterTx(tx) {
+          await requireDispatch();
+          return signSubmitterTx(tx);
+        },
         ...(entryCfg.specialNameRules ? { specialNameRules: entryCfg.specialNameRules } : {}),
         ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
         onClaimConfirmedOrChoiceSaved: () => {
           triggerHoldingsSync(true);
         },
-        canDispatchRecovery: (): boolean => retiringTld !== normalizedTld && servicesMap.get(normalizedTld) === svc,
+        canDispatchRecovery(): boolean {
+          if (ownedSqlite) assertActiveReader(ownedSqlite.sqlite, installation.generation);
+          return retiringTld !== normalizedTld && servicesMap.get(normalizedTld) === svc;
+        },
         onSubmitterNonceContention: () => {
           triggerPendingClaimRecovery();
         },
@@ -1686,6 +1721,11 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     for (const row of storedTlds) {
       const cfgMatch = configByTld.get(row.tld);
       const gas = storedGas(row.authorizationJson);
+      // INSERT OR IGNORE leaves the original override in storage. Tombstone it
+      // even for a closed or retired TLD before any service can spend again.
+      if (cfgMatch && gas && gas.budgetBucket.toLowerCase() !== (cfgMatch.gas ?? config.gas).budgetBucket.toLowerCase()) {
+        await retireMaskedBucket(db, gas.budgetBucket);
+      }
       const legacy = gas === null && await hasUnresolvedNonce(row.namespaceId);
       if (row.retired && !legacy) continue;
       if (legacy && !cfgMatch?.gas) {
@@ -1753,6 +1793,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       if (activePendingChoicePromise) return activePendingChoicePromise;
       activePendingChoicePromise = (async () => {
         try {
+          await requireActive();
           await ensureClaimsDbScopeBound(
             db,
             {
@@ -1813,6 +1854,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           let nextOverrides = overrides;
           while (true) {
             resyncRequested = false;
+            await requireActive();
             const result = await syncHoldingsIndexV5({
               db,
               communityId: config.authorization.communityId,
@@ -1916,6 +1958,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let signedCursor: { nonce: number; requestId: Hex } | null = null;
 
     const isTldOpenForNewSign = async (tld: string): Promise<boolean> => {
+      await requireActive();
       if (!isClaimChainPermitted(config.source.chainId)) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry || !liveEntry.claimsEnabled) return false;
@@ -1933,6 +1976,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       tld: string,
       expectedEnrollmentEpoch?: number,
     ): Promise<boolean> => {
+      await requireActive();
       if (!isClaimChainPermitted(config.source.chainId)) return false;
       const liveEntry = tldEntries.find((e) => e.tld === tld);
       if (!liveEntry) return false;
@@ -1968,6 +2012,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         };
         try {
           if (shuttingDown) return summary;
+          await requireActive();
           await ensureClaimsDbScopeBound(
             db,
             {
@@ -2268,7 +2313,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     // atomically and the in-memory `tldEntries` cache stays coherent without a second DB write.
     let tldWriteTail: Promise<void> = Promise.resolve();
     const enqueueTldWrite = <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = tldWriteTail.then(fn, fn);
+      const run = tldWriteTail.then(requireActive).then(fn);
       tldWriteTail = run.then(
         () => undefined,
         () => undefined,
@@ -2455,6 +2500,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           if (!entry) break;
           policyQueue.delete(entry);
           try {
+            await requireActive();
             const opts = await policyOptions(policyWorker);
             if (shuttingDown || !tldEntries.includes(entry)) continue;
             const result = await syncOperatorPolicyIndex(opts, entry.tld);
@@ -2676,6 +2722,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       inFlight += 1;
       let route = "unmatched";
       try {
+        await requireDispatch();
         const hostHeader = req.headers.host ?? `${config.host}:${config.port}`;
         const url = new URL(req.url ?? "/", `http://${hostHeader}`);
         route = normalizePirateNamesRoute(url.pathname);
@@ -2737,6 +2784,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           headers: reqHeaders,
           ...(bodyBuf ? { body: new Uint8Array(bodyBuf) } : {}),
         });
+        await requireDispatch();
         const response = await unifiedRouter(webRequest);
         if (!response) {
           await sendResponse(
@@ -2897,13 +2945,15 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       syncHoldingsIndex,
       reconcilePendingPrimaryChoices,
       recoverPendingClaims,
-      reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) =>
-        reconcileMemberUnlinkedWalletsV5(db, {
+      async reconcileWalletUnlink(subjectId: string, linkedWallets: readonly Address[]) {
+        await requireActive();
+        return reconcileMemberUnlinkedWalletsV5(db, {
           communityId: config.authorization.communityId,
           subjectId,
           linkedWallets,
           nowMs: options.nowMs?.(),
-        }),
+        });
+      },
       async addTld(
         tldConfig: PirateClaimServerTldConfig,
         overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
