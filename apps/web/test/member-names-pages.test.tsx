@@ -1925,7 +1925,7 @@ describe("HandlesPage", () => {
       expect(ui.writes()).toHaveLength(1);
     });
 
-    test.each(["conflict", "lost", "unchanged"] as const)("reads back after %s without reissuing DELETE", async (outcome) => {
+    test.each(["conflict", "lost", "acknowledged", "unchanged"] as const)("reads back after %s without reissuing DELETE", async (outcome) => {
       vi.useFakeTimers();
       const ui = page();
       const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
@@ -1936,25 +1936,56 @@ describe("HandlesPage", () => {
         ui.show(changed);
         ui.conflict();
       } else {
-        if (outcome === "lost") ui.show(makeHoldings(owned, { selectionRevision: 3 }));
-        ui.lose();
+        if (outcome !== "unchanged") ui.show(makeHoldings(owned, { selectionRevision: 3 }));
+        if (outcome === "acknowledged") ui.success();
+        else ui.lose();
       }
       await tick(40);
       expect(ui.host.querySelector("[role=alert]")).toBeTruthy();
       expect(ui.host.textContent).not.toContain("Public handle cleared");
-      if (outcome === "lost") {
+      if (outcome === "lost" || outcome === "acknowledged") {
         ui.show({ ...cleared, indexUpToDate: false });
         await tick(25);
         expect(ui.host.textContent).not.toContain("Public handle cleared");
         ui.show(cleared);
         await tick(25);
-        expect(ui.host.querySelector("[role=alert]")).toBeNull();
-        expect(ui.host.textContent).toContain("Public handle cleared");
+        if (outcome === "acknowledged") {
+          expect(ui.host.querySelector("[role=alert]")).toBeNull();
+          expect(ui.host.textContent).toContain("Public handle cleared");
+        } else {
+          expect(ui.host.querySelector("[role=alert]")?.textContent).toContain("Couldn’t confirm");
+          expect(ui.host.textContent).not.toContain("Public handle cleared");
+        }
         expect(ui.choice()).toEqual([false, false]);
       } else {
         expect(ui.choice()).toEqual(outcome === "conflict" ? [false, true] : [true, false]);
       }
       await tick(300);
+      const reads = ui.reads();
+      await tick(300);
+      expect(ui.reads()).toBe(reads);
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
+    });
+
+    test.each(["lost conflict", "later revision"] as const)("unmarked holdings cannot prove a clear after a %s", async (scenario) => {
+      vi.useFakeTimers();
+      const ui = page();
+      const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+      await tick(1);
+      ui.clear()!.click();
+      const selectionRevision = scenario === "lost conflict" ? 4 : 5;
+      // The newer choice can be hidden until the indexed holder catches up.
+      ui.show({ ...cleared, selectionRevision });
+      if (scenario === "lost conflict") ui.lose();
+      else ui.success();
+      await tick(1);
+      expect(ui.host.textContent).not.toContain("Public handle cleared");
+      await tick(75);
+      expect(ui.host.querySelector("[role=alert]")?.textContent).toContain("Couldn’t confirm");
+      ui.show({ ...changed, selectionRevision, primary: { ...changed.primary!, selectionRevision } });
+      await tick(40);
+      expect(ui.choice()).toEqual([false, true]);
+      expect(ui.host.textContent).not.toContain("Public handle cleared");
       const reads = ui.reads();
       await tick(300);
       expect(ui.reads()).toBe(reads);
@@ -3150,7 +3181,7 @@ describe("HandlesPage", () => {
     expect(holdingsReads).toBe(3);
   });
 
-  test("PUT /primary 200 followed by failed /mine refresh recovers authoritative revision 4 before next PUT", async () => {
+  test.each(["next PUT", "Enter on refresh"] as const)("PUT /primary 200 followed by failed /mine refresh recovers authoritative revision 4 before %s", async (action) => {
     let putCount = 0;
     let failMineOnce = false;
     const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
@@ -3224,6 +3255,22 @@ describe("HandlesPage", () => {
     await vi.waitFor(() => expect(putCount).toBe(1));
     await new Promise((resolve) => setTimeout(resolve, 25));
     flush();
+
+    if (action === "Enter on refresh") {
+      const user = userEvent.setup();
+      const refresh = buttonByText(host, "Refresh handles");
+      const button = refresh ?? buttonByText(host, "Clear public handle")!;
+      button.focus();
+      await user.keyboard("{Enter}");
+      await vi.waitFor(() => {
+        expect(requests.filter((req) => req.url.endsWith("/mine"))).toHaveLength(3);
+        expect(buttonByText(host, "Clear public handle")?.disabled).toBe(false);
+      }, { timeout: 200 });
+      expect(button).toBe(refresh);
+      expect(host.querySelectorAll<HTMLInputElement>("input[type=radio]")[1]!.checked).toBe(true);
+      expect(requests.filter((req) => req.method !== "GET").map((req) => req.method)).toEqual(["PUT"]);
+      return;
+    }
 
     // Switch 2 immediately after: MUST refresh authoritative rev 4 first, then send expectedSelectionRevision: 4!
     const radiosAfter1 = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
