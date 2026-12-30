@@ -1190,7 +1190,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     disposers = [];
     document.body.replaceChildren();
     let currentChain = 1;
-    const sendSpySwitch = vi.fn(async () => ({ status: "sent", transactionHash: TX_HASH_1 }) as const);
+    const sendSpySwitch = vi.fn(
+      async (_call: OperatorWriteCall) => ({ status: "sent", transactionHash: TX_HASH_1 }) as const,
+    );
     const switchWallet: OperatorWalletSigner = {
       getAccount: vi.fn(async () => OPERATOR_ADDR),
       getChainId: vi.fn(async () => currentChain),
