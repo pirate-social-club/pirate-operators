@@ -198,7 +198,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
           expiresAt: requiresFresh && expires > validUntil ? validUntil : expires,
           freshPreSignCheckRequired: true,
           warning: "V5 has no on-chain revision or deadline guard. Expiry is advisory. Recheck before signing.",
-          paymentToken: state.paymentToken, policyRevision: state.policy.revision,
+          paymentToken: state.paymentToken, paymentTokenDecimals: state.paymentTokenDecimals, policyRevision: state.policy.revision,
           authorityValidUntil: validUntil, controller: baseline.authority.controller,
           effects: steps.map(step => step.effect), completed: confirmed.length, confirmed,
           drift, call,

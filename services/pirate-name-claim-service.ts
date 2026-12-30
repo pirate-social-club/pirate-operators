@@ -66,6 +66,8 @@ export interface PirateClaimSubject {
   recipient: Address;
   /** All EVM wallets proven linked to this account on the community server. */
   wallets?: Address[];
+  /** True when the community proxy verified Origin + X-CSRF-Token on this request. */
+  csrfVerified?: boolean;
 }
 
 export interface PirateClaimGasConfig {
@@ -145,6 +147,7 @@ export interface PirateClaimQuoteView {
   generation: string;
   initialPriceAtomic: string;
   renewalToken: Address;
+  paymentTokenDecimals: number;
   annualRenewalPriceAtomic: string;
   royaltyBps: number;
   minFreeLabelLength: number;
@@ -756,6 +759,7 @@ export class PirateNameClaimService {
         generation: q.generation.toString(),
         initialPriceAtomic: q.initialPrice.toString(),
         renewalToken: getAddress(q.renewalToken),
+        paymentTokenDecimals: quoted.snapshot.paymentTokenDecimals,
         annualRenewalPriceAtomic: q.annualRenewalPrice.toString(),
         royaltyBps: Number(q.royaltyBps),
         minFreeLabelLength: Number(q.minFreeLabelLength),

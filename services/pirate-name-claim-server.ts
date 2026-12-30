@@ -81,10 +81,27 @@ import {
   type VerifiedOperatorActor,
 } from "./pirate-operator-auth.ts";
 import {
+  createLoopbackOperatorRecheckClient,
+  parseOperatorRecheckClientConfig,
+  type OperatorRecheckClientConfig,
+  type OperatorRecheckResult,
+} from "./pirate-operator-recheck-client.ts";
+import {
   operatorClaimsApi,
   type OperatorClaimsAuthResult,
   type OperatorClaimsPricingState,
 } from "./pirate-operator-claims-api.ts";
+import { operatorNamesReadApi } from "./pirate-operator-names-read-api.ts";
+import { operatorPolicyApi } from "./pirate-operator-policy-api.ts";
+import { operatorWriteApi } from "./pirate-operator-write-api.ts";
+import { memberPaymentApi } from "./pirate-member-payment-api.ts";
+import { fallingAuctionApi, type FallingAuctionAuth } from "./pirate-falling-auction-api.ts";
+import { highestBidAuctionApi, type HighestBidAuctionAuth } from "./pirate-highest-bid-auction-api.ts";
+import type { OperatorTldReadOptions } from "../packages/community-names/operator-tld-read.ts";
+import { sqliteWritePlans, type WritePlans } from "../packages/community-names/operator-write-store.ts";
+import { sqliteMemberPaymentStore, type MemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
+import { sqliteFallingAuctionStore, type FallingAuctionStore } from "../packages/community-names/falling-auction-store.ts";
+import { sqliteHighestBidAuctionStore, type HighestBidAuctionStore } from "../packages/community-names/highest-bid-auction-store.ts";
 import {
   createPirateNamesUnifiedRouter,
   normalizePirateNamesRoute,
@@ -109,6 +126,8 @@ export const DEFAULT_INDEXER_INTERVAL_SECONDS = 15;
 const MEGAETH_CHAIN_IDS = new Set<number>([6343, 4326]);
 
 export {
+  createLoopbackOperatorRecheckClient,
+  parseOperatorRecheckClientConfig,
   signEd25519ClaimAuthToken,
   signEd25519OperatorAuthToken,
   type ClaimAuthConfig,
@@ -116,11 +135,13 @@ export {
   type ClaimTokenIssuerConfig,
   type OperatorAuthConfig,
   type OperatorAuthTokenPayload,
+  type OperatorRecheckClientConfig,
+  type OperatorRecheckResult,
   type PirateNamesExtensionRoute,
   type VerifiedOperatorActor,
 };
 
-const MAX_REQUEST_BODY_BYTES = 16_384;
+const MAX_REQUEST_BODY_BYTES = 32_768;
 const CLAIMS_SCHEMA_URL = new URL("../schema/pirate-name-claims-v4.sql", import.meta.url);
 
 export function loadClaimsSchemaStatements(): string[] {
@@ -301,6 +322,11 @@ export interface PirateClaimServerTldConfig {
   suggestRateLimit?: SuggestRateLimitConfig;
 }
 
+export interface PirateClaimServerOperatorClaimsConfig {
+  trustedOrigin: string;
+  recheck: OperatorRecheckClientConfig;
+}
+
 export interface PirateClaimServerConfig {
   host: string;
   port: number;
@@ -321,6 +347,12 @@ export interface PirateClaimServerConfig {
   submitterPrivateKey?: Hex;
   auth?: ClaimAuthConfig;
   operatorAuth?: OperatorAuthConfig;
+  operatorClaims?: PirateClaimServerOperatorClaimsConfig;
+  c1b?: { policyDbPath: string; entranceLabels?: Record<string, string> };
+  c2?: { policyDbPath: string; plansDbPath: string; surface?: "setup" | "manage"; entranceLabels?: Record<string, string> };
+  payments?: { storeDbPath: string; expectedOrigin?: string; defaultDeadlineSeconds?: number; entranceLabels?: Record<string, string> };
+  fallingAuction?: { auctionAddress: Address; storeDbPath: string; allowedOrigin?: string; entranceLabels?: Record<string, string> };
+  highestBidAuction?: { auctionAddress: Address; storeDbPath: string; allowedOrigin?: string; entranceLabels?: Record<string, string> };
   hsd?: HsdProofConfig;
   suggestMaxAttempts: number;
   suggestRateLimit?: SuggestRateLimitConfig;
@@ -637,6 +669,120 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     operatorAuth = { audience, maxTokenLifetimeSeconds, clockSkewSeconds, issuers };
   }
 
+  let operatorClaims: PirateClaimServerOperatorClaimsConfig | undefined;
+  if (obj.operatorClaims !== undefined) {
+    const rawOpClaims = assertObject(obj.operatorClaims, "operatorClaims");
+    const trustedOrigin = typeof rawOpClaims.trustedOrigin === "string" ? rawOpClaims.trustedOrigin.trim() : "";
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(trustedOrigin);
+    } catch {
+      throw new Error("invalid_config: operatorClaims.trustedOrigin must be a valid http(s) origin");
+    }
+    if (parsedOrigin.origin !== trustedOrigin || (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:")) {
+      throw new Error("invalid_config: operatorClaims.trustedOrigin must be a canonical http(s) origin");
+    }
+    const rawRecheck = assertObject(rawOpClaims.recheck, "operatorClaims.recheck");
+    const recheckInput: OperatorRecheckClientConfig = {
+      upstreamUrl: String(rawRecheck.upstreamUrl ?? ""),
+      ...(typeof rawRecheck.upstreamCaFile === "string" ? { upstreamCaFile: rawRecheck.upstreamCaFile } : {}),
+      ...(typeof rawRecheck.upstreamCaPem === "string" ? { upstreamCaPem: rawRecheck.upstreamCaPem } : {}),
+      upstreamServerName: String(rawRecheck.upstreamServerName ?? ""),
+      communityHost:
+        typeof rawRecheck.communityHost === "string" && rawRecheck.communityHost.trim()
+          ? rawRecheck.communityHost.trim()
+          : parsedOrigin.host,
+      serviceAuthToken: String(rawRecheck.serviceAuthToken ?? ""),
+      ...(typeof rawRecheck.path === "string" ? { path: rawRecheck.path } : {}),
+      ...(rawRecheck.timeoutMs !== undefined ? { timeoutMs: Number(rawRecheck.timeoutMs) } : {}),
+    };
+    parseOperatorRecheckClientConfig(recheckInput);
+    operatorClaims = { trustedOrigin, recheck: recheckInput };
+  }
+
+  const parseEntranceLabels = (rawMap: unknown, label: string): Record<string, string> | undefined => {
+    if (rawMap === undefined) return undefined;
+    const rec = assertObject(rawMap, label);
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const tldKey = k.trim().toLowerCase();
+      if (!isCanonicalTldLabel(tldKey) || typeof v !== "string" || !v.trim()) {
+        throw new Error(`invalid_config: ${label}.${k} must map canonical TLD to non-empty label`);
+      }
+      out[tldKey] = v.trim();
+    }
+    return out;
+  };
+
+  let c1b: PirateClaimServerConfig["c1b"];
+  if (obj.c1b !== undefined) {
+    const raw = assertObject(obj.c1b, "c1b");
+    const policyDbPath = typeof raw.policyDbPath === "string" ? raw.policyDbPath.trim() : "";
+    if (!policyDbPath) throw new Error("invalid_config: c1b.policyDbPath is required");
+    const entranceLabels = parseEntranceLabels(raw.entranceLabels, "c1b.entranceLabels");
+    c1b = { policyDbPath, ...(entranceLabels ? { entranceLabels } : {}) };
+  }
+
+  let c2: PirateClaimServerConfig["c2"];
+  if (obj.c2 !== undefined) {
+    const raw = assertObject(obj.c2, "c2");
+    const policyDbPath = typeof raw.policyDbPath === "string" ? raw.policyDbPath.trim() : "";
+    const plansDbPath = typeof raw.plansDbPath === "string" ? raw.plansDbPath.trim() : "";
+    if (!policyDbPath || !plansDbPath) throw new Error("invalid_config: c2.policyDbPath and c2.plansDbPath are required");
+    const surface = raw.surface === undefined ? "manage" : raw.surface;
+    if (surface !== "setup" && surface !== "manage") throw new Error("invalid_config: c2.surface must be 'setup' or 'manage'");
+    const entranceLabels = parseEntranceLabels(raw.entranceLabels, "c2.entranceLabels");
+    c2 = { policyDbPath, plansDbPath, surface, ...(entranceLabels ? { entranceLabels } : {}) };
+  }
+
+  let payments: PirateClaimServerConfig["payments"];
+  if (obj.payments !== undefined) {
+    const raw = assertObject(obj.payments, "payments");
+    const storeDbPath = typeof raw.storeDbPath === "string" ? raw.storeDbPath.trim() : "";
+    if (!storeDbPath) throw new Error("invalid_config: payments.storeDbPath is required");
+    const expectedOrigin = typeof raw.expectedOrigin === "string" && raw.expectedOrigin.trim() ? raw.expectedOrigin.trim() : undefined;
+    const defaultDeadlineSeconds = raw.defaultDeadlineSeconds !== undefined ? Number(raw.defaultDeadlineSeconds) : undefined;
+    const entranceLabels = parseEntranceLabels(raw.entranceLabels, "payments.entranceLabels");
+    payments = {
+      storeDbPath,
+      ...(expectedOrigin ? { expectedOrigin } : {}),
+      ...(defaultDeadlineSeconds !== undefined ? { defaultDeadlineSeconds } : {}),
+      ...(entranceLabels ? { entranceLabels } : {}),
+    };
+  }
+
+  let fallingAuction: PirateClaimServerConfig["fallingAuction"];
+  if (obj.fallingAuction !== undefined) {
+    const raw = assertObject(obj.fallingAuction, "fallingAuction");
+    const auctionAddress = requireNonzeroAddress(raw.auctionAddress, "invalid_config");
+    const storeDbPath = typeof raw.storeDbPath === "string" ? raw.storeDbPath.trim() : "";
+    if (!storeDbPath) throw new Error("invalid_config: fallingAuction.storeDbPath is required");
+    const allowedOrigin = typeof raw.allowedOrigin === "string" && raw.allowedOrigin.trim() ? raw.allowedOrigin.trim() : undefined;
+    const entranceLabels = parseEntranceLabels(raw.entranceLabels, "fallingAuction.entranceLabels");
+    fallingAuction = {
+      auctionAddress,
+      storeDbPath,
+      ...(allowedOrigin ? { allowedOrigin } : {}),
+      ...(entranceLabels ? { entranceLabels } : {}),
+    };
+  }
+
+  let highestBidAuction: PirateClaimServerConfig["highestBidAuction"];
+  if (obj.highestBidAuction !== undefined) {
+    const raw = assertObject(obj.highestBidAuction, "highestBidAuction");
+    const auctionAddress = requireNonzeroAddress(raw.auctionAddress, "invalid_config");
+    const storeDbPath = typeof raw.storeDbPath === "string" ? raw.storeDbPath.trim() : "";
+    if (!storeDbPath) throw new Error("invalid_config: highestBidAuction.storeDbPath is required");
+    const allowedOrigin = typeof raw.allowedOrigin === "string" && raw.allowedOrigin.trim() ? raw.allowedOrigin.trim() : undefined;
+    const entranceLabels = parseEntranceLabels(raw.entranceLabels, "highestBidAuction.entranceLabels");
+    highestBidAuction = {
+      auctionAddress,
+      storeDbPath,
+      ...(allowedOrigin ? { allowedOrigin } : {}),
+      ...(entranceLabels ? { entranceLabels } : {}),
+    };
+  }
+
   let hsd: HsdProofConfig | undefined;
   if (obj.hsd !== undefined) {
     hsd = parseHsd(obj.hsd, "hsd");
@@ -726,6 +872,12 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     ...(submitterPrivateKey ? { submitterPrivateKey } : {}),
     ...(auth ? { auth } : {}),
     ...(operatorAuth ? { operatorAuth } : {}),
+    ...(operatorClaims ? { operatorClaims } : {}),
+    ...(c1b ? { c1b } : {}),
+    ...(c2 ? { c2 } : {}),
+    ...(payments ? { payments } : {}),
+    ...(fallingAuction ? { fallingAuction } : {}),
+    ...(highestBidAuction ? { highestBidAuction } : {}),
     ...(hsd ? { hsd } : {}),
     suggestMaxAttempts,
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
@@ -763,11 +915,13 @@ export interface PirateOperatorClaimsServerOptions {
   auth?: OperatorAuthConfig;
   /** Optional custom operator authenticator (defaults to `createEd25519OperatorTokenVerifier`). */
   authenticate?: (request: Request) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
-  /** Required live permission recheck callback invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
-  recheckAuthorization: (
+  /** Private loopback HTTPS recheck client configuration (alternative to supplying `recheckAuthorization` directly). */
+  recheck?: OperatorRecheckClientConfig;
+  /** Required live permission recheck callback (or constructed from `recheck` config) invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
+  recheckAuthorization?: (
     actor: VerifiedOperatorActor,
     request: Request,
-  ) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
+  ) => Promise<OperatorClaimsAuthResult | OperatorRecheckResult> | OperatorClaimsAuthResult | OperatorRecheckResult;
   /** Optional pricing state reader for GET responses (defaults to `"unknown"`). */
   readPricingState?: (
     tld: string,
@@ -783,6 +937,56 @@ export interface PirateOperatorClaimsServerOptions {
   sourceOptions?: () => Promise<SharedV4SourceOptions>;
 }
 
+export interface PirateOperatorNamesReadServerOptions {
+  hsd: OperatorTldReadOptions["hsd"];
+  pdns: OperatorTldReadOptions["pdns"];
+  expected: OperatorTldReadOptions["expected"];
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
+export interface PirateOperatorPolicyServerOptions {
+  policyDbPath: string;
+  entranceLabel?: (tld: string) => string | null;
+  isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
+export interface PirateOperatorWriteServerOptions {
+  policyDbPath: string;
+  plans?: WritePlans;
+  plansDbPath?: string;
+  surface?: "setup" | "manage";
+  entranceLabel?: (tld: string) => string | null;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
+export interface PirateMemberPaymentsServerOptions {
+  store?: MemberPaymentStore;
+  storeDbPath?: string;
+  expectedOrigin?: string;
+  defaultDeadlineSeconds?: number;
+  entranceLabel?: (tld: string) => string | null;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
+export interface PirateFallingAuctionServerOptions {
+  auctionAddress: Address;
+  store?: FallingAuctionStore;
+  storeDbPath?: string;
+  allowedOrigin?: string;
+  entranceLabel?: (tld: string) => string | null;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
+export interface PirateHighestBidAuctionServerOptions {
+  auctionAddress: Address;
+  store?: HighestBidAuctionStore;
+  storeDbPath?: string;
+  allowedOrigin?: string;
+  entranceLabel?: (tld: string) => string | null;
+  sourceOptions?: () => Promise<SharedV4SourceOptions>;
+}
+
 export interface StartClaimServerOptions {
   config: PirateClaimServerConfig;
   db?: D1Database;
@@ -794,7 +998,19 @@ export interface StartClaimServerOptions {
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   /** Optional mounted operator claims-enabled route (`/api/pirate-names/operator/tlds/:tld/claims-enabled`). */
   operatorClaims?: PirateOperatorClaimsServerOptions;
-  /** Optional extension route slots mounted on the unified router (for Slice P2). */
+  /** Optional mounted C1a operator TLD read routes (`/api/pirate-names/operator/tlds*`). */
+  operatorNamesRead?: PirateOperatorNamesReadServerOptions;
+  /** Optional mounted C1b operator policy/overrides/gift-recipient routes. */
+  operatorPolicy?: PirateOperatorPolicyServerOptions;
+  /** Optional mounted C2 operator write preview/resume routes. */
+  operatorWrite?: PirateOperatorWriteServerOptions;
+  /** Optional mounted Small C3 member buy/renew/reminders routes. */
+  memberPayments?: PirateMemberPaymentsServerOptions;
+  /** Optional mounted V5 falling-price auction routes. */
+  fallingAuction?: PirateFallingAuctionServerOptions;
+  /** Optional mounted V5 highest-bid auction routes. */
+  highestBidAuction?: PirateHighestBidAuctionServerOptions;
+  /** Optional extension route slots mounted on the unified router. */
   routerExtensions?: readonly PirateNamesExtensionRoute[];
   signGrant?: (typedData: unknown) => Promise<Hex>;
   submitterAddress?: Address;
@@ -896,17 +1112,46 @@ export interface RunningClaimServer {
 
 export async function startPirateNameClaimServer(options: StartClaimServerOptions): Promise<RunningClaimServer> {
   const config = parseClaimServerConfig(options.config);
-  if (options.operatorClaims) {
+  const resolvedOperatorClaimsOpts: PirateOperatorClaimsServerOptions | undefined =
+    options.operatorClaims ??
+    (config.operatorClaims
+      ? {
+          trustedOrigin: config.operatorClaims.trustedOrigin,
+          recheck: config.operatorClaims.recheck,
+        }
+      : undefined);
+  const hasAnyFileBackedHandler = Boolean(
+    resolvedOperatorClaimsOpts ||
+      options.operatorNamesRead ||
+      options.operatorPolicy ||
+      config.c1b ||
+      options.operatorWrite ||
+      config.c2 ||
+      options.memberPayments ||
+      config.payments ||
+      options.fallingAuction ||
+      config.fallingAuction ||
+      options.highestBidAuction ||
+      config.highestBidAuction,
+  );
+  if (hasAnyFileBackedHandler) {
     if (options.db) {
       throw new Error(
-        "invalid_config: operatorClaims cannot be combined with an injected db; use a server-owned file-backed sqlitePath",
+        "invalid_config: operator/payment/auction handlers cannot be combined with an injected db; use a server-owned file-backed sqlitePath",
       );
     }
     if (!config.sqlitePath || config.sqlitePath === ":memory:") {
-      throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+      throw new Error("invalid_config: operator/payment/auction handlers require a file-backed sqlitePath");
     }
-    if (typeof options.operatorClaims.recheckAuthorization !== "function") {
-      throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+  }
+  if (resolvedOperatorClaimsOpts) {
+    const hasCallback = typeof resolvedOperatorClaimsOpts.recheckAuthorization === "function";
+    const hasRecheckCfg = resolvedOperatorClaimsOpts.recheck !== undefined;
+    if (!hasCallback && !hasRecheckCfg) {
+      throw new Error("invalid_config: operatorClaims.recheck or operatorClaims.recheckAuthorization is required");
+    }
+    if (hasRecheckCfg) {
+      parseOperatorRecheckClientConfig(resolvedOperatorClaimsOpts.recheck!);
     }
   }
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
@@ -1451,14 +1696,27 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       },
     };
 
+    type VerifiedOperatorWithWallet =
+      | { status: "unauthenticated" }
+      | { status: "forbidden" }
+      | (Extract<OperatorClaimsAuthResult, { status: "authenticated" }> & { wallet?: Address });
+
+    let operatorAuthCheck: ((request: Request) => Promise<VerifiedOperatorWithWallet>) | undefined;
+    let operatorTrustedOrigin: string | undefined;
     let operatorClaimsHandler: ((request: Request) => Promise<Response | null>) | undefined;
-    if (options.operatorClaims) {
+    if (resolvedOperatorClaimsOpts) {
       if (!fileBackedClaimsDbPath) {
         throw new Error("invalid_config: operatorClaims requires a server-owned file-backed sqlitePath");
       }
-      const opOpts = options.operatorClaims;
-      if (typeof opOpts.recheckAuthorization !== "function") {
-        throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+      const opOpts = resolvedOperatorClaimsOpts;
+      operatorTrustedOrigin = opOpts.trustedOrigin;
+      const recheckFn =
+        opOpts.recheckAuthorization ??
+        (opOpts.recheck
+          ? createLoopbackOperatorRecheckClient(opOpts.recheck, config.authorization.communityId)
+          : undefined);
+      if (typeof recheckFn !== "function") {
+        throw new Error("invalid_config: operatorClaims requires recheck or recheckAuthorization");
       }
       const resolvedOperatorAuth =
         opOpts.auth ??
@@ -1489,7 +1747,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           config.authorization.communityId,
           nowSec,
         );
-      const operatorAuthCheck = async (request: Request): Promise<OperatorClaimsAuthResult> => {
+      operatorAuthCheck = async (request: Request): Promise<VerifiedOperatorWithWallet> => {
         const verified = await baseOperatorAuth(request);
         if (verified.status !== "authenticated") return verified;
         const actor: VerifiedOperatorActor =
@@ -1499,6 +1757,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 status: "authenticated",
                 actorId: verified.actorId,
                 rawActorId: verified.actorId,
+                sessionHash: "",
+                bindingId: "",
                 issuer: "",
                 role: verified.role,
                 ...(verified.delegatedTlds ? { delegatedTlds: verified.delegatedTlds } : {}),
@@ -1508,7 +1768,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
                 iat: nowSec(),
                 exp: nowSec() + 60,
               };
-        const rechecked = await opOpts.recheckAuthorization(actor, request);
+        const rechecked = await recheckFn(actor, request);
         if (rechecked.status !== "authenticated") return rechecked;
         // Re-verify token expiry after the async live permission recheck returns so a token
         // that expired while queued or during a slow recheck fails closed before BEGIN IMMEDIATE.
@@ -1525,8 +1785,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           sourceOptions: await operatorSourceOptions(),
           trustedOrigin: opOpts.trustedOrigin,
           claimWriter,
-          authenticate: operatorAuthCheck,
-          recheckAuthorization: operatorAuthCheck,
+          authenticate: operatorAuthCheck!,
+          recheckAuthorization: operatorAuthCheck!,
           ...(opOpts.expectedScopeAuthorizationHash
             ? { expectedScopeAuthorizationHash: opOpts.expectedScopeAuthorizationHash }
             : {}),
@@ -1538,6 +1798,300 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         });
     }
 
+    const extractTldFromOperatorPath = (pathname: string): string | null => {
+      const m = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)(?:\/|$)/.exec(pathname);
+      if (!m) return null;
+      try {
+        return parseTldLabel(decodeURIComponent(m[1]!));
+      } catch {
+        return null;
+      }
+    };
+
+    const authenticateOperatorForScope = async (
+      request: Request,
+      requirePostGuards: boolean,
+    ): Promise<"operator" | "unauthenticated" | "forbidden"> => {
+      if (!operatorAuthCheck) return "forbidden";
+      const res = await operatorAuthCheck(request);
+      if (res.status === "unauthenticated") return "unauthenticated";
+      if (res.status !== "authenticated") return "forbidden";
+      const pathname = new URL(request.url).pathname;
+      const tld = extractTldFromOperatorPath(pathname);
+      if (res.role === "tld_delegate") {
+        if (!tld || !Array.isArray(res.delegatedTlds) || !res.delegatedTlds.some((d) => parseTldLabel(d) === tld)) {
+          return "forbidden";
+        }
+      } else if (res.role !== "community_admin") {
+        return "forbidden";
+      }
+      if (requirePostGuards && request.method.toUpperCase() === "POST") {
+        if (!operatorTrustedOrigin || request.headers.get("origin") !== operatorTrustedOrigin) {
+          return "forbidden";
+        }
+        const sfs = request.headers.get("sec-fetch-site");
+        if (sfs !== null && sfs.trim().toLowerCase() !== "same-origin") {
+          return "forbidden";
+        }
+        if (res.csrfVerified !== true) {
+          return "forbidden";
+        }
+      }
+      return "operator";
+    };
+
+    const makeEntranceLabelFn = (
+      fn?: (tld: string) => string | null,
+      map?: Record<string, string>,
+    ): ((tld: string) => string | null) => {
+      if (fn) return fn;
+      if (map) return (tld) => map[tld.trim().toLowerCase()] ?? null;
+      return () => null;
+    };
+
+    let operatorNamesReadHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (options.operatorNamesRead) {
+      if (!operatorAuthCheck) {
+        throw new Error("invalid_config: operatorNamesRead requires operatorClaims/recheck auth configuration");
+      }
+      const c1aOpts = options.operatorNamesRead;
+      const c1aSource = c1aOpts.sourceOptions ?? defaultSourceOptions;
+      operatorNamesReadHandler = async (request: Request) =>
+        operatorNamesReadApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          communityId: config.authorization.communityId,
+          sourceOptions: await c1aSource(),
+          hsd: c1aOpts.hsd,
+          pdns: c1aOpts.pdns,
+          expected: c1aOpts.expected,
+          authenticate: (req) => authenticateOperatorForScope(req, false),
+        });
+    }
+
+    const resolvedC1b =
+      options.operatorPolicy ??
+      (config.c1b
+        ? {
+            policyDbPath: config.c1b.policyDbPath,
+            entranceLabel: makeEntranceLabelFn(undefined, config.c1b.entranceLabels),
+          }
+        : undefined);
+    let operatorPolicyHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (resolvedC1b) {
+      if (!operatorAuthCheck) {
+        throw new Error("invalid_config: operatorPolicy requires operatorClaims/recheck auth configuration");
+      }
+      const c1bSource = resolvedC1b.sourceOptions ?? defaultSourceOptions;
+      const c1bEntrance = makeEntranceLabelFn(resolvedC1b.entranceLabel);
+      const c1bWalletLinked = resolvedC1b.isWalletLinked ?? options.isWalletLinked ?? (async () => false);
+      operatorPolicyHandler = async (request: Request) =>
+        operatorPolicyApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          policyDbPath: resolvedC1b.policyDbPath,
+          communityId: config.authorization.communityId,
+          sourceOptions: await c1bSource(),
+          entranceLabel: c1bEntrance,
+          isWalletLinked: c1bWalletLinked,
+          authenticate: (req) => authenticateOperatorForScope(req, true),
+        });
+    }
+
+    const resolvedC2 =
+      options.operatorWrite ??
+      (config.c2
+        ? {
+            policyDbPath: config.c2.policyDbPath,
+            plansDbPath: config.c2.plansDbPath,
+            surface: config.c2.surface,
+            entranceLabel: makeEntranceLabelFn(undefined, config.c2.entranceLabels),
+          }
+        : undefined);
+    let operatorWriteHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (resolvedC2) {
+      if (!operatorAuthCheck) {
+        throw new Error("invalid_config: operatorWrite requires operatorClaims/recheck auth configuration");
+      }
+      const plans = resolvedC2.plans ?? (resolvedC2.plansDbPath ? sqliteWritePlans(resolvedC2.plansDbPath) : undefined);
+      if (!plans) {
+        throw new Error("invalid_config: operatorWrite requires plans or plansDbPath");
+      }
+      const c2Source = resolvedC2.sourceOptions ?? defaultSourceOptions;
+      const c2Entrance = makeEntranceLabelFn(resolvedC2.entranceLabel);
+      const c2Surface = resolvedC2.surface ?? "manage";
+      operatorWriteHandler = async (request: Request) =>
+        operatorWriteApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          policyDbPath: resolvedC2.policyDbPath,
+          communityId: config.authorization.communityId,
+          sourceOptions: await c2Source(),
+          entranceLabel: c2Entrance,
+          surface: c2Surface,
+          plans,
+          authenticate: (req) => authenticateOperatorForScope(req, true),
+        });
+    }
+
+    const resolvedPayments =
+      options.memberPayments ??
+      (config.payments
+        ? {
+            storeDbPath: config.payments.storeDbPath,
+            expectedOrigin: config.payments.expectedOrigin,
+            defaultDeadlineSeconds: config.payments.defaultDeadlineSeconds,
+            entranceLabel: makeEntranceLabelFn(undefined, config.payments.entranceLabels),
+          }
+        : undefined);
+    let memberPaymentsHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (resolvedPayments) {
+      const store =
+        resolvedPayments.store ??
+        (resolvedPayments.storeDbPath ? sqliteMemberPaymentStore(resolvedPayments.storeDbPath) : undefined);
+      if (!store) {
+        throw new Error("invalid_config: memberPayments requires store or storeDbPath");
+      }
+      const paySource = resolvedPayments.sourceOptions ?? defaultSourceOptions;
+      const payEntrance = makeEntranceLabelFn(resolvedPayments.entranceLabel);
+      const payOrigin = resolvedPayments.expectedOrigin ?? operatorTrustedOrigin;
+      memberPaymentsHandler = async (request: Request) =>
+        memberPaymentApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          communityId: config.authorization.communityId,
+          sourceOptions: await paySource(),
+          store,
+          entranceLabel: payEntrance,
+          ...(payOrigin ? { expectedOrigin: payOrigin } : {}),
+          ...(resolvedPayments.defaultDeadlineSeconds !== undefined
+            ? { defaultDeadlineSeconds: resolvedPayments.defaultDeadlineSeconds }
+            : {}),
+          authenticate: async (req) => {
+            try {
+              const sub = await authenticate(req);
+              if (!sub) return { status: "unauthenticated" };
+              return {
+                status: "authenticated",
+                subject: sub.subjectId,
+                linkedWallets: sub.wallets && sub.wallets.length > 0 ? sub.wallets : [sub.recipient],
+                csrfVerified: sub.csrfVerified === true,
+              };
+            } catch (error) {
+              if (error instanceof PirateClaimServiceError && error.status === 401) {
+                return { status: "unauthenticated" };
+              }
+              return { status: "forbidden" };
+            }
+          },
+        });
+    }
+
+    const authenticateAuctionRequest = async (
+      request: Request,
+    ): Promise<FallingAuctionAuth | HighestBidAuctionAuth | null> => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname.startsWith("/api/pirate-names/operator/")) {
+        if (!operatorAuthCheck) return null;
+        const res = await operatorAuthCheck(request);
+        if (res.status !== "authenticated") return null;
+        const tld = extractTldFromOperatorPath(pathname);
+        if (res.role === "tld_delegate") {
+          if (!tld || !Array.isArray(res.delegatedTlds) || !res.delegatedTlds.some((d) => parseTldLabel(d) === tld)) {
+            return null;
+          }
+        }
+        return {
+          subject: res.actorId,
+          role: "operator",
+          wallet: res.wallet ?? null,
+          csrfVerified: res.csrfVerified === true,
+        };
+      }
+      try {
+        const sub = await authenticate(request);
+        if (!sub) return null;
+        return {
+          subject: sub.subjectId,
+          role: "member",
+          wallet: sub.recipient,
+          csrfVerified: sub.csrfVerified === true,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const resolvedFalling =
+      options.fallingAuction ??
+      (config.fallingAuction
+        ? {
+            auctionAddress: config.fallingAuction.auctionAddress,
+            storeDbPath: config.fallingAuction.storeDbPath,
+            allowedOrigin: config.fallingAuction.allowedOrigin,
+            entranceLabel: makeEntranceLabelFn(undefined, config.fallingAuction.entranceLabels),
+          }
+        : undefined);
+    let fallingAuctionHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (resolvedFalling) {
+      const store =
+        resolvedFalling.store ??
+        (resolvedFalling.storeDbPath ? sqliteFallingAuctionStore(resolvedFalling.storeDbPath) : undefined);
+      if (!store) {
+        throw new Error("invalid_config: fallingAuction requires store or storeDbPath");
+      }
+      const allowedOrigin = resolvedFalling.allowedOrigin ?? operatorTrustedOrigin;
+      if (!allowedOrigin) {
+        throw new Error("invalid_config: fallingAuction requires allowedOrigin (or operatorClaims.trustedOrigin)");
+      }
+      const fallSource = resolvedFalling.sourceOptions ?? defaultSourceOptions;
+      const fallEntrance = makeEntranceLabelFn(resolvedFalling.entranceLabel);
+      fallingAuctionHandler = async (request: Request) =>
+        fallingAuctionApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          communityId: config.authorization.communityId,
+          auctionAddress: resolvedFalling.auctionAddress,
+          allowedOrigin,
+          sourceOptions: await fallSource(),
+          store,
+          entranceLabel: fallEntrance,
+          authenticate: authenticateAuctionRequest,
+        });
+    }
+
+    const resolvedHighest =
+      options.highestBidAuction ??
+      (config.highestBidAuction
+        ? {
+            auctionAddress: config.highestBidAuction.auctionAddress,
+            storeDbPath: config.highestBidAuction.storeDbPath,
+            allowedOrigin: config.highestBidAuction.allowedOrigin,
+            entranceLabel: makeEntranceLabelFn(undefined, config.highestBidAuction.entranceLabels),
+          }
+        : undefined);
+    let highestBidAuctionHandler: ((request: Request) => Promise<Response | null>) | undefined;
+    if (resolvedHighest) {
+      const store =
+        resolvedHighest.store ??
+        (resolvedHighest.storeDbPath ? sqliteHighestBidAuctionStore(resolvedHighest.storeDbPath) : undefined);
+      if (!store) {
+        throw new Error("invalid_config: highestBidAuction requires store or storeDbPath");
+      }
+      const allowedOrigin = resolvedHighest.allowedOrigin ?? operatorTrustedOrigin;
+      if (!allowedOrigin) {
+        throw new Error("invalid_config: highestBidAuction requires allowedOrigin (or operatorClaims.trustedOrigin)");
+      }
+      const highSource = resolvedHighest.sourceOptions ?? defaultSourceOptions;
+      const highEntrance = makeEntranceLabelFn(resolvedHighest.entranceLabel);
+      highestBidAuctionHandler = async (request: Request) =>
+        highestBidAuctionApi(request, {
+          claimsDbPath: fileBackedClaimsDbPath!,
+          communityId: config.authorization.communityId,
+          auctionAddress: resolvedHighest.auctionAddress,
+          allowedOrigin,
+          sourceOptions: await highSource(),
+          store,
+          entranceLabel: highEntrance,
+          authenticate: authenticateAuctionRequest,
+        });
+    }
+
     const unifiedRouter = createPirateNamesUnifiedRouter({
       memberClaims: (webRequest) =>
         pirateNameClaimApi(webRequest, {
@@ -1546,6 +2100,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           authenticate,
         }),
       ...(operatorClaimsHandler ? { operatorClaimsEnabled: operatorClaimsHandler } : {}),
+      ...(operatorNamesReadHandler ? { operatorNamesRead: operatorNamesReadHandler } : {}),
+      ...(operatorPolicyHandler ? { operatorPolicy: operatorPolicyHandler } : {}),
+      ...(operatorWriteHandler ? { operatorWrite: operatorWriteHandler } : {}),
+      ...(memberPaymentsHandler ? { memberPayments: memberPaymentsHandler } : {}),
+      ...(fallingAuctionHandler ? { fallingAuction: fallingAuctionHandler } : {}),
+      ...(highestBidAuctionHandler ? { highestBidAuction: highestBidAuctionHandler } : {}),
       ...(options.routerExtensions ? { extensions: options.routerExtensions } : {}),
     });
 
@@ -1798,6 +2358,23 @@ async function runCli(): Promise<void> {
   };
   if (merged.hsd && typeof merged.hsd === "object" && !Array.isArray(merged.hsd) && process.env.PIRATE_CLAIM_HSD_API_KEY) {
     merged.hsd = { ...(merged.hsd as Record<string, unknown>), apiKey: process.env.PIRATE_CLAIM_HSD_API_KEY };
+  }
+  if (
+    merged.operatorClaims &&
+    typeof merged.operatorClaims === "object" &&
+    !Array.isArray(merged.operatorClaims) &&
+    process.env.PIRATE_OPERATOR_RECHECK_TOKEN
+  ) {
+    const rawOp = merged.operatorClaims as Record<string, unknown>;
+    if (rawOp.recheck && typeof rawOp.recheck === "object" && !Array.isArray(rawOp.recheck)) {
+      merged.operatorClaims = {
+        ...rawOp,
+        recheck: {
+          ...(rawOp.recheck as Record<string, unknown>),
+          serviceAuthToken: process.env.PIRATE_OPERATOR_RECHECK_TOKEN,
+        },
+      };
+    }
   }
   const config = parseClaimServerConfig(merged);
   const running = await startPirateNameClaimServer({ config });

@@ -33,6 +33,8 @@ export interface OperatorAuthTokenPayload {
   aud: string;
   communityId: Hex;
   actorId: string;
+  sessionHash: string;
+  bindingId: string;
   role: OperatorAuthRole;
   delegatedTlds?: readonly string[];
   method: OperatorAuthMethod;
@@ -48,6 +50,10 @@ export interface VerifiedOperatorActor {
   actorId: string;
   /** Raw actor identifier (e.g. community account_id) as signed by the issuer. */
   rawActorId: string;
+  /** Originating community session hash (`community_sessions.session_hash`). */
+  sessionHash: string;
+  /** Originating credential binding ID (`community_sessions.binding_id`). */
+  bindingId: string;
   issuer: string;
   role: OperatorAuthRole;
   delegatedTlds?: readonly string[];
@@ -141,12 +147,20 @@ export async function signEd25519OperatorAuthToken(
   const iss = typeof payload.iss === "string" ? payload.iss.trim() : "";
   const aud = typeof payload.aud === "string" ? payload.aud.trim() : "";
   const actorId = typeof payload.actorId === "string" ? payload.actorId.trim() : "";
+  const sessionHash = typeof payload.sessionHash === "string" ? payload.sessionHash.trim() : "";
+  const bindingId = typeof payload.bindingId === "string" ? payload.bindingId.trim() : "";
   const kid = typeof keyId === "string" ? keyId.trim() : "";
   if (!iss || iss.includes(":") || !aud || !kid) {
     throw new Error("invalid_operator_token: iss, aud, and keyId must be non-empty");
   }
   if (!actorId || actorId.length > 96) {
     throw new Error("invalid_operator_token: actorId must be 1..96 characters");
+  }
+  if (!sessionHash || sessionHash.length > 128 || /\s/.test(sessionHash)) {
+    throw new Error("invalid_operator_token: sessionHash must be 1..128 non-whitespace characters");
+  }
+  if (!bindingId || bindingId.length > 128 || /\s/.test(bindingId)) {
+    throw new Error("invalid_operator_token: bindingId must be 1..128 non-whitespace characters");
   }
   requireNonzeroBytes32(payload.communityId, "invalid_operator_token");
   if (payload.role !== "community_admin" && payload.role !== "tld_delegate") {
@@ -186,6 +200,8 @@ export async function signEd25519OperatorAuthToken(
       aud,
       communityId: payload.communityId.toLowerCase(),
       actorId,
+      sessionHash,
+      bindingId,
       role: payload.role,
       ...(delegatedTlds ? { delegatedTlds } : {}),
       method,
@@ -290,6 +306,14 @@ export function createEd25519OperatorTokenVerifier(
       typeof parsedPayload.actorId !== "string" ||
       parsedPayload.actorId.trim().length < 1 ||
       parsedPayload.actorId.trim().length > 96 ||
+      typeof parsedPayload.sessionHash !== "string" ||
+      parsedPayload.sessionHash.trim().length < 1 ||
+      parsedPayload.sessionHash.trim().length > 128 ||
+      /\s/.test(parsedPayload.sessionHash) ||
+      typeof parsedPayload.bindingId !== "string" ||
+      parsedPayload.bindingId.trim().length < 1 ||
+      parsedPayload.bindingId.trim().length > 128 ||
+      /\s/.test(parsedPayload.bindingId) ||
       typeof parsedPayload.method !== "string" ||
       !VALID_METHODS.has(parsedPayload.method) ||
       typeof parsedPayload.path !== "string" ||
@@ -358,6 +382,8 @@ export function createEd25519OperatorTokenVerifier(
     }
 
     const rawActorId = parsedPayload.actorId.trim();
+    const sessionHash = parsedPayload.sessionHash.trim();
+    const bindingId = parsedPayload.bindingId.trim();
     const scopedActorId = `${issuerEntry.issuer}:${rawActorId}`;
     if (scopedActorId.length > 128) {
       return { status: "unauthenticated" };
@@ -367,6 +393,8 @@ export function createEd25519OperatorTokenVerifier(
       status: "authenticated",
       actorId: scopedActorId,
       rawActorId,
+      sessionHash,
+      bindingId,
       issuer: issuerEntry.issuer,
       role,
       ...(delegatedTlds ? { delegatedTlds } : {}),

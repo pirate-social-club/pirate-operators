@@ -241,7 +241,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (startPrice === 0n || startPrice > MAX_SELL_PRICE) throw new ApiError(400, "invalid_price_range");
       if (endTime <= startTime || endTime > MAX_UINT64 - MAX_EXTENSION - SETTLE_WINDOW) throw new ApiError(400, "invalid_schedule");
 
-      const { v, auc: { auction, paymentToken }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
       if (endTime <= latest.block.timestamp) { await v.finish(); throw new ApiError(400, "invalid_schedule"); }
       const labelHash = keccak256(stringToHex(parsedLabel.ascii));
       const [safeL, latestL, safeActive, latestActive] = await Promise.all([
@@ -261,7 +261,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tld, epoch);
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", intentId: intent.intentId, step: "createLot", call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", intentId: intent.intentId, step: "createLot", paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (cancelMatch) {
@@ -269,7 +269,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       const tld = parseTldLabel(decodeURIComponent(cancelMatch[1]!)); if (!tld) throw new ApiError(400, "invalid_tld");
       const lotId = BigInt(cancelMatch[2]!), epoch = parseIntRange(body.enrollmentEpoch, 1, 1_000_000, "enrollment_epoch");
       const expectedLotHash = requireHex32Nonzero(body.expectedLotHash, "expected_lot_hash"), row = requireActiveTld(options, tld, epoch);
-      const { v, auc: { auction, paymentToken }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
       const [safeSale, latestSale, safeLot, latestLot] = await Promise.all([
         v.reader.read(v.source.registry, v.abi, "saleConfig", [row.namespaceId]) as Promise<{ operator: Address }>,
         latest.read(v.source.registry, v.abi, "saleConfig", [row.namespaceId]) as Promise<{ operator: Address }>,
@@ -286,7 +286,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       requireActiveTld(options, tld, epoch);
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld, namespaceId: row.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, { kind: "cancel", lotId, expectedLotHash, label: latestLot.label }, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", intentId: intent.intentId, step: "cancelLot", lotId, expectedLotHash, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", intentId: intent.intentId, step: "cancelLot", lotId, expectedLotHash, paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (bidMatch) {
@@ -294,7 +294,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       const expectedLotHash = requireHex32Nonzero(body.expectedLotHash, "expected_lot_hash"), amount = parseBig(body.amount, "amount");
       const maxRenewalPrice = parseBig(body.maxRenewalPrice, "max_renewal_price"), maxRoyaltyBps = parseIntRange(body.maxRoyaltyBps, 0, 10_000, "max_royalty_bps");
       const deadline = parseBig(body.deadline, "deadline");
-      const { v, auc: { auction, paymentToken, minBidIncrement }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals, minBidIncrement }, latest } = await openHeads();
       const recipient = parseRecipient(body.recipient, wallet, auction, "recipient");
       if (deadline - latest.block.timestamp < 60n || deadline - latest.block.timestamp > 3600n) { await v.finish(); throw new ApiError(400, "invalid_deadline"); }
       const [safeB, latestB] = await Promise.all([
@@ -322,6 +322,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: tldRow.tld, namespaceId: lot.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, { number: latest.block.number, hash: latest.block.hash });
       return json({
         status: "ready", outcome: "waiting", intentId: intent.intentId, step, lotId, expectedLotHash, label: lot.label, years: lot.years, amount,
+        paymentTokenDecimals,
         minNextBid: lot.bidCount === 0n ? lot.startPrice : lot.highestBid + minBidIncrement, allowance: latestB.allowance, balance: latestB.balance,
         endTime: lot.endTime, settleDeadline: lot.endTime + SETTLE_WINDOW, call, checkedBlock: v.reader.block, latestBlock: latest.block,
       });
@@ -330,7 +331,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     if (settleMatch) {
       const lotId = BigInt(settleMatch[1]!), epoch = parseIntRange(body.enrollmentEpoch, 1, 1_000_000, "enrollment_epoch");
       const expectedLotHash = requireHex32Nonzero(body.expectedLotHash, "expected_lot_hash");
-      const { v, auc: { auction, paymentToken }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
       const [safeLot, latestLot] = await Promise.all([readHighestBidLot(v.reader, auction, lotId), readHighestBidLot(latest, auction, lotId)]);
       if (safeLot.status === LOT_STATUS.None && latestLot.status === LOT_STATUS.None) { await v.finish(); throw new ApiError(404, "lot_not_found"); }
       if (stringify(safeLot) !== stringify(latestLot)) { await v.finish(); return json({ status: "waiting", outcome: "waiting", reason: "heads_unsettled" }); }
@@ -358,13 +359,13 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       requireActiveTld(options, tldRow.tld, epoch);
       const payload: HighestBidIntentPayload = { kind: "settle", lotId, expectedLotHash, namespaceId: latestLot.namespaceId, label: latestLot.label, years: latestLot.years, mode, recipient: targetRecipient, expectedBid: latestLot.highestBid, winnerMaxRenewalPrice: latestLot.winnerMaxRenewalPrice, winnerMaxRoyaltyBps: latestLot.winnerMaxRoyaltyBps };
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: tldRow.tld, namespaceId: latestLot.namespaceId, enrollmentEpoch: epoch, signerWallet: wallet }, payload, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: mode, lotId, recipient: targetRecipient, price: latestLot.highestBid, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: mode, lotId, recipient: targetRecipient, price: latestLot.highestBid, paymentTokenDecimals, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (refundExpiredMatch) {
       if (body.to !== undefined && body.to !== null) throw new ApiError(400, "invalid_to");
       const lotId = BigInt(refundExpiredMatch[1]!), expectedLotHash = requireHex32Nonzero(body.expectedLotHash, "expected_lot_hash");
-      const { v, auc: { auction, paymentToken }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
       const [safeLot, latestLot, safePending, latestPending] = await Promise.all([
         readHighestBidLot(v.reader, auction, lotId), readHighestBidLot(latest, auction, lotId),
         v.reader.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [wallet]) as Promise<bigint>,
@@ -385,12 +386,12 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (mode === "refundExpiredTo" && decodeUint256Result(sharedHighestBidAuctionV5Abi, "refundExpiredTo", sim.data) !== totalSweep) { await v.finish(); throw new ApiError(409, "sweep_amount_mismatch"); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: latestLot.namespaceId, enrollmentEpoch: null, signerWallet: wallet }, { kind: "refundExpired", lotId, expectedLotHash, mode, to, expectedBidder: latestLot.highestBidder, expectedBid: latestLot.highestBid, expectedPending: pendingAmt }, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: mode, lotId, to, bidAmount: latestLot.highestBid, pendingRefund: pendingAmt, amount: totalSweep, sweepsAllPendingRefunds: isWinner, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: mode, lotId, to, bidAmount: latestLot.highestBid, pendingRefund: pendingAmt, amount: totalSweep, paymentTokenDecimals, sweepsAllPendingRefunds: isWinner, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (isClaimRefund) {
       if (body.to !== undefined && body.to !== null) throw new ApiError(400, "invalid_to");
-      const { v, auc: { auction, paymentToken }, latest } = await openHeads();
+      const { v, auc: { auction, paymentToken, paymentTokenDecimals }, latest } = await openHeads();
       const [safePending, latestPending] = await Promise.all([
         v.reader.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [wallet]) as Promise<bigint>,
         latest.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [wallet]) as Promise<bigint>,
@@ -403,7 +404,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (decodeUint256Result(sharedHighestBidAuctionV5Abi, "claimRefund", sim.data) !== pendingAmt) { await v.finish(); throw new ApiError(409, "sweep_amount_mismatch"); }
       await Promise.all([latest.verifyCanonical(), v.finish()]);
       const intent = createStoredIntent(options, { subject: auth.subject, chainId: source.chainId, registry: v.source.registry, auction, paymentToken, tld: null, namespaceId: null, enrollmentEpoch: null, signerWallet: wallet }, { kind: "claimRefund", to: wallet, expectedAmount: pendingAmt }, { number: latest.block.number, hash: latest.block.hash });
-      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: "claimRefund", to: wallet, amount: pendingAmt, sweepsAllPendingRefunds: true, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step: "claimRefund", to: wallet, amount: pendingAmt, paymentTokenDecimals, sweepsAllPendingRefunds: true, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     // POST /api/pirate-names/highest-bid-auctions/resume
@@ -415,7 +416,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       intent.scope.chainId !== source.chainId || intent.scope.registry !== source.registry || intent.scope.auction !== getAddress(options.auctionAddress)) throw new ApiError(404, "intent_not_found");
 
     const v = await verifySharedSourceV4(options.sourceOptions);
-    const { minBidIncrement } = await verifyHighestBidAuctionContract(v, options.auctionAddress);
+    const { minBidIncrement, paymentTokenDecimals } = await verifyHighestBidAuctionContract(v, options.auctionAddress);
     const allCandidates = [...finalCandidateForIntent(intent), ...approvalCandidatesForIntent(intent)];
     const claimed = intent.progress.claimedFinalTxHash, priorClaims = options.store.listClaims(intent.intentId), priorClaimSet = new Set(priorClaims);
     const pending = [...intent.progress.pendingTxHashes], incoming = txHash ? (txHash.toLowerCase() as Hex) : null;
@@ -431,7 +432,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
 
     if (claimed && claimedRes?.status === "confirmed" && claimedRes.executedTerms) {
       if (stringify(waitingHashes) !== stringify(pending)) { const saved = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed }); if (!saved.ok) throw new ApiError(409, saved.reason); }
-      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: claimedRes.executedTerms, confirmedSteps: [claimedRes.confirmed] });
+      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, paymentTokenDecimals, executedTerms: claimedRes.executedTerms, confirmedSteps: [claimedRes.confirmed] });
     }
     const confirmedFinals = uniqueHashes.map((hash) => ({ hash, res: results.get(hash)! }))
       .filter((x): x is { hash: Hex; res: Extract<Awaited<ReturnType<typeof verifyCanonicalHighestBidTx>>, { status: "confirmed" }> & { executedTerms: ExecutedHighestBidTerms } } => x.res.status === "confirmed" && Boolean(x.res.executedTerms));
@@ -439,7 +440,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       let claimedConflict = false;
       for (const { hash, res } of confirmedFinals) {
         const adv = options.store.advance(intent, { pendingTxHashes: waitingHashes.filter((h) => h !== hash), claimedFinalTxHash: hash }, { chainId: intent.scope.chainId, txHash: hash, kind: res.confirmed.step });
-        if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: res.executedTerms, confirmedSteps: [res.confirmed] });
+        if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, paymentTokenDecimals, executedTerms: res.executedTerms, confirmedSteps: [res.confirmed] });
         if (adv.reason === "tx_already_claimed") { claimedConflict = true; continue; }
         throw new ApiError(409, adv.reason);
       }
@@ -464,7 +465,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
         const ev = (await findHighestBidLotSettledAtSafe(v.reader, intent.scope.auction, BigInt(v.source.deployment.blockNumber), intent.payload.lotId)).get(intent.payload.lotId);
         await v.finish();
         if (ev && (ev.recipient === safeLot.highestRecipient || ev.recipient === intent.payload.recipient)) {
-          return json({ status: "settled", outcome: "done", settledByOther: true, intentId: intent.intentId, kind: "settle", lotId: intent.payload.lotId, tokenId: ev.tokenId, recipient: ev.recipient, price: ev.price, published: false, confirmedSteps: [] });
+          return json({ status: "settled", outcome: "done", settledByOther: true, intentId: intent.intentId, kind: "settle", lotId: intent.payload.lotId, tokenId: ev.tokenId, recipient: ev.recipient, price: ev.price, paymentTokenDecimals, published: false, confirmedSteps: [] });
         }
       } else { await v.finish(); }
       return revertedFinal ? staleStoreResponse(claimed) ?? json({ status: "failed", outcome: "failed", intentId: intent.intentId, reason: "transaction_reverted", confirmedSteps: [] }) : waitHash();
@@ -497,7 +498,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
         await v.finish();
         if (disc.status === "confirmed" && disc.executedTerms) {
           const adv = options.store.advance(intent, { pendingTxHashes: [], claimedFinalTxHash: found.txHash }, { chainId: intent.scope.chainId, txHash: found.txHash, kind: disc.confirmed.step });
-          if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: "bid", executedTerms: disc.executedTerms, confirmedSteps: [disc.confirmed] });
+          if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: "bid", paymentTokenDecimals, executedTerms: disc.executedTerms, confirmedSteps: [disc.confirmed] });
         }
         return waitHash();
       }
@@ -524,7 +525,7 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
     const sim = await simulateHighestBidCall(latest, call); if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
     await Promise.all([latest.verifyCanonical(), v.finish()]);
     requireActiveTld(options, intent.scope.tld!, intent.scope.enrollmentEpoch!);
-    return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, endTime: latestB.lot.endTime, settleDeadline: latestB.lot.endTime + SETTLE_WINDOW, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
+    return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, paymentTokenDecimals, endTime: latestB.lot.endTime, settleDeadline: latestB.lot.endTime + SETTLE_WINDOW, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
   } catch (error) {
     if (error instanceof ApiError) return json({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) }, error.status);
     return json({ error: error instanceof V4RegistryError ? error.code : "service_unavailable" }, 503);
