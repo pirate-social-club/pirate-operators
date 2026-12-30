@@ -179,7 +179,7 @@ const ownerNotices = {
     song_removal_unfinished:
       "A withdrawn song is gone from this site, but its files are not yet removed from storage. The site is still trying.",
     song_removal_impossible:
-      "A withdrawn song’s files cannot be removed from storage. Write to us.",
+      "A withdrawn song’s files cannot be removed from storage. Ask your server operator.",
   },
   ar: {
     post_room_low:
@@ -201,7 +201,7 @@ const ownerNotices = {
     song_removal_unfinished:
       "أُزيلت أغنية مسحوبة من هذا الموقع، لكن ملفاتها لم تُحذف من التخزين بعد. لا يزال الموقع يحاول.",
     song_removal_impossible:
-      "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. راسلنا.",
+      "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. اسأل مشغّل الخادم.",
   },
 } as const;
 

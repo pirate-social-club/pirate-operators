@@ -198,7 +198,7 @@ test("withdrawn song file removal notices render in English and Arabic RTL witho
   const enTexts = enRows.map((li) => noticeText(li.querySelector("span.flex-1")!));
   expect(enTexts).toEqual([
     "A withdrawn song is gone from this site, but its files are not yet removed from storage. The site is still trying.",
-    "A withdrawn song’s files cannot be removed from storage. Write to us.",
+    "A withdrawn song’s files cannot be removed from storage. Ask your server operator.",
   ]);
   for (const text of enTexts) {
     expect(text.toLowerCase()).toContain("song");
@@ -218,7 +218,7 @@ test("withdrawn song file removal notices render in English and Arabic RTL witho
   const arTexts = arLabels.map(noticeText);
   expect(arTexts).toEqual([
     "أُزيلت أغنية مسحوبة من هذا الموقع، لكن ملفاتها لم تُحذف من التخزين بعد. لا يزال الموقع يحاول.",
-    "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. راسلنا.",
+    "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. اسأل مشغّل الخادم.",
   ]);
   expect(arTexts[1]).not.toContain("يحاول");
 });
