@@ -20,6 +20,7 @@ import { parseSharedRegistrySourceV4, PinnedV4Reader, verifySharedSourceV4, type
 
 export interface FallingAuctionAuth {
   readonly subject: string; readonly role: "member" | "operator"; readonly wallet: Address | null; readonly csrfVerified?: boolean;
+  readonly delegatedTlds?: readonly string[];
 }
 
 export interface FallingAuctionApiOptions {
@@ -65,6 +66,7 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 
 function withReadOnlyTlds<T>(options: FallingAuctionApiOptions, read: (tlds: StoredTldRecord[]) => T): T {
   const source = parseSharedRegistrySourceV4(options.sourceOptions.source);
+  if (source.chainId === 4326) throw new ApiError(403, "prelaunch_chain_blocked");
   requireV4(/^0x[0-9a-f]{64}$/i.test(options.communityId), "invalid_config");
   const claims = openReadOnlyClaimsDb(options.claimsDbPath);
   try {
@@ -221,7 +223,11 @@ function nextBuyStep(paymentToken: Address, chainId: number, wallet: Address, au
 export async function fallingAuctionApi(request: Request, options: FallingAuctionApiOptions): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
-  const isList = path === "/api/pirate-names/auctions", isResume = path === "/api/pirate-names/auctions/resume";
+  const isList = path === "/api/pirate-names/auctions";
+  const isMemberResume = path === "/api/pirate-names/auctions/resume";
+  const operatorResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/resume$/.exec(path);
+  const isOperatorResume = Boolean(operatorResumeMatch);
+  const isResume = isMemberResume || isOperatorResume;
   const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/create$/.exec(path);
   const cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
   const buyMatch = /^\/api\/pirate-names\/member\/auctions\/([1-9][0-9]*)\/buy$/.exec(path);
@@ -239,10 +245,10 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       const tlds = withReadOnlyTlds(options, (rows) => (filterTld ? rows.filter((r) => r.tld === filterTld) : rows));
       const tldsByNs = new Map<Hex, string>(tlds.map((r) => [r.namespaceId.toLowerCase() as Hex, r.tld]));
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken } = await verifyFallingAuctionContract(v, options.auctionAddress);
+      const { auction, paymentToken, paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
       const lots = await listLotsAtSafe(v.reader, auction, BigInt(v.source.deployment.blockNumber), tldsByNs);
       await v.finish();
-      return json({ status: "ok", checkedBlock: v.reader.block, auction, registry: v.source.registry, paymentToken, lots });
+      return json({ status: "ok", checkedBlock: v.reader.block, auction, registry: v.source.registry, paymentToken, paymentTokenDecimals, lots });
     }
 
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
@@ -268,7 +274,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       if (endTime <= startTime) throw new ApiError(400, "invalid_schedule");
 
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken } = await verifyFallingAuctionContract(v, options.auctionAddress);
+      const { auction, paymentToken, paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
       const latest = await PinnedV4Reader.open(options.sourceOptions.rpcUrl, "latest", BigInt(source.chainId), options.sourceOptions.rpcRetry);
       if (endTime <= latest.block.timestamp) { await v.finish(); throw new ApiError(400, "invalid_schedule"); }
 
@@ -297,7 +303,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       requireActiveTld(options, tld, epoch);
 
       const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
-      return json({ status: "ready", intentId: intent.intentId, step: "createLot", call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", intentId: intent.intentId, step: "createLot", paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (cancelMatch) {
@@ -310,7 +316,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       const row = requireActiveTld(options, tld, epoch);
 
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken } = await verifyFallingAuctionContract(v, options.auctionAddress);
+      const { auction, paymentToken, paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
       const latest = await PinnedV4Reader.open(options.sourceOptions.rpcUrl, "latest", BigInt(source.chainId), options.sourceOptions.rpcRetry);
       const [safeSale, latestSale, safeLot, latestLot] = await Promise.all([
         v.reader.read(v.source.registry, v.abi, "saleConfig", [row.namespaceId]) as Promise<{ operator: Address }>,
@@ -334,7 +340,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
 
       const payload: AuctionIntentPayload = { kind: "cancel", lotId, expectedLotHash, label: latestLot.lot.label };
       const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tld, row.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
-      return json({ status: "ready", intentId: intent.intentId, step: "cancelLot", lotId, expectedLotHash, call, checkedBlock: v.reader.block, latestBlock: latest.block });
+      return json({ status: "ready", intentId: intent.intentId, step: "cancelLot", lotId, expectedLotHash, paymentTokenDecimals, call, checkedBlock: v.reader.block, latestBlock: latest.block });
     }
 
     if (buyMatch) {
@@ -346,7 +352,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       const deadline = parseBig(body.deadline, "deadline");
 
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken } = await verifyFallingAuctionContract(v, options.auctionAddress);
+      const { auction, paymentToken, paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
       const latest = await PinnedV4Reader.open(options.sourceOptions.rpcUrl, "latest", BigInt(source.chainId), options.sourceOptions.rpcRetry);
       if (deadline - latest.block.timestamp < 60n || deadline - latest.block.timestamp > 3600n) { await v.finish(); throw new ApiError(400, "invalid_deadline"); }
 
@@ -379,20 +385,38 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       const intent = createStoredIntent(options, auth.subject, source.chainId, v.source.registry, auction, paymentToken, tldRow.tld, lot.namespaceId, epoch, wallet, payload, { number: v.reader.block.number, hash: v.reader.block.hash });
       return json({
         status: "ready", outcome: "waiting", intentId: intent.intentId, step, lotId, expectedLotHash, label: lot.label, years: lot.years,
-        currentPrice: latestB.currentPrice, allowance: latestB.allowance, balance: latestB.balance, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block,
+        paymentTokenDecimals, currentPrice: latestB.currentPrice, allowance: latestB.allowance, balance: latestB.balance, published: false, call, checkedBlock: v.reader.block, latestBlock: latest.block,
       });
     }
 
-    // POST /api/pirate-names/auctions/resume
+    // POST /api/pirate-names/auctions/resume or /api/pirate-names/operator/tlds/:tld/auctions/resume
+    let operatorResumeTld: string | null = null;
+    if (operatorResumeMatch) {
+      if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      let decodedTld: string;
+      try { decodedTld = decodeURIComponent(operatorResumeMatch[1]!); } catch { throw new ApiError(400, "invalid_tld"); }
+      operatorResumeTld = !decodedTld.includes("/") ? parseTldLabel(decodedTld) : null;
+      if (!operatorResumeTld) throw new ApiError(400, "invalid_tld");
+    }
     if (!isHex32(body.intentId)) throw new ApiError(400, "invalid_intent_id");
     const txHash = body.transactionHash === undefined || body.transactionHash === null ? null : body.transactionHash;
     if (txHash !== null && !isHex32(txHash)) throw new ApiError(400, "invalid_transaction_hash");
     let intent = options.store.get(body.intentId.toLowerCase() as Hex);
     if (!intent || intent.scope.subject !== auth.subject || intent.scope.communityId !== options.communityId.toLowerCase() ||
       intent.scope.chainId !== source.chainId || intent.scope.registry !== source.registry || intent.scope.auction !== getAddress(options.auctionAddress)) throw new ApiError(404, "intent_not_found");
+    const isOperatorIntent = intent.payload.kind === "create" || intent.payload.kind === "cancel";
+    if (isOperatorIntent) {
+      if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      if (operatorResumeTld !== null && intent.scope.tld !== operatorResumeTld) throw new ApiError(403, "forbidden");
+      if (auth.delegatedTlds !== undefined && (!intent.scope.tld || !auth.delegatedTlds.includes(intent.scope.tld))) {
+        throw new ApiError(403, "forbidden");
+      }
+    } else if (isOperatorResume) {
+      throw new ApiError(403, "forbidden");
+    }
 
     const v = await verifySharedSourceV4(options.sourceOptions);
-    await verifyFallingAuctionContract(v, options.auctionAddress);
+    const { paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
     const allCandidates = [...finalCandidateForIntent(intent), ...approvalCandidatesForIntent(intent)];
     const claimed = intent.progress.claimedFinalTxHash;
     const priorClaims = options.store.listClaims(intent.intentId);
@@ -414,7 +438,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
 
     if (claimed && claimedRes?.status === "confirmed" && claimedRes.executedTerms) {
       if (stringify(waitingHashes) !== stringify(pending)) { const saved = options.store.advance(intent, { pendingTxHashes: waitingHashes, claimedFinalTxHash: claimed }); if (!saved.ok) throw new ApiError(409, saved.reason); }
-      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: claimedRes.executedTerms, actualBuyer: claimedRes.actualBuyer, published: false, confirmedSteps: [claimedRes.confirmed] });
+      return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, paymentTokenDecimals, executedTerms: claimedRes.executedTerms, actualBuyer: claimedRes.actualBuyer, published: false, confirmedSteps: [claimedRes.confirmed] });
     }
 
     const confirmedFinals = uniqueHashes.map((hash) => ({ hash, res: results.get(hash)! }))
@@ -423,7 +447,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       let claimedConflict = false;
       for (const { hash, res } of confirmedFinals) {
         const adv = options.store.advance(intent, { pendingTxHashes: waitingHashes.filter((h) => h !== hash), claimedFinalTxHash: hash }, { chainId: intent.scope.chainId, txHash: hash, kind: res.confirmed.step });
-        if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, executedTerms: res.executedTerms, actualBuyer: res.actualBuyer, published: false, confirmedSteps: [res.confirmed] });
+        if (adv.ok) return json({ status: "settled", outcome: "done", intentId: intent.intentId, kind: intent.payload.kind, paymentTokenDecimals, executedTerms: res.executedTerms, actualBuyer: res.actualBuyer, published: false, confirmedSteps: [res.confirmed] });
         if (adv.reason === "tx_already_claimed") { claimedConflict = true; continue; }
         throw new ApiError(409, adv.reason);
       }
@@ -483,7 +507,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
     if (!sim.ok) { await v.finish(); throw new ApiError(409, sim.code, sim.detail); }
     await Promise.all([latest.verifyCanonical(), v.finish()]);
     requireActiveTld(options, intent.scope.tld, intent.scope.enrollmentEpoch);
-    return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, allowance: latestB.allowance, balance: latestB.balance, currentPrice: latestB.currentPrice, published: false, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
+    return json({ status: "ready", outcome: "waiting", intentId: intent.intentId, step, call, paymentTokenDecimals, allowance: latestB.allowance, balance: latestB.balance, currentPrice: latestB.currentPrice, published: false, confirmedSteps: [], checkedBlock: v.reader.block, latestBlock: latest.block });
   } catch (error) {
     if (error instanceof ApiError) return json({ error: error.code, ...(error.detail ? { detail: error.detail } : {}) }, error.status);
     return json({ error: error instanceof V4RegistryError ? error.code : "service_unavailable" }, 503);
