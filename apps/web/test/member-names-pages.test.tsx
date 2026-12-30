@@ -1865,6 +1865,13 @@ describe("HandlesPage", () => {
         if (url.endsWith("/mine")) return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "lights", claim });
         if (url.endsWith("/holdings")) return unavailable ? jsonResponse({}, 503) : jsonResponse(holdings);
         if (url.endsWith(REQUEST_ID)) return jsonResponse(claim);
+        if (method === "POST" && url.endsWith("/resume?tld=lights")) {
+          claim = makeClaim({ tld: "lights" });
+          return jsonResponse(claim);
+        }
+        if (method === "PUT") return jsonResponse({
+          schema: "pirate.v5-primary-handle/1", primary: changed.primary, selectionRevision: 4,
+        });
         if (method === "DELETE") return new Promise<Response>((resolve, reject) => {
           answer = resolve;
           lose = () => reject(new TypeError("lost reply"));
@@ -1886,6 +1893,7 @@ describe("HandlesPage", () => {
         reads: () => requests.filter((req) => req.url.endsWith("/holdings")).length,
         show(view: MemberHoldingsViewV5) { holdings = view; unavailable = false; },
         failReads() { unavailable = true; },
+        unsigned() { claim = makeClaim({ tld: "lights", transactionHash: null }); },
         settleClaim() { claim = makeClaim({ tld: "lights", state: "consumed" }); },
         success() { answer(jsonResponse({ schema: "pirate.v5-primary-handle/1", primary: null, selectionRevision: 4 })); },
         conflict() { answer(jsonResponse({ error: "selection_conflict" }, 409)); },
@@ -1991,6 +1999,68 @@ describe("HandlesPage", () => {
       expect(ui.reads()).toBe(reads);
       expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
     });
+
+    test.each(["click", "Enter"] as const)("Refresh handles via %s leaves a newly discovered unsigned claim idle", async (action) => {
+      vi.useFakeTimers();
+      const ui = page();
+      const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+      await tick(1);
+      ui.clear()!.click();
+      ui.show(changed);
+      ui.conflict();
+      await tick(40);
+      const before = ui.reads();
+      ui.unsigned();
+      const button = buttonByText(ui.host, "Refresh handles")!;
+      if (action === "click") button.click();
+      else {
+        button.focus();
+        await userEvent.setup({ delay: null }).keyboard("{Enter}");
+      }
+      await tick(100);
+      expect(ui.reads()).toBe(before + 1);
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE"]);
+
+      // Opening the claim sheet still revalidates the unsigned row and starts recovery.
+      buttonByText(ui.host, "Add handle")!.click();
+      await tick(45);
+      expect(ui.writes().map((req) => req.method)).toEqual(["DELETE", "POST"]);
+      expect(ui.writes()[1]!.url).toBe(`/api/pirate-names/claims/${REQUEST_ID}/resume?tld=lights`);
+    });
+
+    test.each(["clear", "late clear", "switch", "switch retry"] as const)(
+      "%s readback never starts an unsigned resume when the pending row first appears",
+      async (action) => {
+        vi.useFakeTimers();
+        const ui = page();
+        const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
+        await tick(1);
+        const switching = action.startsWith("switch");
+        if (switching) {
+          ui.host.querySelectorAll<HTMLInputElement>("input[type=radio]")[1]!.click();
+          if (action === "switch retry") {
+            ui.failReads();
+            await tick(5);
+          }
+          ui.show(changed);
+        } else {
+          ui.clear()!.click();
+          if (action === "late clear") {
+            ui.lose();
+            await tick(40);
+          } else {
+            ui.success();
+          }
+          ui.show(cleared);
+        }
+        const before = ui.reads();
+        ui.unsigned();
+        await tick(300);
+        expect(ui.reads()).toBeGreaterThan(before);
+        expect(ui.choice()).toEqual([false, switching]);
+        expect(ui.writes().map((req) => req.method)).toEqual([switching ? "PUT" : "DELETE"]);
+      },
+    );
 
     test("a delayed claim and newer selection survive an older clear reply", async () => {
       vi.useFakeTimers();
