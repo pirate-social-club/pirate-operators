@@ -1,7 +1,7 @@
 // Same-origin browser client and label/price helpers for member name pages.
 import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 
-export type MemberNameClaimState = "pending" | "consumed" | "expired-unconsumed";
+export type MemberNameClaimState = "pending" | "consumed" | "expired-unconsumed" | "superseded";
 
 export interface MemberNameTld {
   readonly tld: string;
@@ -59,7 +59,7 @@ export interface MemberNameClaimView {
   readonly shownName: string;
   readonly recipient: string;
   readonly state: MemberNameClaimState;
-  readonly transactionHash?: string;
+  readonly transactionHash?: string | null;
   readonly receipt?: MemberNameClaimReceipt;
   readonly automaticReissueAllowed: false;
 }
@@ -160,6 +160,7 @@ export interface MemberNamesClient {
   quote(tld: string, label: string, signal?: AbortSignal): Promise<MemberNameQuoteView>;
   submitClaim(input: SubmitFreeClaimInput, signal?: AbortSignal): Promise<MemberNameClaimView>;
   claimStatus(requestId: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
+  resumeClaim(requestId: string, tld?: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
   holdings(signal?: AbortSignal): Promise<MemberHoldingsViewV5>;
   setPrimary(input: SetPrimaryNameInput, signal?: AbortSignal): Promise<MemberPrimaryViewV5>;
 }
@@ -252,11 +253,13 @@ export function formatAtomicPrice(atomic: string, paymentTokenDecimals?: number)
 /** Extract the member's claim for a given TLD from GET /api/pirate-names/mine. */
 export function claimForTld(mine: MemberNameMineView | null | undefined, tld: string): MemberNameClaimView | null {
   if (!mine) return null;
-  if (mine.tlds) {
-    const entry = mine.tlds.find((item) => item.tld === tld);
-    if (entry) return entry.claim;
+  const root = mine.tld === tld ? mine.claim : null;
+  const entry = mine.tlds?.find((item) => item.tld === tld);
+  // The account claim can advance while the per-TLD view still shows the old request.
+  if (entry?.claim?.state === "superseded" && (root?.state === "pending" || root?.state === "consumed")) {
+    return root;
   }
-  return mine.tld === tld ? mine.claim : null;
+  return entry ? entry.claim : root;
 }
 
 /** Find any in-flight pending claim in GET /api/pirate-names/mine. */
@@ -340,7 +343,7 @@ export function decodeQuoteView(value: unknown): MemberNameQuoteView {
   return value as unknown as MemberNameQuoteView;
 }
 
-export function decodeClaimView(value: unknown): MemberNameClaimView {
+export function decodeClaimView(value: unknown, fromMine = false): MemberNameClaimView {
   if (
     !isRecord(value) ||
     value.schema !== "pirate.v4-name-claim/1" ||
@@ -351,7 +354,9 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
     !isNonEmptyString(value.name) ||
     !isNonEmptyString(value.shownName) ||
     !isAddress(value.recipient) ||
-    (value.state !== "pending" && value.state !== "consumed" && value.state !== "expired-unconsumed") ||
+    (value.state !== "pending" && value.state !== "consumed" && value.state !== "expired-unconsumed" &&
+      !(fromMine && value.state === "superseded" && value.transactionHash == null && value.receipt == null)) ||
+    (value.transactionHash !== undefined && value.transactionHash !== null && !isBytes32(value.transactionHash)) ||
     value.automaticReissueAllowed !== false
   ) {
     throw invalidResponse();
@@ -361,7 +366,11 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
       throw invalidResponse();
     }
   }
-  return value as unknown as MemberNameClaimView;
+  const decoded = value as unknown as MemberNameClaimView;
+  return {
+    ...decoded,
+    transactionHash: decoded.transactionHash ?? null,
+  };
 }
 
 export function decodeMineView(value: unknown): MemberNameMineView {
@@ -376,12 +385,11 @@ export function decodeMineView(value: unknown): MemberNameMineView {
   if (!validEmpty && !isNonEmptyString(value.tld)) {
     throw invalidResponse();
   }
-  if (value.claim !== null) {
-    decodeClaimView(value.claim);
-  }
+  const claim = value.claim !== null ? decodeClaimView(value.claim, true) : null;
+  let tlds: MemberNameMineTldEntry[] | undefined;
   if (value.tlds !== undefined) {
     if (!Array.isArray(value.tlds)) throw invalidResponse();
-    for (const entry of value.tlds) {
+    tlds = value.tlds.map((entry) => {
       if (
         !isRecord(entry) ||
         !isNonEmptyString(entry.tld) ||
@@ -389,12 +397,19 @@ export function decodeMineView(value: unknown): MemberNameMineView {
       ) {
         throw invalidResponse();
       }
-      if (entry.claim !== null) {
-        decodeClaimView(entry.claim);
-      }
-    }
+      return {
+        tld: entry.tld,
+        claimsEnabled: entry.claimsEnabled,
+        claim: entry.claim !== null ? decodeClaimView(entry.claim, true) : null,
+      };
+    });
   }
-  return value as unknown as MemberNameMineView;
+  return {
+    schema: "pirate.v4-name-mine/1",
+    tld: value.tld as string,
+    claim,
+    ...(tlds !== undefined ? { tlds } : {}),
+  };
 }
 
 function decodePrimarySelection(value: unknown): MemberPrimarySelectionViewV5 {
@@ -505,7 +520,9 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
       if (method !== "GET") {
         const csrf = options.csrfToken();
         if (!csrf) throw new MemberNamesError("sign_in", 401);
-        headers["Content-Type"] = "application/json";
+        if (body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
         headers["X-CSRF-Token"] = csrf;
       }
 
@@ -526,6 +543,8 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
       }
 
       const payload: unknown = await response.json().catch(() => undefined);
+      if (externalSignal?.aborted) throw new MemberNamesError("aborted", 0);
+      if (controller.signal.aborted) throw new MemberNamesError("unavailable", 0);
       if (!response.ok) {
         if (response.status === 401) void recheckSessionOn401();
         const code =
@@ -562,6 +581,16 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
         undefined,
         signal,
       ),
+    resumeClaim: (requestId, tld, signal) => {
+      const query = tld ? `?tld=${encodeURIComponent(tld)}` : "";
+      return request(
+        "POST",
+        `/api/pirate-names/claims/${encodeURIComponent(requestId)}/resume${query}`,
+        decodeClaimView,
+        undefined,
+        signal,
+      );
+    },
     holdings: (signal) =>
       request("GET", "/api/pirate-names/holdings", decodeHoldingsView, undefined, signal),
     setPrimary: (input, signal) =>

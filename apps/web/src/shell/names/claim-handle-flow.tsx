@@ -37,15 +37,34 @@ export interface MemberClaimSession {
   readonly phase: () => ClaimPhase;
   readonly activeDisplay: () => ActiveClaimDisplay | null;
   readonly isActive: () => boolean;
+  /** The member's choice lasts until the sheet closes, including failure and retry. */
+  explicitTld?: string;
   readonly isObservedExpired: (tld: string, requestId: string) => boolean;
-  submit(input: SubmitFreeClaimInput, displayLabel: string, priorExpiredRequestId?: string | null): void;
+  readonly isSupersededPending: (claim: MemberNameClaimView) => boolean;
+  readonly needsRecheck: (tld: string) => boolean;
+  submit(input: SubmitFreeClaimInput, displayLabel: string, priorRequestId?: string | null): void;
   resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
+  observeMine?(mine: MemberNameMineView | null, forQuotes?: boolean): void;
   resetTerminal(): void;
   dispose(): void;
 }
 
+/** The page and sheet must agree on which pending request can take over the form. */
+export function pendingForSession(
+  session: MemberClaimSession,
+  mine: MemberNameMineView | null | undefined,
+  sheetOpen: boolean,
+) {
+  const displayed = session.isActive() || sheetOpen ? untrack(session.activeDisplay) : null;
+  const tld = displayed?.tld ?? session.explicitTld;
+  const claim = tld ? claimForTld(mine, tld) : pendingClaimFromMine(mine);
+  if (claim?.state !== "pending" || session.isObservedExpired(claim.tld, claim.requestId)) return null;
+  return session.isSupersededPending(claim) ? null : claim;
+}
+
 export interface MemberClaimSessionOptions {
   readonly client: MemberNamesClient;
+  readonly tlds?: () => readonly MemberNameTld[];
   /** Single serialized page refresh() when mounted inside HandlesPage. */
   readonly refresh?: RefreshMemberNames;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
@@ -209,6 +228,26 @@ function isClearClaimRefusal(error: unknown): boolean {
   );
 }
 
+function isUnsignedPending(claim: MemberNameClaimView): boolean {
+  return claim.state === "pending" && !claim.transactionHash;
+}
+
+function hasTransactionHash(claim: MemberNameClaimView): boolean {
+  return typeof claim.transactionHash === "string" && claim.transactionHash.length > 0;
+}
+
+function isTerminalResume4xx(error: unknown): boolean {
+  return (
+    error instanceof MemberNamesError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 404 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
 function isOtherReadable4xx(error: unknown): boolean {
   return (
     error instanceof MemberNamesError &&
@@ -266,13 +305,30 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let disposed = false;
   let active = false;
   let sessionRunId = 0;
+  let followSeq = 0;
   let activeRequestId: string | null = null;
+  let priorRequestId: string | null = null;
+  let activeClaimTld: string | null = null;
+  let followingUnsigned = false;
+  let waitingForHoldings = false;
+  let handlingExpired = false;
+  let failedTerminalRequestId: string | null = null;
+  let awaitingTerminalRefusalMine: ((mine: MemberNameMineView) => void) | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   let controller: AbortController | undefined;
   const observedExpiredByTld = new Map<string, Set<string>>();
+  const observedSignedClaimKeys = new Set<string>();
+  const supersededKeys = new Set<string>();
+  const [recheckTlds, setRecheckTlds] = createSignal<ReadonlySet<string>>(new Set());
+  const observedConsumedByKey = new Map<string, MemberNameClaimView>();
+  const claimKey = (tld: string, requestId: string) => `${tld}\0${requestId}`;
 
   const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
+  const resumeDelayMs = (attempt: number) => {
+    const base = options.pollIntervalMs ?? 1000;
+    return Math.min(base * 2 ** Math.min(attempt, 3), base * 8);
+  };
   const slowAfterMs = () => options.slowAfterMs ?? 20_000;
 
   const recordExpired = (claim: MemberNameClaimView) => {
@@ -288,18 +344,63 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   const isObservedExpired = (tld: string, requestId: string): boolean =>
     observedExpiredByTld.get(tld)?.has(requestId) ?? false;
 
-  const stopWork = () => {
+  const recordObservedClaim = (claim: MemberNameClaimView | null | undefined) => {
+    if (!claim) return;
+    const key = claimKey(claim.tld, claim.requestId);
+    if (claim.state === "consumed") {
+      observedSignedClaimKeys.add(key);
+      observedConsumedByKey.set(key, claim);
+    } else if (claim.state === "pending" && hasTransactionHash(claim)) {
+      observedSignedClaimKeys.add(key);
+    }
+  };
+
+  const isSupersededPending = (claim: MemberNameClaimView) => {
+    const key = claimKey(claim.tld, claim.requestId);
+    return isUnsignedPending(claim) && supersededKeys.has(key) && !observedSignedClaimKeys.has(key);
+  };
+
+  const recordObservedMine = (mine: MemberNameMineView | null, forQuotes: boolean) => {
+    if (!mine) return;
+    const rows = [mine.claim, ...(mine.tlds ?? []).map((entry) => entry.claim)];
+    for (const claim of rows) {
+      recordObservedClaim(claim);
+      if (claim?.state === "superseded") supersededKeys.add(claimKey(claim.tld, claim.requestId));
+    }
+    // A failed policy lookup cannot revive the predecessor or authorize a fresh send.
+    // Keep its quotes blocked until the form rechecks /mine, even if holdings lags.
+    const recheck = new Set<string>(forQuotes ? [] : untrack(recheckTlds));
+    for (const claim of rows) {
+      if (!claim) continue;
+      if (isSupersededPending(claim)) recheck.add(claim.tld);
+      else if (claim.state === "consumed" || claim.state === "pending") recheck.delete(claim.tld);
+    }
+    setRecheckTlds(recheck);
+  };
+
+  const cancelFollowStep = () => {
     if (pollTimer !== undefined) {
       clearTimeout(pollTimer);
       pollTimer = undefined;
     }
+    controller?.abort();
+    controller = undefined;
+    awaitingTerminalRefusalMine = null;
+    followSeq += 1;
+  };
+
+  const stopWork = () => {
+    cancelFollowStep();
     if (slowTimer !== undefined) {
       clearTimeout(slowTimer);
       slowTimer = undefined;
     }
-    controller?.abort();
-    controller = undefined;
     activeRequestId = null;
+    priorRequestId = null;
+    activeClaimTld = null;
+    followingUnsigned = false;
+    waitingForHoldings = false;
+    handlingExpired = false;
     active = false;
     sessionRunId += 1;
   };
@@ -331,11 +432,16 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }
   };
 
-  const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
+  const waitForIndexedHoldings = (claim: MemberNameClaimView, invalidateFirst = true) => {
+    cancelFollowStep();
+    followingUnsigned = false;
+    handlingExpired = false;
+    waitingForHoldings = true;
     const runId = sessionRunId;
-    let firstCheck = true;
+    const step = followSeq;
+    let firstCheck = invalidateFirst;
     const checkHoldings = () => {
-      if (disposed || !active || runId !== sessionRunId) return;
+      if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
       const useInvalidate = firstCheck;
       firstCheck = false;
 
@@ -351,7 +457,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
       void fetchHoldings()
         .then((holdings) => {
-          if (disposed || !active || runId !== sessionRunId) return;
+          if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
           if (hasClaimedHolding(holdings, claim)) {
             stopWork();
             setPhase("done");
@@ -370,7 +476,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         })
         .catch((error: unknown) => {
-          if (disposed || !active || runId !== sessionRunId) return;
+          if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
           if (error instanceof MemberNamesError && error.code === "aborted") return;
           pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         });
@@ -379,20 +485,15 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   };
 
   const handleObservedExpired = (expired: MemberNameClaimView, runId: number) => {
+    cancelFollowStep();
+    followingUnsigned = false;
+    waitingForHoldings = false;
+    handlingExpired = true;
+    const step = followSeq;
     recordExpired(expired);
-    const readMine = (): Promise<MemberNameMineView> => {
-      if (options.refresh) {
-        return options.refresh({ invalidate: true }).then((snap) => snap.mine);
-      }
-      controller?.abort();
-      const current = new AbortController();
-      controller = current;
-      return options.client.mine(current.signal);
-    };
-
-    void readMine()
+    void readMineOnly()
       .then((mine) => {
-        if (disposed || !active || runId !== sessionRunId) return;
+        if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
         if (!options.refresh) {
           options.onMineObserved?.(mine);
         }
@@ -409,7 +510,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         fail(false);
       })
       .catch((error: unknown) => {
-        if (disposed || !active || runId !== sessionRunId) return;
+        if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         // Transient /mine read error: retry after a pause instead of reporting a possible replacement as failed.
         pollTimer = setTimeout(() => {
@@ -418,26 +519,41 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       });
   };
 
-  const followClaim = (claim: MemberNameClaimView) => {
-    const runId = sessionRunId;
-    if (claim.state === "consumed") {
-      waitForIndexedHoldings(claim);
-      return;
-    }
-    if (claim.state === "expired-unconsumed") {
-      handleObservedExpired(claim, runId);
-      return;
-    }
+  const startStatusPolling = (claim: MemberNameClaimView, runId: number) => {
+    cancelFollowStep();
+    followingUnsigned = false;
+    waitingForHoldings = false;
+    handlingExpired = false;
     activeRequestId = claim.requestId;
+    activeClaimTld = claim.tld;
+    const step = followSeq;
+
     const pollOnce = () => {
-      if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId) return;
+      if (
+        disposed ||
+        !active ||
+        runId !== sessionRunId ||
+        step !== followSeq ||
+        activeRequestId !== claim.requestId
+      ) {
+        return;
+      }
       controller?.abort();
       const current = new AbortController();
       controller = current;
       void options.client
         .claimStatus(claim.requestId, current.signal)
         .then((latest) => {
-          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
+          if (
+            disposed ||
+            !active ||
+            runId !== sessionRunId ||
+            step !== followSeq ||
+            activeRequestId !== claim.requestId ||
+            controller !== current
+          ) {
+            return;
+          }
           if (latest.state === "consumed") {
             waitForIndexedHoldings(latest);
             return;
@@ -449,7 +565,16 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           pollTimer = setTimeout(pollOnce, pollIntervalMs());
         })
         .catch((error: unknown) => {
-          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
+          if (
+            disposed ||
+            !active ||
+            runId !== sessionRunId ||
+            step !== followSeq ||
+            activeRequestId !== claim.requestId ||
+            controller !== current
+          ) {
+            return;
+          }
           if (error instanceof MemberNamesError && error.code === "aborted") return;
           if (error instanceof MemberNamesError && error.status === 404) {
             const checkTlds = (): Promise<readonly MemberNameTld[]> =>
@@ -458,7 +583,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
                 : options.client.tlds().then((view) => view.tlds);
             void checkTlds()
               .then((tldsList) => {
-                if (disposed || !active || runId !== sessionRunId) return;
+                if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
                 if (!tldsList.some((entry) => entry.tld === claim.tld)) {
                   stopWork();
                   setPhase(undefined);
@@ -469,7 +594,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
                 pollTimer = setTimeout(pollOnce, pollIntervalMs());
               })
               .catch(() => {
-                if (disposed || !active || runId !== sessionRunId) return;
+                if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
                 pollTimer = setTimeout(pollOnce, pollIntervalMs());
               });
             return;
@@ -480,10 +605,305 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     pollTimer = setTimeout(pollOnce, pollIntervalMs());
   };
 
+  const readMineOnly = (): Promise<MemberNameMineView> => {
+    if (options.refresh) {
+      return options.refresh({ invalidate: true }).then((snap) => snap.mine);
+    }
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+    return options.client.mine(current.signal);
+  };
+
+  // A policy refusal alone cannot release the request. Resolve it from /mine as
+  // soon as that read succeeds, even if the page is still waiting on holdings.
+  const checkMineAfterTerminalRefusal = (tld: string, requestId?: string) => {
+    const runId = sessionRunId;
+    const step = followSeq;
+    const resolve = (mine: MemberNameMineView) => {
+      if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+      if (!options.refresh) recordObservedMine(mine, false);
+      const found = claimForTld(mine, tld);
+      if (found && isSupersededPending(found)) {
+        fail(false);
+        return;
+      }
+      if (found && found.requestId !== requestId && (found.state === "consumed" || found.state === "pending")) {
+        setActiveDisplay({ tld, label: displayLabelFromClaim(found, options.tlds?.() ?? []) });
+      }
+      if (found?.state === "consumed") {
+        waitForIndexedHoldings(found, false);
+        return;
+      }
+      if (found?.state === "pending") {
+        // An initial POST refusal has no request ID. A distinct superseded
+        // row beside this pending one identifies the winning account claim.
+        const previous = requestId ?? [mine.claim, ...(mine.tlds ?? []).map((entry) => entry.claim)]
+          .find((row) => row?.tld === tld && row.state === "superseded")?.requestId;
+        if (hasTransactionHash(found) || (previous && found.requestId !== previous)) {
+          followClaim(found);
+          return;
+        }
+        failedTerminalRequestId = found.requestId;
+      }
+      if (found?.state === "expired-unconsumed") recordExpired(found);
+      fail(false);
+    };
+    awaitingTerminalRefusalMine = resolve;
+    void readMineOnly()
+      .then((mine) => {
+        if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+        if (!options.refresh) options.onMineObserved?.(mine);
+        resolve(mine);
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        pollTimer = setTimeout(() => checkMineAfterTerminalRefusal(tld, requestId), pollIntervalMs());
+      });
+  };
+
+  const startUnsignedResume = (claim: MemberNameClaimView, runId: number) => {
+    cancelFollowStep();
+    followingUnsigned = true;
+    waitingForHoldings = false;
+    handlingExpired = false;
+    activeRequestId = claim.requestId;
+    activeClaimTld = claim.tld;
+    const step = followSeq;
+    let attempt = 0;
+
+    const readMineAndTlds = (): Promise<{
+      readonly mine: MemberNameMineView;
+      readonly tlds?: readonly MemberNameTld[];
+    }> => {
+      if (options.refresh) {
+        return options.refresh({ invalidate: true }).then((snap) => ({
+          mine: snap.mine,
+          tlds: snap.tlds,
+        }));
+      }
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      return Promise.all([
+        options.client.mine(current.signal),
+        options.client.tlds(current.signal),
+      ]).then(([mine, tldsView]) => ({ mine, tlds: tldsView.tlds }));
+    };
+
+    // A late POST or recovery read can predate /mine. Check the same evidence
+    // before arming each resume and again when its backoff ends.
+    const canResume = () => {
+      if (disposed || !active || runId !== sessionRunId || step !== followSeq || activeRequestId !== claim.requestId) {
+        return false;
+      }
+      const key = claimKey(claim.tld, claim.requestId);
+      const consumed = observedConsumedByKey.get(key);
+      if (consumed) waitForIndexedHoldings(consumed);
+      else if (observedSignedClaimKeys.has(key)) startStatusPolling(claim, runId);
+      else if (isSupersededPending(claim) || isObservedExpired(claim.tld, claim.requestId)) fail(false);
+      else return true;
+      return false;
+    };
+
+    const scheduleNextResume = () => {
+      if (!canResume()) return;
+      const delay = resumeDelayMs(attempt);
+      attempt += 1;
+      pollTimer = setTimeout(resumeOnce, delay);
+    };
+
+    const resumeOnce = () => {
+      if (!canResume()) return;
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      void options.client
+        .resumeClaim(claim.requestId, claim.tld, current.signal)
+        .then((latest) => {
+          if (
+            disposed ||
+            !active ||
+            runId !== sessionRunId ||
+            step !== followSeq ||
+            activeRequestId !== claim.requestId ||
+            controller !== current
+          ) {
+            return;
+          }
+          if (latest.state === "consumed") {
+            waitForIndexedHoldings(latest);
+            return;
+          }
+          if (latest.state === "expired-unconsumed") {
+            handleObservedExpired(latest, runId);
+            return;
+          }
+          if (hasTransactionHash(latest)) {
+            startStatusPolling(latest, runId);
+            return;
+          }
+          scheduleNextResume();
+        })
+        .catch((error: unknown) => {
+          if (
+            disposed ||
+            !active ||
+            runId !== sessionRunId ||
+            step !== followSeq ||
+            activeRequestId !== claim.requestId ||
+            controller !== current
+          ) {
+            return;
+          }
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+
+          if (error instanceof MemberNamesError && error.status === 404) {
+            void readMineAndTlds()
+              .then(({ mine, tlds: tldsList }) => {
+                if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+                if (!options.refresh) {
+                  options.onMineObserved?.(mine);
+                }
+                if (tldsList && !tldsList.some((entry) => entry.tld === claim.tld)) {
+                  stopWork();
+                  setPhase(undefined);
+                  setActiveDisplay(null);
+                  options.onTransferredAway?.();
+                  return;
+                }
+                const found = claimForTld(mine, claim.tld);
+                if (found?.state === "superseded") {
+                  fail(false);
+                  return;
+                }
+                if (found && found.requestId === claim.requestId) {
+                  if (found.state === "consumed") {
+                    waitForIndexedHoldings(found);
+                    return;
+                  }
+                  if (found.state === "expired-unconsumed") {
+                    handleObservedExpired(found, runId);
+                    return;
+                  }
+                  if (hasTransactionHash(found)) {
+                    startStatusPolling(found, runId);
+                    return;
+                  }
+                  scheduleNextResume();
+                  return;
+                }
+                if (
+                  found &&
+                  found.label === claim.label &&
+                  (found.state === "pending" || found.state === "consumed")
+                ) {
+                  followClaim(found);
+                  return;
+                }
+                failedTerminalRequestId = claim.requestId;
+                fail(false);
+              })
+              .catch((refreshError: unknown) => {
+                if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+                if (refreshError instanceof MemberNamesError && refreshError.code === "aborted") return;
+                scheduleNextResume();
+              });
+            return;
+          }
+
+          if (isTerminalResume4xx(error)) {
+            checkMineAfterTerminalRefusal(claim.tld, claim.requestId);
+            return;
+          }
+
+          // Transient / lost reply (0, 401, 408, 429, 5xx): refresh /mine first before retrying POST .../resume.
+          void readMineOnly()
+            .then((mine) => {
+              if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+              if (!options.refresh) {
+                options.onMineObserved?.(mine);
+              }
+              const found = claimForTld(mine, claim.tld);
+              if (found?.state === "superseded") {
+                fail(false);
+                return;
+              }
+              if (found && found.requestId === claim.requestId) {
+                if (found.state === "consumed") {
+                  waitForIndexedHoldings(found);
+                  return;
+                }
+                if (found.state === "expired-unconsumed") {
+                  handleObservedExpired(found, runId);
+                  return;
+                }
+                if (hasTransactionHash(found)) {
+                  startStatusPolling(found, runId);
+                  return;
+                }
+                scheduleNextResume();
+                return;
+              }
+              if (
+                found &&
+                found.label === claim.label &&
+                (found.state === "pending" || found.state === "consumed")
+              ) {
+                followClaim(found);
+                return;
+              }
+              scheduleNextResume();
+            })
+            .catch((refreshError: unknown) => {
+              if (disposed || !active || runId !== sessionRunId || step !== followSeq) return;
+              if (refreshError instanceof MemberNamesError && refreshError.code === "aborted") return;
+              scheduleNextResume();
+            });
+        });
+    };
+
+    scheduleNextResume();
+  };
+
+  const followClaim = (claim: MemberNameClaimView) => {
+    if (claim.state === "superseded") {
+      fail(false);
+      return;
+    }
+    const runId = sessionRunId;
+    activeRequestId = claim.requestId;
+    activeClaimTld = claim.tld;
+    recordObservedClaim(claim);
+    if (claim.state === "consumed") {
+      waitForIndexedHoldings(claim);
+      return;
+    }
+    if (claim.state === "expired-unconsumed") {
+      handleObservedExpired(claim, runId);
+      return;
+    }
+    const key = claimKey(claim.tld, claim.requestId);
+    const alreadyConsumed = observedConsumedByKey.get(key);
+    if (alreadyConsumed) {
+      waitForIndexedHoldings(alreadyConsumed);
+      return;
+    }
+    if (isUnsignedPending(claim) && !observedSignedClaimKeys.has(key)) {
+      startUnsignedResume(claim, runId);
+      return;
+    }
+    startStatusPolling(claim, runId);
+  };
+
+  const isPriorUnsigned = (claim: MemberNameClaimView) =>
+    claim.requestId === priorRequestId && isUnsignedPending(claim) &&
+    !observedSignedClaimKeys.has(claimKey(claim.tld, claim.requestId));
+
   const recoverAfterAmbiguousSubmit = (
     input: SubmitFreeClaimInput,
     fromAlreadyClaimed: boolean,
-    priorExpiredRequestId: string | null,
     failIfMissingOnMine = false,
   ) => {
     if (disposed || !active) return;
@@ -506,11 +926,26 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           options.onMineObserved?.(mine);
         }
         const found = claimForTld(mine, input.tld);
-        const isStalePriorExpired =
-          found?.state === "expired-unconsumed" &&
-          ((priorExpiredRequestId !== null && found.requestId === priorExpiredRequestId) ||
-            isObservedExpired(input.tld, found.requestId));
-        if (found && !isStalePriorExpired && found.label === input.label) {
+        // During a policy lookup outage the old reservation can read pending
+        // again. Keep the new submission while checking which request won.
+        if (found && isPriorUnsigned(found)) {
+          if (failIfMissingOnMine || fromAlreadyClaimed) {
+            failedTerminalRequestId = found.requestId;
+            fail(false);
+            return;
+          }
+          pollTimer = setTimeout(() => recoverAfterAmbiguousSubmit(input, false), pollIntervalMs());
+          return;
+        }
+        const isPrior =
+          (found?.state === "superseded" && found.requestId === priorRequestId) ||
+          (found?.state === "expired-unconsumed" &&
+            (found.requestId === priorRequestId || isObservedExpired(input.tld, found.requestId)));
+        const accountWinner = priorRequestId !== null && (found?.state === "consumed" || found?.state === "pending");
+        if (found && !isPrior && (found.label === input.label || accountWinner)) {
+          if (found.label !== input.label) {
+            setActiveDisplay({ tld: found.tld, label: displayLabelFromClaim(found, options.tlds?.() ?? []) });
+          }
           followClaim(found);
           return;
         }
@@ -525,19 +960,19 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
         }
         // No new claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
         pollTimer = setTimeout(() => {
-          sendSubmit(input, priorExpiredRequestId, true);
+          sendSubmit(input, true);
         }, pollIntervalMs());
       })
       .catch((error: unknown) => {
         if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         pollTimer = setTimeout(() => {
-          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId, failIfMissingOnMine);
+          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, failIfMissingOnMine);
         }, pollIntervalMs());
       });
   };
 
-  const sendSubmit = (input: SubmitFreeClaimInput, priorExpiredRequestId: string | null, isReplay = false) => {
+  const sendSubmit = (input: SubmitFreeClaimInput, isReplay = false) => {
     if (disposed || !active) return;
     const runId = sessionRunId;
     controller?.abort();
@@ -553,23 +988,22 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       .catch((error: unknown) => {
         if (disposed || !active || runId !== sessionRunId || controller !== current) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
+        if (error instanceof MemberNamesError && error.status === 409 && error.code === "policy_changed") {
+          checkMineAfterTerminalRefusal(input.tld);
+          return;
+        }
         if (isClearClaimRefusal(error)) {
           if (!isReplay) {
             fail(false);
             return;
           }
           // Replay refusal after a prior lost POST: check /mine once so a succeeded first POST is never reported failed.
-          recoverAfterAmbiguousSubmit(input, false, priorExpiredRequestId, true);
+          recoverAfterAmbiguousSubmit(input, false, true);
           return;
         }
         const fromAlreadyClaimed =
           error instanceof MemberNamesError && error.status === 409 && error.code === "already_claimed";
-        recoverAfterAmbiguousSubmit(
-          input,
-          fromAlreadyClaimed,
-          priorExpiredRequestId,
-          isOtherReadable4xx(error),
-        );
+        recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, isOtherReadable4xx(error));
       });
   };
 
@@ -578,29 +1012,84 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     activeDisplay,
     isActive: () => active,
     isObservedExpired,
-    submit(input, displayLabel, priorExpiredRequestId = null) {
+    isSupersededPending,
+    needsRecheck: (tld) => recheckTlds().has(tld),
+    submit(input, displayLabel, previous = null) {
       if (active) return;
       stopWork();
+      priorRequestId = previous;
+      failedTerminalRequestId = null;
       active = true;
       setActiveDisplay({ label: displayLabel, tld: input.tld });
       setPhase("waiting");
       armSlowTimer();
-      sendSubmit(input, priorExpiredRequestId);
+      sendSubmit(input);
     },
     resumePending(claim, tlds) {
-      if (active && activeRequestId === claim.requestId) return;
+      recordObservedClaim(claim);
+      // The page applies pending rows before the submitting session receives the snapshot.
+      if (active && isPriorUnsigned(claim)) return;
+      if (
+        !active &&
+        untrack(phase) === "failed" &&
+        failedTerminalRequestId === claim.requestId &&
+        isUnsignedPending(claim)
+      ) {
+        return;
+      }
+      if (active && activeRequestId === claim.requestId) {
+        if (followingUnsigned && claim.state === "pending" && hasTransactionHash(claim)) {
+          startStatusPolling(claim, sessionRunId);
+        }
+        return;
+      }
       // This session's own claim, found again after a lost answer: recovery follows it, the slow timer keeps running.
       const own = untrack(activeDisplay);
       if (active && activeRequestId === null && own?.tld === claim.tld && own.label === displayLabelFromClaim(claim, tlds)) return;
       stopWork();
+      failedTerminalRequestId = null;
       active = true;
       setActiveDisplay({ label: displayLabelFromClaim(claim, tlds), tld: claim.tld });
       setPhase("waiting");
       armSlowTimer();
       followClaim(claim);
     },
+    observeMine(mine, forQuotes = false) {
+      recordObservedMine(mine, forQuotes);
+      if (disposed || !active || !mine) return;
+      if (awaitingTerminalRefusalMine) {
+        awaitingTerminalRefusalMine(mine);
+        return;
+      }
+      if (
+        !activeRequestId ||
+        !activeClaimTld ||
+        waitingForHoldings ||
+        handlingExpired
+      ) {
+        return;
+      }
+      const found = claimForTld(mine, activeClaimTld);
+      if (found?.state === "superseded" && followingUnsigned) {
+        fail(false);
+        return;
+      }
+      if (!found || found.requestId !== activeRequestId) return;
+      if (found.state === "consumed") {
+        waitForIndexedHoldings(found, false);
+        return;
+      }
+      if (found.state === "expired-unconsumed") {
+        handleObservedExpired(found, sessionRunId);
+        return;
+      }
+      if (found.state === "pending" && followingUnsigned && hasTransactionHash(found)) {
+        startStatusPolling(found, sessionRunId);
+      }
+    },
     resetTerminal() {
       if (active) return;
+      failedTerminalRequestId = null;
       setPhase(undefined);
       setActiveDisplay(null);
     },
@@ -616,6 +1105,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     ? undefined
     : createMemberClaimSession({
         client: props.client,
+        tlds: () => props.tlds,
         refresh: props.refresh,
         onClaimed: (holdings) => props.onClaimed?.(holdings),
         onTransferredAway: () => props.onClose(),
@@ -638,7 +1128,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
 
   let disposed = false;
-  let userPickedTld = false;
   let currentTypedLabel = "";
   let openRefreshSeq = 0;
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -657,8 +1146,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     return false;
   };
 
-  const isTldUsed = (wireTld: string): boolean => {
-    const claim = claimForTld(mineView(), wireTld);
+  const isTldUsed = (wireTld: string, freshMine?: MemberNameMineView): boolean => {
+    if (!freshMine && session.needsRecheck(wireTld)) return true;
+    const claim = claimForTld(freshMine ?? mineView(), wireTld);
     if (!claim) return false;
     if (session.isObservedExpired(wireTld, claim.requestId)) return false;
     return claim.state === "consumed" || claim.state === "pending";
@@ -702,6 +1192,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (local.kind === "short") return { kind: "short" };
     if (mineOpenState() === "failed") return { kind: "unchecked" };
     if (mineOpenState() === "loading") return { kind: "checking" };
+    if (session.needsRecheck(wireTld)) return { kind: "unchecked" };
     if (isTldUsed(wireTld)) return { kind: "used" };
     return quoteStates()[wireTld]?.answer ?? { kind: "checking" };
   };
@@ -712,7 +1203,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
-    if (userPickedTld) return;
+    if (session.explicitTld) return;
     const currentTld = untrack(selectedTld);
     // Stay until this TLD has answered: the fastest answer must not move the choice.
     const current = nextStates[currentTld]?.answer.kind;
@@ -721,7 +1212,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (availableTld) setSelectedTld(availableTld);
   };
 
-  const runQuotesForLabel = (targetLabel: string, immediate: boolean) => {
+  const runQuotesForLabel = (targetLabel: string, immediate: boolean, freshMine?: MemberNameMineView) => {
     abortAllQuotes();
     if (targetLabel.length === 0) {
       setQuoteStates({});
@@ -733,7 +1224,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       return;
     }
 
-    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld));
+    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld, freshMine));
     if (queryableTlds.length === 0) {
       setQuoteStates({});
       return;
@@ -749,6 +1240,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       quoteDebounceTimer = undefined;
       if (disposed || !props.open || currentTypedLabel !== targetLabel) return;
       for (const wireTld of queryableTlds) {
+        if (!freshMine && session.needsRecheck(wireTld)) continue;
         const seq = (quoteSequences.get(wireTld) ?? 0) + 1;
         quoteSequences.set(wireTld, seq);
         const controller = new AbortController();
@@ -794,6 +1286,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     (nextMine) => {
       if (nextMine !== undefined) {
         setMineView(nextMine);
+        session.observeMine?.(nextMine);
       }
     },
   );
@@ -815,20 +1308,31 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     void loadMine()
       .then((fetched) => {
         if (disposed || !props.open || seq !== openRefreshSeq) return;
+        session.observeMine?.(fetched, true);
         setMineView(fetched);
         props.onMineUpdated?.(fetched);
         setMineOpenState("ready");
-        const resumed = pendingClaimFromMine(fetched);
-        if (resumed && !session.isObservedExpired(resumed.tld, resumed.requestId)) {
+        const resumed = pendingForSession(session, fetched, props.open);
+        if (resumed) {
           abortAllQuotes();
           session.resumePending(resumed, props.tlds);
           return;
         }
-        if (!userPickedTld) {
-          setSelectedTld(pickDefaultWireTld());
+        let choice = session.explicitTld;
+        if (!choice) {
+          const candidates = currentTypedLabel ? [] : wireTldNames().filter(
+            (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
+          );
+          choice = candidates.length === 1 ? candidates[0] : pickDefaultWireTld();
+          setSelectedTld(choice);
+        }
+        const previous = claimForTld(fetched, choice);
+        if (!currentTypedLabel && previous?.state === "superseded") {
+          currentTypedLabel = displayLabelFromClaim(previous, props.tlds);
+          setLabel(currentTypedLabel);
         }
         if (currentTypedLabel) {
-          runQuotesForLabel(currentTypedLabel, true);
+          runQuotesForLabel(currentTypedLabel, true, fetched);
         }
       })
       .catch((error: unknown) => {
@@ -848,12 +1352,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         mineController?.abort();
         mineController = undefined;
         setMineOpenState("loading");
+        session.explicitTld = undefined;
         if (!session.isActive()) {
           session.resetTerminal();
           currentTypedLabel = "";
           setLabel("");
           setQuoteStates({});
-          userPickedTld = false;
         }
         return;
       }
@@ -871,12 +1375,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         currentTypedLabel = "";
         setLabel("");
         setQuoteStates({});
-        userPickedTld = false;
       }
 
-      // If a known pending claim is already in props.mine (and not already observed expired), resume immediately.
-      const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
-      if (knownPending && !session.isObservedExpired(knownPending.tld, knownPending.requestId)) {
+      // An unsigned page snapshot can predate a supersession already seen
+      // on /mine while holdings is outstanding. Revalidate before resuming.
+      const knownPending = pendingForSession(session, props.mine ?? untrack(mineView), open);
+      if (knownPending && hasTransactionHash(knownPending)) {
         setMineOpenState("ready");
         session.resumePending(knownPending, props.tlds);
         return;
@@ -894,7 +1398,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
-    userPickedTld = false;
     currentTypedLabel = next;
     setLabel(next);
     if (mineOpenState() === "ready") {
@@ -903,12 +1406,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleTldSelect = (displayTld: string) => {
-    userPickedTld = true;
-    setSelectedTld(wireTldOf(props.tlds, displayTld));
+    session.explicitTld = wireTldOf(props.tlds, displayTld);
+    setSelectedTld(session.explicitTld);
   };
 
   const handleRetryCheck = () => {
-    if (mineOpenState() !== "ready") {
+    if (mineOpenState() !== "ready" || session.needsRecheck(selectedTld())) {
       refreshMineForOpen();
       return;
     }
@@ -919,14 +1422,16 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     if (session.isActive() || session.phase() !== undefined) return;
     if (mineOpenState() !== "ready") return;
     const wireTld = selectedTld() || wireTldNames()[0] || "";
+    if (isTldUsed(wireTld)) return;
     const state = quoteStates()[wireTld];
     if (!state || state.answer.kind !== "available" || !state.quote) return;
     if (state.quote.tld !== wireTld || state.forLabel !== currentTypedLabel) return;
 
     const existing = claimForTld(untrack(mineView), wireTld);
-    const priorExpiredRequestId =
-      existing?.state === "expired-unconsumed" ? existing.requestId : null;
+    const priorRequestId =
+      existing?.state === "expired-unconsumed" || existing?.state === "superseded" ? existing.requestId : null;
 
+    session.explicitTld = wireTld;
     abortAllQuotes();
     session.submit(
       {
@@ -939,19 +1444,24 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         selectAsPrimary: true,
       },
       currentTypedLabel,
-      priorExpiredRequestId,
+      priorRequestId,
     );
   };
 
   const handleRetryAfterFailure = () => {
-    session.resetTerminal();
-    const pending = pendingClaimFromMine(untrack(mineView));
-    const stillPending = pending !== null && !session.isObservedExpired(pending.tld, pending.requestId);
-    if (mineOpenState() !== "ready" || stillPending) {
-      refreshMineForOpen();
-      return;
+    const previous = session.activeDisplay();
+    if (previous) {
+      session.explicitTld = previous.tld;
+      setSelectedTld(previous.tld);
+      if (!currentTypedLabel) {
+        currentTypedLabel = previous.label;
+        setLabel(previous.label);
+      }
     }
-    if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);
+    session.resetTerminal();
+    // /mine may have settled before the rest of the page snapshot. Never
+    // re-enable a stale quote while the current account claim is unknown.
+    refreshMineForOpen();
   };
 
   const shownLabel = () => session.activeDisplay()?.label ?? label();

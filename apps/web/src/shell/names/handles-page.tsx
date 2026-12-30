@@ -1,6 +1,6 @@
 // Production Handles page backed by /api/pirate-names/* (English and Arabic).
 // One serialized refresh() reads /mine then /holdings sequentially and is the ONLY writer of page state.
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { HandlesList } from "./claim-names.tsx";
 import {
@@ -8,6 +8,7 @@ import {
   consumedClaimsFromMine,
   createMemberClaimSession,
   needsIndexCatchUp,
+  pendingForSession,
   type MemberNamesSnapshot,
   type RefreshMemberNames,
 } from "./claim-handle-flow.tsx";
@@ -176,11 +177,20 @@ export function HandlesPage(props: HandlesPageProps) {
       try {
         // Read /tlds and /mine BEFORE /holdings sequentially so /holdings sees any primary
         // committed by /mine on the server.
-        const [tldsView, mine] = await Promise.all([
+        const [tldsResult, mineResult] = await Promise.allSettled([
           props.client.tlds(controller.signal),
-          props.client.mine(controller.signal),
+          props.client.mine(controller.signal).then((fetchedMine) => {
+            if (!disposed && !run.invalidated && !controller.signal.aborted) {
+              claimSession.observeMine?.(fetchedMine);
+            }
+            return fetchedMine;
+          }),
         ]);
         if (disposed) throw new MemberNamesError("aborted", 0);
+        if (tldsResult.status === "rejected") throw tldsResult.reason;
+        if (mineResult.status === "rejected") throw mineResult.reason;
+        const tldsView = tldsResult.value;
+        const mine = mineResult.value;
         const holdings = await props.client.holdings(controller.signal);
         if (disposed) throw new MemberNamesError("aborted", 0);
 
@@ -218,15 +228,14 @@ export function HandlesPage(props: HandlesPageProps) {
               if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
-          const pending = pendingClaimFromMine(mine);
-          if (pending && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
-            claimSession.resumePending(pending, tldsView.tlds);
-          }
+          const pending = pendingForSession(claimSession, mine, untrack(claimOpen));
+          if (pending) claimSession.resumePending(pending, tldsView.tlds);
         }
       } catch (error: unknown) {
         failed = true;
         runError = error;
       } finally {
+        controller.abort();
         if (inFlightRun === run) {
           inFlightRun = null;
         }
@@ -299,6 +308,7 @@ export function HandlesPage(props: HandlesPageProps) {
         return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
       }
       inFlightRun.invalidated = true;
+      refreshController?.abort();
       if (!queuedFollowUp) {
         queuedFollowUp = createDeferred<MemberNamesSnapshot>();
       }
@@ -310,6 +320,7 @@ export function HandlesPage(props: HandlesPageProps) {
   // Page owns the active claim session and polling; claim events trigger serialized refresh().
   const claimSession = createMemberClaimSession({
     client: props.client,
+    tlds,
     refresh,
     onTransferredAway: () => setClaimOpen(false),
     pollIntervalMs: props.pollIntervalMs,
@@ -361,7 +372,7 @@ export function HandlesPage(props: HandlesPageProps) {
     return tlds().some((entry) => {
       if (!entry.claimsEnabled) return false;
       const claim = claimForTld(currentMine, entry.tld);
-      return claim === null || claim.state === "expired-unconsumed";
+      return claim === null || claim.state === "expired-unconsumed" || claim.state === "superseded";
     });
   });
 
