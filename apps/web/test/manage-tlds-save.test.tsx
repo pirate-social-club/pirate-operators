@@ -6336,7 +6336,8 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(wallet.sendSpy).not.toHaveBeenCalled();
     });
 
-    test("a refused replacement preview preserves an unanswered wallet through reload", async () => {
+    test.each(["reload", "decline", "closed decline", "closed hash", "closed uncertain", "other tab"])(
+      "a refused replacement preview preserves the original wallet until its answer (%s)", async (answer) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
       let first!: (value: OperatorWalletSendResult) => void;
@@ -6352,10 +6353,36 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       await settle();
       expect(document.body.textContent).toContain("Something changed");
       expect(previews).toHaveLength(2);
-      disposers.pop()!();
-      const host = await mount(wallet);
+      if (answer === "reload") {
+        disposers.pop()!();
+        expect((await mount(wallet)).textContent).toContain("Saving…");
+      } else if (answer !== "decline") {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await settle();
+        expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).toBeNull();
+      }
       expect(readSave(writeStorage).active).toEqual(original);
-      expect(host.textContent).toContain("Saving…");
+      if (answer.endsWith("decline")) {
+        first({ status: "rejected" });
+        await settle();
+        expect(writeStorage.getItem(key)).toBeNull();
+        disposers.pop()!();
+        state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+        await saveRoyalty(await mount(wallet, "prices"), "7");
+        expect(previews[2]?.changes).toEqual({ royaltyBps: 700 });
+        expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+        return;
+      }
+      if (answer === "closed uncertain") {
+        first({ status: "ambiguous", reason: "unknown" });
+        await settle();
+        expect(readSave(writeStorage).active).toEqual(original);
+        expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+        return;
+      }
+      const other = { ...original, attemptId: "other", planId: thirdPlan, state: "delivering", transactionHash: TX_HASH_2 };
+      const delivery = { attemptId: other.attemptId, planId: thirdPlan, tld: "harbor", stepIndex: 0, transactionHash: TX_HASH_2 };
+      if (answer === "other tab") writeStorage.setItem(key, JSON.stringify({ active: other, unacked: [delivery] }));
       const resumes: OperatorWriteResumeRequest[] = [];
       state.resume = async (body) => {
         resumes.push(body);
@@ -6364,7 +6391,13 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       first({ status: "sent", transactionHash: TX_HASH_1 });
       await settle(60);
       expect(resumes).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
-      expect(writeStorage.getItem(key)).toBeNull();
+      if (answer === "other tab") {
+        expect(readSave(writeStorage).active).toEqual(other);
+        expect(readSave(writeStorage).unacked).toEqual([delivery]);
+      } else {
+        expect(writeStorage.getItem(key)).toBeNull();
+      }
+      expect(document.body.querySelector('[role="dialog"]:not([data-closed])')).toBeNull();
       expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
     });
 
