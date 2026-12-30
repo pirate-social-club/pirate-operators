@@ -237,7 +237,17 @@ test("a comment without a place is refused before a scan is opened", async t => 
   const saved = await site.saved(reader, other);
   fill("busy", 600, clock.time);
   clock.time += 300_000;
+  // While the 15-minute check for `other` is still live, it admits no other
+  // comment, account, place or kind.
+  assert.equal((await site.send(reader, site.comment(reader, "Second comment"))).status, 403);
+  assert.equal((await site.send(member, site.comment(member, "Other account"))).status, 403);
+  assert.equal((await site.send(reader, site.comment(reader, "Other song"), control.postId)).status, 403);
+  assert.equal((await site.send(reader, site.command(reader, { kind: "vote", commentId: null, vote: "up", version: 0 }))).status, 403);
   await site.refused(reader, { ...site.comment(reader, "New"), verification: "open" }, 3300);
+  // After the 15-minute scan lifetime (TASK-SCAN.md), reading back the saved
+  // comment opens a fresh scan even while the hour is full.
+  clock.time += 600_000;
+  await site.refused(reader, { ...site.comment(reader, "New"), verification: "open" }, 2700);
   await prove(reader, other);
   assert.deepEqual(await site.saved(reader, other), saved);
   t.diagnostic("no scan for a full hour; votes, saved requests and members unaffected");

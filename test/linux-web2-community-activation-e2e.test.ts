@@ -54,6 +54,7 @@ import {
   type Address,
   type Hex,
   type LocalAccount,
+  type WalletClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { deployStagingController, sendStagingBatch } from "../harness/staging-controller.ts";
@@ -1388,8 +1389,40 @@ test(
       const installationId = hashText(
         `web2-activation-e2e-inst-${preassignedCommunityKey}`,
       );
+      const lowFeeWallet: WalletClient = {
+        ...adminWallet,
+        sendTransaction: (args) => {
+          const account = args.account ?? adminWallet.account;
+          const chain = args.chain ?? adminWallet.chain;
+          assert.ok(account && chain);
+          assert.equal(chain.id, CHAIN_ID);
+          if (args.gasPrice !== undefined) {
+            return adminWallet.sendTransaction({
+              account,
+              chain,
+              to: args.to,
+              data: args.data,
+              value: args.value,
+              gas: args.gas,
+              nonce: args.nonce,
+              gasPrice: args.gasPrice,
+            });
+          }
+          return adminWallet.sendTransaction({
+            account,
+            chain,
+            to: args.to,
+            data: args.data,
+            value: args.value,
+            gas: args.gas,
+            nonce: args.nonce,
+            maxFeePerGas: args.maxFeePerGas,
+            maxPriorityFeePerGas: args.maxPriorityFeePerGas ?? 0n,
+          });
+        },
+      };
       const deployed = await deployCommunityActivation({
-        walletClient: mounted?.lowFeeActivationWallet(adminWallet, 0n),
+        walletClient: mounted ? mounted.lowFeeActivationWallet(adminWallet, 0n) : lowFeeWallet,
         rpcUrl: anvil.rpcUrl,
         directory: directory.address,
         posts: posts.address,
