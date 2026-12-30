@@ -468,10 +468,10 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       return { kind: local.kind };
     }
     if (isTldPaused(wireTld)) return { kind: "paused" };
+    if (local.kind === "short") return { kind: "short" };
     if (mineOpenState() === "failed") return { kind: "unchecked" };
     if (mineOpenState() === "loading") return { kind: "checking" };
     if (isTldUsed(wireTld)) return { kind: "used" };
-    if (local.kind === "short") return { kind: "short" };
     return quoteStates()[wireTld]?.answer ?? { kind: "checking" };
   };
 

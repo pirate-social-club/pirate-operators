@@ -1340,7 +1340,7 @@ describe("HandlesPage", () => {
           currentHoldings = makeHoldings(
             currentHoldings.holdings.map((h) => ({
               ...h,
-              isChosen: h.shownName === "🌊nightowl.harbor",
+              isChosen: h.shownName === "nightowl.lights",
             })),
             { selectionRevision: 9 },
           );
@@ -1422,14 +1422,14 @@ describe("HandlesPage", () => {
     expect(updatedRadios[1]!.checked).toBe(true);
     expect(host.querySelector("[role='alert']")).toBeNull();
 
-    // 409 conflict restores server chosen mark (🌊nightowl.harbor) and sets notKept alert
+    // 409 conflict where server kept nightowl.lights restores mark to nightowl.lights and sets notKept alert
     conflictPrimary = true;
     updatedRadios[0]!.click();
     await vi.waitFor(() => {
       expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
     });
     const afterConflictRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
-    expect(afterConflictRadios[0]!.checked).toBe(true);
+    expect(afterConflictRadios[1]!.checked).toBe(true);
   });
 
   test("renders HandlesPage and ClaimHandleFlow in Arabic (?lang=ar) with RTL direction and Arabic dates", async () => {
