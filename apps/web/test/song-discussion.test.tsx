@@ -2250,23 +2250,69 @@ test("multi-page refresh completes across four 10s pages with draft and one writ
     expect(button("Retry comments")?.disabled).toBe(false);
     expect(host.textContent).toContain("Couldn’t load comments.");
 
-    // Late page 3 changes nothing; Retry comments restores all 4 pages + draft, then one write succeeds.
+    // Late page 3 changes nothing; Retry comments restores all 4 pages + draft (still with slowRefresh ON).
     resolveStalledPage3?.();
     await Promise.resolve();
     await Promise.resolve();
     flush();
     expect(host.textContent).not.toContain("Late page 3");
-    slowRefresh = false;
     stallPage3 = false;
     verifiedMode = true;
     button("Retry comments")!.click();
+    for (let step = 0; step < 4; step++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      flush();
+    }
     await vi.waitFor(() => expect(host.textContent).toContain("Page 4 row"));
     await vi.waitFor(() => expect(replyInput()?.readOnly).toBe(false));
     expect(replyInput()!.value).toBe("Deep reply draft");
     expect(host.textContent).toContain("Replying to crew4");
+
+    // Part 3: page 3 stalls while reading back after a passed check -> 35 s without progress gives Retry comments, draft kept, no write.
+    stallPage3 = true;
+    resolveStalledPage3 = undefined;
     replyInput()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(34_000);
+    flush();
+    expect(button("Retry comments")).toBeUndefined();
+    expect(writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    flush();
+    expect(button("Retry comments")?.disabled).toBe(false);
+    expect(host.textContent).toContain("This action expired. Please try again.");
+    expect(writes).toEqual([]);
+
+    // Recover via Retry comments (still slowRefresh ON), then Send through four 10 s readback pages -> one write, draft gone.
+    (resolveStalledPage3 as (() => void) | undefined)?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+    stallPage3 = false;
+    button("Retry comments")!.click();
+    for (let step = 0; step < 4; step++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      flush();
+    }
+    await vi.waitFor(() => expect(replyInput()?.readOnly).toBe(false));
+    expect(replyInput()!.value).toBe("Deep reply draft");
+    replyInput()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    for (let step = 0; step < 4; step++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      flush();
+    }
     await vi.waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]).toMatchObject({ kind: "comment", parentId: pages[3]!.id, body: "Deep reply draft" });
+    for (let step = 0; step < 4; step++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      flush();
+    }
+    await vi.waitFor(() => expect(replyInput()).toBeNull());
+    Array.from(host.querySelectorAll<HTMLButtonElement>("button")).filter(b => b.textContent?.trim() === "Reply").at(-1)!.click();
+    flush();
+    expect(replyInput()?.value).toBe("");
+    expect(writes).toHaveLength(1);
   } finally {
     vi.useRealTimers();
   }

@@ -265,20 +265,25 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       else if (verify !== props.integrations?.verifySongEngagement) cancel();
       return !signal.aborted;
     };
+    let pageLimit: number | undefined;
     let timer = setTimeout(expire, Math.max(0, until - Date.now()));
     /** From now on. A scan takes longer than a tap may otherwise wait. */
-    const allow = (ms: number) => {
+    const allow = (ms: number, perPage = false) => {
       if (signal.aborted) return;
+      pageLimit = perPage ? ms : undefined;
       until = Date.now() + ms;
       clearTimeout(timer);
       timer = setTimeout(expire, ms);
+    };
+    const extendPage = () => {
+      if (pageLimit !== undefined) allow(pageLimit, true);
     };
     scope.stop.signal.addEventListener("abort", onScopeAbort, { once: true });
     window.addEventListener("pageshow", current, { signal });
     document.addEventListener("visibilitychange", current, { signal });
     window.addEventListener("pagehide", hideAttempt, { signal });
     window.addEventListener("pirate-address-lost", cancel, { signal });
-    return { scope, current, signal, finish, allow };
+    return { scope, current, signal, finish, allow, extendPage };
   }
   type Attempt = ReturnType<typeof begin>;
   // A missing optional route is quiet until a writer needs readback. Never
@@ -343,6 +348,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     let abortIdle: (() => void) | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     const armIdleTimer = () => {
+      if (attempt) {
+        attempt.extendPage();
+        return;
+      }
       if (!idleStop) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
@@ -886,9 +895,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       leaseSignal?.removeEventListener("abort", onLeaseAbort);
       scope.approved = undefined;
       if (outcome === "done") {
-        // Keep the mounted form while refreshAction reads back fresh server state (bounded to 35 s).
+        // Keep the mounted form while refreshAction reads back fresh server state (35 s per page/receipt).
         scope.readingBack = true;
-        attempt.allow(readLimit);
+        attempt.allow(readLimit, true);
         return;
       }
       setData(undefined);
@@ -906,6 +915,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       flush();
       setNotice("");
       const nextAttempt = begin(scope, Date.now() + readLimit);
+      nextAttempt.allow(readLimit, true);
       let prepDone = false;
       const endPrep: ScanEnd = (outcome, endedNotice) => {
         if (prepDone) return;
