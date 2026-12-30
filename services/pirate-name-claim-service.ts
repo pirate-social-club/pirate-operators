@@ -2780,7 +2780,8 @@ export class PirateNameClaimService {
       }
 
       const initialOpts = await this.config.sourceOptions();
-      if (initialOpts.source.chainId === 4326) {
+      const rawInitialSource = initialOpts.source as { chainId?: unknown } | null | undefined;
+      if (rawInitialSource && Number(rawInitialSource.chainId) === 4326) {
         throw new PirateClaimServiceError("chain_not_permitted", 409, "claims are disabled on chain 4326");
       }
 
