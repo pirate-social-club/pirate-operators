@@ -1,21 +1,37 @@
-// Isolated Moderator TLD List, TLD Detail + Claim Switch, and Handshake Records pages (Track Q2a).
-// Architecture: one serialized refresh() reader & writer, one readOwed backoff invariant,
-// plain `applied` variable for all non-render control flow, and action-scoped claim-switch responses.
+// Isolated Moderator TLD List, TLD Detail + Claim Switch, Handshake Records,
+// and Read-Only Prices, Premium, and Reserved Names pages (Tracks Q2a + Q2b).
+// Architecture: one serialized refresh() reader & writer for Q2a, independent policy & overrides
+// readers for Q2b, plain `applied` / `appliedPolicy` / `appliedOverrides` variables for all
+// non-render control flow, and action-scoped claim-switch responses.
 import { Match, Show, Switch as SolidSwitch, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
-import { Button, IconCheckCircle, Switch } from "../../design-system.ts";
+import { Button } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { PageActions } from "../management/page-actions.tsx";
-import { NoTld, RecordsPage, TldList, type TldRecord } from "./manage-names.tsx";
-import type { TldState, UsernameTld } from "./names-model.ts";
-import { Row, Rows } from "./names-parts.tsx";
+import {
+  NoTld,
+  PremiumNamesPage,
+  PricePage,
+  RecordsPage,
+  ReservedNamesPage,
+  TldList,
+  TldPage,
+  type TldRecord,
+} from "./manage-names.tsx";
+import type { UsernameTld } from "./names-model.ts";
 import {
   DEFAULT_MIN_CONFIRMATIONS,
   OperatorNamesError,
   isTldClaimsRefusalError,
+  mapOperatorOverridesToScreen,
+  mapOperatorPolicyToScreen,
   mapOperatorRecordsToTldRecords,
   mapOperatorTldToUsernameTld,
+  type MappedOperatorOverrides,
+  type MappedOperatorPolicy,
   type OperatorClaimsEnabledResponse,
   type OperatorNamesClient,
+  type OperatorOverridesResponse,
+  type OperatorPolicyResponse,
   type OperatorTldRecordsResponse,
   type OperatorTldSummary,
 } from "./operator-names-client.ts";
@@ -23,7 +39,10 @@ import {
 export type ManageTldsView =
   | { readonly page: "list" }
   | { readonly page: "tld"; readonly tld: string }
-  | { readonly page: "records"; readonly tld: string };
+  | { readonly page: "records"; readonly tld: string }
+  | { readonly page: "prices"; readonly tld: string }
+  | { readonly page: "premium"; readonly tld: string }
+  | { readonly page: "reserved"; readonly tld: string };
 
 export interface OperatorTldDetailSnapshot {
   readonly summary: OperatorTldSummary;
@@ -70,11 +89,6 @@ const DEFAULT_RETRY_BASE_MS = 1_000;
 const DEFAULT_MAX_RETRY_MS = 8_000;
 const CLAIM_REFUSED_MESSAGE = "Couldn’t turn on claiming.";
 const CLAIM_SAVE_FAILED_MESSAGE = "Couldn’t save. Try again.";
-
-const STATE_WORDS: Partial<Record<TldState, string>> = {
-  "not-working": "Not working",
-  unknown: "Couldn’t check",
-};
 
 function firstForbiddenOrError(results: readonly PromiseSettledResult<unknown>[]): unknown | null {
   let firstError: unknown = null;
@@ -160,6 +174,18 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     null,
   );
   const [claimsError, setClaimsError] = createSignal<string | null>(null);
+  const [policySignal, setPolicySignal] = createSignal<{
+    readonly tld: string;
+    readonly data: OperatorPolicyResponse;
+  } | null>(null);
+  const [policyPhase, setPolicyPhase] = createSignal<"idle" | "loading" | "ready" | "failed">("idle");
+  const [overridesSignal, setOverridesSignal] = createSignal<{
+    readonly tld: string;
+    readonly data: OperatorOverridesResponse;
+  } | null>(null);
+  const [overridesPhase, setOverridesPhase] = createSignal<"idle" | "loading" | "checking" | "ready" | "failed">(
+    "idle",
+  );
 
   // Plain state for all non-render control flow (never read Solid 2 signals inside async logic).
   let disposed = false;
@@ -177,11 +203,39 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   let actionGen = 0;
   let activeToggle: { readonly id: number; readonly gen: number; readonly tld: string; readonly target: boolean } | null = null;
 
+  // Separate plain state for Q2b policy & overrides reads (strictly isolated from Q2a refresh/switch).
+  let policyGen = 0;
+  let policyController: AbortController | undefined;
+  let appliedPolicy: { readonly tld: string; readonly data: OperatorPolicyResponse } | null = null;
+
+  let overridesGen = 0;
+  let overridesController: AbortController | undefined;
+  let overridesRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let overridesRetryAttempt = 0;
+  let appliedOverrides: { readonly tld: string; readonly data: OperatorOverridesResponse } | null = null;
+
   const clearRetryTimer = () => {
     if (retryTimer !== undefined) {
       clearTimeout(retryTimer);
       retryTimer = undefined;
     }
+  };
+
+  const clearOverridesRetryTimer = () => {
+    if (overridesRetryTimer !== undefined) {
+      clearTimeout(overridesRetryTimer);
+      overridesRetryTimer = undefined;
+    }
+  };
+
+  const abortPolicyAndOverrides = () => {
+    clearOverridesRetryTimer();
+    policyGen += 1;
+    overridesGen += 1;
+    policyController?.abort();
+    policyController = undefined;
+    overridesController?.abort();
+    overridesController = undefined;
   };
 
   const applySnapshot = (snapshot: OperatorNamesSnapshot) => {
@@ -202,9 +256,12 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const enterForbidden = () => {
     if (forbidden) return;
     clearRetryTimer();
+    abortPolicyAndOverrides();
     forbidden = true;
     readOwed = false;
     applied = null;
+    appliedPolicy = null;
+    appliedOverrides = null;
     activeToggle = null;
     refreshController?.abort();
     refreshController = undefined;
@@ -221,8 +278,216 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     setRecordsChecking(false);
     setTldsSignal([]);
     setDetailSignal(null);
+    setPolicySignal(null);
+    setPolicyPhase("idle");
+    setOverridesSignal(null);
+    setOverridesPhase("idle");
     setLoadPhase("not-found");
     props.onNotFound?.();
+  };
+
+  const handleTldGone = (wireTld: string, options: { readonly triggerRefresh?: boolean } = {}) => {
+    if (disposed || forbidden) return;
+    if (appliedPolicy?.tld === wireTld) {
+      appliedPolicy = null;
+      setPolicySignal(null);
+      setPolicyPhase("idle");
+    }
+    if (appliedOverrides?.tld === wireTld) {
+      appliedOverrides = null;
+      setOverridesSignal(null);
+      setOverridesPhase("idle");
+    }
+    if (applied) {
+      const remaining = applied.tlds.filter((item) => item.tld !== wireTld);
+      const clearingDetail = applied.detail?.summary.tld === wireTld;
+      const nextDetail = clearingDetail ? null : applied.detail;
+      const nextSelected = applied.selectedTld === wireTld ? null : applied.selectedTld;
+      applied = { tlds: remaining, selectedTld: nextSelected, detail: nextDetail };
+      setTldsSignal(remaining);
+      if (clearingDetail) {
+        setDetailSignal(null);
+      }
+    }
+    const latestView = currentView as ManageTldsView;
+    if (latestView.page !== "list" && latestView.tld === wireTld) {
+      actionGen += 1;
+      abortPolicyAndOverrides();
+      setClaimsError(null);
+      currentView = { page: "list" };
+      setViewSignal(currentView);
+      props.onViewChange?.(currentView);
+    }
+    if (options.triggerRefresh) {
+      void refresh({ invalidate: true }).catch(() => {});
+    }
+  };
+
+  const loadPolicyForTld = async (wireTld: string) => {
+    if (disposed || forbidden) return;
+    policyController?.abort();
+    const controller = new AbortController();
+    policyController = controller;
+    const myGen = ++policyGen;
+
+    if (appliedPolicy?.tld !== wireTld) {
+      appliedPolicy = null;
+      setPolicySignal(null);
+      setPolicyPhase("loading");
+    }
+
+    try {
+      const response = await props.client.getPolicy(wireTld, controller.signal);
+      if (disposed || forbidden) return;
+      if (policyGen !== myGen || currentView.page === "list" || currentView.tld !== wireTld) return;
+      if (response.retired) {
+        handleTldGone(wireTld, { triggerRefresh: true });
+        return;
+      }
+      appliedPolicy = { tld: wireTld, data: response };
+      setPolicySignal(appliedPolicy);
+      setPolicyPhase("ready");
+    } catch (error: unknown) {
+      if (disposed || forbidden) return;
+      if (error instanceof OperatorNamesError && error.status === 403) {
+        enterForbidden();
+        return;
+      }
+      if (policyGen !== myGen || currentView.page === "list" || currentView.tld !== wireTld) return;
+      if (isTldGoneError(error)) {
+        handleTldGone(wireTld, { triggerRefresh: true });
+        return;
+      }
+      if (appliedPolicy?.tld !== wireTld) {
+        setPolicyPhase("failed");
+      }
+    } finally {
+      if (policyController === controller) {
+        policyController = undefined;
+      }
+    }
+  };
+
+  const scheduleOverridesRetry = (wireTld: string, expectedGen: number) => {
+    clearOverridesRetryTimer();
+    if (disposed || forbidden || overridesGen !== expectedGen) return;
+    const baseMs = props.retryBaseMs ?? DEFAULT_RETRY_BASE_MS;
+    const maxMs = props.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;
+    const delayMs = Math.min(baseMs * 2 ** Math.min(overridesRetryAttempt, 3), maxMs);
+    overridesRetryAttempt += 1;
+    overridesRetryTimer = setTimeout(() => {
+      overridesRetryTimer = undefined;
+      if (
+        !disposed &&
+        !forbidden &&
+        overridesGen === expectedGen &&
+        currentView.page !== "list" &&
+        currentView.tld === wireTld
+      ) {
+        void loadOverridesForTld(wireTld, { resetRetry: false });
+      }
+    }, delayMs);
+  };
+
+  const loadOverridesForTld = async (
+    wireTld: string,
+    options: { readonly resetRetry?: boolean } = {},
+  ) => {
+    if (disposed || forbidden) return;
+    clearOverridesRetryTimer();
+    if (options.resetRetry) {
+      overridesRetryAttempt = 0;
+    }
+    overridesController?.abort();
+    const controller = new AbortController();
+    overridesController = controller;
+    const myGen = ++overridesGen;
+
+    if (appliedOverrides?.tld !== wireTld) {
+      appliedOverrides = null;
+      setOverridesSignal(null);
+      setOverridesPhase("loading");
+    }
+
+    try {
+      const response = await props.client.getAllOverrides(wireTld, controller.signal);
+      if (disposed || forbidden) return;
+      if (overridesGen !== myGen || currentView.page === "list" || currentView.tld !== wireTld) return;
+      if (response.retired) {
+        handleTldGone(wireTld, { triggerRefresh: true });
+        return;
+      }
+      if (!response.snapshotReady) {
+        if (appliedOverrides?.tld === wireTld && appliedOverrides.data.snapshotReady) {
+          // Keep the last good reading shown and retry with bounded pauses.
+          scheduleOverridesRetry(wireTld, myGen);
+        } else if (response.indexedBlockNumber !== null) {
+          setOverridesPhase("checking");
+          scheduleOverridesRetry(wireTld, myGen);
+        } else {
+          setOverridesPhase("failed");
+        }
+        return;
+      }
+      overridesRetryAttempt = 0;
+      appliedOverrides = { tld: wireTld, data: response };
+      setOverridesSignal(appliedOverrides);
+      setOverridesPhase("ready");
+    } catch (error: unknown) {
+      if (disposed || forbidden) return;
+      if (error instanceof OperatorNamesError && error.status === 403) {
+        enterForbidden();
+        return;
+      }
+      if (overridesGen !== myGen || currentView.page === "list" || currentView.tld !== wireTld) return;
+      if (isTldGoneError(error)) {
+        handleTldGone(wireTld, { triggerRefresh: true });
+        return;
+      }
+      if (appliedOverrides?.tld !== wireTld) {
+        setOverridesPhase("failed");
+      }
+    } finally {
+      if (overridesController === controller) {
+        overridesController = undefined;
+      }
+    }
+  };
+
+  const syncPolicyAndOverridesForView = (view: ManageTldsView) => {
+    if (disposed || forbidden) return;
+    if (view.page === "list") {
+      abortPolicyAndOverrides();
+      return;
+    }
+    const wireTld = view.tld;
+    if (appliedPolicy?.tld !== wireTld) {
+      appliedPolicy = null;
+      setPolicySignal(null);
+      setPolicyPhase("idle");
+    }
+    if (appliedOverrides?.tld !== wireTld) {
+      appliedOverrides = null;
+      setOverridesSignal(null);
+      setOverridesPhase("idle");
+    }
+    if (view.page === "tld") {
+      void loadPolicyForTld(wireTld);
+      void loadOverridesForTld(wireTld, { resetRetry: true });
+    } else if (view.page === "prices") {
+      clearOverridesRetryTimer();
+      overridesGen += 1;
+      overridesController?.abort();
+      overridesController = undefined;
+      void loadPolicyForTld(wireTld);
+    } else if (view.page === "premium" || view.page === "reserved") {
+      policyGen += 1;
+      policyController?.abort();
+      policyController = undefined;
+      void loadOverridesForTld(wireTld, { resetRetry: true });
+    } else {
+      abortPolicyAndOverrides();
+    }
   };
 
   const scheduleRetryIfOwed = () => {
@@ -308,6 +573,17 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
         if (!run.invalidated && !forbidden) {
           if (returnedToList && currentView.page !== "list" && currentView.tld === requestedTld) {
             actionGen += 1;
+            abortPolicyAndOverrides();
+            if (appliedPolicy?.tld === requestedTld) {
+              appliedPolicy = null;
+              setPolicySignal(null);
+              setPolicyPhase("idle");
+            }
+            if (appliedOverrides?.tld === requestedTld) {
+              appliedOverrides = null;
+              setOverridesSignal(null);
+              setOverridesPhase("idle");
+            }
             setClaimsError(null);
             currentView = { page: "list" };
             setViewSignal(currentView);
@@ -463,6 +739,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     }
 
     void refresh({ invalidate: true }).catch(() => {});
+    syncPolicyAndOverridesForView(next);
   };
 
   const applyLocalClaimsUpdate = (wireTld: string, claimsEnabled: boolean, version?: number) => {
@@ -559,26 +836,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
 
       if (isTldGoneError(error)) {
         releaseAction();
-        if (applied) {
-          const remaining = applied.tlds.filter((item) => item.tld !== wireTld);
-          const clearingDetail = applied.detail?.summary.tld === wireTld;
-          const nextDetail = clearingDetail ? null : applied.detail;
-          const nextSelected = applied.selectedTld === wireTld ? null : applied.selectedTld;
-          applied = { tlds: remaining, selectedTld: nextSelected, detail: nextDetail };
-          setTldsSignal(remaining);
-          if (clearingDetail) {
-            setDetailSignal(null);
-          }
-        }
-        const latestView = currentView as ManageTldsView;
-        if (latestView.page !== "list" && latestView.tld === wireTld) {
-          actionGen += 1;
-          setClaimsError(null);
-          currentView = { page: "list" };
-          setViewSignal(currentView);
-          props.onViewChange?.(currentView);
-        }
-        void refresh({ invalidate: true }).catch(() => {});
+        handleTldGone(wireTld, { triggerRefresh: true });
         return;
       }
 
@@ -647,6 +905,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     () => props.client,
     () => {
       void refresh({ invalidate: false }).catch(() => {});
+      syncPolicyAndOverridesForView(currentView);
     },
   );
 
@@ -662,6 +921,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   onCleanup(() => {
     disposed = true;
     clearRetryTimer();
+    abortPolicyAndOverrides();
     refreshController?.abort();
     toggleController?.abort();
     if (queuedFollowUp) {
@@ -695,17 +955,59 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return detail;
   });
 
+  // Only expose policy/overrides that match the active view's TLD.
+  const matchedPolicy = createMemo<OperatorPolicyResponse | null>(() => {
+    const view = viewSignal();
+    const entry = policySignal();
+    if (view.page === "list" || !entry || entry.tld !== view.tld) return null;
+    return entry.data;
+  });
+
+  const mappedPolicy = createMemo<MappedOperatorPolicy | null>(() => {
+    const policy = matchedPolicy();
+    if (!policy) return null;
+    return mapOperatorPolicyToScreen(policy);
+  });
+
+  const matchedOverrides = createMemo<OperatorOverridesResponse | null>(() => {
+    const view = viewSignal();
+    const entry = overridesSignal();
+    if (view.page === "list" || !entry || entry.tld !== view.tld) return null;
+    return entry.data;
+  });
+
+  const mappedOverrides = createMemo<MappedOperatorOverrides | null>(() => {
+    const overrides = matchedOverrides();
+    if (!overrides) return null;
+    return mapOperatorOverridesToScreen(overrides);
+  });
+
   const currentTldModel = createMemo<UsernameTld | null>(() => {
     const detail = matchedDetail();
     if (!detail) return null;
     const optimistic = optimisticClaims();
     const claimsOverride =
       optimistic && optimistic.tld === detail.summary.tld ? optimistic.value : undefined;
+    const policy = matchedPolicy();
+    const salesOverride =
+      policy && policy.salesEnabled !== null ? policy.salesEnabled : undefined;
     return mapOperatorTldToUsernameTld(detail.summary, {
       claimsOverride,
+      salesOverride,
       minConfirmations: minConfirmations(),
       stateMode: "records",
     });
+  });
+
+  const currentDisplayTld = createMemo<string>(() => {
+    const view = viewSignal();
+    if (view.page === "list") return "";
+    return (
+      matchedOverrides()?.displayTld ??
+      matchedPolicy()?.displayTld ??
+      matchedDetail()?.summary.displayTld ??
+      view.tld
+    );
   });
 
   const currentRecords = createMemo<readonly TldRecord[]>(() => {
@@ -786,9 +1088,93 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           </Match>
         </SolidSwitch>
       </Match>
+      <Match when={viewSignal().page === "prices"}>
+        <SolidSwitch>
+          <Match when={mappedPolicy()}>
+            {(policy) => <PricePage prices={policy().prices} percents={policy().percents} />}
+          </Match>
+          <Match when={policyPhase() === "loading" || policyPhase() === "idle"}>
+            <ErrorState page tone="waiting" title="Checking…" />
+          </Match>
+          <Match when={true}>
+            <ErrorState
+              page
+              tone="recoverable"
+              title="Couldn’t check"
+              primaryAction={{
+                label: "Try again",
+                onClick: () => {
+                  const view = currentView;
+                  if (view.page !== "list") {
+                    void loadPolicyForTld(view.tld);
+                  }
+                },
+              }}
+            />
+          </Match>
+        </SolidSwitch>
+      </Match>
+      <Match when={viewSignal().page === "premium"}>
+        <SolidSwitch>
+          <Match when={mappedOverrides()?.premium != null}>
+            <PremiumNamesPage tld={currentDisplayTld()} names={mappedOverrides()!.premium!} />
+          </Match>
+          <Match when={overridesPhase() === "loading" || overridesPhase() === "idle" || overridesPhase() === "checking"}>
+            <ErrorState page tone="waiting" title="Checking…" />
+          </Match>
+          <Match when={true}>
+            <ErrorState
+              page
+              tone="recoverable"
+              title="Couldn’t check"
+              primaryAction={{
+                label: "Try again",
+                onClick: () => {
+                  const view = currentView;
+                  if (view.page !== "list") {
+                    void loadOverridesForTld(view.tld, { resetRetry: true });
+                  }
+                },
+              }}
+            />
+          </Match>
+        </SolidSwitch>
+      </Match>
+      <Match when={viewSignal().page === "reserved"}>
+        <SolidSwitch>
+          <Match when={mappedOverrides()}>
+            {(overrides) => (
+              <ReservedNamesPage
+                tld={currentDisplayTld()}
+                own={overrides().own}
+                names={overrides().reserved}
+                held={overrides().held}
+              />
+            )}
+          </Match>
+          <Match when={overridesPhase() === "loading" || overridesPhase() === "idle" || overridesPhase() === "checking"}>
+            <ErrorState page tone="waiting" title="Checking…" />
+          </Match>
+          <Match when={true}>
+            <ErrorState
+              page
+              tone="recoverable"
+              title="Couldn’t check"
+              primaryAction={{
+                label: "Try again",
+                onClick: () => {
+                  const view = currentView;
+                  if (view.page !== "list") {
+                    void loadOverridesForTld(view.tld, { resetRetry: true });
+                  }
+                },
+              }}
+            />
+          </Match>
+        </SolidSwitch>
+      </Match>
       <Match when={viewSignal().page === "tld" && currentTldModel()}>
         {(tldModel) => {
-          const wrong = () => tldModel().state === "not-working";
           const authorityPausedOrExpired = () => {
             const status = matchedDetail()?.summary.authorityStatus;
             return status === "paused" || status === "expired";
@@ -803,47 +1189,30 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={authorityPausedOrExpired()}>
                 <p role="status" class="text-muted-foreground">Claiming is paused.</p>
               </Show>
-              <Rows>
-                <Row
-                  label="Members can claim"
-                  right={
-                    <Switch
-                      aria-label="Members can claim"
-                      checked={tldModel().claims}
-                      disabled={switchDisabled()}
-                      onChange={(on: boolean) => void handleClaimsToggle(on)}
-                    />
-                  }
-                />
-                <Row
-                  label="Claimed"
-                  value={tldModel().claimed === undefined ? "Couldn’t check" : String(tldModel().claimed)}
-                />
-              </Rows>
-              <Rows>
-                <Row
-                  label="Handshake records"
-                  value={
-                    tldModel().state !== "working" ? (
-                      STATE_WORDS[tldModel().state] ?? "Confirming"
-                    ) : (
-                      <IconCheckCircle
-                        aria-hidden="false"
-                        aria-label="Correct"
-                        role="img"
-                        class="size-5 text-success"
-                      />
-                    )
-                  }
-                  valueTone={wrong() ? "warning" : undefined}
-                  onOpen={() => {
-                    const tld = applied?.selectedTld;
-                    if (tld) {
-                      setView({ page: "records", tld });
-                    }
-                  }}
-                />
-              </Rows>
+              <TldPage
+                tld={tldModel()}
+                price={mappedPolicy()?.priceSummary}
+                premium={mappedOverrides()?.pricedCount}
+                reserved={mappedOverrides()?.reservedCount}
+                claimsBusy={switchDisabled()}
+                onClaims={(on: boolean) => void handleClaimsToggle(on)}
+                onPrice={() => {
+                  const view = currentView;
+                  if (view.page !== "list") setView({ page: "prices", tld: view.tld });
+                }}
+                onPremium={() => {
+                  const view = currentView;
+                  if (view.page !== "list") setView({ page: "premium", tld: view.tld });
+                }}
+                onReserved={() => {
+                  const view = currentView;
+                  if (view.page !== "list") setView({ page: "reserved", tld: view.tld });
+                }}
+                onRecords={() => {
+                  const view = currentView;
+                  if (view.page !== "list") setView({ page: "records", tld: view.tld });
+                }}
+              />
             </>
           );
         }}
