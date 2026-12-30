@@ -6127,5 +6127,148 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect((await mount(signer)).textContent).not.toContain("Saving…");
       expect(signer.sendSpy).not.toHaveBeenCalled();
     });
+
+    test("a restored unanswered replacement checks its predecessor receipt without replaying either wallet", async () => {
+      vi.useFakeTimers();
+      const { state, writeStorage, mount, previews } = editor();
+      const resumes: OperatorWriteResumeRequest[] = [];
+      let first!: (result: OperatorWalletSendResult) => void;
+      let second!: (result: OperatorWalletSendResult) => void;
+      let settled = false;
+      const wallet = makeWallet({ sendCall: () => new Promise((resolve) => {
+        if (previews.length === 1) first = resolve;
+        else second = resolve;
+      }) });
+      state.resume = async (body) => {
+        resumes.push(body);
+        if (body.planId === PLAN_ID && settled) {
+          return jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] });
+        }
+        return jsonResponse({ status: "waiting", planId: body.planId,
+          reason: body.planId === PLAN_ID || body.transactionHash ? "receipt_unconfirmed" : "missing_transaction_hash" });
+      };
+      await saveRoyalty(await mount(wallet, "prices"));
+      state.policy = makePolicy(newer);
+      state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle();
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+      first({ status: "sent", transactionHash: TX_HASH_1 });
+      await settle();
+      expect(readSave(writeStorage).unacked).toEqual([]);
+      disposers.pop()!();
+      const host = await mount(wallet);
+      findButtonByText(host, /Saving…/u).click();
+      await settle();
+      expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
+      expect(readSave(writeStorage).active?.planId).toBe(thirdPlan);
+      settled = true;
+      findButtonByText(document.body, /^Check again$/u).click();
+      await settle(60);
+      expect(resumes).toContainEqual({ planId: PLAN_ID });
+      expect(readSave(writeStorage).active?.planId).toBe(thirdPlan);
+      state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2, royaltyBps: 500 });
+      findButtonByText(document.body, /^Check again$/u).click();
+      await settle(60);
+      expect(document.body.textContent).toContain("Saved");
+      expect(writeStorage.getItem(key)).toBeNull();
+      second({ status: "sent", transactionHash: TX_HASH_2 });
+      await settle(60);
+      expect(resumes).toContainEqual({ planId: thirdPlan, transactionHash: TX_HASH_2 });
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+      expect(writeStorage.getItem(key)).toBeNull();
+    });
+
+    test("a refused next part closes only that continuation and permits another save", async () => {
+      const { state, writeStorage, mount, previews } = editor();
+      const wallet = makeWallet({ sendCall: unresolved });
+      const tiers = makeDefaultLengthPrices().map((p) => p.length === 2 ? { ...p, primaryPrice: E18("125") } : p);
+      const effects = [{ method: "setLengthPrices" }, { method: "setRoyaltyBps" }];
+      writeStorage.setItem(key, JSON.stringify(makeStoredAttempt({
+        request: { review: makeStoredAttempt().request.review, changes: {
+          tiers: tiers.map((p) => ({ primary: p.primaryPrice, renewal: p.annualRenewalPrice })), royaltyBps: 500,
+        } },
+        baseline: { tiers: makeDefaultLengthPrices(), royaltyBps: 250 },
+        totalSteps: 2, transactionHash: TX_HASH_1,
+      })));
+      state.resume = async (body) => body.transactionHash ? jsonResponse(makeReady({ effects, completed: 1 }))
+        : jsonResponse({ status: "conflict", error: "drift", planId: PLAN_ID }, 409);
+      const host = await mount(wallet);
+      findButtonByText(host, /Confirm the next part/u).click();
+      await settle();
+      state.policy = makePolicy({ ...newer, lengthPrices: tiers, royaltyBps: 300 });
+      findButtonByText(document.body, /^Confirm$/u).click();
+      await settle();
+      expect(document.body.textContent).toContain("Something changed");
+      expect(wallet.sendSpy).not.toHaveBeenCalled();
+      disposers.pop()!();
+      state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+      await saveRoyalty(await mount(wallet, "prices"), "7");
+      expect(previews).toEqual([{ review: { ...makeStoredAttempt().request.review, ...newer }, changes: { royaltyBps: 700 } }]);
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+    });
+
+    test("a cleared block with its operator hold still present retries only that release", async () => {
+      vi.useFakeTimers();
+      const { state, mount, previews } = editor();
+      const held = { ...blocked, reservedFor: OPERATOR_ADDR };
+      state.overrides = makeOverrides({ overrides: [held] });
+      const effects = [{ method: "clearPremiumPrices" }, { method: "releaseReservations" }];
+      state.preview = () => jsonResponse(makeReady({ effects }));
+      state.resume = async () => jsonResponse(makeReady({ effects, completed: 1 }));
+      const wallet = makeWallet({ sendCall: async (call) => call.data === "0x12345678"
+        ? { status: "sent", transactionHash: TX_HASH_1 } : unresolved() });
+      const host = await mount(wallet, "reserved");
+      host.querySelector<HTMLButtonElement>('button[aria-label="Remove stage.harbor"]')!.click();
+      await settle();
+      findButtonByText(host, /^Save$/u).click();
+      await settle();
+      const release = [{ label: "stage", claimant: null }];
+      expect(previews[0]?.changes).toEqual({ premiums: [{ label: "stage", price: null }], reservations: release });
+      state.resume = async () => jsonResponse(makeReady({ effects, completed: 1, call: makeCall({ data: "0x22222222" }) }));
+      findButtonByText(document.body, /^Confirm$/u).click();
+      await settle();
+      state.policy = makePolicy(newer);
+      state.overrides = makeOverrides({ ...newer, overrides: [{
+        ...held, isBlocked: false, hasPremiumPrice: false, primaryPrice: null, annualRenewalPrice: null,
+      }] });
+      state.preview = () => jsonResponse(makeReady({ planId: thirdPlan, call: makeCall({ data: "0x22222222" }) }));
+      await vi.advanceTimersByTimeAsync(120_000);
+      await settle();
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+      findButtonByText(document.body, /^Save again$/u).click();
+      await settle();
+      expect(previews[1]).toEqual({ review: { ...makeStoredAttempt().request.review, ...newer }, changes: { reservations: release } });
+      expect(wallet.sendSpy).toHaveBeenCalledTimes(3);
+    });
+
+    test.each([500, 600])("a restored confirmation advances a later royalty edit only on its own result (%i)", async (landed) => {
+      const { state, writeStorage, mount, previews } = editor();
+      let finish!: (response: Response) => void;
+      state.resume = () => new Promise((resolve) => { finish = resolve; });
+      await saveRoyalty(await mount(makeWallet(), "prices"));
+      disposers.pop()!();
+      const wallet = makeWallet({ sendCall: unresolved });
+      const host = await mount(wallet, "prices");
+      await saveRoyalty(host, "7");
+      expect(previews).toHaveLength(1);
+      state.policy = makePolicy({ ...newer, royaltyBps: landed });
+      finish(jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] }));
+      await settle(60);
+      expect(writeStorage.getItem(key)).toBeNull();
+      expect(host.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')?.value).toBe("7");
+      findButtonByText(host, /^Save$/u).click();
+      await settle();
+      if (landed === 500) {
+        expect(previews[1]).toEqual({ review: { ...makeStoredAttempt().request.review, ...newer }, changes: { royaltyBps: 700 } });
+        expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+      } else {
+        expect(host.textContent).toContain("Something changed");
+        expect(previews).toHaveLength(1);
+        expect(wallet.sendSpy).not.toHaveBeenCalled();
+      }
+    });
   });
 });
