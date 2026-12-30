@@ -90,9 +90,9 @@ test("effectivePostGasPrice enforces min(cap, max(2 * gasPrice, 0.002 gwei))", (
 });
 
 test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and drawings with floor, hysteresis, and silent chain failures", async () => {
-  const runtime = await communityRuntime();
+  const runtime = await communityRuntime({ installed: true });
   try {
-    const db = runtime.env.DB;
+    const db = runtime.db;
     let now = Date.UTC(2026, 11, 30, 10, 0, 0);
     const gasPrice = 5_000_000n; // effective = 10_000_000n
     const unitCost = TYPICAL_POST_GAS * effectivePostGasPrice(gasPrice);
@@ -182,51 +182,41 @@ test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and dr
     // 4. Real 7-day usage across songs, videos, video hides, and Dance transactions exceeds floor (10).
     // Seed 4 confirmed songs, 4 ready videos, 3 hidden videos, 4 Dance txs = 15 total (> floor 10),
     // plus older (>7d) and other-community rows that must NOT be counted.
-    for (let i = 0; i < 4; i++) {
+    await db
+      .prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acc','author-acc',?)")
+      .bind(now - 10 * DAY)
+      .run();
+    const insertSong = async (suffix: string, completedAt: number) => {
       await db
         .prepare(
-          `INSERT INTO media_submissions(submission_id,account_id,community_id,request_id,title,audio_sha256,audio_bytes,lyrics_sha256,lyrics_bytes,created_at)
-           VALUES(?,'acc',?,?,'t','a',1,'l',1,?)`,
+          `INSERT INTO media_submissions(
+            submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+            metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+            object_key,upload_state,created_at
+          ) VALUES(?,'acc','author-acc',?,?,'rh','{}','0x1','{}','sha',100,?,'sealed',?)`,
         )
-        .bind(`sub-${i}`, COMMUNITY_ID, `req-${i}`, now - DAY)
+        .bind(`sub-${suffix}`, `post-${suffix}`, `idem-${suffix}`, `obj-${suffix}`, completedAt)
         .run();
       await db
         .prepare(
           `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
            VALUES(?,?,'h',?,'published',?,?,?)`,
         )
-        .bind(`job-${i}`, `sub-${i}`, JSON.stringify({ communityId: COMMUNITY_ID }), now, now - DAY, now - DAY)
+        .bind(`job-${suffix}`, `sub-${suffix}`, JSON.stringify({ communityId: COMMUNITY_ID }), now, completedAt, completedAt)
         .run();
       await db
         .prepare(
           `INSERT INTO external_operations(operation_id,job_id,step,request_hash,request_json,status,completed_at)
            VALUES(?,?,'publication','rh','{}','confirmed',?)`,
         )
-        .bind(`op-${i}`, `job-${i}`, now - DAY)
+        .bind(`op-${suffix}`, `job-${suffix}`, completedAt)
         .run();
+    };
+    for (let i = 0; i < 4; i++) {
+      await insertSong(String(i), now - DAY);
     }
     // Older song (>7d) must be excluded.
-    await db
-      .prepare(
-        `INSERT INTO media_submissions(submission_id,account_id,community_id,request_id,title,audio_sha256,audio_bytes,lyrics_sha256,lyrics_bytes,created_at)
-         VALUES('sub-old','acc',?,'req-old','t','a',1,'l',1,?)`,
-      )
-      .bind(COMMUNITY_ID, now - 8 * DAY)
-      .run();
-    await db
-      .prepare(
-        `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
-         VALUES('job-old','sub-old','h',?,'published',?,?,?)`,
-      )
-      .bind(JSON.stringify({ communityId: COMMUNITY_ID }), now, now - 8 * DAY, now - 8 * DAY)
-      .run();
-    await db
-      .prepare(
-        `INSERT INTO external_operations(operation_id,job_id,step,request_hash,request_json,status,completed_at)
-         VALUES('op-old','job-old','publication','rh','{}','confirmed',?)`,
-      )
-      .bind(now - 8 * DAY)
-      .run();
+    await insertSong("old", now - 8 * DAY);
 
     for (let i = 0; i < 4; i++) {
       await db
@@ -289,7 +279,7 @@ test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and dr
     const persisted = await readFeeWatchState(db, COMMUNITY_ID);
     assert.equal(persisted.posting?.remaining, 12);
   } finally {
-    await runtime.close();
+    await runtime.dispose();
   }
 });
 
@@ -391,7 +381,7 @@ test("createProgramWatch tracks restarts, OOM, own systemd unit, quiet-hour clea
 });
 
 test("communityNotificationsApi exposes fee_balance_low and program_restarting only to controller, suppresses when empty notice is active, and round-trips over /v1/media-room", async () => {
-  const runtime = await communityRuntime();
+  const runtime = await communityRuntime({ installed: true });
   const dir = await mkdtemp(join(tmpdir(), "pirate-warnings-sock-"));
   const restartItem: ProgramRestartNotice = {
     program: "storage_node",
@@ -401,7 +391,7 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
   };
   let listener: Awaited<ReturnType<typeof listenCommunityRelease>> | undefined;
   try {
-    const db = runtime.env.DB;
+    const db = runtime.db;
     const now = Date.UTC(2026, 11, 30, 9, 0, 0);
     const context: AuthContext = {
       communityId: COMMUNITY_ID,
@@ -432,11 +422,20 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
     const hostFetch = (req: Request) =>
       new Promise<Response>((resolve, reject) => {
         const u = new URL(req.url);
-        httpRequest({ socketPath, method: req.method, path: u.pathname, headers: { host: u.host } }, (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (c) => chunks.push(c));
-          res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode ?? 500 })));
-        })
+        httpRequest(
+          {
+            socketPath,
+            agent: false,
+            method: req.method,
+            path: u.pathname,
+            headers: { host: u.host, connection: "close" },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode ?? 500 })));
+          },
+        )
           .once("error", reject)
           .end();
       });
@@ -565,6 +564,6 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
   } finally {
     await listener?.close();
     await rm(dir, { recursive: true, force: true });
-    await runtime.close();
+    await runtime.dispose();
   }
 });
