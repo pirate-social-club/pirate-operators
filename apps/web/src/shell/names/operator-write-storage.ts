@@ -1,4 +1,4 @@
-import type { OperatorWritePreviewRequest } from "./operator-names-client.ts";
+import type { OperatorWritePreviewRequest, OperatorWriteResponse } from "./operator-names-client.ts";
 import type { OperatorCurrentAttemptRecord, OperatorPendingHashDelivery, OperatorWriteStorage } from "./operator-write-flow.ts";
 
 export function writeStorageKey(tld: string): string {
@@ -10,7 +10,25 @@ export function writeDeliveryQueueKey(tld: string): string {
   return "pirate:names:operator-write-delivery:v1:" + tld.toLowerCase();
 }
 
-export type HashDelivery = Pick<OperatorPendingHashDelivery, "attemptId" | "tld" | "planId" | "stepIndex" | "transactionHash">;
+export type WriteField = keyof OperatorWritePreviewRequest["changes"];
+export type HashDelivery = Pick<OperatorPendingHashDelivery, "attemptId" | "tld" | "planId" | "stepIndex" | "transactionHash"> &
+  { readonly field?: WriteField };
+
+const methods = new Map<string, WriteField>([
+  ["setLengthPrices", "tiers"], ["setRoyaltyBps", "royaltyBps"], ["setSalesEnabled", "salesEnabled"],
+  ["setPremiumPrices", "premiums"], ["clearPremiumPrices", "premiums"], ["setReservations", "reservations"],
+]);
+
+// A multi-step request is not proof that the wallet was asked to change every
+// setting. Keep only the field named by both the actual call and its plan step.
+export function verifiedField(ready: Extract<OperatorWriteResponse, { status: "ready" }>,
+  request: OperatorWritePreviewRequest | null): WriteField | undefined {
+  const effect = ready.effects[ready.completed];
+  const method = ready.call.method;
+  if (!method || !effect || typeof effect !== "object" || !("method" in effect) || effect.method !== method) return;
+  const field = methods.get(method);
+  return field && request?.changes[field] !== undefined ? field : undefined;
+}
 
 export interface ActiveSave extends Omit<OperatorCurrentAttemptRecord, "awaitingNextPart" | "request" | "binding"> {
   readonly state: "pending_send" | "delivering" | "confirming" | "next_part" | "conflict";
@@ -35,8 +53,8 @@ type Event =
   | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
   | { kind: "advance"; id: string; planId: string; step: number; total: number; block?: string; item?: HashDelivery };
 
-function delivery({ attemptId, tld, planId, stepIndex, transactionHash }: HashDelivery): HashDelivery {
-  return { attemptId, tld, planId, stepIndex, transactionHash };
+function delivery({ attemptId, tld, planId, stepIndex, transactionHash, field }: HashDelivery): HashDelivery {
+  return { attemptId, tld, planId, stepIndex, transactionHash, field };
 }
 
 export function sameDelivery(a: HashDelivery, b: HashDelivery): boolean {
@@ -149,18 +167,22 @@ function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave
   return !active || !expected ? !active && !expected :
     active.attemptId === expected.attemptId && active.planId === expected.planId &&
     active.stepIndex === expected.stepIndex && active.state === expected.state &&
-    active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
+    active.field === expected.field && active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
     sameAttempt(active.fallback, expected.fallback ?? null);
 }
 
-export function hasDetachedEvidence(record: SaveRecord): boolean {
+export function hasDetachedEvidence(record: SaveRecord, fields?: readonly string[]): boolean {
   const { active } = record;
-  return record.receipts.length > 0 || record.unacked.some((item) => item.unrelatedLegacy !== true &&
-    !(active?.state === "delivering" && active.transactionHash && sameDelivery({ ...active, transactionHash: active.transactionHash }, item)));
+  // Missing evidence (including older records) never proves independence.
+  const overlaps = (item: HashDelivery) => !fields?.length || !item.field ||
+    ![...methods.values()].includes(item.field) || fields.includes(item.field);
+  return record.receipts.some(overlaps) || record.unacked.some((item) => item.unrelatedLegacy !== true &&
+    overlaps(item) && !(active?.state === "delivering" && active.transactionHash &&
+      sameDelivery({ ...active, transactionHash: active.transactionHash }, item)));
 }
 
-function canPrompt(record: SaveRecord, expected: ActiveSave | null): boolean {
-  return !hasDetachedEvidence(record) && !(record.active && hasPendingReceipt(record.active)) &&
+function canPrompt(record: SaveRecord, expected: ActiveSave | null, fields?: readonly string[]): boolean {
+  return !hasDetachedEvidence(record, fields) && !(record.active && hasPendingReceipt(record.active)) &&
     sameAttempt(record.active, expected);
 }
 
@@ -177,7 +199,7 @@ function confirmations(active: ActiveSave | null): HashDelivery[] {
 function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   let { active, unacked } = record;
   if (event.kind === "reserve") {
-    if (!canPrompt(record, event.expected)) return null;
+    if (!canPrompt(record, event.expected, event.attempt.field && [event.attempt.field])) return null;
     return { ...record, active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined } };
   }
 
@@ -193,7 +215,8 @@ function reduce(record: SaveRecord, event: Event): SaveRecord | null {
       if (!unacked.some(matches) && !receipts.some(matches)) unacked = [...unacked, delivery(item)];
     } else {
       if (event.kind === "ack" && event.outcome === "receipt_unconfirmed") {
-        if (unacked.some(matches) && !receipts.some(matches)) receipts.push(delivery(item));
+        const posted = unacked.find(matches);
+        if (posted && !receipts.some(matches)) receipts.push(delivery(posted));
       } else {
         receipts = receipts.filter((entry) => !matches(entry));
       }
@@ -207,9 +230,12 @@ function reduce(record: SaveRecord, event: Event): SaveRecord | null {
 
 // Proof stays in this storage adapter's lifetime, including controller remounts.
 // Eviction can only force a fresh review, never authorize a wallet call.
-const MAX_RECENT_ANSWERS = 64;
-type VerifiedAnswer = { createdAtMs: number; conflictHash: string | null };
-const recentAnswers = new WeakMap<OperatorWriteStorage, Map<string, VerifiedAnswer>>();
+const MAX_RECENT_DECLINES = 64;
+const recentDeclines = new WeakMap<OperatorWriteStorage, Map<string, number>>();
+type Review = { prior: ActiveSave | null };
+// Only live, already issued or restored attempts follow wallet callbacks.
+// A new press freezes its own input until it actually issues another call.
+const reviews = new WeakMap<OperatorWriteStorage, Set<Review>>();
 
 function attemptKey(item: Pick<HashDelivery, "tld" | "attemptId" | "planId" | "stepIndex">): string {
   return JSON.stringify([item.tld, item.attemptId, item.planId, item.stepIndex]);
@@ -221,12 +247,15 @@ const memory = new WeakMap<OperatorWriteStorage, Map<string, { raw: string | nul
  * If persistence fails after send, share the evidence with remounted controllers. */
 export class OperatorSaveStore {
   private readonly pending;
-  private readonly answers: Map<string, VerifiedAnswer>;
+  private readonly declines: Map<string, number>;
+  private readonly watching: Set<Review>;
   private readonly storage: OperatorWriteStorage;
   constructor(storage: OperatorWriteStorage) {
     this.storage = storage;
-    this.answers = recentAnswers.get(storage) ?? new Map<string, VerifiedAnswer>();
-    recentAnswers.set(storage, this.answers);
+    this.declines = recentDeclines.get(storage) ?? new Map<string, number>();
+    recentDeclines.set(storage, this.declines);
+    this.watching = reviews.get(storage) ?? new Set<Review>();
+    reviews.set(storage, this.watching);
     this.pending = memory.get(storage) ?? new Map<string, { raw: string | null; record: SaveRecord }>();
     memory.set(storage, this.pending);
   }
@@ -234,22 +263,20 @@ export class OperatorSaveStore {
   afterDeclines(seen: ActiveSave | null): ActiveSave | null {
     if (!seen || seen.state !== "pending_send" || seen.transactionHash !== null) return seen;
     const fallback = this.afterDeclines(seen.fallback ?? null);
-    const answer = this.answers.get(attemptKey(seen));
-    if (answer?.createdAtMs === seen.createdAtMs && answer.conflictHash === null) return fallback;
+    if (this.declines.get(attemptKey(seen)) === seen.createdAtMs) return fallback;
     return fallback === (seen.fallback ?? null) ? seen : { ...seen, fallback: fallback ?? undefined };
   }
 
-  // Before first display a late hash may already have reached a terminal
-  // conflict. This proof never excuses a hash during a wallet-capable run.
-  conflictBeforeOpen(seen: ActiveSave): ActiveSave | null {
-    const answer = this.answers.get(attemptKey(seen));
-    if (!answer?.conflictHash || answer.createdAtMs !== seen.createdAtMs) return null;
-    const { active } = this.inspect(seen.tld);
-    return sameAttempt(active, { ...seen, state: "conflict", transactionHash: answer.conflictHash }) ? active : null;
+  follow(review: Review): void {
+    this.watching.add(review);
   }
 
-  canPrompt(record: SaveRecord, seen: ActiveSave | null): boolean {
-    return canPrompt(record, this.afterDeclines(seen));
+  detach(review: Review): void {
+    this.watching.delete(review);
+  }
+
+  canPrompt(record: SaveRecord, seen: ActiveSave | null, fields?: readonly string[]): boolean {
+    return canPrompt(record, this.afterDeclines(seen), fields);
   }
 
   private read(tld: string): { raw: string | null; record: SaveRecord; legacy: boolean } {
@@ -314,32 +341,31 @@ export class OperatorSaveStore {
     }
   }
 
-  apply(tld: string, event: Event, review?: { prior: ActiveSave | null }): boolean {
+  apply(tld: string, event: Event, review?: Review): boolean {
     let raw: string | null = null;
     let record: SaveRecord | null = null;
     try {
       const current = this.read(tld);
       raw = current.raw;
-      if (event.kind === "hash") this.answers.delete(attemptKey(event.item));
+      if (event.kind === "hash") this.declines.delete(attemptKey(event.item));
       if (event.kind === "reserve") event = { ...event, expected: this.afterDeclines(event.expected) };
       record = reduce(current.record, event);
       if (!record || record === current.record) return false;
       if (this.persist(tld, record, event.kind === "reserve")) {
-        // Carry a review through our own reservation or receipt transition only
-        // when the complete input chain (including every hash) still matches.
-        if (review && sameAttempt(current.record.active, this.afterDeclines(review.prior))) {
-          review.prior = record.active;
-        }
+        if (event.kind === "reserve" && review) review.prior = record.active;
         if (event.kind === "decline" && event.rejected && event.expected) {
-          this.answers.set(attemptKey(event.expected), { createdAtMs: event.expected.createdAtMs, conflictHash: null });
-        } else if (event.kind === "ack" && event.outcome === "conflict" &&
-            record.active !== current.record.active && record.active?.state === "conflict" &&
-            record.active.attemptId === event.item.attemptId) {
-          this.answers.set(attemptKey(event.item), {
-            createdAtMs: record.active.createdAtMs, conflictHash: event.item.transactionHash,
-          });
+          this.declines.set(attemptKey(event.expected), event.expected.createdAtMs);
+          if (this.declines.size > MAX_RECENT_DECLINES) this.declines.delete(this.declines.keys().next().value!);
         }
-        if (this.answers.size > MAX_RECENT_ANSWERS) this.answers.delete(this.answers.keys().next().value!);
+        // Never adopt a chain reread from another tab. Advance only the exact
+        // input of our own persisted hash or receipt transition.
+        if ("item" in event && event.item && current.record.active !== record.active) {
+          for (const owner of this.watching) {
+            if (owner.prior?.tld === tld && sameAttempt(current.record.active, this.afterDeclines(owner.prior))) {
+              owner.prior = record.active;
+            }
+          }
+        }
         if (current.legacy) this.storage.removeItem(writeDeliveryQueueKey(tld));
         return true;
       }

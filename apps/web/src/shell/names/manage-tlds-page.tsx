@@ -1993,6 +1993,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           steps={state().steps}
           saved={state().saved}
           wallet={state().wallet}
+          waitingForDelivery={state().waitingForDelivery}
           onNext={() => writeController?.confirmNext(state().tld)}
           onCheck={() => writeController?.checkUnsure(state().tld)}
           onAgain={state().canSaveAgain ? () => writeController?.startAgainFromUnsure(state().tld) : undefined}

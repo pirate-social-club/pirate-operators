@@ -569,6 +569,7 @@ export function SaveSheet(props: {
   wallet?: string;
   /** Stories only. */
   forceMobile?: boolean;
+  waitingForDelivery?: boolean;
   /** Opens the wallet for the next part. */
   onNext: () => void;
   /** The wallet gave no answer: look once more whether the change arrived. */
@@ -599,7 +600,9 @@ export function SaveSheet(props: {
           <Match when={props.phase === "unsure"}>
             <div class="flex flex-col items-center text-center">
               <ModalTitle class="text-center text-xl font-semibold leading-7">Not confirmed yet</ModalTitle>
-              <p role="status" class="mt-2 text-muted-foreground">Look in your wallet. If nothing was sent or is waiting there, save again.</p>
+              <p role="status" class="mt-2 text-muted-foreground">{props.waitingForDelivery
+                ? "An earlier transaction is still pending. Check again before saving."
+                : "Look in your wallet. If nothing was sent or is waiting there, save again."}</p>
               <Button size="lg" class="mt-6 w-full" onClick={() => props.onCheck?.()}>Check again</Button>
               <Button size="lg" variant="secondary" class="mt-3 w-full" disabled={!props.onAgain} onClick={() => props.onAgain?.()}>Save again</Button>
             </div>
