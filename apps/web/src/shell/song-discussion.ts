@@ -336,7 +336,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type ReadMode = LoadMode | "initial" | "refresh" | ReceiptCommand | { recheck: string };
   const read = async (
     scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt,
-    options?: { boundMs?: number; endedNotice?: string; freeBusy?: boolean },
+    endedNotice?: string,
   ): Promise<Thread | SongVote | undefined> => {
     const more = mode === "more";
     let idleStop: AbortController | undefined;
@@ -349,21 +349,19 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       else scope.stop.signal.addEventListener("abort", abortIdle, { once: true });
       scope.readStop?.abort();
       scope.readStop = idleStop;
-      if (options?.boundMs !== undefined) {
-        idleTimer = setTimeout(() => {
-          if (scope.readStop !== idleStop) return;
-          scope.readStop = undefined;
-          idleStop!.abort();
-          if (active(scope)) {
-            if (!more) {
-              setData(undefined);
-              setVotesUnavailable(false);
-            }
-            if (options.freeBusy && !scope.attempting) setBusy(scope, false);
-            setNotice(more ? unavailable : readFailure());
+      idleTimer = setTimeout(() => {
+        if (scope.readStop !== idleStop) return;
+        scope.readStop = undefined;
+        idleStop!.abort();
+        if (active(scope)) {
+          if (!more) {
+            setData(undefined);
+            setVotesUnavailable(false);
           }
-        }, options.boundMs);
-      }
+          if (!scope.attempting) setBusy(scope, false);
+          setNotice(more ? unavailable : readFailure());
+        }
+      }, readLimit);
     }
     const request = attempt ?? idleStop!;
     const valid = attempt?.current ?? (() => active(scope) && !idleStop!.signal.aborted && !scope.attempting && !scope.scanEnd);
@@ -576,7 +574,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (receipt === "refused") setNotice(refused + warning);
       else if (receipt && (offPageId || voteOnly || cleanupFailed)) setNotice(confirmed + warning, offPageId);
       else if (!keepReceipt && superseded.size) setNotice("Your vote has changed since this request.");
-      else if (!keepReceipt) setNotice(resolved && !uncertain?.length ? savedNotice : (options?.endedNotice ?? ""));
+      else if (!keepReceipt) setNotice(resolved && !uncertain?.length ? savedNotice : (endedNotice ?? ""));
       return voteOnly ?? result;
     } catch (error) {
       if (!valid()) return;
@@ -598,7 +596,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   };
   const startBoundedRefresh = (scope: Scope, endedNotice?: string) => {
     if (!active(scope)) return;
-    void read(scope, "refresh", false, undefined, { boundMs: readLimit, endedNotice });
+    void read(scope, "refresh", false, undefined, endedNotice);
   };
 
   createEffect(identity, key => {
@@ -700,7 +698,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (!scope || !active(scope) || busy()) return;
     setBusy(scope, true);
     if (joining) joining.interrupted = true;
-    const fresh = await read(scope, mode, false, undefined, { boundMs: readLimit, freeBusy: true });
+    const fresh = await read(scope, mode);
     if (!scope.readStop && !scope.attempting) setBusy(scope, false);
     return active(scope) && !!fresh && "comments" in fresh;
   };
