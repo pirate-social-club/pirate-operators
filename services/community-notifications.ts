@@ -10,6 +10,7 @@ import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import type { StoredMedia } from "./community-media.ts";
 import { lateWithdrawnSongPinRemovals } from "./early-pin-removal.ts";
+import { readFeeWatchState, type FeeWatchState } from "./owner-fee-watch.ts";
 import { songChangeKey } from "./song-changes.ts";
 import { discussionHoldKey } from "./song-thread.ts";
 
@@ -34,7 +35,7 @@ const WARNINGS: ReadonlySet<CommunityNotification["kind"]> = new Set([
   "prize_claimed", "prize_claimed_at_site", "site_job_failing",
   "dances_waiting", "dances_waiting_at_site", "posting_funds_low", "speech_refused",
   "storage_plan_full", "storage_waiting", "song_check_waiting", "phone_certificate_late",
-  "song_removal_impossible",
+  "song_removal_impossible", "fee_balance_low",
 ]);
 
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -197,7 +198,7 @@ export async function communityNotificationsApi(
       ports.rewards !== null &&
       wallet === ports.rewards.operatorWallet.toLowerCase() &&
       (!named || operator);
-  const [prizes, claimedPrizes, dances, videos, removals, songRemovals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
+  const [prizes, claimedPrizes, dances, videos, removals, songRemovals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, feeWatch, comments] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(CLAIMED_UNPAID_LIMIT) : [],
@@ -215,6 +216,7 @@ export async function communityNotificationsApi(
       operator && ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
       operator ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
       operator && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
+      operator ? readFeeWatchState(db, context.communityId).catch((): FeeWatchState => ({})) : ({} as FeeWatchState),
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments
         ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
@@ -226,7 +228,9 @@ export async function communityNotificationsApi(
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = operator ? (ports.failing?.() ?? []) : [],
-    postingAccount = operator && fundsAt !== null
+    postingFeeWaiting = failing.some(({ job, code }) => job === "lost_posts" && code === "publication_nonce_fee_too_low"),
+    drawingEmpty = failing.some(({ job, code }) => job === "drawing" && code === "drawing_balance_low"),
+    postingAccount = operator && (fundsAt !== null || (feeWatch.posting !== undefined && !postingFeeWaiting))
       ? validAddress(await ports.publisher?.().catch(() => undefined))
       : undefined,
     drawingAccount = operator ? validAddress(ports.rewards?.drawingWallet) : undefined;
@@ -328,6 +332,22 @@ export async function communityNotificationsApi(
       kind: "phone_certificate_late" as const,
       id: String(phoneLateAt),
       at: phoneLateAt,
+    }] : []),
+    ...(operator && feeWatch.posting && fundsAt === null && !postingFeeWaiting ? [{
+      kind: "fee_balance_low" as const,
+      id: `posting:${feeWatch.posting.since}`,
+      at: feeWatch.posting.since,
+      role: "posting" as const,
+      remaining: feeWatch.posting.remaining,
+      ...(postingAccount ? { account: postingAccount } : {}),
+    }] : []),
+    ...(operator && feeWatch.drawing && !drawingEmpty ? [{
+      kind: "fee_balance_low" as const,
+      id: `drawing:${feeWatch.drawing.since}`,
+      at: feeWatch.drawing.since,
+      role: "drawing" as const,
+      remaining: feeWatch.drawing.remaining,
+      ...(drawingAccount ? { account: drawingAccount } : {}),
     }] : []),
   ].sort((a, b) => Number(WARNINGS.has(b.kind)) - Number(WARNINGS.has(a.kind)) || b.at - a.at);
   const value: CommunityNotifications = {
