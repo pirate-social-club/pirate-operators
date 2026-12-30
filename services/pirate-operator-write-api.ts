@@ -43,14 +43,17 @@ function completed(plan: StoredPlan) {
     plan.confirmed.length === planSteps(plan.scope, plan.baseline, plan.intent).length;
 }
 
-function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: number) {
+function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: number, verified = false) {
   if (error instanceof V4RegistryError && error.code === "indexer_scope_mismatch") {
     return json({ error: error.code }, 503);
   }
   const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
   const code = error instanceof WriteIssue ? error.status : 503;
   const resolvedDecimals = paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals;
-  if (plan && code !== 403 && completed(plan)) {
+  // A source outage can still return stored details with HTTP 503. Only a
+  // verified settings checkpoint can turn a later policy issue into success.
+  const outage = error instanceof V4RegistryError && error.code === "rpc_error";
+  if (plan && code !== 403 && (verified || outage || plan.intent.gift) && completed(plan)) {
     return json({ status: "complete", planId: plan.planId, scope: plan.scope,
       ...(resolvedDecimals !== undefined
         ? {
@@ -79,6 +82,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
   let plan: StoredPlan | undefined;
   let paymentTokenDecimals: number | undefined;
   let hint: Hex | null = null;
+  let completionVerified = false;
   try {
     const auth = await options.authenticate(request);
     if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
@@ -109,8 +113,10 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     checkSurface(intent, options.surface);
     const scope = localBinding(options, row, intent);
     const { review } = intent;
-    check(!row.retired && review.enrollmentEpoch === row.enrollmentEpoch &&
-      (!plan || isDeepStrictEqual(scope, plan.scope)));
+    const sameScope = !row.retired && review.enrollmentEpoch === row.enrollmentEpoch &&
+      (!plan || isDeepStrictEqual(scope, plan.scope));
+    // On replay, verify the saved transaction before reporting local drift.
+    if (!plan || intent.gift || !completed(plan)) check(sameScope);
     if (plan) checkPaidEdits(options, intent, plan.baseline, scope.entranceLabel);
     // Recheck a previously verified revert for display only. A conflict
     // stays locked even if the node later loses or changes its answer.
@@ -130,11 +136,15 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     try {
       const v = await verifySharedSourceV4(options.sourceOptions);
       let finished = false;
+      let pinsVerified = false;
       try {
         paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken);
         const { number, hash } = v.reader.block;
-        if (plan) await canonicalPins(v, plan);
-        else check(review.safeBlockNumber === number && review.safeBlockHash === hash);
+        if (plan) {
+          await canonicalPins(v, plan);
+          pinsVerified = true;
+          check(sameScope);
+        } else check(review.safeBlockNumber === number && review.safeBlockHash === hash);
         const storedSteps = plan && planSteps(scope, plan.baseline, intent);
         const confirmed = [...(plan?.confirmed ?? [])];
         let proof: SettingsProof | undefined;
@@ -238,6 +248,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         throw error;
       } finally {
         if (!finished) await v.finish();
+        completionVerified = pinsVerified;
       }
     } finally {
       // Even pending/error paths must not disguise a swapped claims database.
@@ -279,6 +290,6 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         return json({ error: "plan_store_unavailable" }, 503);
       }
     }
-    return problem(error, plan, paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals);
+    return problem(error, plan, paymentTokenDecimals, completionVerified);
   }
 }

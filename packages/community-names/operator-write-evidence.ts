@@ -12,10 +12,16 @@ import type { SettingsHistory, SettingsProof, StoredPlan } from "./operator-writ
 import { sharedNameKeyFor } from "./v4-codec.ts";
 
 export async function canonicalPins(v: Verified, plan: StoredPlan) {
-  for (const pin of [plan.pin, ...plan.confirmed]) {
+  for (const pin of [plan.pin, ...plan.confirmed] as const) {
     evidence(pin.number <= v.reader.block.number, "checkpoint_unconfirmed");
-    const block = await v.reader.client.getBlock({ blockNumber: pin.number });
+    const block = await v.reader.client.getBlock({ blockNumber: pin.number }).catch(error => {
+      if (plan.intent.gift) throw error;
+      throw new WriteIssue(202, "checkpoint_unconfirmed");
+    });
     evidence(block.number === pin.number && block.hash === pin.hash, "checkpoint_orphaned");
+    if (!plan.intent.gift && "hashTx" in pin) {
+      evidence(block.transactions?.[pin.transactionIndex] === pin.hashTx, "checkpoint_unconfirmed");
+    }
   }
 }
 
