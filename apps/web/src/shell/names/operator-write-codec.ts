@@ -13,6 +13,7 @@ import {
   type OperatorWriteBlockedPrice,
   type OperatorWriteChanges,
   type OperatorWritePremiumChange,
+  type OperatorWritePreviewRequest,
   type OperatorWritePricePair,
   type OperatorWriteReservationChange,
   type OperatorWriteReview,
@@ -221,9 +222,24 @@ function tierForLength(
   return undefined;
 }
 
+/** True when PricePage's fixed 8-row editor can faithfully represent and save this policy's tiers.
+ * Non-standard free thresholds (`minFreeLabelLength !== 8`) or `distinctLongRenewals: true` stay read-only. */
+export function isPricePolicyEditable(policy: OperatorPolicyResponse | null | undefined): boolean {
+  return Boolean(
+    policy &&
+      !policy.retired &&
+      policy.paymentTokenDecimals !== null &&
+      policy.lengthPrices !== null &&
+      policy.lengthPrices.length > 0 &&
+      policy.minFreeLabelLength === 8 &&
+      policy.distinctLongRenewals !== true,
+  );
+}
+
 /** Build C2 `changes` for PricePage (`tiers` and/or `royaltyBps`), omitting unchanged fields.
- * Retains all existing tiers in wire order (including distinct renewals beyond 8 characters),
- * and preserves shorter repeating `lengthPrices` arrays untouched when no length price changed. */
+ * Retains all existing tiers in wire order; when `lengthPrices.length > 8` with uniform `8+` renewals
+ * (`distinctLongRenewals !== true`), editing `8+` updates all tiers >= 8 uniformly; preserves shorter
+ * repeating `lengthPrices` arrays untouched when no length price changed. */
 export function buildPriceChanges(
   nextPrices: LengthPrices,
   nextPercents: NamePercents,
@@ -244,12 +260,25 @@ export function buildPriceChanges(
   const tierCount = Math.min(Math.max(8, existing.length), MAX_TIERS);
   const nextTiers: OperatorWritePricePair[] = [];
   let effectivePriceChanged = false;
+  const uniformLongRenewals = policy.distinctLongRenewals !== true && existing.length > 8;
+  let uniformEightPlusRenewal: string | null = null;
 
   for (let len = 1; len <= tierCount; len += 1) {
     const prev = tierForLength(existing, len);
     if (len > 8) {
       if (!prev) return { changes: null, error: "missing_existing_tier" };
-      nextTiers.push({ primary: prev.primaryPrice, renewal: prev.annualRenewalPrice });
+      if (uniformLongRenewals && uniformEightPlusRenewal !== null) {
+        const pair: OperatorWritePricePair = {
+          primary: prev.primaryPrice,
+          renewal: uniformEightPlusRenewal,
+        };
+        nextTiers.push(pair);
+        if (pair.renewal !== prev.annualRenewalPrice) {
+          effectivePriceChanged = true;
+        }
+      } else {
+        nextTiers.push({ primary: prev.primaryPrice, renewal: prev.annualRenewalPrice });
+      }
       continue;
     }
 
@@ -265,6 +294,9 @@ export function buildPriceChanges(
       const primary =
         prev && prev.primaryPrice !== "0" ? prev.primaryPrice : "not_for_sale";
       pair = { primary, renewal };
+      if (len === 8) {
+        uniformEightPlusRenewal = renewal;
+      }
     } else if (screenPrice.off) {
       pair = {
         primary: "not_for_sale",
@@ -378,6 +410,9 @@ export function buildPremiumChanges(
     if (!wire) {
       return { changes: null, error: "invalid_label" };
     }
+    if (nextByWire.has(wire)) {
+      return { changes: null, error: "duplicate_label" };
+    }
     nextByWire.set(wire, { rawLabel: trimmed, price: item.price });
   }
 
@@ -481,6 +516,9 @@ export function buildReservedChanges(
     const wire = canonicalLabelAscii(trimmed);
     if (!wire) {
       return { changes: null, error: "invalid_label" };
+    }
+    if (nextWires.has(wire)) {
+      return { changes: null, error: "duplicate_label" };
     }
     nextWires.add(wire);
   }
@@ -620,4 +658,97 @@ export function mapBlockedPriceToLengthRow(
     formattedPrice,
     message: `${lengthLabel}: ${formattedPrice} can’t be saved right now.`,
   };
+}
+
+/** Verify whether a complete, newer safe snapshot of the SAME binding matches EVERY requested
+ * change in `request`. Used by `SaveSheet` `phase: "unsure"` (`onCheck`) to confirm full completion
+ * without ever unlocking the next step of an old multi-step plan. */
+export function doesSafeSnapshotMatchRequest(
+  request: OperatorWritePreviewRequest,
+  policy: OperatorPolicyResponse | null | undefined,
+  overrides: OperatorOverridesResponse | null | undefined,
+): boolean {
+  if (!policy || policy.retired) return false;
+  if (
+    typeof policy.operator !== "string" ||
+    policy.operator.toLowerCase() !== request.review.operator.toLowerCase() ||
+    policy.enrollmentEpoch !== request.review.enrollmentEpoch ||
+    policy.safeBlockNumber === null ||
+    policy.safeBlockHash === null
+  ) {
+    return false;
+  }
+  // Must be a newer safe block (or different canonical hash at >= safeBlockNumber).
+  try {
+    const curBlock = BigInt(policy.safeBlockNumber);
+    const reqBlock = BigInt(request.review.safeBlockNumber);
+    if (curBlock < reqBlock) return false;
+    if (curBlock === reqBlock && policy.safeBlockHash === request.review.safeBlockHash) return false;
+  } catch {
+    return false;
+  }
+
+  const { changes } = request;
+  if (changes.salesEnabled !== undefined && policy.salesEnabled !== changes.salesEnabled) {
+    return false;
+  }
+  if (changes.royaltyBps !== undefined && policy.royaltyBps !== changes.royaltyBps) {
+    return false;
+  }
+  if (changes.tiers !== undefined) {
+    if (!policy.lengthPrices || policy.lengthPrices.length !== changes.tiers.length) {
+      return false;
+    }
+    for (let i = 0; i < changes.tiers.length; i += 1) {
+      const want = changes.tiers[i]!;
+      const got = policy.lengthPrices[i]!;
+      if (got.primaryPrice !== want.primary || got.annualRenewalPrice !== want.renewal) {
+        return false;
+      }
+    }
+  }
+
+  const needsOverrides =
+    (changes.premiums !== undefined && changes.premiums.length > 0) ||
+    (changes.reservations !== undefined && changes.reservations.length > 0);
+  if (needsOverrides) {
+    if (
+      !overrides ||
+      overrides.retired ||
+      !overrides.snapshotReady ||
+      overrides.safeBlockHash !== policy.safeBlockHash ||
+      overrides.safeBlockNumber !== policy.safeBlockNumber ||
+      overrides.enrollmentEpoch !== policy.enrollmentEpoch
+    ) {
+      return false;
+    }
+    const byWire = new Map<string, OperatorOverrideItem>();
+    for (const item of overrides.overrides) {
+      byWire.set(canonicalItemKey(item), item);
+    }
+    for (const p of changes.premiums ?? []) {
+      const wire = canonicalLabelAscii(p.label) ?? p.label.toLowerCase();
+      const got = byWire.get(wire);
+      if (p.price === null) {
+        if (got && got.primaryPrice !== null) return false;
+      } else {
+        if (!got || got.primaryPrice !== p.price.primary || got.annualRenewalPrice !== p.price.renewal) {
+          return false;
+        }
+      }
+    }
+    for (const r of changes.reservations ?? []) {
+      const wire = canonicalLabelAscii(r.label) ?? r.label.toLowerCase();
+      const got = byWire.get(wire);
+      if (r.claimant === null) {
+        if (got && got.reservedFor !== null) return false;
+      } else {
+        if (!got || !got.reservedFor || got.reservedFor.toLowerCase() !== r.claimant.toLowerCase()) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
 }

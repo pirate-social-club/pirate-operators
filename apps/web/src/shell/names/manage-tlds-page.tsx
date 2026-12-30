@@ -44,10 +44,12 @@ import {
   buildPriceChanges,
   buildReservedChanges,
   buildWriteReview,
+  isPricePolicyEditable,
   mapBlockedPriceToLengthRow,
 } from "./operator-write-codec.ts";
 import {
   OperatorWriteController,
+  type OperatorWriteLock,
   type OperatorWriteStorage,
   type OperatorWriteViewState,
 } from "./operator-write-flow.ts";
@@ -76,9 +78,11 @@ export interface ManageTldsPageProps {
   readonly client: OperatorNamesClient;
   readonly wallet?: OperatorWalletSigner;
   readonly writeStorage?: OperatorWriteStorage;
+  readonly writeLock?: OperatorWriteLock | null;
   readonly writeTabId?: string;
   readonly writePollBaseMs?: number;
   readonly writeMaxPollMs?: number;
+  readonly unsureAfterMs?: number;
   readonly view?: ManageTldsView;
   readonly initialTld?: string;
   readonly initialView?: ManageTldsView;
@@ -182,17 +186,17 @@ function overridesMatchPolicySnapshot(
   if (policy.tld !== overrides.tld || policy.retired || overrides.retired) return false;
   if (!overrides.snapshotReady) return false;
   if (
-    policy.safeBlockHash === null ||
-    policy.safeBlockNumber === null ||
-    overrides.safeBlockHash !== policy.safeBlockHash ||
-    overrides.safeBlockNumber !== policy.safeBlockNumber
+    typeof policy.enrollmentEpoch !== "number" ||
+    typeof overrides.enrollmentEpoch !== "number" ||
+    overrides.enrollmentEpoch !== policy.enrollmentEpoch
   ) {
     return false;
   }
   if (
-    policy.enrollmentEpoch !== undefined &&
-    overrides.enrollmentEpoch !== undefined &&
-    overrides.enrollmentEpoch !== policy.enrollmentEpoch
+    policy.safeBlockHash === null ||
+    policy.safeBlockNumber === null ||
+    overrides.safeBlockHash !== policy.safeBlockHash ||
+    overrides.safeBlockNumber !== policy.safeBlockNumber
   ) {
     return false;
   }
@@ -203,6 +207,8 @@ function formatWriteCodecError(error: string): string {
   switch (error) {
     case "too_many_changes":
       return "Save at most 16 changes at a time.";
+    case "duplicate_label":
+      return "Remove duplicate usernames before saving.";
     case "invalid_royalty":
       return "Enter a royalty up to 100% with at most two decimal places.";
     case "invalid_primary_price":
@@ -508,6 +514,10 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       ) {
         setPolicyRevisionTick((n) => n + 1);
       }
+      if (policyController === controller) {
+        policyController = undefined;
+      }
+      reconcilePolicyOverridesPins(wireTld);
     } catch (error: unknown) {
       if (disposed || forbidden) return;
       if (error instanceof OperatorNamesError && error.status === 403) {
@@ -607,6 +617,10 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       ) {
         setOverridesRevisionTick((n) => n + 1);
       }
+      if (overridesController === controller) {
+        overridesController = undefined;
+      }
+      reconcilePolicyOverridesPins(wireTld);
     } catch (error: unknown) {
       if (disposed || forbidden) return;
       if (error instanceof OperatorNamesError && error.status === 403) {
@@ -628,6 +642,41 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       if (overridesController === controller) {
         overridesController = undefined;
       }
+    }
+  };
+
+  /** When policy and overrides are both loaded for the active TLD but disagree on safe block pin,
+   * schedule a bounded backoff retry of the lagging side (or both) so they converge automatically. */
+  const reconcilePolicyOverridesPins = (wireTld: string) => {
+    if (disposed || forbidden || !props.wallet) return;
+    if (currentView.page === "list" || currentView.tld !== wireTld) return;
+    if (appliedPolicy?.tld !== wireTld || appliedOverrides?.tld !== wireTld) return;
+    const pol = appliedPolicy.data;
+    const ov = appliedOverrides.data;
+    if (!ov.snapshotReady || pol.retired || ov.retired) return;
+    if (overridesMatchPolicySnapshot(pol, ov)) return;
+    if (pol.safeBlockNumber === null || ov.safeBlockNumber === null) return;
+    try {
+      const pNum = BigInt(pol.safeBlockNumber);
+      const oNum = BigInt(ov.safeBlockNumber);
+      if (pNum < oNum) {
+        if (policyRetryTimer === undefined && !policyController) {
+          schedulePolicyRetry(wireTld, policyGen);
+        }
+      } else if (oNum < pNum) {
+        if (overridesRetryTimer === undefined && !overridesController) {
+          scheduleOverridesRetry(wireTld, overridesGen);
+        }
+      } else {
+        if (policyRetryTimer === undefined && !policyController) {
+          schedulePolicyRetry(wireTld, policyGen);
+        }
+        if (overridesRetryTimer === undefined && !overridesController) {
+          scheduleOverridesRetry(wireTld, overridesGen);
+        }
+      }
+    } catch {
+      // Ignore malformed block numbers.
     }
   };
 
@@ -1201,14 +1250,43 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
             client,
             wallet,
             storage: props.writeStorage,
+            lock: props.writeLock,
             tabId: props.writeTabId,
             pollBaseMs: props.writePollBaseMs,
             maxPollMs: props.writeMaxPollMs,
+            unsureAfterMs: props.unsureAfterMs,
             canPromptWallet: (wireTld) =>
               !disposed &&
               !forbidden &&
               currentView.page !== "list" &&
               currentView.tld === wireTld,
+            readFreshSnapshot: async (wireTld) => {
+              const [policyResult, overridesResult] = await Promise.allSettled([
+                client.getPolicy(wireTld),
+                client.getAllOverrides(wireTld),
+              ]);
+              const policy = policyResult.status === "fulfilled" ? policyResult.value : null;
+              const overrides = overridesResult.status === "fulfilled" ? overridesResult.value : null;
+              if (policy && !policy.retired && currentView.page !== "list" && currentView.tld === wireTld) {
+                appliedPolicy = { tld: wireTld, data: policy };
+                setPolicySignal(appliedPolicy);
+                setPolicyPhase("ready");
+                setPolicyRevisionTick((n) => n + 1);
+              }
+              if (
+                overrides &&
+                !overrides.retired &&
+                overrides.snapshotReady &&
+                currentView.page !== "list" &&
+                currentView.tld === wireTld
+              ) {
+                appliedOverrides = { tld: wireTld, data: overrides };
+                setOverridesSignal(appliedOverrides);
+                setOverridesPhase("ready");
+                setOverridesRevisionTick((n) => n + 1);
+              }
+              return { policy, overrides };
+            },
             onStateChange: () => setWriteTick((n) => n + 1),
             onSaveCompleted: (wireTld) => {
               if (blockedPriceAlert()?.tld === wireTld) {
@@ -1387,9 +1465,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return writeController?.getViewState(activeTld()) ?? null;
   });
 
+  const canSavePriceCurrentTld = createMemo<boolean>(() => {
+    return canSaveCurrentTld() && isPricePolicyEditable(matchedPolicy());
+  });
+
   const priceFormKey = createMemo<string | null>(() => {
     if (!mappedPolicy()) return null;
-    return `${activeTld() ?? ""}:${policyRevisionTick()}:${canSaveCurrentTld() ? "w" : "r"}`;
+    return `${activeTld() ?? ""}:${policyRevisionTick()}:${canSavePriceCurrentTld() ? "w" : "r"}`;
   });
 
   const premiumFormKey = createMemo<string | null>(() => {
@@ -1491,7 +1573,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                   <PricePage
                     prices={mappedPolicy()!.prices}
                     percents={mappedPolicy()!.percents}
-                    onSave={canSaveCurrentTld() ? handleSavePrices : undefined}
+                    onSave={canSavePriceCurrentTld() ? handleSavePrices : undefined}
                   />
                 )}
               </Show>
@@ -1671,6 +1753,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           saved={state().saved}
           wallet={state().wallet}
           onNext={() => writeController?.confirmNext(state().tld)}
+          onCheck={() => writeController?.checkUnsure(state().tld)}
+          onAgain={() => writeController?.startAgainFromUnsure(state().tld)}
           onRetry={() => writeController?.retry(state().tld)}
           onClose={() => writeController?.closeSheet(state().tld)}
         />

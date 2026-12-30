@@ -5,15 +5,22 @@ import type { OperatorWriteCall } from "./operator-names-client.ts";
 export type OperatorWalletSendResult =
   | { readonly status: "sent"; readonly transactionHash: string }
   | { readonly status: "rejected" }
+  | { readonly status: "cancelled" }
   | { readonly status: "wrong-wallet"; readonly connectedAccount: string | null }
   | { readonly status: "failed"; readonly reason?: string }
   | { readonly status: "ambiguous"; readonly reason?: string };
+
+export interface OperatorWalletSendOptions {
+  readonly signal?: AbortSignal;
+  /** Rechecked immediately before invoking eth_sendTransaction after wallet state reads. */
+  readonly canStillPrompt?: () => boolean;
+}
 
 export interface OperatorWalletSigner {
   getAccount(signal?: AbortSignal): Promise<string | null>;
   getChainId(signal?: AbortSignal): Promise<number | null>;
   switchChain?(chainId: number, signal?: AbortSignal): Promise<void>;
-  sendCall(call: OperatorWriteCall, signal?: AbortSignal): Promise<OperatorWalletSendResult>;
+  sendCall(call: OperatorWriteCall, options?: OperatorWalletSendOptions): Promise<OperatorWalletSendResult>;
 }
 
 export interface Eip1193ProviderLike {
@@ -83,7 +90,7 @@ export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): Oper
         params: [{ chainId: `0x${chainId.toString(16)}` }],
       });
     },
-    async sendCall(call) {
+    async sendCall(call, options) {
       // Verify active account and chain immediately before invoking eth_sendTransaction
       // so a provider can never receive a transaction on an unverified network or account.
       let accounts: unknown;
@@ -96,6 +103,9 @@ export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): Oper
       } catch {
         return { status: "failed", reason: "wallet_state_unverified" };
       }
+      if (options?.canStillPrompt && !options.canStillPrompt()) {
+        return { status: "cancelled" };
+      }
       const connected =
         Array.isArray(accounts) && typeof accounts[0] === "string" && ADDRESS_RE.test(accounts[0])
           ? accounts[0]
@@ -106,6 +116,9 @@ export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): Oper
       const activeChain = parseHexChainId(chainRaw);
       if (activeChain === null || activeChain !== call.chainId) {
         return { status: "failed", reason: "chain_mismatch" };
+      }
+      if (options?.canStillPrompt && !options.canStillPrompt()) {
+        return { status: "cancelled" };
       }
       try {
         const result = await provider.request({
