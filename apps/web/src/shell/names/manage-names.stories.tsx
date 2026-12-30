@@ -374,3 +374,68 @@ export const SixteenAtOnce: Story = {
     await expect(page.getByText("name16.harbor")).toBeInTheDocument();
   },
 };
+/** Many phones only offer a comma. 1,5 is one and a half, and a pasted 1,000 is a thousand. */
+export const CommaInAPrice: Story = {
+  name: "A price typed with a comma",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="price" editing={3} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const field = await page.findByRole("textbox", { name: "First year, USDm" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "25,5");
+    await expect(field).toHaveValue("25.5");
+    await userEvent.clear(field);
+    await userEvent.click(field);
+    await userEvent.paste("1,000");
+    await expect(field).toHaveValue("1000");
+    await userEvent.clear(field);
+    await userEvent.type(field, "25,5");
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(await page.findByText("$25.50")).toBeInTheDocument();
+  },
+};
+/** The contract keeps two decimals of a percentage. */
+export const RoyaltyDecimals: Story = {
+  name: "A royalty with too many decimals",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="price" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const save = await page.findByRole("button", { name: "Save" });
+    await expect(save).toBeDisabled();
+    const field = page.getByRole("textbox", { name: "Royalty, percent" });
+    await userEvent.clear(field);
+    await userEvent.type(field, "1,25");
+    await waitFor(() => expect(save).toBeEnabled());
+    await userEvent.type(field, "4");
+    await waitFor(() => expect(save).toBeDisabled());
+  },
+};
+const MANY: readonly PremiumName[] = Array.from({ length: 18 }, (_, at) => ({ label: `name${at + 1}`, price: { first: "50" } }));
+/** Sixteen are removed; the other two can't be opened until those are saved. */
+export const SixteenRemoved: Story = {
+  name: "Sixteen premium names changed in one save",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="premium" names={MANY} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    for (let at = 1; at <= 16; at++) {
+      await userEvent.click(await page.findByRole("button", { name: new RegExp(`^name${at}\\.harbor`) }));
+      await userEvent.click(await page.findByRole("button", { name: "Remove" }));
+    }
+    await waitFor(() => expect(page.getByText("Save before adding more.")).toBeVisible());
+    await expect(page.queryByRole("button", { name: /name17/ })).toBeNull();
+    await expect(page.getByRole("button", { name: "Save" })).toBeEnabled();
+  },
+};
+export const PremiumKept: Story = {
+  name: "A premium name kept for an auction",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="premium" names={[...PREMIUM, { label: "vault", price: { first: "400" }, by: "For an auction" }]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await expect(await page.findByRole("button", { name: /^dj\.harbor/ })).toBeVisible();
+    await expect(page.queryByRole("button", { name: /vault/ })).toBeNull();
+  },
+};

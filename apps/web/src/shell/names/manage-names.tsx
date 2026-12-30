@@ -23,6 +23,7 @@ import {
   complete,
   dollars,
   isPercent,
+  samePrice,
   priceProblem,
   shortRecord,
   thenPrice,
@@ -312,7 +313,9 @@ export function PricePage(props: {
   const [prices, setPrices] = createSignal<LengthPrices>(start.prices);
   const [percents, setPercents] = createSignal(start.percents);
   const wrong = (value: string) => value.trim() !== "" && !isPercent(value);
-  const blocked = () => priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().royalty);
+  const same = () => prices().every((price, at) => samePrice(price, props.prices[at]!))
+    && Number(percents().discount) === Number(props.percents.discount) && Number(percents().royalty) === Number(props.percents.royalty);
+  const blocked = () => same() || priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().royalty);
   return (
     <>
       <Group label="Per year, in $USDm">
@@ -391,11 +394,15 @@ export function PremiumNamesPage(props: {
   // The name being changed; null while a new one is added.
   const [open, setOpen] = createSignal<string | null>(null);
   const label = () => draft()?.label.trim() ?? "";
-  const full = () => {
-    const before = new Map(props.names.map((one) => [one.label, one.price]));
-    const now = new Map(names().map((one) => [one.label, one.price]));
-    return [...new Set([...before.keys(), ...now.keys()])].filter((one) => before.get(one) !== now.get(one)).length >= PER_SAVE;
+  const changed = (one: string) => {
+    const before = props.names.find((item) => item.label === one)?.price;
+    const now = names().find((item) => item.label === one)?.price;
+    return !before || !now ? before !== now : !samePrice(before, now);
   };
+  const changes = () => [...new Set([...props.names, ...names()].map((one) => one.label))].filter(changed).length;
+  const full = () => changes() >= PER_SAVE;
+  // At the limit only what is already part of this save can still be changed.
+  const canOpen = (item: PremiumName) => props.onSave && item.by === undefined && (!full() || changed(item.label));
   const ready = () => {
     const now = draft();
     return Boolean(now && label() && complete(now.price, false)
@@ -415,9 +422,9 @@ export function PremiumNamesPage(props: {
         <Rows label="Premium names">
           <For each={props.onSave ? names() : props.names} keyed={(item) => item.label}>
             {(item) => (
-              <Row label={`${item().label}.${props.tld}`} value={dollars(item().price.first)} valueTone="price"
+              <Row label={`${item().label}.${props.tld}`} detail={item().by} value={dollars(item().price.first)} valueTone="price"
                 valueDetail={thenPrice(item().price)}
-                onOpen={props.onSave ? () => { setOpen(item().label); setDraft(item()); } : undefined} />
+                onOpen={canOpen(item()) ? () => { setOpen(item().label); setDraft(item()); } : undefined} />
             )}
           </For>
           <Show when={props.onSave} fallback={<Show when={!props.names.length}><Row label="No premium names" /></Show>}>
@@ -431,7 +438,7 @@ export function PremiumNamesPage(props: {
       <Show when={props.onSave}>
         {(save) => (
           <PageActions>
-            <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => save()(names())}>Save</Button>
+            <Button size="lg" class="w-full md:w-auto md:px-7" disabled={changes() === 0} onClick={() => save()(names())}>Save</Button>
           </PageActions>
         )}
       </Show>
@@ -469,7 +476,8 @@ export function ReservedNamesPage(props: {
   const [names, setNames] = createSignal(untrack(() => props.names));
   const [draft, setDraft] = createSignal("");
   const shown = () => (props.onSave ? names() : props.names);
-  const full = () => names().filter((one) => !props.names.includes(one)).length + props.names.filter((one) => !names().includes(one)).length >= PER_SAVE;
+  const changes = () => names().filter((one) => !props.names.includes(one)).length + props.names.filter((one) => !names().includes(one)).length;
+  const full = () => changes() >= PER_SAVE;
   const add = () => {
     const name = draft().trim().toLowerCase();
     if (!name || full() || name === props.own || names().includes(name) || props.held?.some((one) => one.label === name)) return;
@@ -502,7 +510,7 @@ export function ReservedNamesPage(props: {
           {(name) => (
             <Row label={`${name}.${props.tld}`} right={
               <Show when={props.onSave}>
-                <IconButton aria-label={`Remove ${name}.${props.tld}`} class="-me-2" variant="ghost"
+                <IconButton aria-label={`Remove ${name}.${props.tld}`} class="-me-2" variant="ghost" disabled={full() && props.names.includes(name)}
                   onClick={() => setNames((list) => list.filter((one) => one !== name))}>
                   <IconX class="size-5 text-muted-foreground" />
                 </IconButton>
@@ -517,7 +525,7 @@ export function ReservedNamesPage(props: {
       <Show when={props.onSave}>
         {(save) => (
           <PageActions>
-            <Button size="lg" class="w-full md:w-auto md:px-7" onClick={() => save()(names())}>Save</Button>
+            <Button size="lg" class="w-full md:w-auto md:px-7" disabled={changes() === 0} onClick={() => save()(names())}>Save</Button>
           </PageActions>
         )}
       </Show>
