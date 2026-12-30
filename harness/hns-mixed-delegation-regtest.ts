@@ -1,6 +1,6 @@
 // Reproducible Assignment 2 mixed-delegation regtest proof.
 // Proves end to end on local ephemeral infrastructure (zero mainnet/public writes):
-//  1. SharedNameRegistryV4 (pirate-registry main 491fc951 / commit 9c6a951c, tree f2ff1ca5) verified on Anvil (--code-size-limit 524288).
+//  1. SharedNameRegistryV5 (pirate-registry a31c369) verified on Anvil (--code-size-limit 524288).
 //  2. Eligible free 8+ label.pirate claims delivered via pirate-operators claim service + D1 custody.
 //  3. Signed `.pirate.` zone published to PowerDNS 5.1 (ECDSAP256SHA256 + NSEC3) with DS anchored in hsd regtest.
 //  4. Mixed delegation verified end to end through hsd 8.0.0 DNSSEC-validating recursive resolver:
@@ -213,7 +213,7 @@ async function main() {
       scopeTag: "pirateclub-platform-scope-1",
       operatorIndex: 7,
       payeeAddress: stack.accounts.payeeB.address,
-      pirateFeeBps: 1500,
+      maxPirateFeeBps: 1500,
     });
 
     // Register `.pirateclub` on Handshake regtest with HIP-5 `_evm` delegation to the live V4 registry!

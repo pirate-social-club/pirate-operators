@@ -530,3 +530,47 @@ export async function authenticatedWrite(
   );
   return s;
 }
+
+/** Return all EVM wallets currently bound to `accountId` in `credential_bindings` (server-proven only). */
+export async function listAccountWallets(
+  db: D1Database,
+  accountId: string,
+): Promise<Address[]> {
+  const rows = (
+    await db
+      .prepare(
+        "SELECT subject FROM credential_bindings WHERE account_id=? AND namespace='moss' AND network=6343 ORDER BY created_at ASC, binding_id ASC",
+      )
+      .bind(accountId)
+      .all<{ subject: string }>()
+  ).results;
+  const out: Address[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.subject === "string" && isAddress(row.subject)) {
+      const addr = getAddress(row.subject);
+      const lower = addr.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(addr);
+      }
+    }
+  }
+  return out;
+}
+
+/** Check whether `wallet` is currently bound to `accountId` in `credential_bindings`. */
+export async function isAccountWalletLinked(
+  db: D1Database,
+  accountId: string,
+  wallet: Address,
+): Promise<boolean> {
+  if (!isAddress(wallet)) return false;
+  const row = await db
+    .prepare(
+      "SELECT 1 AS linked FROM credential_bindings WHERE account_id=? AND namespace='moss' AND network=6343 AND lower(subject)=lower(?) LIMIT 1",
+    )
+    .bind(accountId, wallet)
+    .first<{ linked: number }>();
+  return row?.linked === 1;
+}
