@@ -98,6 +98,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   let disposed = false;
   let submitting = false;
   let userPickedTld = false;
+  let currentTypedLabel = "";
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
@@ -216,7 +217,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
     const dispatch = () => {
       quoteDebounceTimer = undefined;
-      if (disposed || !props.open || label() !== targetLabel) return;
+      if (disposed || !props.open || currentTypedLabel !== targetLabel) return;
       for (const tld of queryableTlds) {
         const seq = (quoteSequences.get(tld) ?? 0) + 1;
         quoteSequences.set(tld, seq);
@@ -226,7 +227,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         void props.client
           .quote(tld, targetLabel, controller.signal)
           .then((quote) => {
-            if (disposed || quoteSequences.get(tld) !== seq || label() !== targetLabel) return;
+            if (disposed || quoteSequences.get(tld) !== seq || currentTypedLabel !== targetLabel) return;
             const mapped = mapQuoteResponse(targetLabel, quote);
             setQuoteStates((prev) => {
               const next = { ...prev, [tld]: mapped };
@@ -235,7 +236,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
             });
           })
           .catch((error: unknown) => {
-            if (disposed || quoteSequences.get(tld) !== seq || label() !== targetLabel) return;
+            if (disposed || quoteSequences.get(tld) !== seq || currentTypedLabel !== targetLabel) return;
             if (error instanceof MemberNamesError && error.code === "aborted") return;
             const answer: NameAnswer =
               error instanceof MemberNamesError && error.status === 422 && error.code === "invalid_label"
@@ -344,7 +345,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     abortAllQuotes();
     stopPolling();
     submitting = true;
-    setLabel(displayLabelFromClaim(pending));
+    currentTypedLabel = displayLabelFromClaim(pending);
+    setLabel(currentTypedLabel);
     setSelectedTld(pending.tld);
     setPhase("waiting");
     armSlowTimer();
@@ -366,6 +368,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       if (!open) {
         stopEverything();
         setPhase(undefined);
+        currentTypedLabel = "";
         setLabel("");
         setQuoteStates({});
         userPickedTld = false;
@@ -418,6 +421,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
     userPickedTld = false;
+    currentTypedLabel = next;
     setLabel(next);
     runQuotesForLabel(next, false);
   };
@@ -428,17 +432,15 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleRetryCheck = () => {
-    const current = label();
-    if (current) runQuotesForLabel(current, true);
+    if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);
   };
 
   const handleSubmit = () => {
     if (submitting || phase() !== undefined) return;
-    const tld = selectedTld();
-    const currentLabel = label();
+    const tld = selectedTld() || tldNames()[0] || "";
     const state = quoteStates()[tld];
     if (!state || state.answer.kind !== "available" || !state.quote) return;
-    if (state.quote.tld !== tld || state.forLabel !== currentLabel) return;
+    if (state.quote.tld !== tld || state.forLabel !== currentTypedLabel) return;
 
     submitting = true;
     abortAllQuotes();

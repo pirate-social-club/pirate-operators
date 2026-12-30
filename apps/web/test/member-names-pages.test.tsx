@@ -1,4 +1,5 @@
 import { render } from "@solidjs/web";
+import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ClaimHandleFlow } from "../src/shell/names/claim-handle-flow.tsx";
 import { HandlesPage } from "../src/shell/names/handles-page.tsx";
@@ -181,6 +182,7 @@ function createTransport(
 function setInputValue(input: HTMLInputElement, value: string) {
   input.value = value;
   input.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
 }
 
 function buttonByText(root: ParentNode, text: string): HTMLButtonElement | undefined {
@@ -490,6 +492,7 @@ describe("ClaimHandleFlow", () => {
     const input = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!;
     setInputValue(input, "nightowl");
     await vi.advanceTimersByTimeAsync(10);
+    flush();
 
     const submitBtn = buttonByText(document.body, nameText("claim", {}, "en"))!;
     expect(submitBtn.disabled).toBe(false);
@@ -498,6 +501,7 @@ describe("ClaimHandleFlow", () => {
     submitBtn.click();
     submitBtn.click();
     await vi.advanceTimersByTimeAsync(10);
+    flush();
 
     const claimPosts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
     expect(claimPosts).toHaveLength(1);
@@ -517,11 +521,13 @@ describe("ClaimHandleFlow", () => {
 
     // First poll at 15s is still pending; at 20s switches to slow
     await vi.advanceTimersByTimeAsync(20_000);
+    flush();
     expect(document.body.textContent).toContain(nameText("stillClaiming", {}, "en"));
     expect(buttonByText(document.body, nameText("next", {}, "en"))).toBeTruthy();
 
     // Second claim poll at 30s returns consumed -> first holdings poll has indexUpToDate: false -> NOT done yet!
     await vi.advanceTimersByTimeAsync(10_000);
+    flush();
     expect(claimPollCount).toBe(2);
     expect(holdingsPollCount).toBe(1);
     expect(onClaimed).not.toHaveBeenCalled();
@@ -529,6 +535,7 @@ describe("ClaimHandleFlow", () => {
 
     // Second holdings poll at 45s returns indexUpToDate: true -> done + onClaimed fired!
     await vi.advanceTimersByTimeAsync(15_000);
+    flush();
     expect(holdingsPollCount).toBe(2);
     expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
     expect(onClaimed).toHaveBeenCalledTimes(1);
@@ -735,6 +742,9 @@ describe("HandlesPage", () => {
         expectedSelectionRevision: 7,
       });
     });
+    // Wait for the PUT response microtasks + finally(switching = false) to settle
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flush();
     expect(radios[1]!.checked).toBe(true);
 
     // 409 conflict restores server chosen mark (🌊nightowl.harbor) and sets notKept alert
