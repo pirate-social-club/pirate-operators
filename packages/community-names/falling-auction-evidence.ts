@@ -8,7 +8,7 @@ import {
 import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
 import type { AuctionStepKind, ConfirmedAuctionStep, ExecutedAuctionTerms, StoredAuctionIntent } from "./falling-auction-store.ts";
 import { requireNonzeroAddress, requireV4 } from "./v4-codec.ts";
-import { PinnedV4Reader, readVerifiedPaymentTokenDecimals, sharedRegistryV4Abi, type verifySharedSourceV4 } from "./v4-source.ts";
+import { PinnedV4Reader, sharedRegistryV4Abi, type verifySharedSourceV4 } from "./v4-source.ts";
 
 export interface OwnedFallingAuctionArtifact {
   readonly schema: "pirate.shared-falling-auction-v5-owned-artifact/1";
@@ -69,21 +69,17 @@ const ERROR_NAME_MAP: Record<string, string> = {
   InvalidRecipient: "invalid_recipient",
 };
 
-export async function verifyFallingAuctionContract(
-  verified: VerifiedV5Source,
-  auctionAddress: Address,
-): Promise<{ auction: Address; paymentToken: Address; paymentTokenDecimals: number }> {
+export async function verifyFallingAuctionContract(verified: VerifiedV5Source, auctionAddress: Address): Promise<{ auction: Address; paymentToken: Address }> {
   const auction = requireNonzeroAddress(auctionAddress, "invalid_auction_address");
   const code = await verified.reader.getCode(auction);
   requireV4(typeof code === "string" && code.length > 2 && code !== "0x", "auction_code_empty", "auction has no bytecode");
-  const [boundRegistry, boundToken, paymentTokenDecimals] = (await Promise.all([
+  const [boundRegistry, boundToken] = (await Promise.all([
     verified.reader.read(auction, sharedFallingAuctionV5Abi, "registry"),
     verified.reader.read(auction, sharedFallingAuctionV5Abi, "paymentToken"),
-    readVerifiedPaymentTokenDecimals(verified.reader, verified.source.constructor.paymentToken),
-  ])) as [Address, Address, number];
+  ])) as [Address, Address];
   requireV4(getAddress(boundRegistry) === verified.source.registry, "auction_registry_mismatch", "auction registry mismatch");
   requireV4(getAddress(boundToken) === verified.source.constructor.paymentToken, "auction_token_mismatch", "auction paymentToken mismatch");
-  return { auction, paymentToken: verified.source.constructor.paymentToken, paymentTokenDecimals };
+  return { auction, paymentToken: verified.source.constructor.paymentToken };
 }
 
 export const encodeCreateLotCall = (

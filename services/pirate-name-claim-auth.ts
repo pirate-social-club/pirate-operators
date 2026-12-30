@@ -38,8 +38,6 @@ export interface ClaimAuthTokenPayload {
   recipient: Address;
   /** All EVM wallets proven linked to this member's account on the community server. */
   wallets?: Address[];
-  /** Whether the community proxy verified Origin + X-CSRF-Token on this request. */
-  csrfVerified?: boolean;
   iat: number;
   exp: number;
 }
@@ -50,8 +48,6 @@ export interface VerifiedClaimSubject {
   recipient: Address;
   /** Server-proven wallets linked to this member's account (always contains `recipient`). */
   wallets?: Address[];
-  /** True when the proxy verified Origin + X-CSRF-Token on this request. */
-  csrfVerified?: boolean;
 }
 
 export class ClaimAuthError extends Error {
@@ -265,7 +261,6 @@ export async function signEd25519ClaimAuthToken(
       ...(payload.authorId !== undefined ? { authorId: payload.authorId.toLowerCase() } : {}),
       recipient: normalizedRecipient,
       ...(normalizedWallets !== undefined ? { wallets: normalizedWallets } : {}),
-      ...(payload.csrfVerified !== undefined ? { csrfVerified: Boolean(payload.csrfVerified) } : {}),
       iat: payload.iat,
       exp: payload.exp,
     }),
@@ -449,7 +444,6 @@ export function createEd25519TokenVerifier(
       ...(authorId ? { authorId } : {}),
       recipient,
       ...(wallets ? { wallets } : { wallets: [recipient] }),
-      ...(typeof parsedPayload.csrfVerified === "boolean" ? { csrfVerified: parsedPayload.csrfVerified } : {}),
     };
   };
 }

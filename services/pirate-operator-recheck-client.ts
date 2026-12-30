@@ -24,6 +24,8 @@ export interface OperatorRecheckClientConfig {
   readonly upstreamCaFile?: string;
   /** Direct PEM CA certificate string (useful for tests or env-injected CA). */
   readonly upstreamCaPem?: string;
+  /** Alias for `upstreamCaPem`. */
+  readonly caPem?: string;
   /** Expected TLS SNI / certificate hostname of the private upstream server. */
   readonly upstreamServerName: string;
   /** Public community host sent in the `Host` header (e.g. `community.example`). */
@@ -90,9 +92,11 @@ export function parseOperatorRecheckClientConfig(
   const caPem =
     typeof raw.upstreamCaPem === "string" && raw.upstreamCaPem.trim().length > 0
       ? raw.upstreamCaPem
-      : typeof raw.upstreamCaFile === "string" && raw.upstreamCaFile.trim().length > 0
-        ? readFileSync(raw.upstreamCaFile, "utf8")
-        : "";
+      : typeof raw.caPem === "string" && raw.caPem.trim().length > 0
+        ? raw.caPem
+        : typeof raw.upstreamCaFile === "string" && raw.upstreamCaFile.trim().length > 0
+          ? readFileSync(raw.upstreamCaFile, "utf8")
+          : "";
   if (!caPem.includes("-----BEGIN CERTIFICATE-----")) {
     throw new Error("invalid_recheck_config: valid PEM upstreamCaFile or upstreamCaPem is required");
   }
@@ -227,7 +231,7 @@ function postLoopbackHttpsJson(
   });
 }
 
-export function createLoopbackOperatorRecheckClient(
+export function createLoopbackOperatorRecheck(
   rawConfig: OperatorRecheckClientConfig | ParsedOperatorRecheckClientConfig,
   expectedCommunityId: Hex,
 ): (actor: VerifiedOperatorActor, request: Request) => Promise<OperatorRecheckResult> {
@@ -329,3 +333,5 @@ export function createLoopbackOperatorRecheckClient(
     };
   };
 }
+
+export const createLoopbackOperatorRecheckClient = createLoopbackOperatorRecheck;

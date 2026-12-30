@@ -168,12 +168,17 @@ export function visualLabelLength(label: string): number {
   return parsed.visualLength;
 }
 
+/** Format a TLD label for human display using the same picture rule as `formatShownName`. */
+export function formatShownTld(tld: string): string {
+  return parseNameLabel(tld)?.display ?? tld;
+}
+
 /** Format `<label>.<tld>` as people read it, matching the contract's picture rule:
  * `parseNameLabel(part)?.display ?? part` for both the label and the TLD, so plain
  * and emoji parts show their colour display form while other `xn--` TLDs stay as is. */
 export function formatShownName(label: string, tld: string): string {
   const shownLabel = parseNameLabel(label)?.display ?? label;
-  const shownTld = parseNameLabel(tld)?.display ?? tld;
+  const shownTld = formatShownTld(tld);
   return `${shownLabel}.${shownTld}`;
 }
 

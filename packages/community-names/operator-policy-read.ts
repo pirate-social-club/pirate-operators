@@ -4,12 +4,7 @@ import { NOT_FOR_SALE } from "./tld-admission.ts";
 import { openReadOnlyClaimsDb, type ReadOnlyClaimsDbHandle, type StoredTldRecord } from "./tld-store.ts";
 import type { AuthorityStateV4, ScopeStateV4 } from "./v4-claims.ts";
 import { requireV4, sharedNamespaceIdFor, V4RegistryError } from "./v4-codec.ts";
-import {
-  parseSharedRegistrySourceV4,
-  readVerifiedPaymentTokenDecimals,
-  verifySharedSourceV4,
-  type SharedV4SourceOptions,
-} from "./v4-source.ts";
+import { parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceOptions } from "./v4-source.ts";
 
 export interface PolicyOptions {
   claimsDbPath: string;
@@ -90,7 +85,7 @@ export async function readOverride(v: Verified, namespaceId: Hex, label: string)
 const unknown = {
   safeBlockNumber: null, safeBlockHash: null, authorityStatus: "unknown", authorityValidUntil: null,
   authorityRevision: null, bindingRevision: null, policyRevision: null, controller: null, operator: null,
-  payee: null, paymentToken: null, paymentTokenDecimals: null, issuanceEnabled: null, salesEnabled: null, royaltyBps: null, pirateFeeBps: null,
+  payee: null, paymentToken: null, issuanceEnabled: null, salesEnabled: null, royaltyBps: null, pirateFeeBps: null,
   totalClaimLimit: null, totalClaims: null, scopeClaimLimit: null, scopeTotalClaims: null, scopeEnabled: null,
   minFreeLabelLength: null, configured: null, successor: null, lengthPrices: null, hasExtraTiers: null,
   distinctLongRenewals: null, entranceProtectionDrift: null,
@@ -116,10 +111,9 @@ export async function readOperatorPolicy(options: PolicyOptions, row: StoredTldR
       v.reader.read(v.source.registry, v.abi, "paymentToken"),
       local.entranceLabel && readOverride(v, row.namespaceId, local.entranceLabel),
     ]);
-    const paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, getAddress(paymentToken as Address));
     await v.finish();
     return {
-      ...local, ...pin, ...sale, paymentToken, paymentTokenDecimals, successor,
+      ...local, ...pin, ...sale, paymentToken, successor,
       authorityStatus: a.paused ? "paused" : a.validUntil <= v.checkTime() ? "expired" : "open",
       authorityValidUntil: a.validUntil, authorityRevision: a.revision, bindingRevision: a.bindingRevision,
       controller: a.controller, issuanceEnabled: a.issuanceEnabled, policyRevision: policy.revision,

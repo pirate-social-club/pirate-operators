@@ -33,7 +33,7 @@ import {
   type MemberPrimarySelectionViewV5,
   type MemberReceivedViewV5,
 } from "../packages/community-names/holdings-indexer.ts";
-import { formatShownName, parseNameLabel } from "../packages/community-names/name-label.ts";
+import { formatShownName, formatShownTld, parseNameLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE, type SpecialNameRule } from "../packages/community-names/tld-admission.ts";
 import {
   claimTypedDataV4,
@@ -66,8 +66,6 @@ export interface PirateClaimSubject {
   recipient: Address;
   /** All EVM wallets proven linked to this account on the community server. */
   wallets?: Address[];
-  /** True when the community proxy verified Origin + X-CSRF-Token on this request. */
-  csrfVerified?: boolean;
 }
 
 export interface PirateClaimGasConfig {
@@ -110,6 +108,7 @@ export interface PirateClaimServiceConfig {
 
 export interface PirateTldSummaryView {
   tld: string;
+  shownTld: string;
   claimsEnabled: boolean;
   order: number;
 }
@@ -2509,7 +2508,12 @@ export async function pirateNameClaimApi(request: Request, ports: PirateClaimHtt
       if (!subject) return reply({ error: "unauthorized" }, 401);
       const view: PirateTldsView = {
         schema: "pirate.v4-name-tlds/1",
-        tlds: entries.map((e) => ({ tld: e.tld, claimsEnabled: e.claimsEnabled, order: e.order })),
+        tlds: entries.map((e) => ({
+          tld: e.tld,
+          shownTld: formatShownTld(e.tld),
+          claimsEnabled: e.claimsEnabled,
+          order: e.order,
+        })),
       };
       return reply(view, 200);
     }

@@ -206,7 +206,7 @@ export async function resolveCommunityOperatorRole(
 /**
  * Adapts the shared community operator resolver for `PirateNamesProxyPorts.resolveOperatorRole`.
  */
-export function createProxyOperatorRoleResolver(
+export function createCommunityOperatorRoleResolver(
   ports: CommunityOperatorPolicyPorts,
 ): (input: {
   session: AccountSession;
@@ -231,6 +231,8 @@ export function createProxyOperatorRoleResolver(
     return { role: "tld_delegate", delegatedTlds: resolved.delegatedTlds };
   };
 }
+
+export const createProxyOperatorRoleResolver = createCommunityOperatorRoleResolver;
 
 function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return Response.json(body, {
