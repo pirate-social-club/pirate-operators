@@ -109,6 +109,7 @@ import {
   normalizePirateNamesRoute,
   type PirateNamesExtensionRoute,
 } from "./pirate-names-unified-router.ts";
+import { createClaimAllowanceMonitor } from "./pirate-name-claim-allowance.ts";
 import {
   isClaimChainPermitted,
   pirateNameClaimApi,
@@ -433,6 +434,28 @@ function parsePrivateKeyHex(value: unknown, label: string): Hex {
   return value as Hex;
 }
 
+function parseGas(rawGasVal: unknown, label: string): PirateClaimGasConfig {
+  const rawGas = assertObject(rawGasVal, label);
+  const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
+  const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
+  const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
+  if (maxPriorityFeePerGas > maxFeePerGas) {
+    throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
+  }
+  requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
+  const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
+  if (budgetLimitWei < gasLimit * maxFeePerGas) {
+    throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
+  }
+  return {
+    gasLimit,
+    maxFeePerGas,
+    maxPriorityFeePerGas,
+    budgetBucket: rawGas.budgetBucket,
+    budgetLimitWei,
+  };
+}
+
 export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
   const obj = assertObject(raw, "config");
   const host = typeof obj.host === "string" && obj.host.trim() ? obj.host.trim() : "127.0.0.1";
@@ -487,28 +510,6 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       namespaceAuthorizationHash: rawAuth.namespaceAuthorizationHash,
       namespaceAuthorizationRevision: nsAuthRev,
       evidenceHash: rawAuth.evidenceHash,
-    };
-  };
-
-  const parseGas = (rawGasVal: unknown, label: string): PirateClaimGasConfig => {
-    const rawGas = assertObject(rawGasVal, label);
-    const gasLimit = parsePositiveBigInt(rawGas.gasLimit, `${label}.gasLimit`);
-    const maxFeePerGas = parsePositiveBigInt(rawGas.maxFeePerGas, `${label}.maxFeePerGas`);
-    const maxPriorityFeePerGas = parsePositiveBigInt(rawGas.maxPriorityFeePerGas, `${label}.maxPriorityFeePerGas`, true);
-    if (maxPriorityFeePerGas > maxFeePerGas) {
-      throw new Error(`invalid_config: ${label}.maxPriorityFeePerGas exceeds ${label}.maxFeePerGas`);
-    }
-    requireNonzeroBytes32(rawGas.budgetBucket, "invalid_config");
-    const budgetLimitWei = parsePositiveBigInt(rawGas.budgetLimitWei, `${label}.budgetLimitWei`);
-    if (budgetLimitWei < gasLimit * maxFeePerGas) {
-      throw new Error(`invalid_config: ${label}.budgetLimitWei is smaller than one transaction maxGasWei`);
-    }
-    return {
-      gasLimit,
-      maxFeePerGas,
-      maxPriorityFeePerGas,
-      budgetBucket: rawGas.budgetBucket,
-      budgetLimitWei,
     };
   };
 
@@ -1131,11 +1132,11 @@ async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
-function serializeAuthForStore(auth: ScopeAuthorizationV4): string {
+function serializeAuthForStore(auth: ScopeAuthorizationV4, gas?: PirateClaimGasConfig): string {
   return JSON.stringify({
     ...auth,
-    namespaceAuthorizationRevision: auth.namespaceAuthorizationRevision.toString(),
-  });
+    claimGas: gas ?? "inherit",
+  }, (_, value) => typeof value === "bigint" ? value.toString() : value);
 }
 
 function parseStoredAuth(json: string): ScopeAuthorizationV4 {
@@ -1149,6 +1150,16 @@ function parseStoredAuth(json: string): ScopeAuthorizationV4 {
     namespaceAuthorizationRevision: BigInt(String(raw.namespaceAuthorizationRevision)),
     evidenceHash: raw.evidenceHash as Hex,
   };
+}
+
+function storedGas(json: string | null): PirateClaimGasConfig | undefined | null {
+  try {
+    const gas = json && JSON.parse(json).claimGas;
+    return gas === "inherit" ? undefined : parseGas(gas, "stored claimGas");
+  } catch {
+    // Legacy rows cannot prove whether they inherited the global allowance.
+    return null;
+  }
 }
 
 export interface PendingClaimRecoverySummary {
@@ -1445,10 +1456,63 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const tldEntries: PirateTldRouteEntry[] = [];
     const servicesMap = new Map<string, PirateNameClaimService>();
+    // TLD writes are serialized. Fence dispatch while retirement commits, then
+    // service identity distinguishes the original enrollment from any replacement.
+    let retiringTld: string | undefined;
 
+    const logError =
+      options.logError ??
+      ((line: string) => {
+        console.error(line);
+      });
+
+    const allowance = createClaimAllowanceMonitor(db, servicesMap, logError);
+
+    // The upgrade check and the signed recovery worker must agree on nonce custody.
+    const unresolvedSignedClaims = `
+      FROM pirate_v4_active_nonces n
+      JOIN pirate_v4_claims c ON c.request_id = n.request_id
+      WHERE n.chain_id = ?
+        AND n.sender = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_claim_observations o
+          WHERE o.request_id = n.request_id
+            AND o.state IN ('consumed', 'expired-unconsumed')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_slot_releases sr
+          WHERE sr.request_id = n.request_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_nonce_releases nr
+          WHERE nr.request_id = n.request_id
+        )`;
+    const legacyPending = new Map<string, PirateTldRouteEntry>();
+    const hasUnresolvedNonce = async (namespaceId: string) => Boolean(await db
+      .prepare(`SELECT 1 ${unresolvedSignedClaims} AND lower(c.namespace_id) = ? LIMIT 1`)
+      .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase(), namespaceId.toLowerCase())
+      .first());
+    const checkLegacyRecovery = async (replacementNamespace?: string) => {
+      for (const namespaceId of legacyPending.keys()) {
+        if (replacementNamespace && namespaceId !== replacementNamespace) continue;
+        if (await hasUnresolvedNonce(namespaceId)) {
+          // The guard runs before ordinary nonce contention can wake the worker.
+          triggerPendingClaimRecovery();
+          throw new PirateClaimServiceError("service_unavailable", 503, "legacy signed claim awaiting recovery");
+        }
+        legacyPending.delete(namespaceId);
+      }
+    };
+
+    type TldOverrides = {
+      proofs?: V4ScopeProofPort;
+      sourceOptions?: () => Promise<SharedV4SourceOptions>;
+      sortOrder?: number;
+      blockNewReservations?: boolean;
+    };
     const buildTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
-      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+      overrides?: TldOverrides,
     ): { entry: PirateTldRouteEntry; service: PirateNameClaimService } => {
       const normalizedTld = parseTldLabel(entryCfg.tld);
       if (!normalizedTld) {
@@ -1480,6 +1544,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         proofs,
         timing: config.timing,
         gas: entryCfg.gas ?? config.gas,
+        blockNewReservations: overrides?.blockNewReservations,
+        beforeGasReservation: checkLegacyRecovery,
+        onGasReserved: allowance.inspect,
         signGrant,
         submitterAddress,
         signSubmitterTx,
@@ -1488,6 +1555,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         onClaimConfirmedOrChoiceSaved: () => {
           triggerHoldingsSync(true);
         },
+        canDispatchRecovery: (): boolean => retiringTld !== normalizedTld && servicesMap.get(normalizedTld) === svc,
         onSubmitterNonceContention: () => {
           triggerPendingClaimRecovery();
         },
@@ -1522,7 +1590,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const registerTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
-      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+      overrides?: TldOverrides,
     ): PirateNameClaimService => publishTldEntry(buildTldEntry(entryCfg, overrides));
 
     const initialTldConfigs: PirateClaimServerTldConfig[] =
@@ -1533,7 +1601,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               tld: config.tld,
               authorization: config.authorization,
               claimsEnabled: config.claimsEnabled ?? true,
-              gas: config.gas,
               ...(config.hsd ? { hsd: config.hsd } : {}),
               ...(config.specialNameRules ? { specialNameRules: config.specialNameRules } : {}),
               suggestMaxAttempts: config.suggestMaxAttempts,
@@ -1552,39 +1619,46 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         tld: normalized,
         sortOrder: i,
         claimsEnabled: item.claimsEnabled ?? true,
-        authorizationJson: serializeAuthForStore(item.authorization),
+        authorizationJson: serializeAuthForStore(item.authorization, item.gas),
         specialRulesJson: item.specialNameRules ? JSON.stringify(item.specialNameRules) : null,
         nowMs: options.nowMs?.() ?? Date.now(),
       });
     }
 
-    const storedTlds = await listStoredTlds(db, { includeRetired: false });
+    const storedTlds = await listStoredTlds(db, { includeRetired: true });
     for (const row of storedTlds) {
       const cfgMatch = configByTld.get(row.tld);
-      if (cfgMatch) {
-        registerTldEntry(
-          {
-            ...cfgMatch,
-            claimsEnabled: row.claimsEnabled,
-          },
-          { sortOrder: row.sortOrder },
+      const gas = storedGas(row.authorizationJson);
+      const legacy = gas === null && await hasUnresolvedNonce(row.namespaceId);
+      if (row.retired && !legacy) continue;
+      if (legacy && !cfgMatch?.gas) {
+        throw new Error(
+          `invalid_config: pending signed claim for .${row.tld} requires static tlds[].gas with the original caps and bucket`,
         );
+      }
+      if (cfgMatch) {
+        const built = buildTldEntry({ ...cfgMatch, claimsEnabled: row.claimsEnabled }, { sortOrder: row.sortOrder });
+        // Keep the original service for reconciliation even if retirement removes its route.
+        if (legacy) legacyPending.set(row.namespaceId.toLowerCase(), built.entry);
+        if (!row.retired) publishTldEntry(built);
       } else if (row.authorizationJson) {
-        const storedAuth = parseStoredAuth(row.authorizationJson);
+        const authorization = parseStoredAuth(row.authorizationJson);
         const storedRules = row.specialRulesJson
           ? (JSON.parse(row.specialRulesJson) as SpecialNameRule[])
           : undefined;
         registerTldEntry(
           {
             tld: row.tld,
-            authorization: storedAuth,
+            authorization,
+            gas: gas ?? undefined,
             claimsEnabled: row.claimsEnabled,
             ...(storedRules ? { specialNameRules: storedRules } : {}),
           },
-          { sortOrder: row.sortOrder },
+          { sortOrder: row.sortOrder, blockNewReservations: gas === null },
         );
       }
     }
+    await allowance.checkStored();
     const service = tldEntries[0]?.service as PirateNameClaimService;
 
     const resolvedIndexerIntervalSec =
@@ -1643,12 +1717,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       })();
       return activePendingChoicePromise;
     };
-
-    const logError =
-      options.logError ??
-      ((line: string) => {
-        console.error(line);
-      });
 
     const logHoldingsSyncError = (err: unknown) => {
       if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
@@ -1860,20 +1928,17 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
             return summary;
           }
 
-          const eligibleEntries = await listEligibleSignedRecoveryEntries();
-          if (eligibleEntries.length === 0) {
-            return summary;
+          // Retired legacy entries can still reconcile confirmation or expiry. Only
+          // a live route with the same enrollment epoch can authorize rebroadcast.
+          const entriesByNamespace = new Map(legacyPending);
+          for (const entry of await listEligibleSignedRecoveryEntries()) {
+            entriesByNamespace.set(entry.service.namespaceId.toLowerCase(), entry);
           }
-          const entriesByNamespace = new Map<string, PirateTldRouteEntry>();
-          const eligibleNsIds: string[] = [];
-          for (const entry of eligibleEntries) {
-            const nsLower = entry.service.namespaceId.toLowerCase();
-            entriesByNamespace.set(nsLower, entry);
-            eligibleNsIds.push(nsLower);
-          }
+          if (!entriesByNamespace.size) return summary;
+          const eligibleNsIds = [...entriesByNamespace.keys()];
           const nsPlaceholders = eligibleNsIds.map(() => "?").join(",");
 
-          // Bounded SQL page of signed active nonces strictly on eligible open namespaces,
+          // Bounded SQL page of signed active nonces,
           // rotating via signedCursor so a stuck mempool tx never starves later dropped txs.
           type ActiveNonceCandidate = {
             chain_id: number;
@@ -1903,24 +1968,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               await db
                 .prepare(
                   `SELECT n.chain_id, n.sender, n.nonce, n.request_id, n.transaction_hash, c.namespace_id
-                   FROM pirate_v4_active_nonces n
-                   JOIN pirate_v4_claims c ON c.request_id = n.request_id
-                   WHERE n.chain_id = ?
-                     AND n.sender = ?
+                   ${unresolvedSignedClaims}
                      AND lower(c.namespace_id) IN (${nsPlaceholders})
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_claim_observations o
-                       WHERE o.request_id = n.request_id
-                         AND o.state IN ('consumed', 'expired-unconsumed')
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_slot_releases sr
-                       WHERE sr.request_id = n.request_id
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_nonce_releases nr
-                       WHERE nr.request_id = n.request_id
-                     )
                      ${cursorClause}
                    ORDER BY CAST(n.nonce AS INTEGER) ASC, n.request_id ASC
                    LIMIT ?`,
@@ -2775,7 +2824,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         return enqueueTldWrite(async () => {
           const normalized = parseTldLabel(targetTld);
           if (!normalized) throw new Error(`invalid_tld: ${targetTld}`);
-          await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+          retiringTld = normalized;
+          try {
+            await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
+          } finally {
+            retiringTld = undefined;
+          }
           const idx = tldEntries.findIndex((e) => e.tld === normalized);
           if (idx >= 0) {
             policyQueue.delete(tldEntries[idx]);
@@ -2800,17 +2854,21 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       ) {
         return enqueueTldWrite(async () => {
           const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
-          const built = buildTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+          const gas = tldConfig.gas === undefined ? undefined : parseGas(tldConfig.gas, "tld.gas");
+          const built = buildTldEntry({ ...tldConfig, gas }, { ...overrides, sortOrder: nextOrder });
+          // An upsert would replace the legacy gas metadata needed to guard this nonce on restart.
+          await checkLegacyRecovery(built.service.namespaceId.toLowerCase());
           await upsertStoredTld(db, {
             tld: built.entry.tld,
             sortOrder: nextOrder,
             claimsEnabled: built.entry.claimsEnabled,
             retired: false,
-            authorizationJson: serializeAuthForStore(tldConfig.authorization),
+            authorizationJson: serializeAuthForStore(tldConfig.authorization, gas),
             specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
             nowMs: options.nowMs?.() ?? Date.now(),
           });
           publishTldEntry(built);
+          await allowance.checkStored(built.service.config.gas.budgetBucket);
           triggerPolicySync(built.entry.tld);
           return built.service;
         });

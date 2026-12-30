@@ -102,6 +102,10 @@ export interface PirateClaimServiceConfig {
   proofs: V4ScopeProofPort;
   timing: SharedV4Timing;
   gas: PirateClaimGasConfig;
+  /** Stored enrollment lacks a trusted sponsorship choice. Existing reservations remain readable. */
+  blockNewReservations?: boolean;
+  beforeGasReservation?: () => Promise<void>;
+  onGasReserved?: (gas: PirateClaimGasConfig, reservedWei: bigint) => void;
   signGrant: (typedData: ReturnType<typeof claimTypedDataV4>) => Promise<Hex>;
   submitterAddress: Address;
   signSubmitterTx: (tx: TransactionSerializableEIP1559) => Promise<TransactionSerializedEIP1559>;
@@ -110,6 +114,8 @@ export interface PirateClaimServiceConfig {
   onClaimConfirmedOrChoiceSaved?: () => void;
   /** Invoked strictly outside the submitter lock when a claim hits an active pending submitter nonce reservation. */
   onSubmitterNonceContention?: () => void;
+  /** Synchronous enrollment check after the final awaited recovery clock read. */
+  canDispatchRecovery?: () => boolean;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
   /** Open-list per-label special rules (e.g. `reserved` or future kinds). Any unknown rule kind fails closed as unavailable. */
@@ -1141,6 +1147,10 @@ export class PirateNameClaimService {
       claimTimeTldEpoch?: number;
     },
   ): Promise<{ row: StoredClaimRow; created: boolean }> {
+    if (this.config.blockNewReservations) {
+      throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
+    }
+    await this.config.beforeGasReservation?.();
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
@@ -1480,6 +1490,10 @@ export class PirateNameClaimService {
       }
       throw new PirateClaimServiceError("service_unavailable", 503, "claim and budget CAS contention; retry request");
     }
+    // Only a committed batch owns this debit, even if signing or broadcast later fails.
+    try {
+      this.config.onGasReserved?.(this.config.gas, next);
+    } catch { /* Advisory only. */ }
     const saved = await this.#findById(requestId);
     if (!saved) throw new PirateClaimServiceError("service_unavailable", 503, "persisted claim not found");
     return { row: saved, created: true };
@@ -2175,6 +2189,9 @@ export class PirateNameClaimService {
       // At or past submitBy or deadline on ordinary retry: do not sign or send late; return honest reconciliation view.
       return this.reconcileClaim(row.request_id, subjectId);
     }
+    if (this.config.blockNewReservations) {
+      throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
+    }
     await assertPreCommitEligible();
 
     const ensuredGrant = await this.#ensureGrant(row, prepared, {
@@ -2494,6 +2511,10 @@ export class PirateNameClaimService {
         return { outcome: "expired", transactionHash: validatedTx.hash };
       }
 
+      // No await between the live enrollment check and dispatch. A pause still permits committed bytes.
+      if (this.config.canDispatchRecovery && !this.config.canDispatchRecovery()) {
+        return { outcome: "skipped", transactionHash: validatedTx.hash };
+      }
       let sentHash: Hex;
       try {
         sentHash = await client.sendRawTransaction({ serializedTransaction: validatedTx.raw });
