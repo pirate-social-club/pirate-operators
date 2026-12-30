@@ -1522,23 +1522,37 @@ test(
         const grantSignsBeforeRace = grantSignCount;
         rpcProxy.resetLog();
 
+        // Pause automining BEFORE racing the two tabs so the winning tab waits for receipt while
+        // the losing tab MUST return immediately with state="pending" (never waiting for receipt!).
+        await stack.testClient.setAutomine(false);
         const tokenB = await tokenFor("member-rr2", memberB.address);
-        const [tab1, tab2] = await Promise.all([
-          fetch(`${server.url}/api/pirate-names/claims/${reqIdB}/resume?tld=testtld`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${tokenB}` },
-          }),
-          fetch(`${server.url}/api/pirate-names/claims/${reqIdB}/resume?tld=testtld`, {
-            method: "POST",
-            headers: { authorization: `Bearer ${tokenB}` },
-          }),
+        const tab1Promise = fetch(`${server.url}/api/pirate-names/claims/${reqIdB}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokenB}` },
+        }).then(async (res) => ({ status: res.status, view: (await res.json()) as PirateClaimView }));
+        const tab2Promise = fetch(`${server.url}/api/pirate-names/claims/${reqIdB}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${tokenB}` },
+        }).then(async (res) => ({ status: res.status, view: (await res.json()) as PirateClaimView }));
+
+        // The losing tab MUST resolve while automine is still OFF and the tx is still unmined!
+        const firstDone = await Promise.race([
+          tab1Promise.then((r) => ({ which: 1, ...r })),
+          tab2Promise.then((r) => ({ which: 2, ...r })),
         ]);
-        assert.equal(tab1.status, 200);
-        assert.equal(tab2.status, 200);
-        const [view1, view2] = (await Promise.all([tab1.json(), tab2.json()])) as [PirateClaimView, PirateClaimView];
+        assert.equal(firstDone.status, 200);
+        assert.equal(firstDone.view.state, "pending", "losing tab must return pending immediately without waiting for receipt");
+        assert.ok(firstDone.view.transactionHash, "losing tab sees winner's persisted transaction hash");
+
+        // Now re-enable automining and mine so the winning tab finishes and settles cleanly.
+        await stack.testClient.setAutomine(true);
+        await stack.settle();
+        const [res1, res2] = await Promise.all([tab1Promise, tab2Promise]);
+        assert.equal(res1.status, 200);
+        assert.equal(res2.status, 200);
         assert.equal(grantSignCount - grantSignsBeforeRace, 1, "concurrent missing-grant tabs must invoke signGrant strictly once");
-        assert.ok(view1.state === "consumed" || view2.state === "consumed", "winning tab must settle B");
-        const settledTxHash = view1.transactionHash ?? view2.transactionHash;
+        assert.ok(res1.view.state === "consumed" || res2.view.state === "consumed", "winning tab must settle B");
+        const settledTxHash = res1.view.transactionHash ?? res2.view.transactionHash;
         assert.ok(settledTxHash);
         const bSendCount = rpcProxy.sentRawTxs.filter(
           (raw) => keccak256(raw).toLowerCase() === settledTxHash.toLowerCase(),
@@ -1674,6 +1688,241 @@ test(
         assert.equal(rpcProxy.sentRawTxs.length, 0);
       } finally {
         await server4326.close();
+      }
+    } finally {
+      await rpcProxy.close();
+      await stack.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "Claim recovery R4 regression: post-quote rechecks abort on TLD close during pre-commit quote (0 nonce, 0 send) and on now === submitBy during missing-grant quote (0 grant sign, 0 grant artifact)",
+  { timeout: 90_000 },
+  async () => {
+    const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
+    mkdirSync(tmpBase, { recursive: true });
+    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-recovery-r4-"));
+    const sqlitePath = join(tmpDir, "claims.sqlite");
+    const stack = await startLocalV4Stack();
+    const rpcProxy = await startRpcProxy(stack.rpcUrl);
+    const communityId = keccak256(stringToHex("recovery-e2e-r4-community"));
+    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:r4");
+    const memberA = privateKeyToAccount(`0x${"91".repeat(32)}`);
+    const memberB = privateKeyToAccount(`0x${"92".repeat(32)}`);
+
+    try {
+      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r4-tld1", scopeTag: "r4-scope1", communityId });
+      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r4-tld2", scopeTag: "r4-scope2", communityId });
+
+      let onVerifyScope: (() => Promise<void>) | undefined;
+      const makeProofs = (authHash: Hex, evidenceHash: Hex): V4ScopeProofPort => ({
+        async verifyNamespace() {
+          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+        async verifyScope() {
+          if (onVerifyScope) await onVerifyScope();
+          return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+      });
+      let failNextGrant = false;
+      let grantSignCalls = 0;
+      const server = await startPirateNameClaimServer({
+        config: {
+          host: "127.0.0.1",
+          port: 0,
+          tld: "testtld",
+          tlds: [
+            {
+              tld: "testtld",
+              authorization: tld1.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r4-budget-tld1")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+            {
+              tld: "secondtld",
+              authorization: tld2.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r4-budget-tld2")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+          ],
+          sqlitePath,
+          rpcUrl: rpcProxy.url,
+          source: stack.source,
+          expectedSourceSha256: stack.expectedSourceSha256,
+          maxSourceAgeSeconds: 900,
+          authorization: tld1.scopeAuth,
+          timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+          gas: {
+            gasLimit: 800_000n,
+            maxFeePerGas: 2_000_000_000n,
+            maxPriorityFeePerGas: 1_000_000_000n,
+            budgetBucket: keccak256(stringToHex("r4-budget-tld1")),
+            budgetLimitWei: 50_000_000_000_000_000n,
+          },
+          auth: authConfig,
+          suggestMaxAttempts: 8,
+        },
+        proofsByTld: {
+          testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash),
+          secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash),
+        },
+        sourceOptions: async () => {
+          const base = await stack.sourceOptions();
+          return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 5400 };
+        },
+        signGrant: async (typedData) => {
+          if (failNextGrant) {
+            failNextGrant = false;
+            throw new Error("simulated grant outage");
+          }
+          grantSignCalls += 1;
+          return stack.accounts.grantSigner.signTypedData(typedData as never);
+        },
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as `0x02${string}`,
+        afterBroadcast: async () => {
+          await stack.settle();
+        },
+        startIndexerOnLaunch: false,
+        startRecoveryOnLaunch: false,
+        indexerIntervalSeconds: 0,
+      });
+
+      try {
+        // (a) Seed unsigned claim A on testtld (missing grant -> no grant, no tx yet), then
+        //     hold the pre-commit eligibility quote (4th verifyScope call during resume: entry + beforeGrant + beforeSign + beforeCommit)
+        //     across closing testtld -> assert 409, 0 durable nonce row, and 0 raw send!
+        failNextGrant = true;
+        const initA = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4a", memberA.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-a-0001",
+            tld: "testtld",
+            label: "beacon901",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initA.status, 503);
+        const reqIdA = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='beacon901'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        let quoteCountA = 0;
+        rpcProxy.resetLog();
+        onVerifyScope = async () => {
+          quoteCountA += 1;
+          // 1: entry, 2: beforeGrant, 3: beforeSign, 4: beforeCommit (right before SQLite nonce commit!)
+          if (quoteCountA === 4) {
+            await server.setClaimsEnabled("testtld", false);
+          }
+        };
+        const resResumeA = await fetch(`${server.url}/api/pirate-names/claims/${reqIdA}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("member-r4a", memberA.address)}` },
+        });
+        onVerifyScope = undefined;
+        assert.equal(resResumeA.status, 409);
+        assert.equal(quoteCountA, 4, "must have reached the pre-commit eligibility quote");
+        assert.equal(rpcProxy.sentRawTxs.length, 0, "no raw send after TLD closed during pre-commit quote");
+        const nonceCountA = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_active_nonces WHERE request_id=?").get(reqIdA) as { n: number }
+            ).n;
+          } finally {
+            ro.close();
+          }
+        })();
+        assert.equal(nonceCountA, 0, "zero durable nonce row committed when TLD closes during pre-commit quote");
+
+        // (b) Seed missing-grant claim B on secondtld, then advance clock to exact now === submitBy
+        //     DURING the missing-grant eligibility quote (2nd verifyScope call: beforeGrant) ->
+        //     assert 409 claim_expired, ZERO grant signer calls, and ZERO grant artifact!
+        failNextGrant = true;
+        const initB = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-b-0002",
+            tld: "secondtld",
+            label: "lantern92",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initB.status, 503);
+        const { reqIdB, submitByB } = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare("SELECT request_id, prepared_json FROM pirate_v4_claims WHERE label='lantern92'")
+              .get() as { request_id: Hex; prepared_json: string };
+            const parsed = JSON.parse(row.prepared_json) as { prepared: { submitBy: { __bigint: string } } };
+            return { reqIdB: row.request_id, submitByB: BigInt(parsed.prepared.submitBy.__bigint) };
+          } finally {
+            ro.close();
+          }
+        })();
+
+        let quoteCountB = 0;
+        const grantCallsBeforeB = grantSignCalls;
+        onVerifyScope = async () => {
+          quoteCountB += 1;
+          // 1: entry quote, 2: beforeGrant quote -> advance Anvil clock to exact submitByB mid-quote!
+          if (quoteCountB === 2) {
+            await stack.testClient.setNextBlockTimestamp({ timestamp: submitByB });
+            await stack.testClient.mine({ blocks: 1 });
+          }
+        };
+        const resResumeB = await fetch(`${server.url}/api/pirate-names/claims/${reqIdB}/resume?tld=secondtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("member-r4b", memberB.address)}` },
+        });
+        onVerifyScope = undefined;
+        assert.equal(resResumeB.status, 409);
+        assert.equal(quoteCountB, 2, "must have reached the beforeGrant eligibility quote");
+        assert.equal(grantSignCalls, grantCallsBeforeB, "clock reaching exact submitBy during beforeGrant quote must prevent signGrant");
+        const grantArtifactsB = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (
+              ro
+                .prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='grant'")
+                .get(reqIdB) as { n: number }
+            ).n;
+          } finally {
+            ro.close();
+          }
+        })();
+        assert.equal(grantArtifactsB, 0, "zero grant artifact persisted when clock reaches submitBy during beforeGrant quote");
+      } finally {
+        await server.close();
       }
     } finally {
       await rpcProxy.close();

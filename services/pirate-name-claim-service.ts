@@ -2072,6 +2072,16 @@ export class PirateNameClaimService {
       if (Number(q.royaltyBps) > accepted.acceptedMaxRoyaltyBps || Number(prepared.royaltyBps) > accepted.acceptedMaxRoyaltyBps) {
         throw new PirateClaimServiceError("royalty_above_max", 409, "royalty exceeds accepted limit");
       }
+      // Recheck live TLD open state AND strict clock cutoff AFTER the awaited quote finishes
+      // so a TLD close or clock tick reaching submitBy during the quote RPC aborts immediately
+      // before signGrant, signSubmitterTx, SQLite nonce commit, or eth_sendRawTransaction.
+      if (driveOptions?.canSend && !(await driveOptions.canSend())) {
+        throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
+      }
+      const postQuoteNow = await this.#currentNowSec(opts);
+      if (postQuoteNow >= prepared.submitBy || postQuoteNow >= prepared.claim.deadline) {
+        throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
+      }
     };
 
     const nowSec = await this.#currentNowSec(opts);
