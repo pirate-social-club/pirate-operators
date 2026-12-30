@@ -1934,12 +1934,44 @@ describe("HandlesPage", () => {
     expect(host.querySelector("[role='alert']")).toBeNull();
   });
 
-  test.each(["succeed", "lost"] as const)(
-    "delayed claim-poll holdings at lower selectionRevision never rolls back a %s PUT /primary switch",
-    async (mode) => {
-    let resolveDelayedClaimHoldings!: (res: Response) => void;
-    let holdingsReqCount = 0;
-    const putMode = mode;
+  test("reads /mine sequentially BEFORE /holdings inside refresh() (never parallel)", async () => {
+    const events: string[] = [];
+    const { fetchMock } = createTransport(async (req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        events.push("mine:start");
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        events.push("mine:end");
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        events.push("holdings:start");
+        events.push("holdings:end");
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-seq", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
+    expect(events).toEqual(["mine:start", "mine:end", "holdings:start", "holdings:end"]);
+  });
+
+  test("invalidated earlier refresh() is dropped and queued follow-up converges to authoritative server state", async () => {
+    let resolveStaleRefreshHoldings!: (res: Response) => void;
+    let holdingsCalls = 0;
 
     const hA = makeHolding({ tld: "harbor", label: "existinga", shownName: "existinga.harbor", tokenId: "1", isChosen: true });
     const hB = makeHolding({ tld: "harbor", label: "existingb", shownName: "existingb.harbor", tokenId: "2", isChosen: false });
@@ -1948,27 +1980,18 @@ describe("HandlesPage", () => {
     const { fetchMock, requests } = createTransport((req) => {
       const parsed = new URL(req.url, "https://community.example");
       if (parsed.pathname === "/api/pirate-names/holdings") {
-        holdingsReqCount += 1;
-        if (holdingsReqCount === 1) {
+        holdingsCalls += 1;
+        if (holdingsCalls === 1) {
           // Initial load: block 1000, rev 2, hA chosen
           return jsonResponse(makeHoldings([hA, hB], { indexedBlockNumber: "1000", selectionRevision: 2 }));
         }
-        if (holdingsReqCount === 2) {
-          // Claim-poll holdings (delayed): will resolve at block 1001, rev 2 (older rev!) with hNew
+        if (holdingsCalls === 2) {
+          // Claim-consumed refresh: held in flight while member switches primary to hB!
           return new Promise<Response>((resolve) => {
-            resolveDelayedClaimHoldings = resolve;
+            resolveStaleRefreshHoldings = resolve;
           });
         }
-        if (holdingsReqCount === 3 && putMode === "lost") {
-          // Lost-PUT readback: block 1000, rev 3, hB chosen (BEFORE delayed claim poll at block 1001, rev 2!)
-          return jsonResponse(
-            makeHoldings(
-              [{ ...hA, isChosen: false }, { ...hB, isChosen: true }],
-              { indexedBlockNumber: "1000", selectionRevision: 3 },
-            ),
-          );
-        }
-        // Reconcile readback: authoritative block 1001, rev 3, hB chosen
+        // Queued follow-up refresh: authoritative block 1001, rev 3, hB chosen, hNew present
         return jsonResponse(
           makeHoldings(
             [{ ...hA, isChosen: false }, { ...hB, isChosen: true }, hNew],
@@ -1986,10 +2009,29 @@ describe("HandlesPage", () => {
         });
       }
       if (parsed.pathname === "/api/pirate-names/mine") {
+        const settled = holdingsCalls >= 2;
         return jsonResponse({
           schema: "pirate.v4-name-mine/1",
           tld: "lights",
-          claim: makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "pending" }),
+          claim: makeClaim({
+            tld: "lights",
+            label: "newclaim1",
+            shownName: "newclaim1.lights",
+            state: settled ? "consumed" : "pending",
+          }),
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: makeClaim({ tld: "harbor", label: "existinga", state: "consumed" }) },
+            {
+              tld: "lights",
+              claimsEnabled: true,
+              claim: makeClaim({
+                tld: "lights",
+                label: "newclaim1",
+                shownName: "newclaim1.lights",
+                state: settled ? "consumed" : "pending",
+              }),
+            },
+          ],
         });
       }
       if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
@@ -1999,9 +2041,6 @@ describe("HandlesPage", () => {
       }
       if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
         const body = req.body as { tld: string; label: string; expectedSelectionRevision: number };
-        if (putMode === "lost") {
-          throw new TypeError("lost put");
-        }
         return jsonResponse({
           schema: "pirate.v5-primary-handle/1",
           selectionRevision: body.expectedSelectionRevision + 1,
@@ -2022,7 +2061,7 @@ describe("HandlesPage", () => {
       return jsonResponse({ error: "not_found" }, 404);
     });
 
-    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-merge", nowMs: () => NOW_MS });
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-one-reader", nowMs: () => NOW_MS });
     const host = document.createElement("div");
     document.body.append(host);
     disposers.push(
@@ -2032,41 +2071,140 @@ describe("HandlesPage", () => {
       ),
     );
 
-    // Wait for initial load + delayed claim-poll holdings request to be in flight
-    await vi.waitFor(() => expect(resolveDelayedClaimHoldings).toBeTypeOf("function"));
+    // Wait for the claim-consumed refresh() to be in flight
+    await vi.waitFor(() => expect(resolveStaleRefreshHoldings).toBeTypeOf("function"));
 
-    // Member switches primary to existingb.harbor (rev 2 -> rev 3) BEFORE delayed claim poll resolves
+    // Member switches primary to existingb.harbor -> invalidates the in-flight refresh() and queues ONE follow-up
     const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
     radios[1]!.click();
     await vi.waitFor(() => {
-      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
-      expect(puts).toHaveLength(1);
+      expect(requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary")).toHaveLength(1);
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    flush();
 
-    // Now delayed claim-poll holdings resolves at block 1001, rev 2 (older rev, newer block!)
-    resolveDelayedClaimHoldings(
-      jsonResponse(
-        makeHoldings([hA, hB, hNew], { indexedBlockNumber: "1001", selectionRevision: 2 }),
-      ),
+    // Release the invalidated run with stale rev 2 (hA chosen) -> MUST be dropped, then follow-up runs and converges!
+    resolveStaleRefreshHoldings(
+      jsonResponse(makeHoldings([hA, hB, hNew], { indexedBlockNumber: "1001", selectionRevision: 2 })),
     );
 
-    // Must show newclaim1.lights, keep existingb.harbor checked, show zero alert, AND next switch sends rev 3!
-    await vi.waitFor(() => expect(host.textContent).toContain("newclaim1.lights"));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    flush();
-    const afterMergeRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
-    expect(afterMergeRadios[1]!.checked).toBe(true);
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("newclaim1.lights");
+      expect(holdingsCalls).toBe(3);
+    });
+    const finalRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(finalRadios[1]!.checked).toBe(true);
     expect(host.querySelector("[role='alert']")).toBeNull();
+    expect(host.textContent).not.toContain(nameText("add", {}, "en"));
 
-    // Next switch sends expectedSelectionRevision: 3 (not rolled back to 2!)
-    afterMergeRadios[0]!.click();
+    // Next switch sends authoritative expectedSelectionRevision: 3
+    finalRadios[0]!.click();
     await vi.waitFor(() => {
       const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
       expect(puts).toHaveLength(2);
       expect((puts[1]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(3);
     });
+  });
+
+  test("lost PUT /primary rechecks with bounded backoff when immediate read still shows old revision, then confirms without notKept", async () => {
+    let holdingsReads = 0;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads <= 2) {
+          // Read 1 (initial) and Read 2 (immediate recheck after lost PUT) still show old rev 3
+          return jsonResponse(makeHoldings([h1, h2], { selectionRevision: 3 }));
+        }
+        // Read 3 (bounded backoff recheck) confirms server committed h2 at rev 4
+        return jsonResponse(
+          makeHoldings([{ ...h1, isChosen: false }, { ...h2, isChosen: true }], { selectionRevision: 4 }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        throw new TypeError("lost primary response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-recheck", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(3);
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("transferred-away consumed claim stops catch-up polling once indexedBlockNumber >= receipt.blockNumber", async () => {
+    let holdingsReads = 0;
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Trailing block 1000 (< receipt block 1001)
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        // Caught up to block 1001, but token was transferred away (not in wallet)
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-xfer", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(holdingsReads).toBe(2));
+    // Wait several poll intervals to verify catch-up polling stopped cleanly!
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(holdingsReads).toBe(2);
   });
 
   test("resumes holdings catch-up on initial mount when /mine has a consumed claim trailing the indexed block", async () => {

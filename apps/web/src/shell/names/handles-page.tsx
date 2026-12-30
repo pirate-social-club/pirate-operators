@@ -1,4 +1,5 @@
 // Production Handles page backed by /api/pirate-names/* (English and Arabic).
+// One serialized refresh() reads /mine then /holdings sequentially and is the ONLY writer of page state.
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { HandlesList } from "./claim-names.tsx";
@@ -6,8 +7,9 @@ import {
   ClaimHandleFlow,
   consumedClaimsFromMine,
   createMemberClaimSession,
-  holdingsCaughtUpForClaim,
-  markExpiredClaimInMine,
+  needsIndexCatchUp,
+  type MemberNamesSnapshot,
+  type RefreshMemberNames,
 } from "./claim-handle-flow.tsx";
 import {
   MemberNamesError,
@@ -15,17 +17,16 @@ import {
   pendingClaimFromMine,
   type MemberHoldingItemV5,
   type MemberHoldingsViewV5,
-  type MemberNameClaimView,
   type MemberNameMineView,
   type MemberNameTld,
   type MemberNamesClient,
-  type MemberPrimarySelectionViewV5,
 } from "./member-names-client.ts";
 import { nameDay, nameText } from "./names-locale.ts";
 import type { OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
 
 const DAY_MS = 86_400_000;
+const MAX_LOST_PUT_RECHECKS = 2;
 
 export interface HandlesPageProps {
   readonly client: MemberNamesClient;
@@ -59,55 +60,20 @@ function chosenNameOf(holdings: MemberHoldingsViewV5 | null): string {
   return holdings.holdings.find((item) => item.isChosen)?.shownName ?? holdings.primary?.shownName ?? "";
 }
 
-function parseBlock(value: string | null): bigint | null {
-  return value === null ? null : BigInt(value);
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T) => void;
+  readonly reject: (reason: unknown) => void;
 }
 
-function holdingsWithPrimary(
-  holdings: readonly MemberHoldingItemV5[],
-  primary: MemberPrimarySelectionViewV5 | null,
-): readonly MemberHoldingItemV5[] {
-  return holdings.map((item) => ({
-    ...item,
-    isChosen: primary !== null && item.tld === primary.tld && item.label === primary.label,
-  }));
-}
-
-/** Merge two holdings snapshots monotonically across BOTH indexedBlockNumber and selectionRevision. */
-function mergeHoldingsViews(
-  current: MemberHoldingsViewV5 | null,
-  incoming: MemberHoldingsViewV5,
-): { readonly merged: MemberHoldingsViewV5; readonly disagreed: boolean } {
-  if (!current) return { merged: incoming, disagreed: false };
-
-  const curBlock = parseBlock(current.indexedBlockNumber);
-  const incBlock = parseBlock(incoming.indexedBlockNumber);
-  const incHasNewerOrEqualBlock = incBlock !== null && (curBlock === null || incBlock >= curBlock);
-  const incHasStrictlyNewerBlock = incBlock !== null && (curBlock === null || incBlock > curBlock);
-  const curHasStrictlyNewerBlock = curBlock !== null && (incBlock === null || curBlock > incBlock);
-
-  const incHasNewerOrEqualRev = incoming.selectionRevision >= current.selectionRevision;
-  const incHasStrictlyNewerRev = incoming.selectionRevision > current.selectionRevision;
-  const curHasStrictlyNewerRev = current.selectionRevision > incoming.selectionRevision;
-
-  const disagreed =
-    (curHasStrictlyNewerBlock && incHasStrictlyNewerRev) ||
-    (incHasStrictlyNewerBlock && curHasStrictlyNewerRev);
-
-  const blockSource = incHasNewerOrEqualBlock ? incoming : current;
-  const revSource = incHasNewerOrEqualRev ? incoming : current;
-
-  const merged: MemberHoldingsViewV5 = {
-    schema: "pirate.v5-member-holdings/1",
-    indexUpToDate: blockSource.indexUpToDate,
-    indexedBlockNumber: blockSource.indexedBlockNumber,
-    wallets: blockSource.wallets,
-    selectionRevision: revSource.selectionRevision,
-    primary: revSource.primary,
-    holdings: holdingsWithPrimary(blockSource.holdings, revSource.primary),
-  };
-
-  return { merged, disagreed };
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 export function HandlesPage(props: HandlesPageProps) {
@@ -121,152 +87,194 @@ export function HandlesPage(props: HandlesPageProps) {
 
   let disposed = false;
   let switching = false;
-  let reconciling = false;
-  let loadController: AbortController | undefined;
+  let optimisticShown: string | null = null;
+  let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
+  let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
+  let refreshController: AbortController | undefined;
   let switchController: AbortController | undefined;
-  let reconcileController: AbortController | undefined;
-  let catchUpController: AbortController | undefined;
   let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
+  let recheckTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const stopCatchUp = () => {
+  const clearCatchUpTimer = () => {
     if (catchUpTimer !== undefined) {
       clearTimeout(catchUpTimer);
       catchUpTimer = undefined;
     }
-    catchUpController?.abort();
-    catchUpController = undefined;
   };
 
-  const triggerReconcileRead = () => {
-    if (disposed || reconciling) return;
-    reconciling = true;
-    reconcileController?.abort();
-    const controller = new AbortController();
-    reconcileController = controller;
-    void props.client
-      .holdings(controller.signal)
-      .then((fresh) => {
-        if (disposed || reconcileController !== controller) return;
-        const { merged } = mergeHoldingsViews(holdingsView(), fresh);
-        setHoldingsView(merged);
-        setShown(chosenNameOf(merged));
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (reconcileController === controller) {
-          reconciling = false;
-        }
-      });
-  };
-
-  const applyHoldings = (incoming: MemberHoldingsViewV5): MemberHoldingsViewV5 => {
-    const { merged, disagreed } = mergeHoldingsViews(holdingsView(), incoming);
-    setHoldingsView(merged);
-    setShown(chosenNameOf(merged));
-    if (disagreed) {
-      triggerReconcileRead();
+  const clearRecheckTimer = () => {
+    if (recheckTimer !== undefined) {
+      clearTimeout(recheckTimer);
+      recheckTimer = undefined;
     }
-    return merged;
   };
 
-  const startTrailingConsumedCatchUp = (trailingClaims: readonly MemberNameClaimView[]) => {
-    if (trailingClaims.length === 0) return;
-    stopCatchUp();
+  const waitDelay = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      clearRecheckTimer();
+      recheckTimer = setTimeout(() => {
+        recheckTimer = undefined;
+        resolve();
+      }, ms);
+    });
+
+  const scheduleCatchUpIfNeeded = (snapshot: MemberNamesSnapshot) => {
+    clearCatchUpTimer();
+    if (disposed) return;
+    const trailing = consumedClaimsFromMine(snapshot.mine).some((claim) =>
+      needsIndexCatchUp(snapshot.holdings, claim),
+    );
+    if (!trailing) return;
     const interval = props.pollIntervalMs ?? 1500;
-    const poll = () => {
-      if (disposed) return;
-      catchUpController?.abort();
-      const controller = new AbortController();
-      catchUpController = controller;
-      void props.client
-        .holdings(controller.signal)
-        .then((fresh) => {
-          if (disposed || catchUpController !== controller) return;
-          const merged = applyHoldings(fresh);
-          const allCaughtUp = trailingClaims.every((claim) => holdingsCaughtUpForClaim(merged, claim));
-          if (allCaughtUp) {
-            stopCatchUp();
-            return;
+    catchUpTimer = setTimeout(() => {
+      catchUpTimer = undefined;
+      if (!disposed) {
+        void refresh({ invalidate: false }).catch(() => {});
+      }
+    }, interval);
+  };
+
+  const startRefreshRun = (targetDeferred?: Deferred<MemberNamesSnapshot>): Promise<MemberNamesSnapshot> => {
+    clearCatchUpTimer();
+    const controller = new AbortController();
+    refreshController = controller;
+    const run = { invalidated: false, promise: null as unknown as Promise<MemberNamesSnapshot> };
+
+    const execute = async (): Promise<MemberNamesSnapshot> => {
+      let appliedSnapshot: MemberNamesSnapshot | null = null;
+      let runError: unknown = null;
+      let failed = false;
+
+      try {
+        // Read /tlds and /mine BEFORE /holdings sequentially so /holdings sees any primary
+        // committed by /mine on the server.
+        const [tldsView, mine] = await Promise.all([
+          props.client.tlds(controller.signal),
+          props.client.mine(controller.signal),
+        ]);
+        if (disposed) throw new MemberNamesError("aborted", 0);
+        const holdings = await props.client.holdings(controller.signal);
+        if (disposed) throw new MemberNamesError("aborted", 0);
+
+        if (!run.invalidated) {
+          appliedSnapshot = { tlds: tldsView.tlds, mine, holdings };
+          setTlds(tldsView.tlds);
+          setMineView(mine);
+          setHoldingsView(holdings);
+          if (optimisticShown === null) {
+            setShown(chosenNameOf(holdings));
           }
-          catchUpTimer = setTimeout(poll, interval);
-        })
-        .catch((error: unknown) => {
-          if (disposed || catchUpController !== controller) return;
-          if (error instanceof MemberNamesError && error.code === "aborted") return;
-          catchUpTimer = setTimeout(poll, interval);
-        });
+          const pending = pendingClaimFromMine(mine);
+          if (pending && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
+            claimSession.resumePending(pending, tldsView.tlds);
+          }
+        }
+      } catch (error: unknown) {
+        failed = true;
+        runError = error;
+      } finally {
+        if (inFlightRun === run) {
+          inFlightRun = null;
+        }
+        if (refreshController === controller) {
+          refreshController = undefined;
+        }
+
+        if (disposed) {
+          if (queuedFollowUp) {
+            const abandoned = queuedFollowUp;
+            queuedFollowUp = null;
+            abandoned.reject(new MemberNamesError("aborted", 0));
+          }
+        } else if (queuedFollowUp) {
+          const next = queuedFollowUp;
+          queuedFollowUp = null;
+          void startRefreshRun(next);
+        } else if (appliedSnapshot) {
+          scheduleCatchUpIfNeeded(appliedSnapshot);
+        }
+      }
+
+      if (disposed) {
+        const err = new MemberNamesError("aborted", 0);
+        targetDeferred?.reject(err);
+        throw err;
+      }
+
+      if (run.invalidated) {
+        // This run's stale result was dropped; follow the replacement run instead.
+        const replacement = inFlightRun?.promise;
+        if (replacement) {
+          return replacement.then(
+            (snap) => {
+              targetDeferred?.resolve(snap);
+              return snap;
+            },
+            (err) => {
+              targetDeferred?.reject(err);
+              throw err;
+            },
+          );
+        }
+      }
+
+      if (failed || !appliedSnapshot) {
+        targetDeferred?.reject(runError);
+        throw runError;
+      }
+
+      targetDeferred?.resolve(appliedSnapshot);
+      return appliedSnapshot;
     };
-    catchUpTimer = setTimeout(poll, interval);
+
+    run.promise = execute();
+    inFlightRun = run;
+    return run.promise;
   };
 
-  const handleClaimed = (freshHoldings: MemberHoldingsViewV5) => {
-    applyHoldings(freshHoldings);
-    void props.client
-      .mine()
-      .then((freshMine) => {
-        if (!disposed) setMineView(freshMine);
-      })
-      .catch(() => {});
+  /** Single serialized reader: read-only callers join; state-change callers invalidate and queue one follow-up. */
+  const refresh: RefreshMemberNames = (options) => {
+    if (disposed) return Promise.reject(new MemberNamesError("aborted", 0));
+    const invalidate = options?.invalidate ?? false;
+    if (inFlightRun) {
+      if (!invalidate) {
+        return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
+      }
+      inFlightRun.invalidated = true;
+      if (!queuedFollowUp) {
+        queuedFollowUp = createDeferred<MemberNamesSnapshot>();
+      }
+      return queuedFollowUp.promise;
+    }
+    return startRefreshRun();
   };
 
-  // Page owns the active claim session and polling so closing the sheet in `slow`
-  // continues updating Handles, the chosen mark, and Add handle without a reload.
+  // Page owns the active claim session and polling; claim events trigger serialized refresh().
   const claimSession = createMemberClaimSession({
     client: props.client,
-    onClaimed: handleClaimed,
-    onMineObserved: (mine) => {
-      if (!disposed) setMineView(mine);
-    },
-    onClaimExpired: (expired) => {
-      if (!disposed) {
-        setMineView((prev) => markExpiredClaimInMine(prev, expired));
-      }
-    },
+    refresh,
     pollIntervalMs: props.pollIntervalMs,
     slowAfterMs: props.slowAfterMs,
   });
 
   onCleanup(() => {
     disposed = true;
-    loadController?.abort();
+    clearCatchUpTimer();
+    clearRecheckTimer();
+    refreshController?.abort();
     switchController?.abort();
-    reconcileController?.abort();
-    stopCatchUp();
     claimSession.dispose();
   });
 
   const loadAll = () => {
-    loadController?.abort();
-    stopCatchUp();
-    const controller = new AbortController();
-    loadController = controller;
     setLoadState("loading");
     setNotKept(false);
-
-    void Promise.all([
-      props.client.holdings(controller.signal),
-      props.client.tlds(controller.signal),
-      props.client.mine(controller.signal),
-    ])
-      .then(([holdings, tldsView, mine]) => {
-        if (disposed || loadController !== controller) return;
-        const merged = applyHoldings(holdings);
-        setTlds(tldsView.tlds);
-        setMineView(mine);
-        const pending = pendingClaimFromMine(mine);
-        if (pending && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
-          claimSession.resumePending(pending, tldsView.tlds);
-        }
-        const trailingConsumed = consumedClaimsFromMine(mine).filter(
-          (claim) => !holdingsCaughtUpForClaim(merged, claim),
-        );
-        if (trailingConsumed.length > 0) {
-          startTrailingConsumedCatchUp(trailingConsumed);
-        }
-        setLoadState(undefined);
+    void refresh({ invalidate: true })
+      .then(() => {
+        if (!disposed) setLoadState(undefined);
       })
       .catch((error: unknown) => {
-        if (disposed || loadController !== controller) return;
+        if (disposed) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         setLoadState("failed");
       });
@@ -306,7 +314,9 @@ export function HandlesPage(props: HandlesPageProps) {
     if (!target || !target.selectable || target.status === "grace") return;
     if (shown() === targetShownName) return;
 
+    const prePutRevision = current.selectionRevision;
     switching = true;
+    optimisticShown = targetShownName;
     setNotKept(false);
     setShown(targetShownName);
 
@@ -319,40 +329,61 @@ export function HandlesPage(props: HandlesPageProps) {
         {
           tld: target.tld,
           label: target.label,
-          expectedSelectionRevision: current.selectionRevision,
+          expectedSelectionRevision: prePutRevision,
         },
         controller.signal,
       )
-      .then((updated) => {
+      .then(async () => {
         if (disposed || switchController !== controller) return;
-        const base = holdingsView() ?? current;
-        const incoming: MemberHoldingsViewV5 = {
-          ...base,
-          selectionRevision: updated.selectionRevision,
-          primary: updated.primary,
-          holdings: holdingsWithPrimary(base.holdings, updated.primary),
-        };
-        applyHoldings(incoming);
+        optimisticShown = null;
+        try {
+          await refresh({ invalidate: true });
+        } catch {
+          // Keep current state if follow-up refresh fails transiently; PUT already succeeded.
+        }
+        if (!disposed && switchController === controller) {
+          setNotKept(false);
+        }
       })
       .catch(async (error: unknown) => {
         if (disposed || switchController !== controller) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
-        try {
-          const fresh = await props.client.holdings(controller.signal);
-          if (disposed || switchController !== controller) return;
-          const merged = applyHoldings(fresh);
-          if (chosenNameOf(fresh) === targetShownName || chosenNameOf(merged) === targetShownName) {
-            setNotKept(false);
-            return;
+        optimisticShown = null;
+
+        const isClear409 = error instanceof MemberNamesError && error.status === 409;
+        const isLostAnswer = !(error instanceof MemberNamesError && error.status >= 400 && error.status < 500);
+        const recheckDelay = Math.min(props.pollIntervalMs ?? 1500, 250);
+        const maxAttempts = isLostAnswer ? 1 + MAX_LOST_PUT_RECHECKS : 1;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          if (attempt > 0) {
+            await waitDelay(recheckDelay);
+            if (disposed || switchController !== controller) return;
           }
-        } catch {
-          if (disposed || switchController !== controller) return;
-          setShown(chosenNameOf(holdingsView() ?? current));
+          try {
+            const snap = await refresh({ invalidate: true });
+            if (disposed || switchController !== controller) return;
+            if (chosenNameOf(snap.holdings) === targetShownName) {
+              setNotKept(false);
+              return;
+            }
+            if (isClear409 || (snap.holdings.indexUpToDate && snap.holdings.selectionRevision > prePutRevision)) {
+              setNotKept(true);
+              return;
+            }
+          } catch {
+            if (disposed || switchController !== controller) return;
+          }
         }
-        setNotKept(true);
+
+        if (!disposed && switchController === controller) {
+          setShown(chosenNameOf(holdingsView()));
+          setNotKept(true);
+        }
       })
       .finally(() => {
         if (switchController === controller) {
+          optimisticShown = null;
           switching = false;
         }
       });
@@ -380,11 +411,8 @@ export function HandlesPage(props: HandlesPageProps) {
         tlds={tlds()}
         mine={mineView()}
         session={claimSession}
+        refresh={refresh}
         onClose={() => setClaimOpen(false)}
-        onClaimed={handleClaimed}
-        onMineUpdated={(mine) => {
-          if (!disposed) setMineView(mine);
-        }}
         quoteDebounceMs={props.quoteDebounceMs}
         pollIntervalMs={props.pollIntervalMs}
         slowAfterMs={props.slowAfterMs}

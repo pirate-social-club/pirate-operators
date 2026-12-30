@@ -23,6 +23,16 @@ export interface ActiveClaimDisplay {
   readonly tld: string;
 }
 
+export interface MemberNamesSnapshot {
+  readonly tlds: readonly MemberNameTld[];
+  readonly mine: MemberNameMineView;
+  readonly holdings: MemberHoldingsViewV5;
+}
+
+export type RefreshMemberNames = (options?: {
+  readonly invalidate?: boolean;
+}) => Promise<MemberNamesSnapshot>;
+
 export interface MemberClaimSession {
   readonly phase: () => ClaimPhase;
   readonly activeDisplay: () => ActiveClaimDisplay | null;
@@ -36,6 +46,8 @@ export interface MemberClaimSession {
 
 export interface MemberClaimSessionOptions {
   readonly client: MemberNamesClient;
+  /** Single serialized page refresh() when mounted inside HandlesPage. */
+  readonly refresh?: RefreshMemberNames;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
   readonly onMineObserved?: (mine: MemberNameMineView) => void;
   readonly onClaimExpired?: (claim: MemberNameClaimView) => void;
@@ -49,6 +61,7 @@ export interface ClaimHandleFlowProps {
   readonly tlds: readonly MemberNameTld[];
   readonly mine?: MemberNameMineView | null;
   readonly session?: MemberClaimSession;
+  readonly refresh?: RefreshMemberNames;
   readonly onClose: () => void;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
   readonly onMineUpdated?: (mine: MemberNameMineView) => void;
@@ -64,6 +77,20 @@ interface TldQuoteState {
   readonly renewal: string;
   readonly quote?: MemberNameQuoteView;
 }
+
+const TERMINAL_CLAIM_REFUSAL_CODES = new Set([
+  "invalid_label",
+  "name_taken",
+  "name_reserved",
+  "not_free",
+  "claims_closed",
+  "budget_exhausted",
+  "request_conflict",
+  "invalid_renewal_limit",
+  "invalid_royalty_limit",
+  "invalid_tld",
+  "unknown_tld",
+]);
 
 function generateIdempotencyKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -99,19 +126,72 @@ export function displayLabelFromClaim(
   return claim.label;
 }
 
-const TERMINAL_CLAIM_REFUSAL_CODES = new Set([
-  "invalid_label",
-  "name_taken",
-  "name_reserved",
-  "not_free",
-  "claims_closed",
-  "budget_exhausted",
-  "request_conflict",
-  "invalid_renewal_limit",
-  "invalid_royalty_limit",
-  "invalid_tld",
-  "unknown_tld",
-]);
+/** True while holdings has not yet indexed up to the consumed claim's receipt block. */
+export function needsIndexCatchUp(
+  holdings: MemberHoldingsViewV5,
+  claim: MemberNameClaimView,
+): boolean {
+  if (claim.state !== "consumed") return false;
+  if (!holdings.indexUpToDate) return true;
+  const receiptBlock = claim.receipt?.blockNumber ? BigInt(claim.receipt.blockNumber) : null;
+  if (receiptBlock === null) return false;
+  const indexedBlock = holdings.indexedBlockNumber !== null ? BigInt(holdings.indexedBlockNumber) : null;
+  return indexedBlock === null || indexedBlock < receiptBlock;
+}
+
+/** True when holdings is up to date AND actively contains the claimed holding. */
+export function hasClaimedHolding(
+  holdings: MemberHoldingsViewV5,
+  claim: MemberNameClaimView,
+): boolean {
+  if (!holdings.indexUpToDate) return false;
+  const tokenId = claim.receipt?.tokenId;
+  return holdings.holdings.some(
+    (item) =>
+      (item.tld === claim.tld && item.label === claim.label) ||
+      (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId),
+  );
+}
+
+/** Return all consumed claims present in a /mine view. */
+export function consumedClaimsFromMine(
+  mine: MemberNameMineView | null | undefined,
+): readonly MemberNameClaimView[] {
+  if (!mine) return [];
+  const seen = new Set<string>();
+  const result: MemberNameClaimView[] = [];
+  const push = (claim: MemberNameClaimView | null) => {
+    if (claim?.state === "consumed" && !seen.has(claim.requestId)) {
+      seen.add(claim.requestId);
+      result.push(claim);
+    }
+  };
+  push(mine.claim);
+  if (mine.tlds) {
+    for (const entry of mine.tlds) push(entry.claim);
+  }
+  return result;
+}
+
+/** Replace a pending claim in a cached /mine snapshot with an observed expired-unconsumed claim. */
+export function markExpiredClaimInMine(
+  mine: MemberNameMineView | null,
+  expired: MemberNameClaimView,
+): MemberNameMineView | null {
+  if (!mine) return null;
+  const nextRootClaim =
+    mine.tld === expired.tld && mine.claim?.requestId === expired.requestId ? expired : mine.claim;
+  const nextTlds = mine.tlds?.map((entry) =>
+    entry.tld === expired.tld && entry.claim?.requestId === expired.requestId
+      ? { ...entry, claim: expired }
+      : entry,
+  );
+  return {
+    ...mine,
+    claim: nextRootClaim,
+    ...(nextTlds !== undefined ? { tlds: nextTlds } : {}),
+  };
+}
 
 function isClearClaimRefusal(error: unknown): boolean {
   return (
@@ -157,64 +237,6 @@ function mapQuoteResponse(label: string, quote: MemberNameQuoteView): TldQuoteSt
   }
 }
 
-/** Replace a pending/stale claim in a cached /mine snapshot with an observed expired-unconsumed claim. */
-export function markExpiredClaimInMine(
-  mine: MemberNameMineView | null,
-  expired: MemberNameClaimView,
-): MemberNameMineView | null {
-  if (!mine) return null;
-  const nextRootClaim =
-    mine.tld === expired.tld && mine.claim?.requestId === expired.requestId ? expired : mine.claim;
-  const nextTlds = mine.tlds?.map((entry) =>
-    entry.tld === expired.tld && entry.claim?.requestId === expired.requestId
-      ? { ...entry, claim: expired }
-      : entry,
-  );
-  return {
-    ...mine,
-    claim: nextRootClaim,
-    ...(nextTlds !== undefined ? { tlds: nextTlds } : {}),
-  };
-}
-
-/** Whether a holdings snapshot reflects a consumed claim's token or receipt block. */
-export function holdingsCaughtUpForClaim(
-  holdings: MemberHoldingsViewV5,
-  claim: MemberNameClaimView,
-): boolean {
-  if (!holdings.indexUpToDate) return false;
-  const tokenId = claim.receipt?.tokenId;
-  const holdingPresent = holdings.holdings.some(
-    (item) =>
-      (item.tld === claim.tld && item.label === claim.label) ||
-      (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId),
-  );
-  if (holdingPresent) return true;
-  const receiptBlock = claim.receipt?.blockNumber ? BigInt(claim.receipt.blockNumber) : null;
-  const indexedBlock = holdings.indexedBlockNumber !== null ? BigInt(holdings.indexedBlockNumber) : null;
-  return receiptBlock !== null && indexedBlock !== null && indexedBlock >= receiptBlock;
-}
-
-/** Return all consumed claims present in a /mine view. */
-export function consumedClaimsFromMine(
-  mine: MemberNameMineView | null | undefined,
-): readonly MemberNameClaimView[] {
-  if (!mine) return [];
-  const seen = new Set<string>();
-  const result: MemberNameClaimView[] = [];
-  const push = (claim: MemberNameClaimView | null) => {
-    if (claim?.state === "consumed" && !seen.has(claim.requestId)) {
-      seen.add(claim.requestId);
-      result.push(claim);
-    }
-  };
-  push(mine.claim);
-  if (mine.tlds) {
-    for (const entry of mine.tlds) push(entry.claim);
-  }
-  return result;
-}
-
 /** Owns the active claim submission, lost-response recovery, and polling independent of sheet open state. */
 export function createMemberClaimSession(options: MemberClaimSessionOptions): MemberClaimSession {
   const [phase, setPhase] = createSignal<ClaimPhase>(undefined);
@@ -228,6 +250,9 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   let controller: AbortController | undefined;
   const observedExpiredByTld = new Map<string, Set<string>>();
 
+  const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
+  const slowAfterMs = () => options.slowAfterMs ?? 20_000;
+
   const recordExpired = (claim: MemberNameClaimView) => {
     let set = observedExpiredByTld.get(claim.tld);
     if (!set) {
@@ -240,9 +265,6 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
   const isObservedExpired = (tld: string, requestId: string): boolean =>
     observedExpiredByTld.get(tld)?.has(requestId) ?? false;
-
-  const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
-  const slowAfterMs = () => options.slowAfterMs ?? 20_000;
 
   const stopWork = () => {
     if (pollTimer !== undefined) {
@@ -269,44 +291,66 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     }, slowAfterMs());
   };
 
-  const fail = (refreshMine = false) => {
+  const fail = (triggerRefresh = false) => {
     stopWork();
     setPhase("failed");
-    if (refreshMine) {
-      void options.client
-        .mine()
-        .then((freshMine) => {
-          if (!disposed) options.onMineObserved?.(freshMine);
-        })
-        .catch(() => {});
+    if (triggerRefresh) {
+      if (options.refresh) {
+        void options.refresh({ invalidate: true }).catch(() => {});
+      } else {
+        void options.client
+          .mine()
+          .then((freshMine) => {
+            if (!disposed) options.onMineObserved?.(freshMine);
+          })
+          .catch(() => {});
+      }
     }
   };
 
   const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
-    const pollHoldings = () => {
+    let firstCheck = true;
+    const checkHoldings = () => {
       if (disposed || !active) return;
-      controller?.abort();
-      const current = new AbortController();
-      controller = current;
-      void options.client
-        .holdings(current.signal)
+      const useInvalidate = firstCheck;
+      firstCheck = false;
+
+      const fetchHoldings = (): Promise<MemberHoldingsViewV5> => {
+        if (options.refresh) {
+          return options.refresh({ invalidate: useInvalidate }).then((snap) => snap.holdings);
+        }
+        controller?.abort();
+        const current = new AbortController();
+        controller = current;
+        return options.client.holdings(current.signal);
+      };
+
+      void fetchHoldings()
         .then((holdings) => {
-          if (disposed || !active || controller !== current) return;
-          if (holdingsCaughtUpForClaim(holdings, claim)) {
+          if (disposed || !active) return;
+          if (hasClaimedHolding(holdings, claim)) {
             stopWork();
             setPhase("done");
             options.onClaimed?.(holdings);
             return;
           }
-          pollTimer = setTimeout(pollHoldings, pollIntervalMs());
+          // Index caught up to >= receipt.blockNumber but token is not in wallet (e.g. transferred away):
+          // stop polling cleanly instead of hanging forever or showing a false "Your handle is ready".
+          if (!needsIndexCatchUp(holdings, claim)) {
+            stopWork();
+            setPhase(undefined);
+            setActiveDisplay(null);
+            return;
+          }
+          pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         })
         .catch((error: unknown) => {
-          if (disposed || !active || controller !== current) return;
+          if (disposed || !active) return;
           if (error instanceof MemberNamesError && error.code === "aborted") return;
-          pollTimer = setTimeout(pollHoldings, pollIntervalMs());
+          pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         });
     };
-    pollHoldings();
+    checkHoldings();
   };
 
   const followClaim = (claim: MemberNameClaimView) => {
@@ -363,7 +407,9 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
       .mine(current.signal)
       .then((mine) => {
         if (disposed || !active || controller !== current) return;
-        options.onMineObserved?.(mine);
+        if (!options.refresh) {
+          options.onMineObserved?.(mine);
+        }
         const found = claimForTld(mine, input.tld);
         const isStalePriorExpired =
           found?.state === "expired-unconsumed" &&
@@ -456,6 +502,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     ? undefined
     : createMemberClaimSession({
         client: props.client,
+        refresh: props.refresh,
         onClaimed: (holdings) => props.onClaimed?.(holdings),
         onMineObserved: (mine) => {
           setMineView(mine);
@@ -478,6 +525,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   let disposed = false;
   let userPickedTld = false;
   let currentTypedLabel = "";
+  let openRefreshSeq = 0;
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let mineController: AbortController | undefined;
   const quoteSequences = new Map<string, number>();
@@ -496,7 +544,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const isTldUsed = (wireTld: string): boolean => {
     const claim = claimForTld(mineView(), wireTld);
-    return claim?.state === "consumed" || claim?.state === "pending";
+    if (!claim) return false;
+    if (session.isObservedExpired(wireTld, claim.requestId)) return false;
+    return claim.state === "consumed" || claim.state === "pending";
   };
 
   const pickDefaultWireTld = (): string => {
@@ -632,18 +682,26 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const refreshMineForOpen = () => {
     setMineOpenState("loading");
+    const seq = ++openRefreshSeq;
     mineController?.abort();
-    const controller = new AbortController();
-    mineController = controller;
-    void props.client
-      .mine(controller.signal)
+
+    const loadMine = (): Promise<MemberNameMineView> => {
+      if (props.refresh) {
+        return props.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      const controller = new AbortController();
+      mineController = controller;
+      return props.client.mine(controller.signal);
+    };
+
+    void loadMine()
       .then((fetched) => {
-        if (disposed || !props.open || mineController !== controller) return;
+        if (disposed || !props.open || seq !== openRefreshSeq) return;
         setMineView(fetched);
         props.onMineUpdated?.(fetched);
         setMineOpenState("ready");
         const resumed = pendingClaimFromMine(fetched);
-        if (resumed) {
+        if (resumed && !session.isObservedExpired(resumed.tld, resumed.requestId)) {
           abortAllQuotes();
           session.resumePending(resumed, props.tlds);
           return;
@@ -656,7 +714,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         }
       })
       .catch((error: unknown) => {
-        if (disposed || !props.open || mineController !== controller) return;
+        if (disposed || !props.open || seq !== openRefreshSeq) return;
         if (error instanceof MemberNamesError && error.code === "aborted") return;
         // Fail closed: never allow submission against a stale mine snapshot.
         setMineOpenState("failed");
@@ -667,6 +725,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     () => props.open,
     (open) => {
       if (!open) {
+        openRefreshSeq += 1;
         abortAllQuotes();
         mineController?.abort();
         mineController = undefined;
@@ -700,7 +759,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         setSelectedTld(pickDefaultWireTld());
       }
 
-      // Read /mine on every sheet opening before a new claim can be submitted.
+      // Read /mine (via page's serialized refresh() when mounted) on every sheet opening.
       refreshMineForOpen();
     },
   );
@@ -758,7 +817,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const handleRetryAfterFailure = () => {
     session.resetTerminal();
-    if (mineOpenState() !== "ready" || pendingClaimFromMine(untrack(mineView)) !== null) {
+    const pending = pendingClaimFromMine(untrack(mineView));
+    const stillPending = pending !== null && !session.isObservedExpired(pending.tld, pending.requestId);
+    if (mineOpenState() !== "ready" || stillPending) {
       refreshMineForOpen();
       return;
     }
