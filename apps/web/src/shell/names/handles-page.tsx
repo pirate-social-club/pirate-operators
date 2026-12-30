@@ -8,6 +8,7 @@ import {
   consumedClaimsFromMine,
   createMemberClaimSession,
   needsIndexCatchUp,
+  pendingForSession,
   type MemberNamesSnapshot,
   type RefreshMemberNames,
 } from "./claim-handle-flow.tsx";
@@ -227,13 +228,8 @@ export function HandlesPage(props: HandlesPageProps) {
               if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
-          // A lost submission still owns its TLD before it has a request ID.
-          // Only an idle session can pick up a pending claim from another TLD.
-          const activeTld = claimSession.isActive() ? untrack(claimSession.activeDisplay)?.tld : undefined;
-          const pending = activeTld ? claimForTld(mine, activeTld) : pendingClaimFromMine(mine);
-          if (pending?.state === "pending" && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
-            claimSession.resumePending(pending, tldsView.tlds);
-          }
+          const pending = pendingForSession(claimSession, mine, untrack(claimOpen));
+          if (pending) claimSession.resumePending(pending, tldsView.tlds);
         }
       } catch (error: unknown) {
         failed = true;

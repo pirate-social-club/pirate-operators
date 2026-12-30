@@ -4029,35 +4029,56 @@ describe("HandlesPage", () => {
     expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
   });
 
-  test.each(["consumed", "absent"] as const)(
+  test.each(["consumed", "absent", "refused", "refused-pending"] as const)(
     "a pending first TLD cannot interrupt recovery of the selected second TLD (%s)",
     async (outcome) => {
       vi.useFakeTimers();
       const tlds = ["harbor", "lights"].map((tld, order) => ({ tld, order, claimsEnabled: true }));
       const second = makeClaim({ tld: "lights", requestId: "0x" + "78".repeat(32), state: "consumed" });
+      const refused = outcome === "refused" || outcome === "refused-pending";
+      const superseded = makeClaim({ tld: "lights", requestId: "0x" + "89".repeat(32), state: "superseded" });
+      let releaseHoldings: (() => void) | undefined;
       let posts = 0;
       const settled = () => posts > 1 || (posts === 1 && outcome === "consumed");
       let recoveryReads = 0;
+      let holdingsReads = 0;
       const { fetchMock, requests } = createTransport((req) => {
         const [path, query] = req.url.split("?");
         if (path.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (path.endsWith("/mine")) {
-          const first = posts && ++recoveryReads === 1
+          const catchUpPending = outcome === "refused-pending" && holdingsReads >= 2;
+          const first = catchUpPending || (posts && ++recoveryReads === 1)
             ? makeClaim({ transactionHash: null })
             : makeClaim({ state: "superseded" });
+          const selected = settled() ? second : refused && posts ? superseded : null;
           return jsonResponse({
             schema: "pirate.v4-name-mine/1",
             tld: "harbor",
             claim: first,
-            tlds: [{ ...tlds[0], claim: first }, { ...tlds[1], claim: settled() ? second : null }],
+            tlds: [{ ...tlds[0], claim: first }, { ...tlds[1], claim: selected }],
           });
         }
         if (path.endsWith("/holdings")) {
+          holdingsReads += 1;
+          if (outcome === "refused-pending" && holdingsReads === 2) {
+            return jsonResponse(makeHoldings([], { indexUpToDate: false }));
+          }
+          if (refused && posts === 1 && !releaseHoldings) {
+            return new Promise<Response>((resolve) => {
+              releaseHoldings = () => resolve(jsonResponse(makeHoldings([], { indexUpToDate: false })));
+            });
+          }
           return jsonResponse(makeHoldings(settled() ? [makeHolding({ tld: "lights" })] : []));
         }
-        if (path.endsWith("/quote")) return jsonResponse(makeQuote({ tld: new URLSearchParams(query).get("tld")! }));
+        if (path.endsWith("/quote")) {
+          const tld = new URLSearchParams(query).get("tld")!;
+          return jsonResponse(makeQuote({ tld, royaltyBps: posts ? 600 : 500 }));
+        }
         if (path.endsWith("/claims")) {
-          if (++posts === 1) throw new TypeError("lost reply on second TLD");
+          if (++posts === 1) {
+            if (refused) return jsonResponse({ error: "policy_changed" }, 409);
+            throw new TypeError("lost reply on second TLD");
+          }
           return jsonResponse(second);
         }
         if (path.endsWith("/resume")) return jsonResponse({ error: "policy_changed" }, 409);
@@ -4080,8 +4101,39 @@ describe("HandlesPage", () => {
       expect(choices[0].checked).toBe(true);
       choices[1].click();
       flush();
+      if (outcome === "refused-pending") {
+        // A returns as unsigned during catch-up, before the member submits B.
+        await vi.advanceTimersByTimeAsync(2500);
+        flush();
+        expect(holdingsReads).toBeGreaterThanOrEqual(3);
+        expect(requests.filter((r) => r.url.includes("/resume"))).toHaveLength(0);
+        expect(document.body.querySelectorAll<HTMLInputElement>("input[type='radio']")[1]?.checked).toBe(true);
+        expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false);
+      }
       buttonByText(document.body, nameText("claim", {}, "en"))!.click();
       flush();
+      if (refused) {
+        // /mine settles first. Then holdings arrives behind the index and triggers another refresh.
+        await vi.advanceTimersByTimeAsync(10);
+        flush();
+        expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+        releaseHoldings!();
+        await vi.advanceTimersByTimeAsync(3000);
+        flush();
+        expect(requests.filter((r) => r.url.includes("/resume"))).toHaveLength(0);
+        expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+        const quotes = () => requests.filter((r) => r.url.includes("/quote?tld=lights&"));
+        expect(quotes()).toHaveLength(1);
+        buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+        flush();
+        await vi.advanceTimersByTimeAsync(3000);
+        flush();
+        expect(document.body.querySelectorAll<HTMLInputElement>("input[type='radio']")[1]?.checked).toBe(true);
+        expect(quotes()).toHaveLength(2);
+        expect(posts).toBe(1);
+        buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+        flush();
+      }
       await vi.advanceTimersByTimeAsync(5000);
       flush();
       const submissions = requests.filter((r) => r.url.endsWith("/claims"));
@@ -4089,6 +4141,12 @@ describe("HandlesPage", () => {
       expect(requests.filter((r) => r.url.includes("/resume"))).toHaveLength(0);
       expect(submissions).toHaveLength(outcome === "consumed" ? 1 : 2);
       if (outcome === "absent") expect(submissions[1].body).toEqual(submissions[0].body);
+      if (refused) {
+        expect(submissions[1].body).toMatchObject({ tld: "lights", label: "nightowl", maxRoyaltyBps: 600 });
+        const keys = submissions.map((r) => (r.body as { idempotencyKey: string }).idempotencyKey);
+        expect(keys[1]).toBeTruthy();
+        expect(keys[1]).not.toBe(keys[0]);
+      }
       expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
       expect(document.body.textContent).toContain("nightowl.lights");
     },

@@ -37,12 +37,26 @@ export interface MemberClaimSession {
   readonly phase: () => ClaimPhase;
   readonly activeDisplay: () => ActiveClaimDisplay | null;
   readonly isActive: () => boolean;
+  /** The member's choice lasts until the sheet closes, including failure and retry. */
+  explicitTld?: string;
   readonly isObservedExpired: (tld: string, requestId: string) => boolean;
   submit(input: SubmitFreeClaimInput, displayLabel: string, priorRequestId?: string | null): void;
   resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
   observeMine?(mine: MemberNameMineView | null): void;
   resetTerminal(): void;
   dispose(): void;
+}
+
+/** The page and sheet must agree on which pending request can take over the form. */
+export function pendingForSession(
+  session: MemberClaimSession,
+  mine: MemberNameMineView | null | undefined,
+  sheetOpen: boolean,
+) {
+  const displayed = session.isActive() || sheetOpen ? untrack(session.activeDisplay) : null;
+  const tld = displayed?.tld ?? session.explicitTld;
+  const claim = tld ? claimForTld(mine, tld) : pendingClaimFromMine(mine);
+  return claim?.state === "pending" && !session.isObservedExpired(claim.tld, claim.requestId) ? claim : null;
 }
 
 export interface MemberClaimSessionOptions {
@@ -1078,7 +1092,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
 
   let disposed = false;
-  let userPickedTld = false;
   let currentTypedLabel = "";
   let openRefreshSeq = 0;
   let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1152,7 +1165,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
-    if (userPickedTld) return;
+    if (session.explicitTld) return;
     const currentTld = untrack(selectedTld);
     // Stay until this TLD has answered: the fastest answer must not move the choice.
     const current = nextStates[currentTld]?.answer.kind;
@@ -1259,14 +1272,14 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         setMineView(fetched);
         props.onMineUpdated?.(fetched);
         setMineOpenState("ready");
-        const resumed = pendingClaimFromMine(fetched);
-        if (resumed && !session.isObservedExpired(resumed.tld, resumed.requestId)) {
+        const resumed = pendingForSession(session, fetched, props.open);
+        if (resumed) {
           abortAllQuotes();
           session.resumePending(resumed, props.tlds);
           return;
         }
-        let choice = untrack(selectedTld);
-        if (!userPickedTld) {
+        let choice = session.explicitTld;
+        if (!choice) {
           const candidates = currentTypedLabel ? [] : wireTldNames().filter(
             (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
           );
@@ -1299,12 +1312,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         mineController?.abort();
         mineController = undefined;
         setMineOpenState("loading");
+        session.explicitTld = undefined;
         if (!session.isActive()) {
           session.resetTerminal();
           currentTypedLabel = "";
           setLabel("");
           setQuoteStates({});
-          userPickedTld = false;
         }
         return;
       }
@@ -1322,17 +1335,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         currentTypedLabel = "";
         setLabel("");
         setQuoteStates({});
-        userPickedTld = false;
       }
 
       // An unsigned page snapshot can predate a supersession already seen
       // on /mine while holdings is outstanding. Revalidate before resuming.
-      const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
-      if (
-        knownPending &&
-        hasTransactionHash(knownPending) &&
-        !session.isObservedExpired(knownPending.tld, knownPending.requestId)
-      ) {
+      const knownPending = pendingForSession(session, props.mine ?? untrack(mineView), open);
+      if (knownPending && hasTransactionHash(knownPending)) {
         setMineOpenState("ready");
         session.resumePending(knownPending, props.tlds);
         return;
@@ -1350,7 +1358,6 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
-    userPickedTld = false;
     currentTypedLabel = next;
     setLabel(next);
     if (mineOpenState() === "ready") {
@@ -1359,8 +1366,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const handleTldSelect = (displayTld: string) => {
-    userPickedTld = true;
-    setSelectedTld(wireTldOf(props.tlds, displayTld));
+    session.explicitTld = wireTldOf(props.tlds, displayTld);
+    setSelectedTld(session.explicitTld);
   };
 
   const handleRetryCheck = () => {
@@ -1384,6 +1391,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     const priorRequestId =
       existing?.state === "expired-unconsumed" || existing?.state === "superseded" ? existing.requestId : null;
 
+    session.explicitTld = wireTld;
     abortAllQuotes();
     session.submit(
       {
@@ -1403,11 +1411,13 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const handleRetryAfterFailure = () => {
     const previous = session.activeDisplay();
     session.resetTerminal();
-    if (previous && claimForTld(untrack(mineView), previous.tld)?.state === "superseded") {
-      currentTypedLabel = previous.label;
-      setLabel(previous.label);
+    if (previous) {
+      session.explicitTld = previous.tld;
       setSelectedTld(previous.tld);
-      userPickedTld = true;
+      if (claimForTld(untrack(mineView), previous.tld)?.state === "superseded") {
+        currentTypedLabel = previous.label;
+        setLabel(previous.label);
+      }
     }
     // /mine may have settled before the rest of the page snapshot. Never
     // re-enable a stale quote while the current account claim is unknown.
