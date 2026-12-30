@@ -52,6 +52,7 @@ interface RpcProxyController {
   url: string;
   sentRawTxs: Hex[];
   blockSendRaw: boolean;
+  failAllRpc?: boolean;
   failReceiptAndTxForHash: Hex | null;
   onGetTransactionCount?: () => Promise<void>;
   onSendRawTransaction?: () => Promise<void>;
@@ -72,6 +73,13 @@ async function startRpcProxy(upstreamUrl: string): Promise<RpcProxyController> {
   };
 
   const handleOne = async (payload: { id?: unknown; method?: string; params?: unknown[] }) => {
+    if (controller.failAllRpc) {
+      return {
+        jsonrpc: "2.0",
+        id: payload.id ?? null,
+        error: { code: -32000, message: "simulated full rpc outage" },
+      };
+    }
     const method = payload.method;
     const params = Array.isArray(payload.params) ? payload.params : [];
     if (method === "eth_getTransactionCount" && controller.onGetTransactionCount) {
@@ -3035,7 +3043,7 @@ test(
 
 
 test(
-  "Claim recovery no-replacement & /mine superseded: 409 policy_changed + /mine superseded + fresh key B, replay A never drives unsigned B, 1-claim budget_exhausted, authority/scope stays pending, signed/consumed wins over superseded, and mined 0x0 revert never replaces",
+  "Claim recovery no-replacement & /mine superseded: 409 policy_changed + /mine superseded + fresh key B, replay A never drives unsigned B, 1-claim budget_exhausted, authority/scope stays pending, and signed/consumed wins over superseded",
   { timeout: 120_000 },
   async () => {
     const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
@@ -3526,6 +3534,675 @@ test(
           headers: { authorization: `Bearer ${await tokenFor("nr-member-f", memberF.address)}` },
         })).json()) as PirateNameMineView;
         assert.equal(mineConsumedF.claim?.state, "consumed", "consumed claim must never become superseded after policy bump");
+      } finally {
+        await server.close();
+      }
+    } finally {
+      await rpcProxy.close();
+      await stack.dispose();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "Claim recovery R10 regression: held-proof commit ownership race (only B commits & sends), held /mine refresh across B signing returns B, transient RPC outage preserves unsigned pending + recovers, and changed scope hash returns 409 policy_changed",
+  { timeout: 120_000 },
+  async () => {
+    const tmpBase = process.env.TMPDIR ?? "/media/t42/codedrive/Code/pirate-scratch/tmp";
+    mkdirSync(tmpBase, { recursive: true });
+    const tmpDir = mkdtempSync(join(tmpBase, "pirate-claim-recovery-r10-"));
+    const sqlitePath = join(tmpDir, "claims.sqlite");
+    const stack = await startLocalV4Stack();
+    const rpcProxy = await startRpcProxy(stack.rpcUrl);
+    const communityId = keccak256(stringToHex("recovery-e2e-r10-community"));
+    const { authConfig, tokenFor } = makeTestAuthHelper(communityId, "pirate-claim-recovery:r10");
+    const memberA = privateKeyToAccount(`0x${"1a".repeat(32)}`);
+    const memberB = privateKeyToAccount(`0x${"2b".repeat(32)}`);
+    const memberC = privateKeyToAccount(`0x${"3c".repeat(32)}`);
+    const memberD = privateKeyToAccount(`0x${"4d".repeat(32)}`);
+    const memberE = privateKeyToAccount(`0x${"5e".repeat(32)}`);
+    const memberF = privateKeyToAccount(`0x${"6f".repeat(32)}`);
+    const memberG = privateKeyToAccount(`0x${"70".repeat(32)}`);
+
+    const localChain = defineChain({
+      id: 31337,
+      name: "pirate-v4-local",
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: { default: { http: [stack.rpcUrl] } },
+    });
+    const adminWallet = createWalletClient({
+      chain: localChain,
+      account: stack.accounts.admin,
+      transport: http(stack.rpcUrl),
+    });
+
+    try {
+      const tld1 = await stack.admitTld({ tld: "testtld", authTag: "r10-tld1", scopeTag: "r10-scope1", communityId });
+      const tld2 = await stack.admitTld({ tld: "secondtld", authTag: "r10-tld2", scopeTag: "r10-scope2", communityId });
+      const tld3 = await stack.admitTld({ tld: "thirdtld", authTag: "r10-tld3", scopeTag: "r10-scope3", communityId });
+
+      let onVerifyScopeTld1: (() => Promise<void>) | undefined;
+      const makeProofs = (authHash: Hex, evidenceHash: Hex, isTld1 = false): V4ScopeProofPort => ({
+        async verifyNamespace() {
+          return { namespaceAuthorizationHash: authHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+        async verifyScope() {
+          if (isTld1 && onVerifyScopeTld1) {
+            await onVerifyScopeTld1();
+          }
+          return { evidenceHash, validUntil: (await stack.currentNow()) + 7200n, finish: async () => {} };
+        },
+      });
+      const proofsByTld: Record<string, V4ScopeProofPort> = {
+        testtld: makeProofs(tld1.scopeAuth.namespaceAuthorizationHash, tld1.scopeAuth.evidenceHash, true),
+        secondtld: makeProofs(tld2.scopeAuth.namespaceAuthorizationHash, tld2.scopeAuth.evidenceHash, false),
+        thirdtld: makeProofs(tld3.scopeAuth.namespaceAuthorizationHash, tld3.scopeAuth.evidenceHash, false),
+      };
+      const sourceOptions = async () => {
+        const base = await stack.sourceOptions();
+        return { ...base, rpcUrl: rpcProxy.url, maxAgeSeconds: 5400 };
+      };
+
+      let failNextGrant = false;
+      const server = await startPirateNameClaimServer({
+        config: {
+          host: "127.0.0.1",
+          port: 0,
+          tld: "testtld",
+          tlds: [
+            {
+              tld: "testtld",
+              authorization: tld1.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r10-bucket-tld1")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+            {
+              tld: "secondtld",
+              authorization: tld2.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r10-bucket-tld2")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+            {
+              tld: "thirdtld",
+              authorization: tld3.scopeAuth,
+              claimsEnabled: true,
+              gas: {
+                gasLimit: 800_000n,
+                maxFeePerGas: 2_000_000_000n,
+                maxPriorityFeePerGas: 1_000_000_000n,
+                budgetBucket: keccak256(stringToHex("r10-bucket-tld3")),
+                budgetLimitWei: 50_000_000_000_000_000n,
+              },
+            },
+          ],
+          sqlitePath,
+          rpcUrl: rpcProxy.url,
+          source: stack.source,
+          expectedSourceSha256: stack.expectedSourceSha256,
+          maxSourceAgeSeconds: 900,
+          authorization: tld1.scopeAuth,
+          timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+          gas: {
+            gasLimit: 800_000n,
+            maxFeePerGas: 2_000_000_000n,
+            maxPriorityFeePerGas: 1_000_000_000n,
+            budgetBucket: keccak256(stringToHex("r10-bucket-tld1")),
+            budgetLimitWei: 50_000_000_000_000_000n,
+          },
+          auth: authConfig,
+          suggestMaxAttempts: 8,
+        },
+        proofsByTld,
+        sourceOptions,
+        signGrant: async (typedData) => {
+          if (failNextGrant) {
+            failNextGrant = false;
+            throw new Error("simulated grant outage");
+          }
+          return stack.accounts.grantSigner.signTypedData(typedData as never);
+        },
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) => (await stack.accounts.submitter.signTransaction(tx)) as `0x02${string}`,
+        afterBroadcast: async () => {
+          await stack.settle();
+        },
+        startIndexerOnLaunch: false,
+        startRecoveryOnLaunch: false,
+        indexerIntervalSeconds: 0,
+      });
+
+      try {
+        // --- (1) Held-proof commit ownership race: A is held in its 4th (pre-commit) verifyScope AFTER
+        //     grant & submitter tx are signed in memory; policy bumps and B wins the SQLite reservation;
+        //     A's SQLite commit rolls back via atomic ownership guard -> ONLY B commits and sends! ---
+        failNextGrant = true;
+        const initA = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-a", memberA.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-race-key-a-00001",
+            tld: "testtld",
+            label: "race1010",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initA.status, 503);
+        const reqIdA = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='race1010'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        rpcProxy.resetLog();
+        let verifyScopeCount = 0;
+        let markAHeld!: () => void;
+        const aHeldPromise = new Promise<void>((resolve) => {
+          markAHeld = resolve;
+        });
+        let releaseA!: () => void;
+        const releaseAPromise = new Promise<void>((resolve) => {
+          releaseA = resolve;
+        });
+        onVerifyScopeTld1 = async () => {
+          verifyScopeCount += 1;
+          // 1: initial assertPreCommitEligible, 2: beforeSign in #ensureGrant,
+          // 3: beforeSign in #ensureSignedTx, 4: beforeCommit in #ensureSignedTx (AFTER signSubmitterTx!).
+          if (verifyScopeCount === 4) {
+            onVerifyScopeTld1 = undefined;
+            markAHeld();
+            await releaseAPromise;
+          }
+        };
+
+        const resumeAPromise = fetch(`${server.url}/api/pirate-names/claims/${reqIdA}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-a", memberA.address)}` },
+        });
+        await aHeldPromise;
+
+        // While A is held in its final pre-commit proof (holding the submitter lock with an in-memory signed tx):
+        // bump policy on testtld and submit fresh key B, which wins the SQLite reservation BEFORE the submitter lock!
+        const bumpRaceTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated101", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpRaceTx });
+        await stack.settle();
+
+        const claimBPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-a", memberA.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-race-key-b-00002",
+            tld: "testtld",
+            label: "race1010",
+            selectAsPrimary: false,
+          }),
+        });
+        // Wait until B has committed its SQLite reservation (superseding A in pirate_v4_active_slots).
+        const reqIdB = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare("SELECT request_id FROM pirate_v4_active_slots WHERE label='race1010'")
+              .get() as { request_id: Hex } | undefined;
+            return row && row.request_id !== reqIdA ? row.request_id : null;
+          } finally {
+            ro.close();
+          }
+        });
+
+        // Release A's held proof -> A attempts SQLite tx+nonce commit, atomic gOwner guard rolls back A!
+        releaseA();
+        const [resumeARes, claimBRes] = await Promise.all([resumeAPromise, claimBPromise]);
+        assert.equal(resumeARes.status, 409, "superseded A must fail commit via atomic ownership guard with 409");
+        assert.equal(((await resumeARes.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(claimBRes.status, 200, "winning B must complete cleanly after A rolls back");
+        const viewB = (await claimBRes.json()) as PirateClaimView;
+        assert.equal(viewB.requestId, reqIdB);
+        assert.equal(viewB.state, "consumed");
+        assert.equal(rpcProxy.sentRawTxs.length, 1, "ONLY B may broadcast; A's in-memory signature must never be sent");
+
+        const raceDbState = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const aArtifacts = (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE request_id=?").get(reqIdA) as { n: number }
+            ).n;
+            const bTxArtifacts = (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_claim_artifacts WHERE request_id=? AND kind='transaction'").get(reqIdB) as { n: number }
+            ).n;
+            const aNonces = (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_active_nonces WHERE request_id=?").get(reqIdA) as { n: number }
+            ).n;
+            return { aArtifacts, bTxArtifacts, aNonces };
+          } finally {
+            ro.close();
+          }
+        })();
+        assert.equal(raceDbState.aArtifacts, 0, "superseded A must leave zero durable grant or transaction artifacts");
+        assert.equal(raceDbState.aNonces, 0, "superseded A must acquire zero active nonces");
+        assert.equal(raceDbState.bTxArtifacts, 1, "winning B must have its committed transaction artifact");
+
+        // --- (2) Held /mine refresh across B signing: /mine sees account pointer change, rereads, and returns B ---
+        failNextGrant = true;
+        const initMineA = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-mine-key-a-00001",
+            tld: "testtld",
+            label: "mineread10",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initMineA.status, 503);
+
+        const bumpMineTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated102", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpMineTx });
+        await stack.settle();
+
+        let markMineHeld!: () => void;
+        const mineHeldPromise = new Promise<void>((resolve) => {
+          markMineHeld = resolve;
+        });
+        let releaseMine!: () => void;
+        const releaseMinePromise = new Promise<void>((resolve) => {
+          releaseMine = resolve;
+        });
+        onVerifyScopeTld1 = async () => {
+          onVerifyScopeTld1 = undefined;
+          markMineHeld();
+          await releaseMinePromise;
+        };
+
+        const mineRacePromise = fetch(`${server.url}/api/pirate-names/mine?tld=testtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-b", memberB.address)}` },
+        });
+        await mineHeldPromise;
+
+        // While /mine is held proving A superseded, B reserves, signs, and consumes on testtld!
+        const mineWinnerRes = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-b", memberB.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-mine-key-b-00002",
+            tld: "testtld",
+            label: "mineread10",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(mineWinnerRes.status, 200);
+        const mineWinnerView = (await mineWinnerRes.json()) as PirateClaimView;
+        assert.equal(mineWinnerView.state, "consumed");
+
+        releaseMine();
+        const mineRaceRes = await mineRacePromise;
+        assert.equal(mineRaceRes.status, 200);
+        const mineRaceBody = (await mineRaceRes.json()) as PirateNameMineView;
+        assert.equal(
+          mineRaceBody.claim?.requestId,
+          mineWinnerView.requestId,
+          "/mine held across B signing must reread and return winning B (never stale superseded A)",
+        );
+        assert.equal(mineRaceBody.claim?.state, "consumed");
+
+        // --- (3) Transient RPC outage in /mine preserves authorized unsigned pending row without claiming superseded,
+        //     keeps combined /mine working, and recovers once RPC returns ---
+        failNextGrant = true;
+        const initRpcC = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-c", memberC.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-rpc-outage-c-001",
+            tld: "secondtld",
+            label: "rpcout103",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initRpcC.status, 503);
+
+        rpcProxy.failAllRpc = true;
+        try {
+          const mineDuringOutage = await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+            headers: { authorization: `Bearer ${await tokenFor("r10-member-c", memberC.address)}` },
+          });
+          assert.equal(mineDuringOutage.status, 200, "transient RPC outage must preserve unsigned pending /mine view");
+          const outageBody = (await mineDuringOutage.json()) as PirateNameMineView;
+          assert.equal(outageBody.claim?.state, "pending", "outage fallback must stay pending (never superseded)");
+          assert.equal(outageBody.claim?.label, "rpcout103");
+
+          const combinedDuringOutage = await fetch(`${server.url}/api/pirate-names/mine`, {
+            headers: { authorization: `Bearer ${await tokenFor("r10-member-c", memberC.address)}` },
+          });
+          assert.equal(combinedDuringOutage.status, 200, "combined /mine must stay up during transient RPC outage");
+        } finally {
+          rpcProxy.failAllRpc = false;
+        }
+
+        // After RPC recovers and policy bumps on secondtld, /mine recovers and proves superseded!
+        const bumpSecondTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld2.namespaceId, [{ label: "unrelated103", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpSecondTx });
+        await stack.settle();
+
+        const mineAfterRecovery = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=secondtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-c", memberC.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineAfterRecovery.claim?.state, "superseded", "/mine must recover and prove superseded after RPC returns");
+
+        // --- (4) Changed on-chain scopeAuthorizationHash: /mine stays pending (blocking), and both unsigned
+        //     retry routes positively verify the scope hash change and return 409 policy_changed (not 503 source_mismatch) ---
+        failNextGrant = true;
+        const initScopeD = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-d", memberD.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-scope-hash-d-001",
+            tld: "thirdtld",
+            label: "scopehash4",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initScopeD.status, 503);
+        const reqIdD = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='scopehash4'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        // Replace scope on thirdtld with a DIFFERENT evidenceHash (changing scopeAuthorizationHash on-chain!).
+        const replacedScopeAuth = {
+          ...tld3.scopeAuth,
+          evidenceHash: keccak256(stringToHex("r10-replaced-scope-evidence-hash")),
+        };
+        await stack.writeReg(0, "authorizeScope", [
+          replacedScopeAuth,
+          stack.accounts.submitter.address,
+          stack.accounts.grantSigner.address,
+          1_000_000n,
+          1n,
+        ]);
+        await stack.settle();
+
+        const mineScopeChanged = (await (await fetch(`${server.url}/api/pirate-names/mine?tld=thirdtld`, {
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-d", memberD.address)}` },
+        })).json()) as PirateNameMineView;
+        assert.equal(mineScopeChanged.claim?.state, "pending", "changed scope hash must stay pending on /mine (never superseded)");
+
+        rpcProxy.resetLog();
+        const retryOrdinaryScopeD = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-d", memberD.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-scope-hash-d-001",
+            tld: "thirdtld",
+            label: "scopehash4",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(retryOrdinaryScopeD.status, 409, "changed scope hash on ordinary retry must return 409 policy_changed");
+        assert.equal(((await retryOrdinaryScopeD.json()) as { error?: string }).error, "policy_changed");
+
+        const resumeScopeD = await fetch(`${server.url}/api/pirate-names/claims/${reqIdD}/resume?tld=thirdtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-d", memberD.address)}` },
+        });
+        assert.equal(resumeScopeD.status, 409, "changed scope hash on resume must return 409 policy_changed");
+        assert.equal(((await resumeScopeD.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(rpcProxy.sentRawTxs.length, 0);
+
+        // --- (5) Account-only takeover (same account, DIFFERENT label) + stale /resume refuses 409 without driving B ---
+        failNextGrant = true;
+        const initAcctOld = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-e", memberE.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-acct-old-e-00001",
+            tld: "testtld",
+            label: "acctold105",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initAcctOld.status, 503);
+        const reqIdAcctOld = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='acctold105'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        rpcProxy.resetLog();
+        let acctVerifyCount = 0;
+        let markAcctOldHeld!: () => void;
+        const acctOldHeldPromise = new Promise<void>((resolve) => {
+          markAcctOldHeld = resolve;
+        });
+        let releaseAcctOld!: () => void;
+        const releaseAcctOldPromise = new Promise<void>((resolve) => {
+          releaseAcctOld = resolve;
+        });
+        onVerifyScopeTld1 = async () => {
+          acctVerifyCount += 1;
+          if (acctVerifyCount === 4) {
+            onVerifyScopeTld1 = undefined;
+            markAcctOldHeld();
+            await releaseAcctOldPromise;
+          }
+        };
+        const resumeAcctOldPromise = fetch(`${server.url}/api/pirate-names/claims/${reqIdAcctOld}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-e", memberE.address)}` },
+        });
+        await acctOldHeldPromise;
+
+        const bumpAcctTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated105", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpAcctTx });
+        await stack.settle();
+
+        const acctNewPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-e", memberE.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-acct-new-e-00002",
+            tld: "testtld",
+            label: "acctnew105",
+            selectAsPrimary: false,
+          }),
+        });
+        const reqIdAcctNew = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare("SELECT request_id FROM pirate_v4_subject_claims WHERE subject_id='community-test:r10-member-e'")
+              .get() as { request_id: Hex } | undefined;
+            return row && row.request_id !== reqIdAcctOld ? row.request_id : null;
+          } finally {
+            ro.close();
+          }
+        });
+        releaseAcctOld();
+        const [resumeAcctOldRes, acctNewRes] = await Promise.all([resumeAcctOldPromise, acctNewPromise]);
+        assert.equal(resumeAcctOldRes.status, 409, "account-only takeover must roll back losing A at commit");
+        assert.equal(((await resumeAcctOldRes.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(acctNewRes.status, 200);
+        const acctNewView = (await acctNewRes.json()) as PirateClaimView;
+        assert.equal(acctNewView.requestId, reqIdAcctNew);
+        assert.equal(acctNewView.state, "consumed");
+        assert.equal(rpcProxy.sentRawTxs.length, 1, "only winning acctnew105 may broadcast");
+
+        // Stale /resume on unsigned acctold105 after account-only takeover returns 409 policy_changed!
+        const staleResumeAcctOld = await fetch(`${server.url}/api/pirate-names/claims/${reqIdAcctOld}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-e", memberE.address)}` },
+        });
+        assert.equal(staleResumeAcctOld.status, 409, "stale /resume after account-only takeover must refuse 409");
+        assert.equal(((await staleResumeAcctOld.json()) as { error?: string }).error, "policy_changed");
+
+        // --- (6) Slot-only takeover (DIFFERENT member, SAME label) + stale /resume preserves 409 name_taken ---
+        failNextGrant = true;
+        const initSlotF = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-f", memberF.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-slot-old-f-00001",
+            tld: "testtld",
+            label: "slotrace106",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initSlotF.status, 503);
+        const reqIdSlotF = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='slotrace106'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+
+        rpcProxy.resetLog();
+        let slotVerifyCount = 0;
+        let markSlotFHeld!: () => void;
+        const slotFHeldPromise = new Promise<void>((resolve) => {
+          markSlotFHeld = resolve;
+        });
+        let releaseSlotF!: () => void;
+        const releaseSlotFPromise = new Promise<void>((resolve) => {
+          releaseSlotF = resolve;
+        });
+        onVerifyScopeTld1 = async () => {
+          slotVerifyCount += 1;
+          if (slotVerifyCount === 4) {
+            onVerifyScopeTld1 = undefined;
+            markSlotFHeld();
+            await releaseSlotFPromise;
+          }
+        };
+        const resumeSlotFPromise = fetch(`${server.url}/api/pirate-names/claims/${reqIdSlotF}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-f", memberF.address)}` },
+        });
+        await slotFHeldPromise;
+
+        const bumpSlotTx = await adminWallet.writeContract({
+          address: stack.source.registry,
+          abi: sharedRegistryV4Abi,
+          functionName: "setPremiumPrices",
+          args: [tld1.namespaceId, [{ label: "unrelated106", primaryPrice: NOT_FOR_SALE, annualRenewalPrice: 100_000n }]],
+        });
+        await stack.publicClient.waitForTransactionReceipt({ hash: bumpSlotTx });
+        await stack.settle();
+
+        // Different member G takes over the SAME label slot while F is held!
+        const slotGPromise = fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("r10-member-g", memberG.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r10-slot-win-g-00002",
+            tld: "testtld",
+            label: "slotrace106",
+            selectAsPrimary: false,
+          }),
+        });
+        const reqIdSlotG = await waitFor(async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const row = ro
+              .prepare("SELECT request_id FROM pirate_v4_active_slots WHERE label='slotrace106'")
+              .get() as { request_id: Hex } | undefined;
+            return row && row.request_id !== reqIdSlotF ? row.request_id : null;
+          } finally {
+            ro.close();
+          }
+        });
+        releaseSlotF();
+        const [resumeSlotFRes, slotGRes] = await Promise.all([resumeSlotFPromise, slotGPromise]);
+        assert.equal(resumeSlotFRes.status, 409, "slot-only takeover must roll back losing F at commit");
+        assert.equal(((await resumeSlotFRes.json()) as { error?: string }).error, "policy_changed");
+        assert.equal(slotGRes.status, 200);
+        const slotGView = (await slotGRes.json()) as PirateClaimView;
+        assert.equal(slotGView.requestId, reqIdSlotG);
+        assert.equal(slotGView.state, "consumed");
+        assert.equal(rpcProxy.sentRawTxs.length, 1, "only winning member G may broadcast slotrace106");
+
+        // Stale /resume on unsigned F after slot takeover by different member G preserves specific 409 name_taken!
+        const staleResumeSlotF = await fetch(`${server.url}/api/pirate-names/claims/${reqIdSlotF}/resume?tld=testtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("r10-member-f", memberF.address)}` },
+        });
+        assert.equal(staleResumeSlotF.status, 409, "stale /resume after different-member slot takeover must refuse 409");
+        assert.equal(((await staleResumeSlotF.json()) as { error?: string }).error, "name_taken");
       } finally {
         await server.close();
       }

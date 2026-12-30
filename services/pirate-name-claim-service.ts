@@ -1643,18 +1643,15 @@ export class PirateNameClaimService {
         prepared: priorEnv.prepared,
         signed: priorSigned,
       });
-      let nonceReleaseReason: "expired_unconsumed" | "policy_revision_superseded" = "expired_unconsumed";
       if (priorRec.state === "pending") {
-        const supersededChild = await this.#findPolicySupersededChild(priorNonce.request_id);
-        if (!supersededChild) {
-          throw new PirateClaimServiceError(
-            "service_unavailable",
-            503,
-            "submitter nonce is still reserved by an active pending claim",
-          );
-        }
-        nonceReleaseReason = "policy_revision_superseded";
+        // A signed pending nonce stays reserved until canonical expiry or confirmation.
+        throw new PirateClaimServiceError(
+          "service_unavailable",
+          503,
+          "submitter nonce is still reserved by an active pending claim",
+        );
       }
+      const nonceReleaseReason = "expired_unconsumed" as const;
       if (priorRec.state === "consumed") {
         throw new PirateClaimServiceError(
           "service_unavailable",
@@ -1818,11 +1815,14 @@ export class PirateNameClaimService {
       );
     }
 
-    // Atomic nonce + live TLD commitment-boundary CAS guards inside the SAME SQLite BEGIN IMMEDIATE
-    // batch as `writeClaimsEnabledWithAudit`: rolls back artifact + active nonce + release if active
-    // nonce did not land on this request/tx OR if the TLD was closed, retired, or re-enrolled!
+    // Atomic nonce + live TLD + active slot/subject/recipient ownership commitment-boundary CAS guards
+    // inside the SAME SQLite BEGIN IMMEDIATE batch as `writeClaimsEnabledWithAudit` and `#persistOriginal`:
+    // rolls back grant + transaction + active nonce + release if active nonce did not land, if the TLD
+    // was closed/retired/re-enrolled, OR if this request no longer owns its slot, subject, and recipient!
     const gTld = guardId();
+    const gOwner = guardId();
     const nsLower = this.namespaceId.toLowerCase();
+    const recipientLower = getAddress(row.recipient).toLowerCase();
     stmts.push(
       this.config.db
         .prepare(
@@ -1840,13 +1840,28 @@ export class PirateNameClaimService {
       this.config.db
         .prepare(
           `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, CASE WHEN
+             EXISTS(SELECT 1 FROM pirate_v4_active_slots WHERE namespace_id=? AND label=? AND request_id=?)
+             AND EXISTS(SELECT 1 FROM pirate_v4_subject_claims WHERE namespace_id=? AND subject_id=? AND request_id=?)
+             AND EXISTS(SELECT 1 FROM pirate_v4_recipient_claims WHERE namespace_id=? AND recipient=? AND request_id=?)
+           THEN 1 ELSE 0 END`,
+        )
+        .bind(
+          gOwner,
+          this.namespaceId, row.label, row.request_id,
+          this.namespaceId, row.subject_id, row.request_id,
+          this.namespaceId, recipientLower, row.request_id,
+        ),
+      this.config.db
+        .prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
            SELECT ?, CASE WHEN EXISTS(
              SELECT 1 FROM pirate_v4_active_nonces
              WHERE chain_id=? AND sender=? AND nonce=? AND request_id=? AND transaction_hash=? AND revision=?
            ) THEN 1 ELSE 0 END`,
         )
         .bind(gNonce, prepared.source.chainId, senderLower, nonceStr, row.request_id, verified.hash, expectedNonceRev),
-      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?)").bind(gNonce, gTld),
+      this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id IN (?,?,?)").bind(gNonce, gTld, gOwner),
     );
 
     try {
@@ -1871,6 +1886,21 @@ export class PirateNameClaimService {
           Number(latestTld.enrollment_epoch) !== expectedTldEpoch)
       ) {
         throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
+      }
+      const [latestSlot, latestSubject, latestRecipient] = await Promise.all([
+        this.#findActiveSlot(row.label),
+        this.#findSubjectClaim(row.subject_id),
+        this.#findRecipientClaim(getAddress(row.recipient)),
+      ]);
+      if (
+        !latestSlot ||
+        latestSlot.request_id !== row.request_id ||
+        !latestSubject ||
+        latestSubject.request_id !== row.request_id ||
+        !latestRecipient ||
+        latestRecipient.request_id !== row.request_id
+      ) {
+        throw new PirateClaimServiceError("policy_changed", 409, "claim was superseded before transaction commit");
       }
       throw new PirateClaimServiceError("service_unavailable", 503, "failed to persist signed transaction artifact");
     }
@@ -2044,11 +2074,50 @@ export class PirateNameClaimService {
         throw new PirateClaimServiceError(specialRefusal.reason, 409, specialRefusal.message);
       }
       const freshOpts = await this.config.sourceOptions();
-      const quoted = await quoteScopeClaim(
-        freshOpts,
-        { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
-        this.config.proofs,
-      );
+      let quoted: Awaited<ReturnType<typeof quoteScopeClaim>>;
+      try {
+        quoted = await quoteScopeClaim(
+          freshOpts,
+          { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
+          this.config.proofs,
+        );
+      } catch (quoteErr) {
+        // When a replacement scope changes the on-chain scopeAuthorizationHash (or namespace
+        // authority hash), `quoteScopeClaim` rejects with `source_mismatch` before returning.
+        // Positively verify on the authentic registry whether authority/scope actually changed
+        // (never converting generic source_mismatch or RPC failures to policy_changed).
+        if (quoteErr instanceof V4RegistryError && quoteErr.code === "source_mismatch") {
+          let verifiedChanged = false;
+          try {
+            const verifiedSource = await verifySharedSourceV4(freshOpts);
+            const [liveAuth, liveScope] = await Promise.all([
+              verifiedSource.reader.read(verifiedSource.source.registry, verifiedSource.abi, "authority", [
+                this.namespaceId,
+              ]) as Promise<{ revision: bigint; authorizationHash: Hex }>,
+              verifiedSource.reader.read(verifiedSource.source.registry, verifiedSource.abi, "scope", [
+                this.namespaceId,
+                this.config.authorization.communityId,
+              ]) as Promise<{ revision: bigint; authorizationHash: Hex }>,
+            ]);
+            verifiedChanged =
+              liveAuth.revision !== prepared.claim.authorityRevision ||
+              liveAuth.authorizationHash.toLowerCase() !==
+                this.config.authorization.namespaceAuthorizationHash.toLowerCase() ||
+              liveScope.revision !== prepared.claim.scopeRevision ||
+              liveScope.authorizationHash.toLowerCase() !== prepared.claim.scopeAuthorizationHash.toLowerCase();
+          } catch {
+            verifiedChanged = false;
+          }
+          if (verifiedChanged) {
+            throw new PirateClaimServiceError(
+              "policy_changed",
+              409,
+              "namespace policy or authority changed; cannot resume original claim",
+            );
+          }
+        }
+        throw quoteErr;
+      }
       const q = quoted.snapshot.quote;
       if (q.initialPrice === NOT_FOR_SALE) {
         throw new PirateClaimServiceError("name_reserved", 409, "label is reserved and unavailable");
@@ -2499,15 +2568,38 @@ export class PirateNameClaimService {
       throw new PirateClaimServiceError("not_found", 404, "claim request not found");
     }
     try {
-      const [slotRelease, activeSlot] = await Promise.all([
+      const [slotRelease, activeSlot, activeSubject, activeRecipient, artifacts] = await Promise.all([
         this.config.db
           .prepare("SELECT 1 AS found FROM pirate_v4_slot_releases WHERE request_id=? LIMIT 1")
           .bind(row.request_id)
           .first<{ found: number }>(),
         this.#findActiveSlot(row.label),
+        this.#findSubjectClaim(row.subject_id),
+        this.#findRecipientClaim(getAddress(row.recipient)),
+        this.#loadArtifacts(row.request_id),
       ]);
-      if (slotRelease || !activeSlot || activeSlot.request_id !== row.request_id) {
+      if (artifacts.transaction) {
         return this.reconcileClaim(row.request_id, subject);
+      }
+      const slotTaken = Boolean(slotRelease || !activeSlot || activeSlot.request_id !== row.request_id);
+      const accountTaken = Boolean(
+        !activeSubject ||
+          activeSubject.request_id !== row.request_id ||
+          !activeRecipient ||
+          activeRecipient.request_id !== row.request_id,
+      );
+      if (slotTaken || accountTaken) {
+        if (slotTaken && activeSlot && activeSlot.request_id !== row.request_id) {
+          const winnerRow = await this.#findById(activeSlot.request_id);
+          if (winnerRow && winnerRow.subject_id !== row.subject_id) {
+            throw new PirateClaimServiceError("name_taken", 409, "label was claimed by another member");
+          }
+        }
+        throw new PirateClaimServiceError(
+          "policy_changed",
+          409,
+          "claim was superseded and can no longer be resumed",
+        );
       }
       return await this.#drivePersistedClaim(row, subject.subjectId, {
         triggerContentionRecovery: true,
@@ -2780,14 +2872,56 @@ export class PirateNameClaimService {
 
   /** Prove `superseded` server-side for `/mine`: ONLY when an unsigned pending row has no
    * transaction artifact, valid unchanged authority & scope, and a strictly newer safe on-chain
-   * policy revision. Signed, consumed, expired-unconsumed, or unprovable rows never become `superseded`. */
+   * policy revision. Signed, consumed, expired-unconsumed, or unprovable rows never become `superseded`.
+   * On a transient RPC read failure during initial reconciliation of an authorized unsigned row with
+   * no durable terminal observation, preserve the honest `pending` view without masking integrity or auth errors. */
   async #resolveMineClaimView(requestId: Hex, subject: PirateClaimSubject): Promise<PirateClaimView> {
-    const view = await this.reconcileClaim(requestId, subject);
+    const row = await this.#findById(requestId);
+    const authorized =
+      row !== null &&
+      (row.subject_id === subject.subjectId || getAddress(row.recipient) === getAddress(subject.recipient));
+    if (!authorized) {
+      throw new PirateClaimServiceError("not_found", 404, "claim request not found");
+    }
+    const artifactsBefore = await this.#loadArtifacts(row.request_id);
+    let view: PirateClaimView;
+    try {
+      view = await this.reconcileClaim(requestId, subject);
+    } catch (reconcileErr) {
+      const mapped = mapError(reconcileErr);
+      const isTransientRpcRead =
+        (mapped.code === "rpc_error" || mapped.code === "stale_state") &&
+        mapped.status === 503;
+      if (isTransientRpcRead && !artifactsBefore.transaction) {
+        // Verify stored envelope digest integrity and ensure no durable stronger observation exists.
+        this.#decodeEnvelope(row);
+        const durableTerminal = await this.config.db
+          .prepare(
+            `SELECT 1 AS found FROM pirate_v4_claim_observations
+             WHERE request_id = ? AND state IN ('consumed', 'expired-unconsumed') LIMIT 1`,
+          )
+          .bind(row.request_id)
+          .first<{ found: number }>();
+        if (!durableTerminal) {
+          return {
+            schema: "pirate.v4-name-claim/1",
+            requestId: row.request_id,
+            requestHash: row.request_hash,
+            tld: row.tld,
+            label: row.label,
+            name: `${row.label}.${row.tld}`,
+            shownName: formatShownName(row.label, row.tld),
+            recipient: getAddress(row.recipient),
+            state: "pending",
+            automaticReissueAllowed: false,
+          };
+        }
+      }
+      throw reconcileErr;
+    }
     if (view.state !== "pending" || view.transactionHash !== undefined) {
       return view;
     }
-    const row = await this.#findById(requestId);
-    if (!row) return view;
     const artifacts = await this.#loadArtifacts(row.request_id);
     if (artifacts.transaction) return view;
     try {
@@ -2822,56 +2956,119 @@ export class PirateNameClaimService {
       throw new PirateClaimServiceError("unauthorized", 401, "invalid authenticated subjectId");
     }
     const recipient = requireNonzeroAddress(subject.recipient, "invalid_address");
+    const MAX_MINE_REREAD_ATTEMPTS = 3;
     try {
-      const [subjectClaim, recipientClaim] = await Promise.all([
+      for (let attempt = 0; attempt < MAX_MINE_REREAD_ATTEMPTS; attempt++) {
+        const [subjectClaim, recipientClaim] = await Promise.all([
+          this.#findSubjectClaim(subject.subjectId),
+          this.#findRecipientClaim(recipient),
+        ]);
+        const pointersStillMatch = async (candidateClaim: PirateClaimView | null): Promise<boolean> => {
+          const [curSubject, curRecipient, curArtifacts] = await Promise.all([
+            this.#findSubjectClaim(subject.subjectId),
+            this.#findRecipientClaim(recipient),
+            candidateClaim ? this.#loadArtifacts(candidateClaim.requestId) : Promise.resolve({}),
+          ]);
+          const subjectSame =
+            (subjectClaim?.request_id ?? null) === (curSubject?.request_id ?? null) &&
+            (subjectClaim?.revision ?? null) === (curSubject?.revision ?? null);
+          const recipientSame =
+            (recipientClaim?.request_id ?? null) === (curRecipient?.request_id ?? null) &&
+            (recipientClaim?.revision ?? null) === (curRecipient?.revision ?? null);
+          const unsignedStillUnsigned =
+            !candidateClaim ||
+            candidateClaim.transactionHash !== undefined ||
+            !("transaction" in curArtifacts && curArtifacts.transaction);
+          return subjectSame && recipientSame && unsignedStillUnsigned;
+        };
+
+        let resolvedClaim: PirateClaimView | null = null;
+        if (!subjectClaim && !recipientClaim) {
+          resolvedClaim = null;
+        } else if (subjectClaim && (!recipientClaim || subjectClaim.request_id === recipientClaim.request_id)) {
+          const view = await this.#resolveMineClaimView(subjectClaim.request_id, subject);
+          resolvedClaim = (await this.#isConsumedClaimLapsed(view)) ? null : view;
+        } else if (!subjectClaim && recipientClaim) {
+          const view = await this.#resolveMineClaimView(recipientClaim.request_id, subject);
+          resolvedClaim =
+            view.state === "expired-unconsumed" || (await this.#isConsumedClaimLapsed(view)) ? null : view;
+        } else {
+          // Both subjectClaim and recipientClaim exist and point to DIFFERENT request_ids.
+          const [subjectView, recipientView] = await Promise.all([
+            this.#resolveMineClaimView(subjectClaim!.request_id, subject),
+            this.#resolveMineClaimView(recipientClaim!.request_id, subject),
+          ]);
+          const subjectLapsed = await this.#isConsumedClaimLapsed(subjectView);
+          const recipientLapsed = await this.#isConsumedClaimLapsed(recipientView);
+          const subjectBlocking =
+            subjectView.state === "pending" || (subjectView.state === "consumed" && !subjectLapsed);
+          const recipientBlocking =
+            recipientView.state === "pending" || (recipientView.state === "consumed" && !recipientLapsed);
+          if (subjectBlocking && recipientBlocking) {
+            throw new PirateClaimServiceError(
+              "account_claim_conflict",
+              409,
+              "authenticated subject and recipient are linked to different active or settled claims",
+            );
+          }
+          if (subjectBlocking) {
+            resolvedClaim = subjectView;
+          } else if (recipientBlocking) {
+            resolvedClaim = recipientView;
+          } else if (subjectLapsed && recipientLapsed) {
+            resolvedClaim = null;
+          } else {
+            resolvedClaim = subjectLapsed ? null : subjectView;
+          }
+        }
+
+        const isNonblocking =
+          resolvedClaim === null ||
+          resolvedClaim.state === "superseded" ||
+          resolvedClaim.state === "expired-unconsumed";
+        if (!isNonblocking) {
+          return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: resolvedClaim };
+        }
+        if (await pointersStillMatch(resolvedClaim)) {
+          return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: resolvedClaim };
+        }
+        // Account pointers or signed artifact changed during resolution: retry up to bounded limit.
+      }
+      // Contention persisted across all bounded rereads: never advertise a release (`superseded` or `null`)
+      // when an active row exists — return an honest `pending` view for the current winning row.
+      const [finalSubject, finalRecipient] = await Promise.all([
         this.#findSubjectClaim(subject.subjectId),
         this.#findRecipientClaim(recipient),
       ]);
-      if (!subjectClaim && !recipientClaim) {
+      const finalReqId = finalSubject?.request_id ?? finalRecipient?.request_id;
+      if (!finalReqId) {
         return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
       }
-      if (subjectClaim && (!recipientClaim || subjectClaim.request_id === recipientClaim.request_id)) {
-        const view = await this.#resolveMineClaimView(subjectClaim.request_id, subject);
-        if (await this.#isConsumedClaimLapsed(view)) {
-          return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
-        }
-        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: view };
-      }
-      if (!subjectClaim && recipientClaim) {
-        const view = await this.#resolveMineClaimView(recipientClaim.request_id, subject);
-        if (view.state === "expired-unconsumed" || (await this.#isConsumedClaimLapsed(view))) {
-          return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
-        }
-        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: view };
-      }
-      // Both subjectClaim and recipientClaim exist and point to DIFFERENT request_ids.
-      const [subjectView, recipientView] = await Promise.all([
-        this.#resolveMineClaimView(subjectClaim!.request_id, subject),
-        this.#resolveMineClaimView(recipientClaim!.request_id, subject),
-      ]);
-      const subjectLapsed = await this.#isConsumedClaimLapsed(subjectView);
-      const recipientLapsed = await this.#isConsumedClaimLapsed(recipientView);
-      const subjectBlocking =
-        subjectView.state === "pending" || (subjectView.state === "consumed" && !subjectLapsed);
-      const recipientBlocking =
-        recipientView.state === "pending" || (recipientView.state === "consumed" && !recipientLapsed);
-      if (subjectBlocking && recipientBlocking) {
-        throw new PirateClaimServiceError(
-          "account_claim_conflict",
-          409,
-          "authenticated subject and recipient are linked to different active or settled claims",
-        );
-      }
-      if (subjectBlocking) {
-        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: subjectView };
-      }
-      if (recipientBlocking) {
-        return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: recipientView };
-      }
-      if (subjectLapsed && recipientLapsed) {
+      const finalRow = await this.#findById(finalReqId);
+      if (!finalRow) {
         return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: null };
       }
-      return { schema: "pirate.v4-name-mine/1", tld: this.config.tld, claim: subjectLapsed ? null : subjectView };
+      const finalArtifacts = await this.#loadArtifacts(finalRow.request_id);
+      const finalSigned = finalArtifacts.transaction
+        ? (JSON.parse(finalArtifacts.transaction) as StoredSignedTx)
+        : undefined;
+      return {
+        schema: "pirate.v4-name-mine/1",
+        tld: this.config.tld,
+        claim: {
+          schema: "pirate.v4-name-claim/1",
+          requestId: finalRow.request_id,
+          requestHash: finalRow.request_hash,
+          tld: finalRow.tld,
+          label: finalRow.label,
+          name: `${finalRow.label}.${finalRow.tld}`,
+          shownName: formatShownName(finalRow.label, finalRow.tld),
+          recipient: getAddress(finalRow.recipient),
+          state: "pending",
+          ...(finalSigned ? { transactionHash: finalSigned.hash } : {}),
+          automaticReissueAllowed: false,
+        },
+      };
     } catch (error) {
       throw mapError(error);
     }
