@@ -14,6 +14,8 @@ import {
 import {
   createOperatorNamesClient,
   deriveOperatorTldState,
+  toListTldStatus,
+  toRecordsRowStatus,
   type OperatorClaimsEnabledResponse,
   type OperatorTldRecordsResponse,
   type OperatorTldSummary,
@@ -196,17 +198,16 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(deriveOperatorTldState({ recordsStatus: "missing", authorityStatus: "unknown", confirmations: 12 })).toBe(
       "unknown",
     );
-    // 2. Confirmed OK Handshake records stay "working" even when authority is paused or unopened
-    expect(deriveOperatorTldState({ recordsStatus: "ok", authorityStatus: "paused", confirmations: 12 })).toBe(
-      "working",
+    expect(toListTldStatus({ recordsStatus: "missing", authorityStatus: "unknown", confirmations: 12 })).toBe(
+      "unknown",
     );
-    expect(deriveOperatorTldState({ recordsStatus: "ok", authorityStatus: "unopened", confirmations: 12 })).toBe(
-      "working",
-    );
+    // 2. Paused/expired authority with valid OK records: list is "not-working", records row is "working"
+    expect(toListTldStatus({ recordsStatus: "ok", authorityStatus: "paused", confirmations: 12 })).toBe("not-working");
+    expect(toListTldStatus({ recordsStatus: "ok", authorityStatus: "expired", confirmations: 12 })).toBe("not-working");
+    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "paused", confirmations: 12 })).toBe("working");
+    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "expired", confirmations: 12 })).toBe("working");
     // 3. Insufficient confirmations with OK records => "confirming"
-    expect(deriveOperatorTldState({ recordsStatus: "ok", authorityStatus: "open", confirmations: 2 })).toBe(
-      "confirming",
-    );
+    expect(toRecordsRowStatus({ recordsStatus: "ok", authorityStatus: "open", confirmations: 2 })).toBe("confirming");
 
     const requestedUrls: string[] = [];
     const fogSummary = makeSummary({
@@ -281,13 +282,15 @@ describe("ManageTldsPage (Track Q2a)", () => {
     expect(host.textContent).toContain("Not working");
     expect(host.textContent).toContain("Couldn’t check");
 
-    // Open emoji TLD -> requests use wire TLD `xn--e28h`, sales row is omitted, OK records show Correct even if paused
+    // Open emoji TLD (authorityStatus: "paused", recordsStatus: "ok") ->
+    // requests use wire TLD `xn--e28h`, sales row is omitted, detail shows "Claiming is paused." and Correct records row
     findButtonByText(host, /^\.😀/u).click();
     await settle();
     expect(requestedUrls).toContain("/api/pirate-names/operator/tlds/xn--e28h/claims-enabled");
     expect(host.textContent).not.toContain("Paid names are off");
     expect(host.textContent).not.toContain("Paid names are on");
     expect(host.textContent).toContain("7");
+    expect(host.textContent).toContain("Claiming is paused.");
     expect(host.querySelector('[aria-label="Correct"]')).toBeTruthy();
 
     // Mount directly on `fog` -> unknown state (not "Not working") and "Couldn’t check" for claimed (never "0")
@@ -398,6 +401,8 @@ describe("ManageTldsPage (Track Q2a)", () => {
     const clientUnknown = createOperatorNamesClient({ fetch: fetchUnknown });
     const hostUnknown = await mountPage({ client: clientUnknown, initialView: { page: "records", tld: "harbor" } });
     expect(hostUnknown.textContent).toContain("Couldn’t check the records.");
+    expect(hostUnknown.textContent).toContain("41712 13 2 livekey");
+    expect(hostUnknown.textContent).not.toContain("Not ready yet");
     expect(hostUnknown.textContent).not.toContain("Remove this one");
     expect(hostUnknown.querySelector('button[aria-label="Copy DS"]')).toBeNull();
   });
@@ -1224,5 +1229,275 @@ describe("ManageTldsPage (Track Q2a)", () => {
     await settle();
     expect(host.textContent).toContain("ns1.harbor. 203.0.113.7");
     expect(host.textContent).not.toContain("Checking…");
+  });
+
+  test("403 headers with stalled body exit immediately without lost-answer recovery, and 403 sibling immediately aborts hanging sibling", async () => {
+    // Part A: POST returns 403 headers with a body that never resolves -> exits immediately to not-found, no follow-up GET
+    const onNotFoundPost = vi.fn();
+    let getAfterPost = 0;
+    let postSent = false;
+    const fetchStalled403Post = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (postSent && init?.method === "GET") getAfterPost += 1;
+      if (url === "/api/pirate-names/operator/tlds/harbor") {
+        return jsonResponse(makeSummary({ claimsEnabled: false }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ claimsEnabled: false, version: 9101 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        postSent = true;
+        return {
+          ok: false,
+          status: 403,
+          text: () => new Promise<string>(() => {}),
+        } as unknown as Response;
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientPost = createOperatorNamesClient({ fetch: fetchStalled403Post, csrfToken: "tok", timeoutMs: 10_000 });
+    const hostPost = await mountPage({ client: clientPost, initialTld: "harbor", onNotFound: onNotFoundPost });
+    findSwitch(hostPost).click();
+    await settle();
+    expect(onNotFoundPost).toHaveBeenCalledTimes(1);
+    expect(getAfterPost).toBe(0);
+    expect(hostPost.textContent).toContain("Page not found");
+
+    // Part B: one sibling returns 403 while another sibling hangs -> immediately aborts hanging sibling and exits to not-found
+    dispose?.();
+    document.body.replaceChildren();
+    const onNotFoundSibling = vi.fn();
+    let recordsAborted = false;
+    let attempt = 0;
+    const fetchHangingSibling = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds/harbor") {
+        attempt += 1;
+        return jsonResponse(makeSummary());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        if (attempt >= 2) {
+          return jsonResponse({ error: "forbidden" }, 403);
+        }
+        return jsonResponse(makeClaims());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/records") {
+        if (attempt >= 2) {
+          return new Promise<Response>(() => {
+            init?.signal?.addEventListener("abort", () => {
+              recordsAborted = true;
+            });
+          });
+        }
+        return jsonResponse(makeRecords());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientSibling = createOperatorNamesClient({ fetch: fetchHangingSibling, timeoutMs: 10_000 });
+    const hostSibling = await mountPage({
+      client: clientSibling,
+      initialView: { page: "records", tld: "harbor" },
+      onNotFound: onNotFoundSibling,
+    });
+    expect(hostSibling.textContent).toContain("ns1.harbor. 203.0.113.7");
+
+    findButtonByText(hostSibling, /^Check$/u).click();
+    await settle();
+    expect(recordsAborted).toBe(true);
+    expect(onNotFoundSibling).toHaveBeenCalledTimes(1);
+    expect(hostSibling.textContent).toContain("Page not found");
+    expect(hostSibling.textContent).not.toContain("ns1.harbor");
+  });
+
+  test("direct entry on retired TLD (200 retired + 409 tld_retired) or missing TLD (404) transitions cleanly to list", async () => {
+    // Part A: 200 retired: true + 409 tld_retired -> returns to active list for admin
+    const onViewChangeRetired = vi.fn();
+    const fetchRetired = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds/harbor") {
+        return jsonResponse(makeSummary({ tld: "harbor", retired: true }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        return jsonResponse({ error: "tld_retired" }, 409);
+      }
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [
+            makeSummary({ tld: "harbor", retired: true }),
+            makeSummary({ tld: "lights", displayTld: "lights", retired: false, activeCount: 3 }),
+          ],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientRetired = createOperatorNamesClient({ fetch: fetchRetired });
+    const hostRetired = await mountPage({
+      client: clientRetired,
+      initialView: { page: "tld", tld: "harbor" },
+      onViewChange: onViewChangeRetired,
+    });
+    expect(hostRetired.textContent).toContain(".lights");
+    expect(hostRetired.textContent).not.toContain(".harbor");
+    expect(onViewChangeRetired).toHaveBeenLastCalledWith({ page: "list" });
+
+    // Part B: 404 tld_not_found -> transitions cleanly to active list
+    dispose?.();
+    document.body.replaceChildren();
+    const onViewChangeMissing = vi.fn();
+    const fetchMissing = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds/ghost" || url === "/api/pirate-names/operator/tlds/ghost/claims-enabled") {
+        return jsonResponse({ error: "tld_not_found" }, 404);
+      }
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [makeSummary({ tld: "lights", displayTld: "lights", activeCount: 3 })],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const clientMissing = createOperatorNamesClient({ fetch: fetchMissing });
+    const hostMissing = await mountPage({
+      client: clientMissing,
+      initialView: { page: "tld", tld: "ghost" },
+      onViewChange: onViewChangeMissing,
+    });
+    expect(hostMissing.textContent).toContain(".lights");
+    expect(onViewChangeMissing).toHaveBeenLastCalledWith({ page: "list" });
+  });
+
+  test("200 records response with empty records array and recordsStatus unknown shows unavailable check state instead of empty list", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds/harbor") {
+        return jsonResponse(makeSummary({ recordsStatus: "unknown" }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        return jsonResponse(makeClaims());
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/records") {
+        return jsonResponse(makeRecords({ records: [], recordsStatus: "unknown" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const host = await mountPage({ client, initialView: { page: "records", tld: "harbor" } });
+
+    expect(host.textContent).toContain("Couldn’t check the records.");
+    expect(host.querySelector('ul[aria-label="Handshake records"]')).toBeNull();
+    expect(findButtonByText(host, /^Check$/u)).toBeTruthy();
+  });
+
+  test("disables TLD B switch while TLD A claim-switch POST is in flight, then re-enables once settled", async () => {
+    let resolvePostA!: (response: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") {
+        return jsonResponse({
+          tlds: [
+            makeSummary({ tld: "harbor", displayTld: "harbor", claimsEnabled: false }),
+            makeSummary({ tld: "lights", displayTld: "lights", claimsEnabled: true }),
+          ],
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "harbor", claimsEnabled: false, version: 1201 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" && init?.method === "GET") {
+        return jsonResponse(makeClaims({ tld: "lights", claimsEnabled: true, version: 1301 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolvePostA = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock, csrfToken: "tok" });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "list" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => <ManageTldsPage client={client} view={view()} onViewChange={setView} />, host);
+    await settle();
+
+    // Open harbor and start slow POST
+    findButtonByText(host, /^\.harbor/u).click();
+    await settle();
+    findSwitch(host).click();
+    await settle(4);
+
+    // Navigate to lights while harbor's POST is still in flight -> lights's switch MUST be disabled
+    setView({ page: "tld", tld: "lights" });
+    await settle();
+    expect(findSwitch(host).disabled).toBe(true);
+
+    // Settle harbor's POST -> lights's switch becomes usable again
+    resolvePostA(
+      jsonResponse({
+        claimsEnabled: true,
+        changed: true,
+        version: 1202,
+        enrollmentEpoch: 1,
+        salesEnabled: true,
+        existingClaimsPreserved: true,
+      }),
+    );
+    await settle();
+    expect(findSwitch(host).disabled).toBe(false);
+  });
+
+  test("controlled navigation from TLD A records to TLD B records never displays TLD A records while loading or on failure", async () => {
+    let resolveLights!: (response: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds/harbor") {
+        return jsonResponse(makeSummary({ tld: "harbor", displayTld: "harbor" }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") {
+        return jsonResponse(makeClaims({ tld: "harbor" }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/records") {
+        return jsonResponse(
+          makeRecords({
+            tld: "harbor",
+            displayTld: "harbor",
+            records: [{ type: "GLUE4", expected: "ns1.harbor-only. 203.0.113.7", found: ["ns1.harbor-only. 203.0.113.7"], status: "ok" }],
+          }),
+        );
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights") {
+        return new Promise<Response>((resolve) => {
+          resolveLights = resolve;
+        });
+      }
+      if (url === "/api/pirate-names/operator/tlds/lights/claims-enabled" || url === "/api/pirate-names/operator/tlds/lights/records") {
+        return jsonResponse({ error: "operator_read_unavailable" }, 503);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createOperatorNamesClient({ fetch: fetchMock });
+    const [view, setView] = createSignal<ManageTldsView>({ page: "records", tld: "harbor" });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => <ManageTldsPage client={client} view={view()} onViewChange={setView} />, host);
+    await settle();
+    expect(host.textContent).toContain("ns1.harbor-only. 203.0.113.7");
+
+    // Switch controlled view to lights while lights read is pending -> harbor records MUST disappear immediately
+    setView({ page: "records", tld: "lights" });
+    await settle(6);
+    expect(host.textContent).toContain("Loading…");
+    expect(host.textContent).not.toContain("ns1.harbor-only");
+
+    // Lights read fails -> shows "Couldn’t check the records." and STILL never shows harbor records
+    resolveLights(jsonResponse({ error: "operator_read_unavailable" }, 503));
+    await settle();
+    expect(host.textContent).toContain("Couldn’t check the records.");
+    expect(host.textContent).not.toContain("ns1.harbor-only");
   });
 });

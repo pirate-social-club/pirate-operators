@@ -400,8 +400,14 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
         ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         signal: controller.signal,
       });
+      // Honor HTTP 403 immediately before waiting on the response body so a stalled/broken
+      // 403 body never degrades into status 0 or triggers lost-answer recovery.
+      if (response.status === 403) {
+        throw new OperatorNamesError("forbidden", 403);
+      }
       bodyText = await readTextWithAbort(response, controller.signal);
-    } catch {
+    } catch (error: unknown) {
+      if (error instanceof OperatorNamesError) throw error;
       if (timedOut) throw new OperatorNamesError("timeout", 0);
       if (init.signal?.aborted) throw new OperatorNamesError("aborted", 0);
       throw new OperatorNamesError("network_error", 0);
@@ -475,9 +481,37 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
   };
 }
 
-/** Derive TLD Handshake health strictly separately from the claims switch and issuance status.
- * Unknown records or a failed chain read map to "unknown", never "not-working". */
-export function deriveOperatorTldState(
+/** Derive combined TLD status for the TLD list.
+ * Unknown records or a failed chain read map to "unknown" (never "not-working");
+ * paused or expired authority maps to "not-working" so a paused TLD never shows a green check. */
+export function toListTldStatus(
+  summary: Pick<OperatorTldSummary, "recordsStatus" | "authorityStatus" | "confirmations">,
+  minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
+): TldState {
+  if (summary.recordsStatus === "unknown" || summary.authorityStatus === "unknown") {
+    return "unknown";
+  }
+  if (
+    summary.recordsStatus === "wrong" ||
+    summary.recordsStatus === "missing" ||
+    summary.authorityStatus === "paused" ||
+    summary.authorityStatus === "expired"
+  ) {
+    return "not-working";
+  }
+  if (
+    summary.authorityStatus === "unopened" ||
+    (summary.confirmations !== null && summary.confirmations < minConfirmations)
+  ) {
+    return "confirming";
+  }
+  return "working";
+}
+
+/** Derive Handshake records row status from recordsStatus + confirmations only.
+ * Unknown records or a failed chain read map to "unknown" (never "not-working");
+ * valid OK Handshake records stay "working" even when claiming authority is paused or expired. */
+export function toRecordsRowStatus(
   summary: Pick<OperatorTldSummary, "recordsStatus" | "authorityStatus" | "confirmations">,
   minConfirmations = DEFAULT_MIN_CONFIRMATIONS,
 ): TldState {
@@ -493,37 +527,43 @@ export function deriveOperatorTldState(
   return "working";
 }
 
+export const deriveOperatorTldState = toRecordsRowStatus;
+
 /** Map a server TLD summary to ManageNames's UsernameTld.
  * Omits `sales` in Q2a (needs wallet in Q2c) and leaves `claimed` undefined when unknown (never 0). */
 export function mapOperatorTldToUsernameTld(
   summary: OperatorTldSummary,
-  options: { readonly claimsOverride?: boolean; readonly minConfirmations?: number } = {},
+  options: {
+    readonly claimsOverride?: boolean;
+    readonly minConfirmations?: number;
+    readonly stateMode?: "list" | "records";
+  } = {},
 ): UsernameTld {
   const claimed =
     summary.countsKnown && typeof summary.activeCount === "number" ? summary.activeCount : undefined;
+  const state =
+    options.stateMode === "records"
+      ? toRecordsRowStatus(summary, options.minConfirmations)
+      : toListTldStatus(summary, options.minConfirmations);
   return {
     name: summary.displayTld,
-    state: deriveOperatorTldState(summary, options.minConfirmations),
+    state,
     claims: options.claimsOverride ?? summary.claimsEnabled,
     ...(claimed !== undefined ? { claimed } : {}),
   };
 }
 
 /** Map server record checks to RecordsPage rows.
- * `value` comes from `expected`, `found` only when it differs; an unexpected DS with no `value`
- * ("Remove this one") is reserved strictly for confirmed extras (`status === "wrong"`), never `"unknown"`. */
+ * `value` comes from `expected`, `found` whenever it differs or `expected` is absent;
+ * RecordsPage (#880 4b985bc6) shows "Remove this one" strictly when `state === "wrong"`. */
 export function mapOperatorRecordsToTldRecords(response: OperatorTldRecordsResponse): readonly TldRecord[] {
   return response.records.map((row): TldRecord => {
     const expected = row.expected ?? undefined;
     const joinedFound = row.found && row.found.length > 0 ? row.found.join(", ") : undefined;
     const found =
-      expected === undefined
-        ? row.status === "wrong"
-          ? joinedFound
-          : undefined
-        : joinedFound !== undefined && joinedFound !== expected
-          ? joinedFound
-          : undefined;
+      joinedFound !== undefined && (expected === undefined || joinedFound !== expected)
+        ? joinedFound
+        : undefined;
     return {
       type: row.type,
       ...(expected !== undefined ? { value: expected } : {}),
