@@ -52,8 +52,8 @@ export const mediaErrorsAr: Translations = {
     "غير متاح هنا.",
   ],
   media_video_invalid: [
-    "Choose an MP4, MOV or WebM video with a valid picture.",
-    "اختر فيديو MP4 أو MOV أو WebM بصورة سليمة.",
+    "Choose an MP4 or MOV video with a valid picture.",
+    "اختر فيديو MP4 أو MOV بصورة سليمة.",
   ],
   media_recording_mismatch: [
     "That file didn’t match. Choose it again.",

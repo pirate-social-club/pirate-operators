@@ -239,7 +239,7 @@ export function MediaUpload(props: MediaUploadProps) {
         ref={input}
         hidden
         type="file"
-        accept="video/mp4,video/quicktime,video/webm"
+        accept="video/mp4,video/quicktime"
         onChange={(event) => {
           const selected = event.currentTarget.files?.[0];
           if (selected) choose(selected);
