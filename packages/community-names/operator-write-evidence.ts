@@ -1,13 +1,14 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as Bloom from "ox/Bloom";
-import { decodeEventLog, getAddress, keccak256, numberToHex, toEventSelector, type Block, type Hex, type RpcLog,
-  type TransactionReceipt } from "viem";
-import { canonicalReceiptTransaction } from "../community/canonical-transaction.ts";
+import { decodeEventLog, formatTransactionReceipt, getAddress, keccak256, numberToHex, toEventSelector,
+  type Block, type Hex, type RpcLog, type Transaction, type TransactionReceipt } from "viem";
+import { canonicalReceiptTransaction, isBlockHash, type CanonicalReceiptReference } from "../community/canonical-transaction.ts";
 import type { Verified } from "./operator-policy-read.ts";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { unsignedCall, type Step } from "./operator-write-plan.ts";
 import type { Pin } from "./operator-write-state.ts";
-import type { StoredPlan } from "./operator-write-store.ts";
+import type { SettingsHistory, SettingsProof, StoredPlan } from "./operator-write-store.ts";
 import { sharedNameKeyFor } from "./v4-codec.ts";
 
 export async function canonicalPins(v: Verified, plan: StoredPlan) {
@@ -34,45 +35,104 @@ function bloomBits(value: Hex) {
   return bits;
 }
 
+// At most two walks per pending settings request (ancestry, then history).
+// Bound each independently, leaving room for the final canonical and scope checks.
+function boundedReads(v: Verified) {
+  let remaining = 64;
+  const deadline = performance.now() + 2_000;
+  return async function read<T>(rpc: () => Promise<T>): Promise<T> {
+    const ms = deadline - performance.now();
+    evidence(remaining-- > 0 && ms > 0, "read_budget");
+    v.checkTime();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([rpc(), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new WriteIssue(202, "read_timeout")), ms);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+const directRead = <T>(rpc: () => Promise<T>) => rpc();
+
 // V5 event discovery uses the same checks as the policy index. The index
 // itself stores only the current seller set, which loses reversed changes.
 async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns: Hex,
-                           topics: Hex[], expected: Set<string>) {
+                           topics: Hex[], expected: Set<string>, read: typeof directRead, history?: SettingsHistory) {
   evidence(Bloom.validate(block.logsBloom));
   if (!Bloom.contains(block.logsBloom, v.source.registry) || !Bloom.contains(block.logsBloom, ns)) return;
   const { client } = v.reader;
   const number = numberToHex(block.number);
-  const batch = await client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null);
+  // Bind fallback progress to the ordered slots as well as the block and bloom.
+  const key = history && createHash("sha256").update(JSON.stringify(
+    [number, block.hash, block.logsBloom, block.transactions])).digest("hex");
+  if (history?.partial && history.partial.block !== key) delete history.partial;
+  const saved = history?.partial;
+  const batch = saved ? null :
+    await read(() => client.request({ method: "eth_getBlockReceipts", params: [number] }).catch(() => null));
   evidence(batch === null || Array.isArray(batch) && batch.length === block.transactions.length);
-  let position = 0;
-  let combinedBloom = 0n;
-  for (const [i, hash] of block.transactions.entries()) {
-    const receipt = batch ? batch[i] : await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
+  let position = saved?.position ?? 0;
+  let combinedBloom = saved?.bloom ?? 0n;
+  const matches = new Set(saved?.expected);
+  for (let i = saved?.next ?? 0; i < block.transactions.length; i++) {
+    const hash = block.transactions[i];
+    const receipt = batch ? batch[i] :
+      await read(() => client.request({ method: "eth_getTransactionReceipt", params: [hash] }));
     const index = numberToHex(i);
     evidence(receipt && receipt.blockHash === block.hash && receipt.blockNumber === number &&
       receipt.transactionHash === hash && receipt.transactionIndex === index && Bloom.validate(receipt.logsBloom));
     let receiptBloom = 0n;
     for (const log of receipt.logs) {
       evidence(!log.removed && log.blockHash === block.hash && log.blockNumber === number &&
-        log.transactionHash === hash && log.transactionIndex === index && log.logIndex === numberToHex(position++));
+        log.transactionHash === hash && log.transactionIndex === index);
+      // A repeated log can be omitted without changing the earlier bloom.
+      // A contradictory position requires re-reading this block from slot zero.
+      const inOrder = log.logIndex === numberToHex(position++);
+      if (!inOrder && history) delete history.partial;
+      evidence(inOrder);
       receiptBloom |= bloomBits(log.address);
       for (const topic of log.topics) receiptBloom |= bloomBits(topic);
       if (getAddress(log.address) === v.source.registry && log.topics[1] === ns && topics.includes(log.topics[0]!)) {
-        expected.add(identity(log));
+        matches.add(identity(log));
       }
     }
     evidence(receiptBloom === BigInt(receipt.logsBloom));
     combinedBloom |= receiptBloom;
+    if (!batch && history && key) {
+      history.partial = { block: key, next: i + 1, position, bloom: combinedBloom, expected: [...matches] };
+    }
   }
+  if (history) delete history.partial;
   evidence(combinedBloom === BigInt(block.logsBloom));
+  for (const match of matches) expected.add(match);
 }
 
 // The getters alone cannot detect a handover or seller change that was
 // subsequently reversed. Only the plan's own verified seller events may occur.
 export async function checkInterveningChanges(v: Verified, plan: StoredPlan, steps: Step[],
-                                             confirmed: StoredPlan["confirmed"]) {
+                                             confirmed: StoredPlan["confirmed"], proof?: SettingsProof) {
   const sellers = new Set(confirmed.filter((_, i) => steps[i].method === "setSeller").map(pin => pin.hashTx));
-  check(!await unexpectedEvents(v, plan.scope.namespaceId, plan.pin, sellers), "intervening_change");
+  // A lost ready response resumes the same confirmed prefix, without a pending hash.
+  const scan = proof ?? (confirmed.length ? { history: plan.confirmedHistory } : undefined);
+  if (scan) {
+    const prefix = createHash("sha256").update(JSON.stringify([plan.planId,
+      confirmed.map(pin => [pin.hashTx, pin.hash, String(pin.number), pin.transactionIndex])])).digest("hex");
+    if (scan.history?.prefix !== prefix) {
+      scan.history = { ...plan.pin, prefix, remainingSellers: [...sellers], unexpected: false };
+    }
+  }
+  let unexpected;
+  try {
+    unexpected = await unexpectedEvents(v, plan.scope.namespaceId, plan.pin, sellers, scan);
+  } catch (error) {
+    if (!scan) throw error;
+    throw new SettingsObservation("unknown", undefined, { proof, incompleteLogs: true,
+      confirmedHistory: proof ? undefined : scan.history });
+  }
+  check(!unexpected, "intervening_change");
+  return scan?.history;
 }
 
 export async function checkLatestHistory(v: Verified, ns: Hex, safe: Pin) {
@@ -83,37 +143,65 @@ export async function checkLatestHistory(v: Verified, ns: Hex, safe: Pin) {
   }
 }
 
-async function unexpectedEvents(v: Verified, ns: Hex, start: Pin, sellers: Set<Hex>) {
+async function unexpectedEvents(v: Verified, ns: Hex, start: Pin, sellers: Set<Hex>, scan?: { history?: SettingsHistory }) {
   const tracked = ["SellerSet", "NamespaceOperatorReplaced", "NamespaceOperatorHandoverAccepted",
     "NamespaceOperatorSet", "NamespacePayeeSet", "PirateFeeBpsChanged", "SuccessorActivated"];
   const topics = v.abi.flatMap(item => item.type === "event" && tracked.includes(item.name)
     ? [toEventSelector(item)] : []);
   const { client, block: head } = v.reader;
-  let parent = start.hash;
+  const read = scan ? boundedReads(v) : directRead;
+  const chunk = scan ? 16n : 64n;
   let unexpected = false;
+  function linked(condition: unknown): asserts condition {
+    if (condition) return;
+    if (scan) delete scan.history;
+    throw new WriteIssue(202, "checkpoint_orphaned");
+  }
   try {
-    for (let from = start.number + 1n; from <= head.number; from += 64n) {
-      const to = from + 63n < head.number ? from + 63n : head.number;
-      const expected = new Set<string>();
-      let receiptsComplete = true;
-      for (let n = from; n <= to; n++) {
-        const block = await client.getBlock({ blockNumber: n });
-        evidence(block.number === n && block.parentHash === parent);
-        // Verify both sources for the whole chunk before accepting any event.
-        await receiptLogs(v, block, ns, topics, expected).catch(() => { receiptsComplete = false; });
-        parent = block.hash;
+    if (scan?.history) {
+      const saved = structuredClone(scan.history);
+      const last = saved.range ?? saved;
+      evidence(last.number <= head.number);
+      for (const pin of saved.range ? [saved, saved.range] : [saved]) {
+        const block = await read(() => client.getBlock({ blockNumber: pin.number }));
+        linked(block.number === pin.number && block.hash === pin.hash);
       }
-      const logs = await client.request({ method: "eth_getLogs", params: [{
+      scan.history = saved;
+      start = saved;
+      sellers = new Set(saved.remainingSellers);
+      unexpected = saved.unexpected;
+    }
+    const history = scan?.history;
+    let parent = start.hash;
+    for (let from = start.number + 1n; from <= head.number;) {
+      // Finish a partially read range before starting the next one. Even a
+      // single linked block can make progress when the provider is slow.
+      const range = history?.range;
+      const to = range?.number ?? (from + chunk - 1n < head.number ? from + chunk - 1n : head.number);
+      const expected = new Set(range?.expected);
+      if (range) parent = range.hash;
+      for (let n = from; !range && n <= to; n++) {
+        const block = await read(() => client.getBlock({ blockNumber: n }));
+        linked(block.number === n && block.parentHash === parent && (!scan || isBlockHash(block.hash)));
+        await receiptLogs(v, block, ns, topics, expected, read, history);
+        parent = block.hash;
+        if (history) history.range = { number: n, hash: parent, expected: [...expected] };
+      }
+      const logs = await read(() => client.request({ method: "eth_getLogs", params: [{
         address: v.source.registry, topics: [topics, ns], fromBlock: numberToHex(from), toBlock: numberToHex(to),
-      }] });
-      evidence(receiptsComplete);
+      }] }));
+      // On disagreement re-read both sources for this range, retaining the
+      // last fully matched range and any later partial block.
+      if (history) delete history.range;
       for (const log of logs) {
         evidence(!log.removed && log.transactionHash && expected.delete(identity(log)));
         if (!sellers.delete(log.transactionHash)) unexpected = true;
       }
       evidence(!expected.size);
+      if (history) Object.assign(history, { number: to, hash: parent, remainingSellers: [...sellers], unexpected });
+      from = to + 1n;
     }
-    evidence(parent === head.hash && !sellers.size);
+    linked(parent === head.hash && !sellers.size);
   } catch {
     throw new WriteIssue(202, "incomplete_logs");
   }
@@ -185,17 +273,220 @@ function verifyLogs(v: Verified, plan: StoredPlan, step: Step, receipt: Transact
   evidence(!events.length, "unexpected_logs");
 }
 
+// These observations only add detail to a wait or an existing mismatch.
+// The caller must finish the pinned read and check the plan version first.
+export class SettingsObservation extends WriteIssue {
+  readonly state: "unknown" | "absent" | "unmined" | "included" | "reverted";
+  readonly nonce?: bigint;
+  readonly nonceSpent?: boolean;
+  readonly proof?: SettingsProof | null;
+  readonly confirmedHistory?: SettingsHistory;
+
+  constructor(state: SettingsObservation["state"], nonce?: bigint,
+              details?: { nonceSpent?: boolean; proof?: SettingsProof | null; incompleteLogs?: boolean;
+                confirmedHistory?: SettingsHistory }) {
+    super(state === "reverted" ? 409 : 202, state === "reverted" ? "transaction_mismatch" :
+      details?.incompleteLogs ? "incomplete_logs" : "receipt_unconfirmed");
+    this.state = state;
+    this.nonce = nonce;
+    this.nonceSpent = details?.nonceSpent;
+    this.proof = details?.proof;
+    this.confirmedHistory = details?.confirmedHistory;
+  }
+}
+
+function observed(condition: unknown): asserts condition {
+  if (!condition) throw new SettingsObservation("unknown");
+}
+
+function quantity(value: unknown) {
+  observed(typeof value === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i.test(value));
+  return BigInt(value);
+}
+
+function afterReview(plan: StoredPlan, number: bigint, index: number) {
+  const last = plan.confirmed.at(-1);
+  return number > plan.pin.number && (!last || number > last.number ||
+    (number === last.number && index > last.transactionIndex));
+}
+
+function matchesCall(call: ReturnType<typeof unsignedCall>, tx: Transaction) {
+  return tx.chainId === call.chainId && tx.to && getAddress(tx.from) === call.from &&
+    getAddress(tx.to) === call.to && tx.value === 0n && tx.input === call.data;
+}
+
+// The latest head can support an inclusion observation only. Confirmation
+// and revert detection below still require the pinned safe head.
+async function included(v: Verified, plan: StoredPlan, step: Step, receipt: CanonicalReceiptReference,
+                        expectedNonce?: bigint): Promise<never> {
+  const { client } = v.reader;
+  observed(plan.pending);
+  const latest = await client.getBlock({ blockTag: "latest" });
+  const { transaction: tx } = await canonicalReceiptTransaction(client, {
+    hash: plan.pending, receipt, head: latest.number,
+  });
+  observed(afterReview(plan, receipt.blockNumber, receipt.transactionIndex) &&
+    matchesCall(unsignedCall(plan.scope, step), tx) && Number.isSafeInteger(tx.nonce) && tx.nonce >= 0);
+  const nonce = BigInt(tx.nonce);
+  observed((expectedNonce === undefined || expectedNonce === nonce) &&
+    (plan.pendingNonce === undefined || plan.pendingNonce === nonce));
+  throw new SettingsObservation("included", nonce);
+}
+
+async function settingsReceipt(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {
+  const { client, block: safe } = v.reader;
+  const raw = await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
+  if (raw !== null) {
+    observed(raw.status === "0x0" || raw.status === "0x1");
+    quantity(raw.blockNumber);
+    quantity(raw.transactionIndex);
+    const receipt = formatTransactionReceipt(raw);
+    if (receipt.blockNumber > safe.number) {
+      observed(receipt.to && getAddress(receipt.to) === plan.scope.registry && getAddress(receipt.from) === plan.scope.operator);
+      return included(v, plan, step, receipt);
+    }
+    return receipt;
+  }
+
+  // Only two explicit nulls mean absence at this node. Even a consumed
+  // nonce cannot tell us what a replacement did.
+  const tx = await client.request({ method: "eth_getTransactionByHash", params: [hash] });
+  if (tx === null) {
+    const nonce = plan.pendingNonce;
+    let spent: boolean | undefined;
+    if (nonce !== undefined) {
+      try {
+        const count = await client.request({ method: "eth_getTransactionCount",
+          params: [plan.scope.operator, numberToHex(safe.number)] });
+        spent = quantity(count) > nonce;
+      } catch { /* The nonce read is independent of the two explicit nulls. */ }
+    }
+    throw new SettingsObservation("absent", nonce, { nonceSpent: spent });
+  }
+
+  const call = unsignedCall(plan.scope, step);
+  const nonce = quantity(tx.nonce);
+  observed(tx.hash === hash && quantity(tx.chainId) === BigInt(call.chainId) && tx.to &&
+    getAddress(tx.from) === call.from && getAddress(tx.to) === call.to && tx.value === "0x0" &&
+    tx.input === call.data && (plan.pendingNonce === undefined || plan.pendingNonce === nonce));
+  if (tx.blockHash === null && tx.blockNumber === null && tx.transactionIndex === null) {
+    throw new SettingsObservation("unmined", nonce);
+  }
+  const number = quantity(tx.blockNumber);
+  const index = Number(quantity(tx.transactionIndex));
+  observed(tx.blockHash);
+  return included(v, plan, step, {
+    transactionHash: hash, blockHash: tx.blockHash, blockNumber: number, transactionIndex: index,
+  }, nonce);
+}
+
+// Advance a bounded prefix of the parent chain to a fixed safe target. The
+// receipt, last verified block and target must still be canonical on every
+// visit, including a replay after the final response was lost.
+async function verifySettingsChain(v: Verified, plan: StoredPlan, receipt: TransactionReceipt, nonce?: bigint) {
+  const { client, block: safe } = v.reader;
+  const { blockNumber, blockHash, transactionHash, transactionIndex, status } = receipt;
+  const attempt = { planId: plan.planId, stepIndex: plan.confirmed.length,
+    blockNumber, blockHash, transactionHash, transactionIndex, status };
+  const saved = plan.pendingProof;
+  let witness = saved?.witness;
+  function consistent(condition: unknown): asserts condition {
+    // Discard only the invalid checkpoint. The reported hash remains pending.
+    if (!condition) throw new SettingsObservation("unknown", undefined, { proof: null });
+  }
+  observed(safe.parentHash);
+  const target = saved?.target ?? { number: safe.number, hash: safe.hash, parentHash: safe.parentHash };
+  let cursor: SettingsProof["cursor"] = saved?.cursor ?? { number: blockNumber, hash: blockHash };
+  if (saved) {
+    consistent(isDeepStrictEqual(saved.attempt, attempt) && saved.target && saved.cursor &&
+      typeof target.number === "bigint" && typeof cursor.number === "bigint" &&
+      isBlockHash(target.hash) && isBlockHash(target.parentHash) && isBlockHash(cursor.hash) &&
+      blockNumber <= cursor.number && blockNumber <= target.number &&
+      (!witness || typeof witness.number === "bigint" && witness.number > target.number &&
+        isBlockHash(witness.hash) && isBlockHash(witness.parentHash)) &&
+      cursor.number <= (witness ?? target).number);
+  }
+  // An older view cannot invalidate a target it hasn't reached yet.
+  observed((witness ?? target).number <= safe.number);
+  const bounded = boundedReads(v);
+  let advanced = false;
+  async function read(number: bigint) {
+    try {
+      return await bounded(() => client.getBlock({ blockNumber: number }));
+    } catch (error) {
+      const included = advanced && nonce !== undefined && error instanceof WriteIssue && error.message === "read_budget";
+      throw new SettingsObservation(included ? "included" : "unknown", advanced ? nonce : undefined,
+        advanced ? { proof: { ...saved, attempt, target, cursor, witness } } : undefined);
+    }
+  }
+  const numbered = await read(blockNumber);
+  consistent(numbered.number === blockNumber && numbered.hash === blockHash &&
+    numbered.transactions[transactionIndex] === transactionHash);
+  const end = target.number === blockNumber ? numbered : await read(target.number);
+  consistent(end.number === target.number && end.hash === target.hash && end.parentHash === target.parentHash &&
+    (target.number !== safe.number || target.hash === safe.hash && target.parentHash === safe.parentHash) &&
+    (target.number + 1n !== safe.number || target.hash === safe.parentHash));
+  const checkpoint = cursor.number === blockNumber ? numbered : cursor.number === target.number ? end :
+    await read(cursor.number);
+  consistent(checkpoint.number === cursor.number && checkpoint.hash === cursor.hash &&
+    (cursor.number === blockNumber || checkpoint.parentHash === cursor.parentHash));
+
+  async function link(to: typeof target, last: typeof end) {
+    while (cursor.number < to.number) {
+      const number = cursor.number + 1n;
+      const block = number === to.number ? last : await read(number);
+      consistent(block.number === number && block.parentHash === cursor.hash && isBlockHash(block.hash));
+      cursor = { number, hash: block.hash, parentHash: block.parentHash };
+      advanced = true;
+    }
+  }
+  await link(target, end);
+  // A replica may still serve the original target on a stale fork. Pin
+  // exactly one newer safe witness when we reach it, even across polls.
+  if (!witness && safe.number > target.number) {
+    witness = { number: safe.number, hash: safe.hash, parentHash: safe.parentHash };
+    advanced = true;
+  }
+  if (witness) {
+    const last = cursor.number === witness.number ? checkpoint : await read(witness.number);
+    consistent(last.number === witness.number && last.hash === witness.hash && last.parentHash === witness.parentHash &&
+      (witness.number !== safe.number || witness.hash === safe.hash && witness.parentHash === safe.parentHash) &&
+      (witness.number + 1n !== safe.number || witness.hash === safe.parentHash));
+    await link(witness, last);
+  }
+  return { ...saved, attempt, target, cursor, ...(witness && { witness }) };
+}
+
 export async function confirm(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {
   const { client, block: head } = v.reader;
-  const receipt = await client.getTransactionReceipt({ hash });
+  const receipt = plan.intent.gift ? await client.getTransactionReceipt({ hash }) :
+    await settingsReceipt(v, plan, step, hash);
   const { block, transaction: tx } = await canonicalReceiptTransaction(client, { hash, receipt, head: head.number });
-  const last = plan.confirmed.at(-1);
   const call = unsignedCall(plan.scope, step);
-  check(receipt.status === "success" && receipt.blockNumber > plan.pin.number &&
-    (!last || receipt.blockNumber > last.number ||
-      (receipt.blockNumber === last.number && receipt.transactionIndex > last.transactionIndex)) &&
-    tx.chainId === call.chainId && tx.to && getAddress(tx.from) === call.from && getAddress(tx.to) === call.to &&
-    tx.value === 0n && tx.input === call.data, "transaction_mismatch");
+  let proof: SettingsProof | undefined;
+  // Missing fields are not proof of a different call. A later resume can
+  // still reconcile this hash when the node supplies the complete transaction.
+  if (!plan.intent.gift) {
+    observed(tx.chainId !== undefined && Number.isSafeInteger(tx.chainId) && tx.chainId > 0 &&
+      tx.to && receipt.to && getAddress(tx.to) === getAddress(receipt.to) &&
+      getAddress(tx.from) === getAddress(receipt.from) &&
+      typeof tx.value === "bigint" && tx.value >= 0n &&
+      typeof tx.input === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(tx.input) &&
+      Number.isSafeInteger(tx.nonce) && tx.nonce >= 0 &&
+      (plan.pendingNonce === undefined || plan.pendingNonce === BigInt(tx.nonce)));
+    if (receipt.status === "reverted") {
+      observed(receipt.logs.length === 0 && typeof receipt.logsBloom === "string" && /^0x0{512}$/.test(receipt.logsBloom));
+    }
+    const exact = afterReview(plan, receipt.blockNumber, receipt.transactionIndex) && matchesCall(call, tx);
+    proof = await verifySettingsChain(v, plan, receipt, exact ? BigInt(tx.nonce) : undefined);
+    check(exact, "transaction_mismatch");
+    if (receipt.status === "reverted") {
+      throw new SettingsObservation("reverted", BigInt(tx.nonce), { proof });
+    }
+  } else {
+    check(receipt.status === "success" && afterReview(plan, receipt.blockNumber, receipt.transactionIndex) &&
+      matchesCall(call, tx), "transaction_mismatch");
+  }
   let year = 0n;
   if (step.method === "gift") {
     const { tokenId, annualRenewalPrice, royaltyBps } = step.effect.after as {
@@ -209,5 +500,6 @@ export async function confirm(v: Verified, plan: StoredPlan, step: Step, hash: H
     check(renewal === BigInt(annualRenewalPrice) && royalty === royaltyBps, "gift_terms_mismatch");
   }
   verifyLogs(v, plan, step, receipt, block.timestamp, year);
-  return { number: receipt.blockNumber, hash: receipt.blockHash, transactionIndex: receipt.transactionIndex, hashTx: hash };
+  const pin = { number: receipt.blockNumber, hash: receipt.blockHash, transactionIndex: receipt.transactionIndex, hashTx: hash };
+  return { pin, proof };
 }

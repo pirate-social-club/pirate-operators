@@ -3,12 +3,12 @@ import { isDeepStrictEqual } from "node:util";
 import { decodeFunctionResult, zeroAddress, type Hex } from "viem";
 import { parseTldLabel } from "../packages/community-names/name-label.ts";
 import { enrollment, policyScope, stillEnrolled, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
-import { canonicalPins, checkInterveningChanges, confirm } from "../packages/community-names/operator-write-evidence.ts";
+import { canonicalPins, checkInterveningChanges, confirm, SettingsObservation } from "../packages/community-names/operator-write-evidence.ts";
 import { check, checkSurface, evidence, previewIntent, readBody, resumeHint, valid, WriteIssue,
   type Intent } from "../packages/community-names/operator-write-intent.ts";
 import { planSteps, unsignedCall } from "../packages/community-names/operator-write-plan.ts";
 import { localBinding, matchesState, observe, type State } from "../packages/community-names/operator-write-state.ts";
-import type { StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
+import type { SettingsHistory, SettingsProof, StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
 import { V4RegistryError } from "../packages/community-names/v4-codec.ts";
 import { readVerifiedPaymentTokenDecimals, verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
 import type { OperatorNamesReadApiOptions } from "./pirate-operator-names-read-api.ts";
@@ -78,6 +78,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
   if (!match) return null;
   let plan: StoredPlan | undefined;
   let paymentTokenDecimals: number | undefined;
+  let hint: Hex | null = null;
   try {
     const auth = await options.authenticate(request);
     if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
@@ -92,7 +93,6 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     if (!row) return json({ error: "tld_not_found" }, 404);
     const body = await readBody(request);
     const store = options.plans;
-    let hint: Hex | null = null;
     let intent: Intent;
     if (match[2] === "resume") {
       const { planId, transactionHash } = resumeHint(body);
@@ -112,13 +112,18 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
     check(!row.retired && review.enrollmentEpoch === row.enrollmentEpoch &&
       (!plan || isDeepStrictEqual(scope, plan.scope)));
     if (plan) checkPaidEdits(options, intent, plan.baseline, scope.entranceLabel);
-    if (plan?.conflict) throw new WriteIssue(409, plan.conflict);
+    // Recheck a previously verified revert for display only. A conflict
+    // stays locked even if the node later loses or changes its answer.
+    if (plan?.conflict && !(plan.conflict === "transaction_mismatch" && !intent.gift &&
+        plan.pending && plan.pendingNonce !== undefined && (!hint || hint === plan.pending))) {
+      throw new WriteIssue(409, plan.conflict);
+    }
     if (plan && hint && !plan.confirmed.some(p => p.hashTx === hint)) {
       check(!plan.pending || plan.pending === hint, "replacement_requires_review");
       if (!plan.pending && plan.confirmed.length < planSteps(scope, plan.baseline, intent).length) {
         // Remember a reported submission even across a source outage or process restart.
         evidence(store.advance(plan, { pending: hint, confirmed: plan.confirmed }), "progress_changed");
-        plan = { ...plan, pending: hint, version: plan.version + 1 };
+        plan = { ...plan, pending: hint, confirmedHistory: undefined, version: plan.version + 1 };
       }
     }
 
@@ -132,14 +137,19 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         else check(review.safeBlockNumber === number && review.safeBlockHash === hash);
         const storedSteps = plan && planSteps(scope, plan.baseline, intent);
         const confirmed = [...(plan?.confirmed ?? [])];
+        let proof: SettingsProof | undefined;
         if (plan?.pending && storedSteps) {
           check(!intent.gift || plan.baseline.authority.controller === scope.operator, "owner_approval_required");
           try {
-            confirmed.push(await confirm(v, plan, storedSteps[confirmed.length], plan.pending));
+            const result = await confirm(v, plan, storedSteps[confirmed.length], plan.pending);
+            confirmed.push(result.pin);
+            proof = result.proof;
           } catch (error) {
             if (error instanceof WriteIssue) throw error;
+            if (!intent.gift) throw new SettingsObservation("unknown");
             throw new WriteIssue(202, "receipt_unconfirmed");
           }
+          if (plan.conflict) throw new WriteIssue(409, plan.conflict);
           // A verified final transaction stays complete even if the name has
           // already moved or the policy index has yet to catch up.
           if (confirmed.length === storedSteps.length) {
@@ -160,12 +170,13 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         const remaining = steps.slice(confirmed.length);
         const expected = confirmed.length ? steps[confirmed.length - 1].state : baseline;
         const drift = !matchesState(expected, state, intent);
+        let confirmedHistory: SettingsHistory | undefined;
         if (plan && remaining.length) {
           if (!plan.pending && matchesState(remaining[0].state, state, intent)) {
             throw new WriteIssue(202, "missing_transaction_hash");
           }
           check(!drift);
-          await checkInterveningChanges(v, plan, steps, confirmed);
+          confirmedHistory = await checkInterveningChanges(v, plan, steps, confirmed, proof);
           // Surface a confirmed intervening change even after a provisional hold.
           evidence(plan.pending || !plan.missingHash, "missing_transaction_hash");
         }
@@ -199,8 +210,8 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         if (!plan) {
           plan = store.create({ planId, scope, intent, baseline, pin: { number, hash } });
           evidence(plan.version === 0 && isDeepStrictEqual(plan.baseline, baseline), "progress_changed");
-        } else if (confirmed.length !== plan.confirmed.length) {
-          evidence(store.advance(plan, { pending: null, confirmed }), "progress_changed");
+        } else if (confirmed.length !== plan.confirmed.length || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory)) {
+          evidence(store.advance(plan, { pending: null, confirmed, confirmedHistory }), "progress_changed");
         } else evidence(store.get(planId)?.version === plan.version, "progress_changed");
         const expires = v.checkTime() + 60n;
         return json({
@@ -233,9 +244,37 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
       check(stillEnrolled(options, row) && isDeepStrictEqual(localBinding(options, row, intent), scope));
     }
   } catch (error) {
+    // Only reached after both the canonical finish and the enrollment
+    // check. A concurrent confirmation invalidates even a read-only answer.
+    if (plan && error instanceof SettingsObservation) {
+      if (plan.pending && hint && hint !== plan.pending) return problem(error, plan);
+      const { state, nonce, nonceSpent, proof, confirmedHistory } = error;
+      const pendingProof = proof === undefined ? plan.pendingProof : proof ?? undefined;
+      const pendingNonce = nonce ?? plan.pendingNonce;
+      const conflict = state === "reverted" ? error.message : plan.conflict;
+      try {
+        const update = conflict !== plan.conflict || pendingNonce !== plan.pendingNonce ||
+          !isDeepStrictEqual(pendingProof, plan.pendingProof) || !isDeepStrictEqual(confirmedHistory, plan.confirmedHistory);
+        const current = update ? options.plans.advance(plan, {
+          pending: plan.pending, confirmed: plan.confirmed, pendingNonce, pendingProof,
+          confirmedHistory, missingHash: plan.missingHash, conflict,
+        }) : options.plans.get(plan.planId)?.version === plan.version;
+        if (!current) return problem(new WriteIssue(202, "progress_changed"), plan);
+      } catch {
+        return json({ error: "plan_store_unavailable" }, 503);
+      }
+      if (!plan.pending) return problem(error, plan);
+      if (plan.conflict && state !== "reverted") return problem(new WriteIssue(409, plan.conflict), plan);
+      const evidence = { stepIndex: plan.confirmed.length, transactionHash: plan.pending, state, nonce, nonceSpent };
+      return state === "reverted"
+        ? json({ status: "conflict", error: error.message, planId: plan.planId, evidence }, 409)
+        : json({ status: "waiting", reason: error.message, planId: plan.planId, evidence });
+    }
     if (plan && error instanceof WriteIssue && error.status === 409 && !plan.conflict && !completed(plan)) {
       try {
-        options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending, conflict: error.message });
+        const current = options.plans.advance(plan, { confirmed: plan.confirmed, pending: plan.pending,
+          pendingNonce: plan.pendingNonce, conflict: error.message });
+        if (!current) return problem(new WriteIssue(202, "progress_changed"), plan);
       } catch {
         return json({ error: "plan_store_unavailable" }, 503);
       }
