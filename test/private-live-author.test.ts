@@ -460,28 +460,38 @@ test("proxy retries when /proc/self/net/tcp skips or duplicates the peer row onc
 test("proxy refuses persistent missing or duplicated peer rows past waitMs, and a wrong-user single row after a duplicate", async t => {
   const selfUid = listenerUid();
 
-  // Persistent missing row or persistent duplicated row longer than waitMs: refused, right() uncalled, zero bytes sent.
+  // Persistent missing row or persistent duplicated row: still polls just before waitMs,
+  // refuses at waitMs, never calls right(), and sends zero bytes.
   const persistentCases: { name: string; transform: (table: string, port: number) => string }[] = [
     { name: "persistent-missing-row", transform: (table, port) => rewritePeerRow(table, port, () => null) },
     { name: "persistent-duplicate-row", transform: (table, port) => duplicatePeerRow(table, port) },
   ];
   for (const item of persistentCases) {
     const srv = await startListener(t, "immediate");
-    let caseRights = 0, caseReads = 0;
-    await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
-      caseRights++;
-      return proxySecret;
-    }, {
-      port: srv.port,
-      uid: async () => selfUid,
-      tcp: async () => {
-        caseReads++;
-        return item.transform(await readFile("/proc/self/net/tcp", "utf8"), srv.port);
-      },
-      waitMs: 80,
-      pollMs: 10,
-    }), error => error instanceof assert.AssertionError);
-    assert(caseReads >= 2, item.name + " must retry until waitMs before refusing");
+    const waitMs = 400;
+    let clock = 10_000, caseRights = 0, caseReads = 0;
+    const nowMock = t.mock.method(performance, "now", () => clock);
+    try {
+      await assert.rejects(proxy(read("/health"), AbortSignal.timeout(5000), proxySite, async () => {
+        caseRights++;
+        return proxySecret;
+      }, {
+        port: srv.port,
+        uid: async () => selfUid,
+        tcp: async () => {
+          const table = await readFile("/proc/self/net/tcp", "utf8");
+          caseReads++;
+          // Just before waitMs on read 1 must still poll; at waitMs on read 2 must refuse.
+          clock = caseReads === 1 ? 10_000 + waitMs - 1 : caseReads === 2 ? 10_000 + waitMs : clock + 1000;
+          return item.transform(table, srv.port);
+        },
+        waitMs,
+        pollMs: 10,
+      }), error => error instanceof assert.AssertionError);
+    } finally {
+      nowMock.mock.restore();
+    }
+    assert.equal(caseReads, 2, item.name + " must still poll just before waitMs and refuse at waitMs");
     assert.equal(caseRights, 0, item.name + " must not read right()");
     assert.equal(await srv.bytesReceived(), 0, item.name + " must send no bytes");
   }
