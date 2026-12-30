@@ -4608,16 +4608,16 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       ] satisfies OperatorPendingHashDelivery[]),
     );
     let rejectHeldDelivery!: (err: unknown) => void;
-    let handoffCalls = 0;
-    const fetchHandoff = vi.fn(async (input: RequestInfo | URL) => {
+    const handoffCalls: OperatorWriteResumeRequest[] = [];
+    const fetchHandoff = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
       if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
       if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
-        handoffCalls += 1;
-        if (handoffCalls === 1) {
+        handoffCalls.push(JSON.parse(String(init?.body)));
+        if (handoffCalls.length === 1) {
           return new Promise<Response>((_res, rej) => { rejectHeldDelivery = rej; });
         }
         return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200);
@@ -4631,7 +4631,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writePollBaseMs: 100,
       initialView: { page: "tld", tld: "harbor" },
     });
-    expect(handoffCalls).toBe(1);
+    expect(handoffCalls).toHaveLength(1);
     // Unmount while delivery POST 1 is held, then remount (joins the held promise!)
     for (const d of disposers) d();
     disposers = [];
@@ -4643,13 +4643,18 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writePollBaseMs: 100,
       initialView: { page: "tld", tld: "harbor" },
     });
-    expect(handoffCalls).toBe(1);
+    expect(handoffCalls).toHaveLength(1);
     // Held POST 1 fails offline -> remounted controller MUST schedule retry and deliver POST 2!
     rejectHeldDelivery(new TypeError("offline"));
     await settle(40);
     await vi.advanceTimersByTimeAsync(100);
     await settle(40);
-    expect(handoffCalls).toBe(2);
+    // Only the failed delivery repeats the hash. The acknowledged receipt gets a read by plan.
+    expect(handoffCalls).toEqual([
+      { planId: PLAN_ID, transactionHash: TX_HASH_1 },
+      { planId: PLAN_ID, transactionHash: TX_HASH_1 },
+      { planId: PLAN_ID },
+    ]);
     expect(readSave(storageHandoff).unacked).toEqual([]);
     expect(storageHandoff.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
 
@@ -4744,6 +4749,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         }),
       ),
     );
+    const originalStep = storageA.getItem(writeStorageKey("harbor"));
     const hostA = await mountPage({
       client: createOperatorNamesClient({ fetch: fetchA }),
       wallet: makeWallet().wallet,
@@ -4780,9 +4786,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(40);
     expect(document.body.textContent).toContain("Something changed");
-    expect(readSave(storageA).active).toMatchObject({
-      attemptId: "att-step2-105", state: "pending_send", checkedBlockNumber: "105", transactionHash: null,
-    });
+    expect(previewCalls).toBe(2);
+    expect(originalStep).toContain("att-step2-105");
+    expect(storageA.getItem(writeStorageKey("harbor"))).toBe(originalStep);
 
     // C. Delivery MUST NOT drop entry on progress_changed, missing_transaction_hash, or 503; retires ONLY on genuine 200 receipt_unconfirmed!
     for (const d of disposers) d();
@@ -6362,7 +6368,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
     });
 
-    test.each(["earlier", "current"])("two submitted wallets retain both receipts across reload, %s settles first", async (order) => {
+    test.each([
+      ["earlier", "earlier"], ["earlier", "current"], ["current", "earlier"], ["current", "current"],
+    ])("two submitted wallets across reload, %s hash first and %s settles first", async (arrival, order) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
       const prompts: Array<(value: OperatorWalletSendResult) => void> = [];
@@ -6384,14 +6392,19 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       await settle();
       findButtonByText(document.body, /^Save again$/u).click();
       await settle();
-      prompts[0]!({ status: "sent", transactionHash: TX_HASH_1 });
-      await settle();
-      prompts[1]!({ status: "sent", transactionHash: TX_HASH_2 });
-      await settle();
+      for (const index of arrival === "earlier" ? [0, 1] : [1, 0]) {
+        prompts[index]!({ status: "sent", transactionHash: index === 0 ? TX_HASH_1 : TX_HASH_2 });
+        await settle();
+      }
       expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
       expect(readSave(writeStorage).unacked).toEqual([]);
       expect(readSave(writeStorage).receipts).toEqual([
         expect.objectContaining({ planId: PLAN_ID, transactionHash: TX_HASH_1, stepIndex: 0 }),
+      ]);
+      await vi.advanceTimersByTimeAsync(100);
+      await settle();
+      expect(reads.filter((body) => body.planId === PLAN_ID)).toEqual([
+        { planId: PLAN_ID, transactionHash: TX_HASH_1 }, { planId: PLAN_ID },
       ]);
       disposers.pop()!();
       reads.length = 0;
