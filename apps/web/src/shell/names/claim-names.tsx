@@ -41,6 +41,7 @@ export function ChooseHandleOnTld(props: {
   onClose: () => void;
 }) {
   const id = createUniqueId();
+  const publication = createUniqueId();
   const group = createUniqueId();
   const needsChoice = () => !props.tld || !!props.retiredTld;
   const showChoices = () => props.tlds.length > 1 || needsChoice();
@@ -138,7 +139,8 @@ export function ChooseHandleOnTld(props: {
           <p id={id} role="status" class={`mt-2 text-start leading-6 ${wrong() || unchecked() ? "text-destructive-text" : "text-muted-foreground"}`}>
             {line()}
           </p>
-          <Button class="mt-4 w-full" size="lg" type="submit" disabled={!canClaim() && !unchecked()}>
+          <p id={publication} class="mt-2 text-start text-sm text-muted-foreground">{nameText("claimPublic")}</p>
+          <Button class="mt-4 w-full" size="lg" type="submit" aria-describedby={publication} disabled={!canClaim() && !unchecked()}>
             {nameText(unchecked() ? "tryAgain" : chosen().kind === "priced" ? "next" : "claim")}
           </Button>
         </form>
@@ -153,11 +155,16 @@ export function ChooseHandleOnTld(props: {
   );
 }
 
+export type ClearNotice = "checkingClear" | "cleared" | "clearChanged" | "clearUnavailable" | "clearUnconfirmed";
+
 /** A member's names on this community's TLDs. The marked one is on their posts. */
 export function HandlesList(props: {
   names: readonly OwnedName[];
   shown: string;
   onShow: (name: string) => void;
+  onClear?: () => void;
+  switching?: boolean;
+  clearNotice?: ClearNotice;
   /** Missing where names can’t be renewed. */
   onRenew?: (name: string) => void;
   /** Missing once the member has a free name on every TLD. */
@@ -171,6 +178,7 @@ export function HandlesList(props: {
   notKept?: boolean;
 }) {
   const group = createUniqueId();
+  const publication = createUniqueId();
   return (
     <Show when={!props.state} fallback={
       <Show when={props.state === "failed"} fallback={
@@ -182,14 +190,24 @@ export function HandlesList(props: {
           primaryAction={{ label: nameText("tryAgain"), onClick: () => props.onReload?.() }} />
       </Show>
     }>
-    <div {...language()} class="flex flex-col gap-6">
+    <div {...language()} class="flex flex-col gap-6" role="group"
+      aria-describedby={props.names.length ? publication : undefined}>
       <Show when={props.notKept}><p role="alert" class="text-destructive-text">{nameText("showFailed")}</p></Show>
+      <Show when={props.names.length}>
+        <p id={publication} class="text-sm text-muted-foreground">{nameText("choosePublic")}</p>
+      </Show>
+      <Show when={props.clearNotice}>
+        {(notice) => {
+          const failed = () => notice() !== "checkingClear" && notice() !== "cleared";
+          return <p role={failed() ? "alert" : "status"} class={failed() ? "text-destructive-text" : undefined}>{nameText(notice())}</p>;
+        }}
+      </Show>
       <Rows label={nameText("handles")}>
         <For each={props.names}>
           {(owned) => (
             <ChoiceRow group={group} label={owned.name} detail={expiryLine(owned)}
               detailTone={owned.days <= REMIND_DAYS[0] ? "warning" : undefined}
-              checked={owned.name === props.shown && owned.days >= 0} disabled={owned.days < 0}
+              checked={owned.name === props.shown && owned.days >= 0} disabled={props.switching || owned.days < 0}
               onChoose={() => props.onShow(owned.name)}
               action={props.onRenew ? <Button variant="ghost" class="text-primary-text" aria-label={`${nameText("renew")} ${owned.name}`} onClick={() => props.onRenew?.(owned.name)}>{nameText("renew")}</Button> : undefined} />
           )}
@@ -199,6 +217,10 @@ export function HandlesList(props: {
           {(add) => <Row label={nameText("add")} left={<IconPlus class="size-5 shrink-0" />} noArrow onOpen={() => add()()} />}
         </Show>
       </Rows>
+      <Show when={props.onClear && props.shown}>
+        <Button variant="ghost" type="button" class="self-start text-primary-text" aria-describedby={publication}
+          disabled={props.switching} onClick={() => props.onClear?.()}>{nameText("clearPublic")}</Button>
+      </Show>
       <Show when={props.names.length}>
       <a href={props.market} target="_blank" rel="noopener noreferrer"
         class="flex min-h-11 items-center gap-1.5 self-start rounded font-medium text-primary-text underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

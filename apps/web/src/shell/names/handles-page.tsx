@@ -2,7 +2,7 @@
 // One serialized refresh() reads /mine then /holdings sequentially and is the ONLY writer of page state.
 import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
-import { HandlesList } from "./claim-names.tsx";
+import { HandlesList, type ClearNotice } from "./claim-names.tsx";
 import {
   ClaimHandleFlow,
   consumedClaimsFromMine,
@@ -27,9 +27,9 @@ import type { OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
 
 const DAY_MS = 86_400_000;
-/** Default growing pauses (~15 s total) when rechecking a lost PUT /primary answer. */
-const DEFAULT_LOST_PUT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
-/** After those: one read every 8 s for about a minute, in case the lost PUT is saved very late. */
+/** Default growing pauses (~15 s total) when rechecking a lost /primary answer. */
+const DEFAULT_LOST_WRITE_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
+/** After those: one read every 8 s for about a minute, in case the lost change is saved very late. */
 const LATE_READS = 8;
 
 export interface HandlesPageProps {
@@ -89,9 +89,11 @@ export function HandlesPage(props: HandlesPageProps) {
   const [shown, setShown] = createSignal("");
   const [notKept, setNotKept] = createSignal(false);
   const [claimOpen, setClaimOpen] = createSignal(false);
+  const [switching, setSwitching] = createSignal(false);
+  const [clearNotice, setClearNotice] = createSignal<ClearNotice | undefined>(undefined);
 
   let disposed = false;
-  let switching = false;
+  let pendingClearRevision: number | null = null;
   let readOwed = false;
   let retryAttempt = 0;
   let lastAppliedSnapshot: MemberNamesSnapshot | null = null;
@@ -99,7 +101,7 @@ export function HandlesPage(props: HandlesPageProps) {
   let lastNotKeptTarget: string | null = null;
   // Reads left after a lost choice was shown as failed: the server can still save it for a while.
   let lateReads = 0;
-  let lateReadPrePutRevision: number | null = null;
+  let lateReadPreWriteRevision: number | null = null;
   let settlePendingSwitchIfConfirmed: ((holdings: MemberHoldingsViewV5) => void) | null = null;
   let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
   let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
@@ -206,26 +208,44 @@ export function HandlesPage(props: HandlesPageProps) {
           if (optimisticShown === null) {
             const serverChosen = chosenNameOf(holdings);
             setShown(serverChosen);
+            if (
+              pendingClearRevision !== null &&
+              holdings.indexUpToDate &&
+              holdings.selectionRevision > pendingClearRevision &&
+              !consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim))
+            ) {
+              // An absent mark at the old revision can also mean missing ownership evidence.
+              setClearNotice(serverChosen ? "clearChanged" : "cleared");
+              pendingClearRevision = null;
+              clearRecheckTimer();
+            } else if (untrack(clearNotice) === "clearUnavailable") {
+              setClearNotice("clearUnconfirmed");
+            } else if (serverChosen && untrack(clearNotice) === "cleared") {
+              setClearNotice(undefined);
+            }
             if (lastNotKeptTarget !== null && serverChosen === lastNotKeptTarget) {
               lastNotKeptTarget = null;
               lateReads = 0;
-              lateReadPrePutRevision = null;
+              lateReadPreWriteRevision = null;
               setNotKept(false);
             } else if (
               lateReads > 0 &&
               holdings.indexUpToDate &&
-              lateReadPrePutRevision !== null &&
-              holdings.selectionRevision > lateReadPrePutRevision
+              lateReadPreWriteRevision !== null &&
+              holdings.selectionRevision > lateReadPreWriteRevision
             ) {
               lateReads = 0;
-              lateReadPrePutRevision = null;
+              lateReadPreWriteRevision = null;
             } else if (
               lateReads > 0 &&
               holdings.indexUpToDate &&
               !consumedClaimsFromMine(mine).some((claim) => needsIndexCatchUp(holdings, claim))
             ) {
               lateReads -= 1;
-              if (lateReads === 0) lateReadPrePutRevision = null;
+              if (lateReads === 0) {
+                lateReadPreWriteRevision = null;
+                pendingClearRevision = null;
+              }
             }
           }
           const sheetOpen = untrack(claimOpen);
@@ -390,25 +410,82 @@ export function HandlesPage(props: HandlesPageProps) {
     );
   };
 
+  const startSwitch = () => {
+    setSwitching(true);
+    pendingClearRevision = null;
+    setClearNotice(undefined);
+    lastNotKeptTarget = null;
+    lateReads = 0;
+    lateReadPreWriteRevision = null;
+    setNotKept(false);
+    const controller = new AbortController();
+    switchController = controller;
+    return controller;
+  };
+
+  const canClear = (view: MemberHoldingsViewV5 | null) =>
+    view?.indexUpToDate && view.primary !== null &&
+    view.primary.selectionRevision === view.selectionRevision &&
+    view.holdings.some((item) => item.isChosen && item.shownName === view.primary?.shownName);
+
+  const handleClear = async () => {
+    const initial = lastAppliedSnapshot?.holdings;
+    if (switchController || !initial || !canClear(initial) || chosenNameOf(initial) !== shown()) return;
+    const controller = startSwitch();
+    const revision = initial.selectionRevision;
+    setClearNotice("checkingClear");
+    try {
+      if (readOwed) {
+        const synced = await refresh({ invalidate: true }).catch(() => null);
+        if (disposed) return;
+        // Never retarget a click to the revision of a newly completed claim.
+        if (!synced || !canClear(synced.holdings) || synced.holdings.selectionRevision !== revision) {
+          setClearNotice(synced ? "clearChanged" : "clearUnconfirmed");
+          return;
+        }
+      }
+
+      try {
+        await props.client.clearPrimary(revision, controller.signal);
+      } catch (error) {
+        if (disposed) return;
+        if (error instanceof MemberNamesError && error.status >= 400 && error.status < 500) {
+          setClearNotice(error.status === 409 ? "clearChanged" : "clearUnconfirmed");
+          await refresh({ invalidate: true }).catch(() => {});
+          return;
+        }
+      }
+      // A missing reply and a successful DELETE both need independent readback.
+      if (disposed) return;
+      pendingClearRevision = revision;
+      const backoff = props.lostPutBackoffMs ?? DEFAULT_LOST_WRITE_BACKOFF_MS;
+      for (const delay of [0, ...backoff]) {
+        if (delay) await waitDelay(delay);
+        if (disposed || pendingClearRevision === null) return;
+        await refresh({ invalidate: true }).catch(() => {});
+        if (disposed || pendingClearRevision === null) return;
+      }
+      setClearNotice(readOwed ? "clearUnavailable" : "clearUnconfirmed");
+      lateReads = LATE_READS;
+      lateReadPreWriteRevision = revision;
+      scheduleCatchUpIfNeeded(false);
+    } finally {
+      switchController = undefined;
+      setSwitching(false);
+    }
+  };
+
   const handleShow = (targetShownName: string) => {
-    if (switching) return;
+    if (switchController) return;
     const initial = lastAppliedSnapshot?.holdings ?? null;
     if (!initial) return;
     const initialTarget = initial.holdings.find((item) => item.shownName === targetShownName);
     if (!initialTarget || !initialTarget.selectable || initialTarget.status === "grace") return;
     if (shown() === targetShownName) return;
 
-    switching = true;
+    const controller = startSwitch();
     optimisticShown = targetShownName;
-    lastNotKeptTarget = null;
-    lateReads = 0;
-    lateReadPrePutRevision = null;
-    setNotKept(false);
     setShown(targetShownName);
-
-    switchController?.abort();
-    const controller = new AbortController();
-    switchController = controller;
 
     void (async () => {
       let current = initial;
@@ -490,7 +567,7 @@ export function HandlesPage(props: HandlesPageProps) {
 
         const isClear409 = error instanceof MemberNamesError && error.status === 409;
         const isLostAnswer = !(error instanceof MemberNamesError && error.status >= 400 && error.status < 500);
-        const backoff = isLostAnswer ? (props.lostPutBackoffMs ?? DEFAULT_LOST_PUT_BACKOFF_MS) : [];
+        const backoff = isLostAnswer ? (props.lostPutBackoffMs ?? DEFAULT_LOST_WRITE_BACKOFF_MS) : [];
         const totalAttempts = 1 + backoff.length;
 
         for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
@@ -531,7 +608,7 @@ export function HandlesPage(props: HandlesPageProps) {
           settle(false);
           if (isLostAnswer) {
             lateReads = LATE_READS;
-            lateReadPrePutRevision = prePutRevision;
+            lateReadPreWriteRevision = prePutRevision;
             scheduleCatchUpIfNeeded(false);
           }
         }
@@ -540,7 +617,8 @@ export function HandlesPage(props: HandlesPageProps) {
       if (switchController === controller) {
         settlePendingSwitchIfConfirmed = null;
         optimisticShown = null;
-        switching = false;
+        switchController = undefined;
+        setSwitching(false);
       }
     });
   };
@@ -554,6 +632,9 @@ export function HandlesPage(props: HandlesPageProps) {
           names={ownedNames()}
           shown={shown()}
           onShow={handleShow}
+          onClear={canClear(holdingsView()) ? handleClear : undefined}
+          switching={switching()}
+          clearNotice={clearNotice()}
           onAdd={canAdd() ? () => setClaimOpen(true) : undefined}
           market={props.market}
           state={loadState()}
