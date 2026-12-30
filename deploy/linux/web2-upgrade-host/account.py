@@ -81,6 +81,7 @@ def clear_copies(folder):
     A copy without a process in its name is from an earlier release. After a restart
     of the server another process can have the number."""
     booted = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    kept = []
     for path in folder.glob("pirate-web2-inspect-*"):
         try:
             info = path.lstat()
@@ -89,7 +90,11 @@ def clear_copies(folder):
         named = re.fullmatch(r"pirate-web2-inspect-([1-9][0-9]*)-\w+", path.name)
         used = info.st_mtime >= booted and running(int(named[1])) if named else time.time() - info.st_mtime < 3600
         if stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not used:
-            shutil.rmtree(path, ignore_errors=True)
+            try:
+                shutil.rmtree(path)
+            except OSError:
+                kept.append(str(path))
+    return kept
 
 
 def pinned_chunks(source, pin):
@@ -113,8 +118,10 @@ def files(args):
     elif action == "in_use":
         return json.dumps([p for p in args if in_use(p)]).encode()
     elif action == "clear_copies":
+        kept = []
         for folder in map(Path, args):
-            clear_copies(folder)
+            kept.extend(clear_copies(folder))
+        return json.dumps({"count": len(kept), "paths": kept[:10]}).encode()
     elif action == "size":
         return str(folder_bytes(path)).encode()
     elif action == "get":

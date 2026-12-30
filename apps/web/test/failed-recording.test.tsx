@@ -385,3 +385,57 @@ for (const scenario of ["parked match", "parked after check", "parked without id
       controller.dispose();
     }
   });
+
+for (const [code, message] of [
+  ["media_capacity_full_members_stopped", "Only the owner can post videos here right now. Try later."],
+  ["media_capacity_full_community", "Too many videos are being posted here. Try later."],
+] as const)
+  test(`retried video shows the capacity message on HTTP 429 (${code}) and can retry later`, async () => {
+    const id = "11111111-1111-4111-8111-111111111111", path = `/api/media/${id}`;
+    const at = Date.now() - 60_000, retryUntil = at + 86_400_000;
+    const calls: string[] = [];
+    let refused = false;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === "/api/notifications")
+        return Response.json({
+          communityId: "community", viewerAuthorId: "author",
+          items: [{ kind: "video_failed", id, at, retryUntil, reason: "media_processing_failed" }],
+        });
+      const method = init?.method ?? "GET";
+      calls.push(`${method} ${url}`);
+      if (method === "GET" && url === path)
+        return Response.json({ id, purpose: "public-feed", state: "failed", canRetry: true, expiresAt: retryUntil });
+      if (method === "POST" && url === `${path}/retry`) {
+        if (!refused) {
+          refused = true;
+          return Response.json({ error: code }, { status: 429 });
+        }
+        return Response.json({ id, purpose: "public-feed", state: "queued", canRetry: false, expiresAt: retryUntil });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    });
+    const host = document.createElement("div");
+    const dispose = render(() => <LiveNotifications communityId="community" authorId="author"
+      csrf={() => "fixture-csrf"} mediaAccount={() => "member"} />, host);
+    const press = async (label: string) => {
+      await vi.waitFor(() => expect(host.querySelector("button")?.textContent).toBe(label));
+      host.querySelector("button")!.click();
+    };
+    try {
+      await press("Check recording");
+      await press("Try again");
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain(message);
+        expect(host.querySelector("button")?.textContent).toBe("Check recording");
+      });
+      expect(host.textContent).not.toContain("Couldn’t confirm. Check again.");
+      expect(calls).toEqual([`GET ${path}`, `POST ${path}/retry`]);
+      await press("Check recording");
+      await press("Try again");
+      await vi.waitFor(() => expect(host.textContent).toContain("Trying again."));
+      expect(host.textContent).not.toContain(message);
+      expect(calls).toEqual([`GET ${path}`, `POST ${path}/retry`, `GET ${path}`, `POST ${path}/retry`]);
+    } finally {
+      dispose();
+    }
+  });

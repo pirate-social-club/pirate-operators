@@ -3072,3 +3072,35 @@ test("paid recovery limits: a live broadcast stuck on media does not hold back t
   assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(2))));
   assert.ok((await f.journal()).every(row=>row.status==="confirmed"));
 });
+
+test("hiding a replay during replayPending lets recovery, expiry and upgrade check finish normally",async t=>{
+  const {cleanupExpiredLiveReplayMedia}=await import("../services/community-live-retention.ts");
+  const {f,forward}=await interruptedClose(t,"before upload");
+  const {replayUntilMs}=(await f.state()).current;
+  assert.equal((await f.state()).current.replayPending,true);
+  await assert.rejects(upgradeCheck(t,f),/^Error: web2_live_paid_replay_unsettled: replay pending until /);
+
+  // Hide the replay while replayPending is true (setting only hiddenAtMs, as POST /api/operator/live/:postId/hide does).
+  const hiddenAtMs=Date.now();
+  await f.db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hiddenAtMs',?) WHERE community_id=? AND broadcast_id=?",
+  ).bind(hiddenAtMs,...f.scope).run();
+
+  // Recovery finishes the replay normally while preserving hiddenAtMs and replayUntilMs.
+  await forward();
+  await f.worker().recover();
+  const afterRecovery=(await f.state()).current as unknown as {replayPending?:boolean;hiddenAtMs?:number;replayUntilMs:number};
+  assert.equal(afterRecovery.replayPending,undefined,"recovery must finish a hidden pending replay");
+  assert.equal(afterRecovery.hiddenAtMs,hiddenAtMs);
+  assert.equal(afterRecovery.replayUntilMs,replayUntilMs);
+
+  // Upgrade check of unfinished Lives finds nothing open.
+  await upgradeCheck(t,f);
+
+  // Expiry cleanup leaves it alone before replayUntilMs and settles it at its ordinary time.
+  const clean=()=>cleanupExpiredLiveReplayMedia(f.db,f.media,f.scope[0]);
+  assert.equal((await clean()).broadcastsCleaned,0);
+  await forward(replayUntilMs-Date.now()+1_000);
+  assert.equal((await clean()).broadcastsCleaned,1);
+  await upgradeCheck(t,f);
+});

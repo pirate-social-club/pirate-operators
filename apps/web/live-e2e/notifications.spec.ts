@@ -9,7 +9,9 @@
 //  7. The bell has no dot while something is new, keeps it once the page was
 //     opened, or shows one to a visitor or when nothing is new.
 //  8. A page that stays open never hears of anything new.
-//  9. Dances already shown count as new because a newer one was judged.
+//  9. Dances already shown count as new because a newer one was judged, or
+//     replies because the newest was deleted.
+// 10. A reply opens another page than its song, or is not told in Arabic.
 import { expect, test } from "@playwright/test";
 import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
 import { catalogAuthorId, communityId, origin, ownerAuthorId, serveCommunity as serve } from "./community-fixture.ts";
@@ -77,7 +79,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "No backup for two days. Ask your server operator. 2dNew",
       "Couldn’t check the last backup. Ask your server operator. 2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2dNew",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2dNew",
+      "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves. 2dNew",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2dNew",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2dNew",
@@ -106,7 +108,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "No backup for two days. Ask your server operator. 2d",
       "Couldn’t check the last backup. Ask your server operator. 2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2d",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2d",
+      "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves. 2d",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2d",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2d",
@@ -365,6 +367,31 @@ test("dances that were already shown give no dot once the newest is judged", asy
   await expect(dot).toBeVisible();
 });
 
+test("replies open their song, are told in Arabic, and only a later one is new", async ({ page }) => {
+  const mine = "c".repeat(64), postId = "0x" + "d".repeat(64), start = Date.now() - 5 * hour;
+  let at = start + 2, count = 2;
+  await serve(page, true, false, true, "strict-origin", options());
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, viewerAuthorId: ownerAuthorId, items: [
+      { kind: "comment_reply", id: `${mine}:${at}`, at, count, postId },
+      { kind: "song_comment", id: `${postId}:${start}`, at: start, count: 1, postId },
+    ] },
+  }));
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await page.goto(origin + "/#/notifications");
+  await expect(rows).toHaveText(["2 replies to your comment 5hNew", "Someone commented on your song 5hNew"]);
+  [at, count] = [start + 1, 1];
+  await page.reload();
+  await expect(rows).toHaveText(["Someone replied to your comment 5h", "Someone commented on your song 5h"]);
+  [at, count] = [start + 3, 2];
+  await page.goto(origin + "/?lang=ar#/notifications");
+  await expect(rows).toHaveText(["الردود على تعليقك: 2 5hNew", "هناك تعليق على أغنيتك 5h"]);
+  await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath("replies-ar.png") });
+  await rows.first().click();
+  await expect(page).toHaveURL(`${origin}/?lang=ar#song-${postId}`);
+});
+
 test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   const state = await serve(page, false, false, true, "strict-origin", options());
   await page.goto(origin + "/#/songs");
@@ -388,7 +415,7 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
   await page.goto(origin + "/?lang=ar#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد. 1hNew",
+    "رصيد ETH في حساب النشر منخفض. أضف ETH إليه. تُستكمل المنشورات المنتظرة تلقائيًا. 1hNew",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر. 2hNew",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها. 3hNew",
     "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم. 3hNew",

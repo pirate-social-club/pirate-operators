@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { fn } from "storybook/test";
+import { expect, fn, within } from "storybook/test";
 import { VerifySheet } from "./verify-sheet.tsx";
 
 const phone = { viewport: { value: "mobile1", isRotated: false } };
@@ -35,6 +35,33 @@ export const StartComputer: Story = { name: "Start, computer", args: { device: "
 export const StartIPhone: Story = { name: "Start, iPhone", args: { device: "iphone", state: { step: "start" } }, globals: phone };
 export const PalmComputer: Story = { name: "Palm, computer", args: { device: "desktop", state: { step: "scan", method: "palm" } } };
 export const PalmIPhone: Story = { name: "Palm, iPhone", args: { device: "iphone", state: { step: "scan", method: "palm" } }, globals: phone };
+export const PalmIPhoneWithCodeOption: Story = {
+  name: "Palm, iPhone with second-phone code",
+  args: { device: "iphone", state: { step: "scan", method: "palm" }, onGetApp: fn(), onShowCode: fn() },
+  globals: phone,
+  play: async ({ canvasElement }) => {
+    const dialog = within(await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Scan your palm" }));
+    await expect(dialog.getByRole("button", { name: "Scan with another phone" })).toBeVisible();
+  },
+};
+export const PalmIPhoneShowingCode: Story = {
+  name: "Palm, iPhone showing code",
+  args: { device: "iphone", state: { step: "scan", method: "palm" }, showingCode: true, onShowCode: fn() },
+  globals: phone,
+  play: async ({ canvasElement }) => {
+    const dialog = within(await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Scan your palm" }));
+    await expect(dialog.getByRole("img", { name: "QR code for the Very.org app" })).toBeVisible();
+  },
+};
+export const PalmIPhoneWithCodeOptionArabic: Story = {
+  name: "Palm, iPhone with second-phone code, Arabic",
+  args: { device: "iphone", state: { step: "scan", method: "palm" }, locale: "ar", onGetApp: fn(), onShowCode: fn() },
+  globals: phone,
+  play: async ({ canvasElement }) => {
+    const dialog = within(await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "امسح راحة يدك" }));
+    await expect(dialog.getByRole("button", { name: "امسح بهاتف آخر" })).toBeVisible();
+  },
+};
 export const PalmAndroid: Story = { name: "Palm, Android", args: { device: "android", state: { step: "scan", method: "palm" } }, globals: phone };
 export const PassportComputer: Story = { name: "Passport or ID, computer", args: { device: "desktop", state: { step: "scan", method: "id" } } };
 export const PassportIPhone: Story = { name: "Passport or ID, iPhone", args: { device: "iphone", state: { step: "scan", method: "id" } }, globals: phone };

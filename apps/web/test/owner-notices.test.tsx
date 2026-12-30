@@ -70,19 +70,21 @@ test("owner notices name the server operator in one English sentence each and pu
   expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
     "1m", "2m", "3m", "4m", "5m",
   ]);
-  expect(labels[0]!.textContent).toContain("add funds. 1m");
+  expect(labels[0]!.textContent).toContain("by themselves. 1m");
   expect(texts).toEqual([
-    "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
+    "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves.",
     "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     "No backup for two days. Ask your server operator.",
     "Couldn’t check the last backup. Ask your server operator.",
   ]);
   for (const text of texts) {
-    expect(text.toLowerCase()).toContain("ask your server operator");
     expect(text).not.toMatch(/setup[’']s Settings|Settings|pirate/i);
   }
-  for (const text of texts.slice(0, 3)) {
+  for (const text of texts.slice(1)) {
+    expect(text.toLowerCase()).toContain("ask your server operator");
+  }
+  for (const text of texts.slice(1, 3)) {
     expect(sentenceCount(text)).toBe(1);
   }
   for (const text of texts.slice(3)) {
@@ -106,19 +108,21 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
     "1m", "2m", "3m", "4m", "5m",
   ]);
-  expect(labels[0]!.textContent).toContain("إضافة رصيد. 1m");
+  expect(labels[0]!.textContent).toContain("تلقائيًا. 1m");
   expect(texts).toEqual([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
+    "رصيد ETH في حساب النشر منخفض. أضف ETH إليه. تُستكمل المنشورات المنتظرة تلقائيًا.",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
     "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
   ]);
   for (const text of texts) {
-    expect(text).toContain("مشغّل الخادم");
     expect(text).not.toMatch(/Settings|pirate/i);
   }
-  for (const text of texts.slice(0, 3)) {
+  for (const text of texts.slice(1)) {
+    expect(text).toContain("مشغّل الخادم");
+  }
+  for (const text of texts.slice(1, 3)) {
     expect(text).toContain("اطلب من مشغّل الخادم");
     expect(sentenceCount(text)).toBe(1);
   }
@@ -127,6 +131,96 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   }
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
+});
+
+test("posting_funds_low shows the posting account address with a Copy button, dances_waiting works in Arabic and drops its dead link on .eth, and invalid video omits WebM", async () => {
+  const postingAddress = "0x2222222222222222222222222222222222222222";
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const ethItems: CommunityNotification[] = [
+    { kind: "posting_funds_low", id: "1", at: Date.now() - 60_000, account: postingAddress },
+    { kind: "dances_waiting_at_site", id: "2", at: Date.now() - 120_000, count: 1, firstEndsAt: Date.now() + 2 * 86_400_000 },
+    { kind: "video_failed", id: "v1", at: Date.now() - 180_000, reason: "media_video_invalid" },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: ethItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(3));
+
+  const rows = Array.from(host.querySelectorAll("li"));
+  expect(noticeText(rows[0]!.querySelector("span.flex-1")!)).toBe(
+    `The posting account is low on ETH. Add ETH to ${postingAddress}. Waiting posts go on by themselves.`,
+  );
+  const copyButton = rows[0]!.querySelector("button")!;
+  expect(copyButton.textContent?.trim()).toBe("Copy address");
+  copyButton.click();
+  await vi.waitFor(() => expect(copyButton.textContent?.trim()).toBe("Copied"));
+  expect(writeText).toHaveBeenCalledWith(postingAddress);
+
+  expect(rows[1]!.querySelector("a")?.getAttribute("href")).toBeNull();
+  expect(noticeText(rows[1]!.querySelector("span.flex-1")!)).toContain("Open the site at your computer.");
+
+  const videoText = noticeText(rows[2]!.querySelector("span.flex-1")!);
+  expect(videoText).toContain("Post an MP4 or MOV video.");
+  expect(videoText).not.toMatch(/webm/i);
+
+  // At the own address in Arabic, dances_waiting renders in Arabic RTL and keeps its /dance/.../queue link.
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  const canonicalDance: CommunityNotification[] = [
+    { kind: "dances_waiting", id: "3", at: Date.now() - 60_000, count: 2, firstEndsAt: Date.now() + 3.5 * 86_400_000 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: canonicalDance }));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(1));
+  const arDance = host.querySelector("li")!;
+  expect(arDance.querySelector("a")?.getAttribute("href")).toContain(`/dance/${communityId}/queue`);
+  expect(noticeText(arDance.querySelector('span[lang="ar"][dir="rtl"]')!)).toBe(
+    "2 رقصات بانتظار المراجعة. تنتهي الأولى خلال 3 أيام.",
+  );
+});
+
+test("withdrawn song file removal notices render in English and Arabic RTL without dead links or false retry promises", async () => {
+  const songRemovalItems: CommunityNotification[] = [
+    { kind: "song_removal_unfinished", id: "song-unpin:0x1", at: Date.now() - 60_000 },
+    { kind: "song_removal_impossible", id: "song-unpin:0x2", at: Date.now() - 120_000 },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: songRemovalItems }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const enRows = Array.from(host.querySelectorAll("li"));
+  expect(enRows[0]!.querySelector("a")?.getAttribute("href")).toBeNull();
+  expect(enRows[1]!.querySelector("a")?.getAttribute("href")).toBeNull();
+  const enTexts = enRows.map((li) => noticeText(li.querySelector("span.flex-1")!));
+  expect(enTexts).toEqual([
+    "A withdrawn song is gone from this site, but its files are not yet removed from storage. The site is still trying.",
+    "A withdrawn song’s files cannot be removed from storage. Ask your server operator.",
+  ]);
+  for (const text of enTexts) {
+    expect(text.toLowerCase()).toContain("song");
+    expect(text.toLowerCase()).not.toContain("video");
+  }
+  expect(enTexts[1]!.toLowerCase()).not.toContain("trying");
+
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} namedPage />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(2));
+
+  const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
+  expect(arLabels.length).toBe(2);
+  const arTexts = arLabels.map(noticeText);
+  expect(arTexts).toEqual([
+    "أُزيلت أغنية مسحوبة من هذا الموقع، لكن ملفاتها لم تُحذف من التخزين بعد. لا يزال الموقع يحاول.",
+    "لا يمكن حذف ملفات أغنية مسحوبة من التخزين. اسأل مشغّل الخادم.",
+  ]);
+  expect(arTexts[1]).not.toContain("يحاول");
 });
 
 test("owner bell shows words for known job failure reasons and keeps raw code for unknown ones in English and Arabic", async () => {

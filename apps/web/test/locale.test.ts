@@ -17,6 +17,7 @@ import {
 import { liveRoomCatalog } from "../src/media/live-room-locale.ts";
 import { karaokeResultsCatalog } from "../src/karaoke/results-locale.ts";
 import { songPageCatalog } from "../src/shell/song-page-locale.ts";
+import { expiresInText, nameDay, nameText, namesCatalog, yearsText } from "../src/shell/names/names-locale.ts";
 import {
   walletStatusCatalog,
   walletStatusMessage,
@@ -82,6 +83,7 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     [liveRoomCatalog("en"), liveRoomCatalog("ar")],
     [karaokeResultsCatalog("en"), karaokeResultsCatalog("ar")],
     [songPageCatalog("en"), songPageCatalog("ar")],
+    [namesCatalog("en"), namesCatalog("ar")],
   ] as const) {
     for (const key of Object.keys(en)) {
       const value = (ar as Record<string, string>)[key];
@@ -100,4 +102,14 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     mediaErrorsAr.media_capacity_full_dances_today[1],
     mediaErrorsAr.media_capacity_full_today[1],
   );
+});
+
+test("names count years and days as each language does", () => {
+  assert.deepEqual([1, 2, 5, 11].map((years) => yearsText(years, "en")), ["1 year", "2 years", "5 years", "11 years"]);
+  assert.deepEqual([1, 2, 5, 11].map((years) => yearsText(years, "ar")), ["سنة واحدة", "سنتان", "5 سنوات", "11 سنة"]);
+  assert.deepEqual([2, 7, 30].map((days) => expiresInText(days, "en")), ["Expires in 2 days", "Expires in 7 days", "Expires in 30 days"]);
+  assert.deepEqual([2, 7, 30].map((days) => expiresInText(days, "ar")), ["ينتهي خلال يومين", "ينتهي خلال 7 أيام", "ينتهي خلال 30 يومًا"]);
+  assert.equal(nameDay(Date.UTC(2027, 11, 28), true, "en"), "28 Dec 2027");
+  assert.equal(nameText("thenPerYear", { first: "Free", after: "$1" }, "en"), "Free, then $1 per year.");
+  assert.match(nameText("used", { tld: ".harbor" }, "ar"), /\u2068\.harbor\u2069/u);
 });

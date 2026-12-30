@@ -7,9 +7,9 @@
 // to the standalone V4 claim service.
 import type { D1Database } from "@cloudflare/workers-types";
 import { getAddress, type Hex } from "viem";
-import { accountSession, authenticatedWrite, type AuthContext } from "../packages/community/accounts.ts";
+import { accountSession, authenticatedWrite, listAccountWallets, type AuthContext } from "../packages/community/accounts.ts";
 import { CommunityError, jsonBody } from "../packages/community/common.ts";
-import { requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
+import { isCanonicalTldLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
 import {
   importEd25519PrivateKey,
   parseEd25519PrivateKeyDer,
@@ -173,7 +173,7 @@ function isParsedConfig(
   return "getSigningKey" in cfg;
 }
 
-/** Same-origin community-server proxy for `/api/pirate-names/{mine,suggest,quote,claims,claims/:requestId}`. */
+/** Same-origin community-server proxy for `/api/pirate-names/{tlds,mine,suggest,quote,claims,claims/:requestId}`. */
 export async function pirateNamesCommunityProxyApi(
   request: Request,
   ports: PirateNamesProxyPorts,
@@ -208,52 +208,258 @@ export async function pirateNamesCommunityProxyApi(
   }
 
   // Classify supported routes strictly before forwarding anything upstream.
-  let upstreamPath: string;
-  let method: "GET" | "POST";
-  if (path === "/api/pirate-names/mine") {
+  // No member gift, sell, or send route is exposed; only reads, free claims, and primary-handle selection.
+  let routeKind:
+    | "tlds"
+    | "mine"
+    | "holdings"
+    | "received"
+    | "primary_get"
+    | "primary_put"
+    | "primary_delete"
+    | "suggest"
+    | "quote"
+    | "claims"
+    | "claim_status";
+  let claimRequestId: string | undefined;
+  let method: "GET" | "POST" | "PUT" | "DELETE";
+  if (path === "/api/pirate-names/tlds") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = "/api/pirate-names/mine";
+    routeKind = "tlds";
+  } else if (path === "/api/pirate-names/mine") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    method = "GET";
+    routeKind = "mine";
+  } else if (path === "/api/pirate-names/holdings") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    method = "GET";
+    routeKind = "holdings";
+  } else if (path === "/api/pirate-names/received") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    method = "GET";
+    routeKind = "received";
+  } else if (path === "/api/pirate-names/primary") {
+    if (request.method === "GET") {
+      method = "GET";
+      routeKind = "primary_get";
+    } else if (request.method === "PUT") {
+      method = "PUT";
+      routeKind = "primary_put";
+    } else if (request.method === "DELETE") {
+      method = "DELETE";
+      routeKind = "primary_delete";
+    } else {
+      return reply({ error: "method_not_allowed" }, 405);
+    }
   } else if (path === "/api/pirate-names/suggest") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = "/api/pirate-names/suggest";
+    routeKind = "suggest";
   } else if (path === "/api/pirate-names/quote") {
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    const label = url.searchParams.get("label") ?? "";
-    upstreamPath = `/api/pirate-names/quote?label=${encodeURIComponent(label)}`;
+    routeKind = "quote";
   } else if (path === "/api/pirate-names/claims") {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
     method = "POST";
-    upstreamPath = "/api/pirate-names/claims";
+    routeKind = "claims";
   } else {
     const claimMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})$/.exec(path);
     if (!claimMatch) return reply({ error: "not_found" }, 404);
     if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
     method = "GET";
-    upstreamPath = `/api/pirate-names/claims/${claimMatch[1]!}`;
+    routeKind = "claim_status";
+    claimRequestId = claimMatch[1]!;
   }
 
   try {
     const now = (ports.nowMs ?? Date.now)();
-    // Authenticate browser session; POST /claims also enforces Origin + X-CSRF-Token.
-    const session =
-      method === "POST"
-        ? await authenticatedWrite(request, ports.db, ports.context)
-        : await accountSession(request, ports.db, ports.context, now);
+    // Authenticate browser session; mutating routes (POST /claims, PUT/DELETE /primary) enforce Origin + X-CSRF-Token.
+    const isWrite = method === "POST" || method === "PUT" || method === "DELETE";
+    const session = isWrite
+      ? await authenticatedWrite(request, ports.db, ports.context)
+      : await accountSession(request, ports.db, ports.context, now);
+
+    // Reject client-supplied wallet query parameters explicitly on holdings/received.
+    if (
+      (routeKind === "holdings" || routeKind === "received") &&
+      (url.searchParams.has("wallet") || url.searchParams.has("address") || url.searchParams.has("wallets"))
+    ) {
+      return reply(
+        { error: "wallet_parameter_forbidden", message: "wallet addresses cannot be supplied by clients" },
+        400,
+      );
+    }
+
+    const rawTldParam = url.searchParams.get("tld");
+    let queryTld: string | undefined;
+    if (rawTldParam !== null && rawTldParam !== "") {
+      const normalized = rawTldParam.trim().toLowerCase();
+      if (!isCanonicalTldLabel(normalized)) {
+        return reply({ error: "invalid_tld", message: "invalid tld query parameter" }, 400);
+      }
+      queryTld = normalized;
+    }
+
+    let upstreamPath: string;
+    if (routeKind === "tlds") {
+      upstreamPath = "/api/pirate-names/tlds";
+    } else if (routeKind === "mine") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/mine?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/mine";
+    } else if (routeKind === "holdings") {
+      upstreamPath = "/api/pirate-names/holdings";
+    } else if (routeKind === "received") {
+      upstreamPath = "/api/pirate-names/received";
+    } else if (routeKind === "primary_get" || routeKind === "primary_put") {
+      upstreamPath = "/api/pirate-names/primary";
+    } else if (routeKind === "primary_delete") {
+      const rev = url.searchParams.get("expectedSelectionRevision");
+      if (rev !== null && rev !== "" && !/^(0|[1-9][0-9]*)$/.test(rev)) {
+        return reply({ error: "request_conflict", message: "invalid expectedSelectionRevision" }, 400);
+      }
+      upstreamPath =
+        rev !== null && rev !== ""
+          ? `/api/pirate-names/primary?expectedSelectionRevision=${encodeURIComponent(rev)}`
+          : "/api/pirate-names/primary";
+    } else if (routeKind === "suggest") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/suggest?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/suggest";
+    } else if (routeKind === "quote") {
+      const label = url.searchParams.get("label") ?? "";
+      upstreamPath = queryTld
+        ? `/api/pirate-names/quote?label=${encodeURIComponent(label)}&tld=${encodeURIComponent(queryTld)}`
+        : `/api/pirate-names/quote?label=${encodeURIComponent(label)}`;
+    } else if (routeKind === "claims") {
+      upstreamPath = "/api/pirate-names/claims";
+    } else {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/claims/${claimRequestId!}?tld=${encodeURIComponent(queryTld)}`
+        : `/api/pirate-names/claims/${claimRequestId!}`;
+    }
 
     let forwardBody: string | undefined;
-    if (method === "POST") {
+    if (routeKind === "claims") {
       const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
       const keys = Object.keys(body);
-      if (keys.length !== 2 || !keys.includes("idempotencyKey") || !keys.includes("label")) {
-        return reply({ error: "request_conflict", message: "expected exactly idempotencyKey and label" }, 400);
+      const allowedKeys = new Set([
+        "idempotencyKey",
+        "label",
+        "tld",
+        "maxAnnualRenewalPriceAtomic",
+        "renewalToken",
+        "maxRoyaltyBps",
+        "selectAsPrimary",
+      ]);
+      if (
+        !keys.includes("idempotencyKey") ||
+        !keys.includes("label") ||
+        keys.some((k) => !allowedKeys.has(k))
+      ) {
+        return reply(
+          {
+            error: "request_conflict",
+            message:
+              "expected idempotencyKey, label, and optional tld, maxAnnualRenewalPriceAtomic, renewalToken, maxRoyaltyBps, selectAsPrimary",
+          },
+          400,
+        );
+      }
+      let bodyTld: string | undefined;
+      if (body.tld !== undefined) {
+        if (typeof body.tld !== "string") {
+          return reply({ error: "request_conflict", message: "tld must be a string" }, 400);
+        }
+        const normalized = body.tld.trim().toLowerCase();
+        if (!isCanonicalTldLabel(normalized)) {
+          return reply({ error: "request_conflict", message: "invalid tld" }, 400);
+        }
+        bodyTld = normalized;
+      }
+      if (body.selectAsPrimary !== undefined && typeof body.selectAsPrimary !== "boolean") {
+        return reply({ error: "request_conflict", message: "selectAsPrimary must be a boolean" }, 400);
+      }
+      if (body.maxAnnualRenewalPriceAtomic !== undefined && typeof body.maxAnnualRenewalPriceAtomic !== "string") {
+        return reply({ error: "invalid_renewal_limit", message: "maxAnnualRenewalPriceAtomic must be a string" }, 400);
+      }
+      if (body.renewalToken !== undefined && typeof body.renewalToken !== "string") {
+        return reply({ error: "invalid_renewal_limit", message: "renewalToken must be a string" }, 400);
+      }
+      if (body.maxRoyaltyBps !== undefined && typeof body.maxRoyaltyBps !== "number" && typeof body.maxRoyaltyBps !== "string") {
+        return reply({ error: "invalid_royalty_limit", message: "maxRoyaltyBps must be a number or canonical integer string" }, 400);
       }
       forwardBody = JSON.stringify({
         idempotencyKey: String(body.idempotencyKey ?? ""),
         label: String(body.label ?? ""),
+        ...(bodyTld !== undefined ? { tld: bodyTld } : {}),
+        ...(body.maxAnnualRenewalPriceAtomic !== undefined
+          ? { maxAnnualRenewalPriceAtomic: body.maxAnnualRenewalPriceAtomic }
+          : {}),
+        ...(body.renewalToken !== undefined ? { renewalToken: body.renewalToken } : {}),
+        ...(body.maxRoyaltyBps !== undefined ? { maxRoyaltyBps: body.maxRoyaltyBps } : {}),
+        ...(body.selectAsPrimary !== undefined ? { selectAsPrimary: body.selectAsPrimary } : {}),
       });
+    } else if (routeKind === "primary_put") {
+      const body = (await jsonBody(request, 4096)) as Record<string, unknown>;
+      const keys = Object.keys(body);
+      const allowedKeys = new Set(["tld", "label", "expectedSelectionRevision"]);
+      if (!keys.includes("tld") || !keys.includes("label") || keys.some((k) => !allowedKeys.has(k))) {
+        return reply(
+          { error: "request_conflict", message: "expected tld, label, and optional expectedSelectionRevision" },
+          400,
+        );
+      }
+      if (typeof body.tld !== "string" || typeof body.label !== "string") {
+        return reply({ error: "request_conflict", message: "tld and label must be strings" }, 400);
+      }
+      const normalizedTld = body.tld.trim().toLowerCase();
+      if (!isCanonicalTldLabel(normalizedTld)) {
+        return reply({ error: "invalid_tld", message: "invalid tld" }, 400);
+      }
+      if (
+        body.expectedSelectionRevision !== undefined &&
+        (typeof body.expectedSelectionRevision !== "number" ||
+          !Number.isSafeInteger(body.expectedSelectionRevision) ||
+          body.expectedSelectionRevision < 0)
+      ) {
+        return reply({ error: "request_conflict", message: "invalid expectedSelectionRevision" }, 400);
+      }
+      forwardBody = JSON.stringify({
+        tld: normalizedTld,
+        label: body.label,
+        ...(body.expectedSelectionRevision !== undefined
+          ? { expectedSelectionRevision: body.expectedSelectionRevision }
+          : {}),
+      });
+    } else if (routeKind === "primary_delete") {
+      const rawText = await request.text();
+      if (rawText.trim().length > 0) {
+        if (rawText.length > 4096) {
+          return reply({ error: "request_conflict", message: "body too large" }, 413);
+        }
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawText) as Record<string, unknown>;
+        } catch {
+          return reply({ error: "request_conflict", message: "invalid JSON body" }, 400);
+        }
+        const keys = Object.keys(parsed);
+        if (keys.some((k) => k !== "expectedSelectionRevision")) {
+          return reply({ error: "request_conflict", message: "unexpected field in DELETE /primary" }, 400);
+        }
+        if (
+          parsed.expectedSelectionRevision !== undefined &&
+          (typeof parsed.expectedSelectionRevision !== "number" ||
+            !Number.isSafeInteger(parsed.expectedSelectionRevision) ||
+            parsed.expectedSelectionRevision < 0)
+        ) {
+          return reply({ error: "request_conflict", message: "invalid expectedSelectionRevision" }, 400);
+        }
+        forwardBody = JSON.stringify(parsed);
+      }
     }
 
     let signingKey: CryptoKey;
@@ -263,6 +469,14 @@ export async function pirateNamesCommunityProxyApi(
       return reply({ error: "pirate_names_proxy_misconfigured", message: "claim proxy signing key could not be imported" }, 503);
     }
 
+    // Resolve ALL server-proven wallets currently bound to this account in `credential_bindings`.
+    const sessionWallet = getAddress(session.wallet);
+    const linkedWallets = await listAccountWallets(ports.db, session.account_id);
+    const wallets = [
+      sessionWallet,
+      ...linkedWallets.filter((w) => w.toLowerCase() !== sessionWallet.toLowerCase()),
+    ];
+
     const iat = Math.floor(now / 1000);
     const token = await signEd25519ClaimAuthToken(
       signingKey,
@@ -271,7 +485,9 @@ export async function pirateNamesCommunityProxyApi(
         aud: config.audience,
         communityId: ports.context.communityId,
         subjectId: session.account_id,
-        recipient: getAddress(session.wallet),
+        authorId: session.author_id,
+        recipient: sessionWallet,
+        wallets,
         iat,
         exp: iat + config.tokenLifetimeSeconds,
       },

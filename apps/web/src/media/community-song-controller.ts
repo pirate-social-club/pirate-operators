@@ -43,6 +43,34 @@ import {
   type CoverSource,
   type SavedCover,
 } from "./community-song-cover.ts";
+import { showUploadWait } from "./upload-wait.ts";
+
+export interface UploadLeaseWait {
+  readonly budgetMs?: number;
+  readonly initialMs?: number;
+  readonly maxStepMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+}
+
+const UPLOAD_LEASE_WAIT_BUDGET_MS = 210_000;
+const UPLOAD_LEASE_INITIAL_MS = 2_000;
+const UPLOAD_LEASE_MAX_STEP_MS = 15_000;
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /** A validation message written for the song form. */
 export class SongFormError extends Error {}
@@ -433,6 +461,7 @@ export class CommunitySongController {
   private readonly http: CommunityHttp;
   private readonly changed: (record: CommunitySongDraft | null) => void;
   private readonly progress: (progress: SongUploadProgress | null) => void;
+  private readonly uploadWait?: UploadLeaseWait;
   constructor(ports: {
     owner: CommunityOwner;
     store: SongStorage;
@@ -440,6 +469,7 @@ export class CommunitySongController {
     onChange?: (record: CommunitySongDraft | null) => void;
     onList?: (head: CommunitySongDraft | null) => void;
     onProgress?: (progress: SongUploadProgress | null) => void;
+    uploadWait?: UploadLeaseWait;
   }) {
     this.owner = ports.owner;
     this.store = ports.store;
@@ -447,6 +477,7 @@ export class CommunitySongController {
     this.list = ports.onList ?? (() => {});
     this.changed = ports.onChange ?? (() => {});
     this.progress = ports.onProgress ?? (() => {});
+    this.uploadWait = ports.uploadWait;
   }
   get current() {
     return this.record;
@@ -802,6 +833,56 @@ export class CommunitySongController {
       (draft.stems.vocals ? 1 : 0);
     this.progress({ completedFiles, totalFiles: 3 });
   }
+  private async putWaitingForLease<T>(
+    inProgressCode: "upload_in_progress" | "stem_upload_in_progress",
+    send: () => Promise<T>,
+  ): Promise<T> {
+    const budgetMs = this.uploadWait?.budgetMs ?? UPLOAD_LEASE_WAIT_BUDGET_MS;
+    const initialMs = this.uploadWait?.initialMs ?? UPLOAD_LEASE_INITIAL_MS;
+    const maxStepMs = this.uploadWait?.maxStepMs ?? UPLOAD_LEASE_MAX_STEP_MS;
+    const now = this.uploadWait?.now ?? Date.now;
+    const sleep = this.uploadWait?.sleep ?? abortableSleep;
+    const started = now();
+    let fallback = initialMs;
+    let hide: (() => void) | undefined;
+    try {
+      for (;;) {
+        this.assertActive();
+        try {
+          return await send();
+        } catch (error) {
+          this.assertActive();
+          if (
+            !(error instanceof CommunityPortError) ||
+            error.status !== 409 ||
+            error.code !== inProgressCode
+          )
+            throw error;
+          const remaining = budgetMs - (now() - started);
+          if (remaining <= 0) throw error;
+          const step =
+            error.retryAfterMs !== undefined
+              ? error.retryAfterMs + 1_000
+              : fallback;
+          if (error.retryAfterMs === undefined)
+            fallback = Math.min(maxStepMs, fallback * 2);
+          const delay = Math.min(step, remaining);
+          hide ??= showUploadWait();
+          const signal = this.uploadAbort
+            ? AbortSignal.any([this.owner.signal, this.uploadAbort.signal])
+            : this.owner.signal;
+          try {
+            await sleep(delay, signal);
+          } catch (aborted) {
+            this.assertActive();
+            throw aborted;
+          }
+        }
+      }
+    } finally {
+      hide?.();
+    }
+  }
   private async prepareSaved() {
     // First: an upload the server has deleted is forgotten here, and the same
     // press goes on to make a new one.
@@ -844,14 +925,16 @@ export class CommunitySongController {
         await this.command(
           "audio",
           () =>
-            this.http<{ uploaded: boolean }>(
-              `/api/uploads/${draft.submissionId}/audio`,
-              {
-                method: "PUT",
-                headers: { "content-type": "audio/mpeg" },
-                body: draft.files.audio,
-              },
-              this.uploadAbort!.signal,
+            this.putWaitingForLease("upload_in_progress", () =>
+              this.http<{ uploaded: boolean }>(
+                `/api/uploads/${draft.submissionId}/audio`,
+                {
+                  method: "PUT",
+                  headers: { "content-type": "audio/mpeg" },
+                  body: draft.files.audio,
+                },
+                this.uploadAbort!.signal,
+              ),
             ),
           (reply) => {
             if (reply.uploaded !== true)
@@ -899,14 +982,16 @@ export class CommunitySongController {
         await this.command(
           `${slot}-upload`,
           () =>
-            this.http<{ sealed: boolean }>(
-              `/api/uploads/${draft.submissionId}/stems/${slot}`,
-              {
-                method: "PUT",
-                headers: { "content-type": "audio/mpeg" },
-                body: draft.files[slot],
-              },
-              this.uploadAbort!.signal,
+            this.putWaitingForLease("stem_upload_in_progress", () =>
+              this.http<{ sealed: boolean }>(
+                `/api/uploads/${draft.submissionId}/stems/${slot}`,
+                {
+                  method: "PUT",
+                  headers: { "content-type": "audio/mpeg" },
+                  body: draft.files[slot],
+                },
+                this.uploadAbort!.signal,
+              ),
             ),
           (reply) => {
             if (reply.sealed !== true)

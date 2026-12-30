@@ -131,6 +131,10 @@ const lastAsked = new WeakMap<PublicResultStore, number>();
 export const keepForRunningLive = (store: PublicResultStore, config: CommunityConfig, startedAt: number) =>
   store.put(runningLiveKey(config.communityId), { config: structuredClone(config) }, startedAt);
 
+/** Read-only peek at the kept running-Live configuration; never fills or renews it. */
+export const peekRunningLiveConfiguration = (store: PublicResultStore, communityId: string) =>
+  structuredClone(store.peek<{ config: CommunityConfig }>(runningLiveKey(communityId), RUNNING_LIVE_MAX_MS + 1)?.config);
+
 /** Whether the chain, or what this site proved with it, said no. Any other
  * failure is an outage: the installed site's runtime reports a refused, a
  * dropped and an unresolvable connection in words no list of outages knows. */

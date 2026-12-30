@@ -23,20 +23,31 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
     | Readonly<{ kind: "claim_ready"; amountAtomic: string; tokenDecimals: number }>
     | Readonly<{ kind: "dance_reviewed"; verdict: "pass" | "not_passed" }>
+    /** Replies to one comment of the member, or comments on one song they posted.
+     * `id` ends in the time of the newest: only a later one than was shown is new. */
+    | Readonly<{ kind: "comment_reply" | "song_comment"; count: number; postId: string }>
     /** `reason` is the host's own code, when it gave one. */
     | Readonly<{ kind: "video_failed"; reason?: string; retryUntil?: number; uploadedAt?: number; songTitle?: string }>
-    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
+    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string; account?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
+    /** Only for the operator: a withdrawn song is gone here, still trying to remove its files from storage. */
+    | Readonly<{ kind: "song_removal_unfinished" }>
+    /** Only for the operator: a withdrawn song's files cannot be removed from storage. */
+    | Readonly<{ kind: "song_removal_impossible" }>
     /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
-     * `id` is a time in ms: only a later one than was shown is new. */
-    | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
+     * `id` is a time in ms: only a later one than was shown is new.
+     * `dances_waiting_at_site` is sent on `.eth` requests so older `.eth` pages
+     * never render a dead `/dance/<id>/queue` link. */
+    | Readonly<{ kind: "dances_waiting" | "dances_waiting_at_site"; count: number; firstEndsAt: number }>
     /** Only for the operator: songs or videos wait because the posting account needs ETH. */
-    | Readonly<{ kind: "posting_funds_low" }>
+    | Readonly<{ kind: "posting_funds_low"; account?: string }>
     /** Only for the operator: the speech service was refused lately. */
     | Readonly<{ kind: "speech_refused" }>
-    /** Only for the rewards operator: a prize was claimed and waits for payment. */
-    | Readonly<{ kind: "prize_claimed"; amountAtomic: string; tokenDecimals: number }>
+    /** Only for the rewards operator: a prize was claimed and waits for payment.
+     * `prize_claimed_at_site` is sent on `.eth` requests so older `.eth` pages
+     * never render a dead `/operator/rewards` link. */
+    | Readonly<{ kind: "prize_claimed" | "prize_claimed_at_site"; amountAtomic: string; tokenDecimals: number }>
     /** Only for the operator: the Filebase storage plan is full (HTTP 402), so posts wait. */
     | Readonly<{ kind: "storage_plan_full" }>
     /** Only for the operator: posts have waited over 30 minutes for Filebase storage. */
@@ -45,8 +56,11 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "song_check_waiting" }>
     /** Only for the operator: the certificate that phones need for the .eth page was not renewed in time. */
     | Readonly<{ kind: "phone_certificate_late" }>
+    /** Only for the operator: a fee account is running low before it empties. */
+    | Readonly<{ kind: "fee_balance_low"; role: "posting" | "drawing"; remaining: number; account?: string }>
   );
-/** GET /api/notifications: the signed-in member's own list, newest first. */
+/** GET /api/notifications: the signed-in member's own list. What the operator must act on
+ * comes first, then the rest, each newest first. */
 export interface CommunityNotifications {
   readonly schema: "pirate.community-notifications/1";
   readonly communityId: string;
@@ -84,6 +98,8 @@ export interface CommunitySessionView {
   /** Whether this account is the community's designated live host. Display
    * only: the Live API refuses every other account. */
   liveHost?: boolean;
+  /** Optional server-advertised actions supported for this session (e.g. "logout-all", "owner-moderation"). */
+  sessionActions?: readonly string[];
   /** Named hosts can extend their rolling lease up to this fixed end. */
   liveRemainingMs?: number;
   /** Only the designated host needs the paid setup controls. */

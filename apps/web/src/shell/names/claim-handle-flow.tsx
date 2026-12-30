@@ -1,0 +1,983 @@
+// Production free-handle claim sheet and persistent claim session backed by /api/pirate-names/*.
+import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
+import { ChooseHandleOnTld, type NameAnswer } from "./claim-names.tsx";
+import {
+  MemberNamesError,
+  claimForTld,
+  formatAtomicPrice,
+  inspectLocalLabel,
+  pendingClaimFromMine,
+  type MemberHoldingsViewV5,
+  type MemberNameClaimView,
+  type MemberNameMineView,
+  type MemberNameQuoteView,
+  type MemberNameTld,
+  type MemberNamesClient,
+  type SubmitFreeClaimInput,
+} from "./member-names-client.ts";
+
+export type ClaimPhase = "waiting" | "slow" | "done" | "failed" | undefined;
+
+export interface ActiveClaimDisplay {
+  readonly label: string;
+  readonly tld: string;
+}
+
+export interface MemberNamesSnapshot {
+  readonly tlds: readonly MemberNameTld[];
+  readonly mine: MemberNameMineView;
+  readonly holdings: MemberHoldingsViewV5;
+}
+
+export type RefreshMemberNames = (options?: {
+  readonly invalidate?: boolean;
+}) => Promise<MemberNamesSnapshot>;
+
+export interface MemberClaimSession {
+  readonly phase: () => ClaimPhase;
+  readonly activeDisplay: () => ActiveClaimDisplay | null;
+  readonly isActive: () => boolean;
+  readonly isObservedExpired: (tld: string, requestId: string) => boolean;
+  submit(input: SubmitFreeClaimInput, displayLabel: string, priorExpiredRequestId?: string | null): void;
+  resumePending(claim: MemberNameClaimView, tlds: readonly MemberNameTld[]): void;
+  resetTerminal(): void;
+  dispose(): void;
+}
+
+export interface MemberClaimSessionOptions {
+  readonly client: MemberNamesClient;
+  /** Single serialized page refresh() when mounted inside HandlesPage. */
+  readonly refresh?: RefreshMemberNames;
+  readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
+  readonly onTransferredAway?: () => void;
+  readonly onMineObserved?: (mine: MemberNameMineView) => void;
+  readonly onClaimExpired?: (claim: MemberNameClaimView) => void;
+  readonly pollIntervalMs?: number;
+  readonly slowAfterMs?: number;
+}
+
+export interface ClaimHandleFlowProps {
+  readonly open: boolean;
+  readonly client: MemberNamesClient;
+  readonly tlds: readonly MemberNameTld[];
+  readonly mine?: MemberNameMineView | null;
+  readonly session?: MemberClaimSession;
+  readonly refresh?: RefreshMemberNames;
+  readonly onClose: () => void;
+  readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
+  readonly onMineUpdated?: (mine: MemberNameMineView) => void;
+  readonly quoteDebounceMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly slowAfterMs?: number;
+  readonly forceMobile?: boolean;
+}
+
+interface TldQuoteState {
+  readonly forLabel: string;
+  readonly answer: NameAnswer;
+  readonly renewal: string;
+  readonly quote?: MemberNameQuoteView;
+}
+
+const TERMINAL_CLAIM_REFUSAL_CODES = new Set([
+  "invalid_label",
+  "name_taken",
+  "name_reserved",
+  "name_unavailable",
+  "not_free",
+  "claims_closed",
+  "budget_exhausted",
+  "request_conflict",
+  "invalid_renewal_limit",
+  "invalid_royalty_limit",
+  "renewal_price_changed",
+  "renewal_terms_changed",
+  "royalty_above_max",
+  "authority_changed",
+  "invalid_tld",
+  "unknown_tld",
+]);
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const random = Math.random().toString(36).slice(2).padEnd(16, "0");
+  return `claim_${Date.now().toString(36)}_${random}`;
+}
+
+export function displayTldOf(tlds: readonly MemberNameTld[], wireTld: string): string {
+  return tlds.find((entry) => entry.tld === wireTld)?.shownTld ?? wireTld;
+}
+
+export function wireTldOf(tlds: readonly MemberNameTld[], shownOrWire: string): string {
+  return (
+    tlds.find((entry) => (entry.shownTld ?? entry.tld) === shownOrWire || entry.tld === shownOrWire)?.tld ??
+    shownOrWire
+  );
+}
+
+export function displayLabelFromClaim(
+  claim: Pick<MemberNameClaimView, "tld" | "label" | "shownName">,
+  tlds: readonly MemberNameTld[],
+): string {
+  const shownSuffix = `.${displayTldOf(tlds, claim.tld)}`;
+  if (claim.shownName.endsWith(shownSuffix) && claim.shownName.length > shownSuffix.length) {
+    return claim.shownName.slice(0, -shownSuffix.length);
+  }
+  const wireSuffix = `.${claim.tld}`;
+  if (claim.shownName.endsWith(wireSuffix) && claim.shownName.length > wireSuffix.length) {
+    return claim.shownName.slice(0, -wireSuffix.length);
+  }
+  return claim.label;
+}
+
+/** True while holdings has not yet indexed up to the consumed claim's receipt block. */
+export function needsIndexCatchUp(
+  holdings: MemberHoldingsViewV5,
+  claim: MemberNameClaimView,
+): boolean {
+  if (claim.state !== "consumed") return false;
+  if (!holdings.indexUpToDate) return true;
+  const receiptBlock = claim.receipt?.blockNumber ? BigInt(claim.receipt.blockNumber) : null;
+  if (receiptBlock === null) return false;
+  const indexedBlock = holdings.indexedBlockNumber !== null ? BigInt(holdings.indexedBlockNumber) : null;
+  return indexedBlock === null || indexedBlock < receiptBlock;
+}
+
+/** True when holdings is up to date AND actively contains the claimed active holding. */
+export function hasClaimedHolding(
+  holdings: MemberHoldingsViewV5,
+  claim: MemberNameClaimView,
+): boolean {
+  if (!holdings.indexUpToDate) return false;
+  const tokenId = claim.receipt?.tokenId;
+  return holdings.holdings.some(
+    (item) =>
+      item.status === "active" &&
+      ((item.tld === claim.tld && item.label === claim.label) ||
+        (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId)),
+  );
+}
+
+/** Return all consumed claims present in a /mine view. */
+export function consumedClaimsFromMine(
+  mine: MemberNameMineView | null | undefined,
+): readonly MemberNameClaimView[] {
+  if (!mine) return [];
+  const seen = new Set<string>();
+  const result: MemberNameClaimView[] = [];
+  const push = (claim: MemberNameClaimView | null) => {
+    if (claim?.state === "consumed" && !seen.has(claim.requestId)) {
+      seen.add(claim.requestId);
+      result.push(claim);
+    }
+  };
+  push(mine.claim);
+  if (mine.tlds) {
+    for (const entry of mine.tlds) push(entry.claim);
+  }
+  return result;
+}
+
+/** Replace a pending claim in a cached /mine snapshot with an observed expired-unconsumed claim. */
+export function markExpiredClaimInMine(
+  mine: MemberNameMineView | null,
+  expired: MemberNameClaimView,
+): MemberNameMineView | null {
+  if (!mine) return null;
+  const nextRootClaim =
+    mine.tld === expired.tld && mine.claim?.requestId === expired.requestId ? expired : mine.claim;
+  const nextTlds = mine.tlds?.map((entry) =>
+    entry.tld === expired.tld && entry.claim?.requestId === expired.requestId
+      ? { ...entry, claim: expired }
+      : entry,
+  );
+  return {
+    ...mine,
+    claim: nextRootClaim,
+    ...(nextTlds !== undefined ? { tlds: nextTlds } : {}),
+  };
+}
+
+function isClearClaimRefusal(error: unknown): boolean {
+  return (
+    error instanceof MemberNamesError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    TERMINAL_CLAIM_REFUSAL_CODES.has(error.code)
+  );
+}
+
+function isOtherReadable4xx(error: unknown): boolean {
+  return (
+    error instanceof MemberNamesError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 401 &&
+    error.status !== 408 &&
+    error.status !== 429 &&
+    error.code !== "already_claimed" &&
+    error.code !== "unavailable" &&
+    error.code !== "aborted"
+  );
+}
+
+function classifyInvalidLabel(label: string): NameAnswer {
+  const local = inspectLocalLabel(label);
+  if (local.kind === "empty") return { kind: "empty" };
+  if (local.kind === "emoji") return { kind: "emoji" };
+  if (local.kind === "hyphens") return { kind: "hyphens" };
+  if (local.kind === "short") return { kind: "short" };
+  if (local.kind === "invalid") return { kind: "invalid" };
+  return local.hasEmoji ? { kind: "emoji" } : { kind: "invalid" };
+}
+
+function mapQuoteResponse(label: string, quote: MemberNameQuoteView): TldQuoteState {
+  if (quote.eligible) {
+    const renewal = formatAtomicPrice(quote.annualRenewalPriceAtomic, quote.paymentTokenDecimals);
+    if (renewal === null) {
+      return { forLabel: label, answer: { kind: "unchecked" }, renewal: "0" };
+    }
+    return { forLabel: label, answer: { kind: "available" }, renewal, quote };
+  }
+  switch (quote.reason) {
+    case "name_taken":
+      return { forLabel: label, answer: { kind: "taken" }, renewal: "0" };
+    case "name_reserved":
+      return { forLabel: label, answer: { kind: "reserved" }, renewal: "0" };
+    case "not_free":
+      return { forLabel: label, answer: { kind: "short" }, renewal: "0" };
+    case "claims_closed":
+    case "budget_exhausted":
+      return { forLabel: label, answer: { kind: "paused" }, renewal: "0" };
+    case "invalid_label":
+      return { forLabel: label, answer: classifyInvalidLabel(label), renewal: "0" };
+    default:
+      return { forLabel: label, answer: { kind: "unchecked" }, renewal: "0" };
+  }
+}
+
+/** Owns the active claim submission, lost-response recovery, and polling independent of sheet open state. */
+export function createMemberClaimSession(options: MemberClaimSessionOptions): MemberClaimSession {
+  const [phase, setPhase] = createSignal<ClaimPhase>(undefined);
+  const [activeDisplay, setActiveDisplay] = createSignal<ActiveClaimDisplay | null>(null);
+
+  let disposed = false;
+  let active = false;
+  let sessionRunId = 0;
+  let activeRequestId: string | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  let controller: AbortController | undefined;
+  const observedExpiredByTld = new Map<string, Set<string>>();
+
+  const pollIntervalMs = () => options.pollIntervalMs ?? 1500;
+  const slowAfterMs = () => options.slowAfterMs ?? 20_000;
+
+  const recordExpired = (claim: MemberNameClaimView) => {
+    let set = observedExpiredByTld.get(claim.tld);
+    if (!set) {
+      set = new Set<string>();
+      observedExpiredByTld.set(claim.tld, set);
+    }
+    set.add(claim.requestId);
+    options.onClaimExpired?.(claim);
+  };
+
+  const isObservedExpired = (tld: string, requestId: string): boolean =>
+    observedExpiredByTld.get(tld)?.has(requestId) ?? false;
+
+  const stopWork = () => {
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    if (slowTimer !== undefined) {
+      clearTimeout(slowTimer);
+      slowTimer = undefined;
+    }
+    controller?.abort();
+    controller = undefined;
+    activeRequestId = null;
+    active = false;
+    sessionRunId += 1;
+  };
+
+  const armSlowTimer = () => {
+    if (slowTimer !== undefined) clearTimeout(slowTimer);
+    slowTimer = setTimeout(() => {
+      slowTimer = undefined;
+      if (!disposed && active && untrack(phase) === "waiting") {
+        setPhase("slow");
+      }
+    }, slowAfterMs());
+  };
+
+  const fail = (triggerRefresh = false) => {
+    stopWork();
+    setPhase("failed");
+    if (triggerRefresh) {
+      if (options.refresh) {
+        void options.refresh({ invalidate: true }).catch(() => {});
+      } else {
+        void options.client
+          .mine()
+          .then((freshMine) => {
+            if (!disposed) options.onMineObserved?.(freshMine);
+          })
+          .catch(() => {});
+      }
+    }
+  };
+
+  const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
+    const runId = sessionRunId;
+    let firstCheck = true;
+    const checkHoldings = () => {
+      if (disposed || !active || runId !== sessionRunId) return;
+      const useInvalidate = firstCheck;
+      firstCheck = false;
+
+      const fetchHoldings = (): Promise<MemberHoldingsViewV5> => {
+        if (options.refresh) {
+          return options.refresh({ invalidate: useInvalidate }).then((snap) => snap.holdings);
+        }
+        controller?.abort();
+        const current = new AbortController();
+        controller = current;
+        return options.client.holdings(current.signal);
+      };
+
+      void fetchHoldings()
+        .then((holdings) => {
+          if (disposed || !active || runId !== sessionRunId) return;
+          if (hasClaimedHolding(holdings, claim)) {
+            stopWork();
+            setPhase("done");
+            options.onClaimed?.(holdings);
+            return;
+          }
+          // Index caught up to >= receipt.blockNumber but token is not in wallet (e.g. transferred away):
+          // stop polling and close the sheet cleanly without "ready" or a failure text.
+          if (!needsIndexCatchUp(holdings, claim)) {
+            stopWork();
+            setPhase(undefined);
+            setActiveDisplay(null);
+            options.onTransferredAway?.();
+            return;
+          }
+          pollTimer = setTimeout(checkHoldings, pollIntervalMs());
+        })
+        .catch((error: unknown) => {
+          if (disposed || !active || runId !== sessionRunId) return;
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+          pollTimer = setTimeout(checkHoldings, pollIntervalMs());
+        });
+    };
+    checkHoldings();
+  };
+
+  const handleObservedExpired = (expired: MemberNameClaimView, runId: number) => {
+    recordExpired(expired);
+    const readMine = (): Promise<MemberNameMineView> => {
+      if (options.refresh) {
+        return options.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      return options.client.mine(current.signal);
+    };
+
+    void readMine()
+      .then((mine) => {
+        if (disposed || !active || runId !== sessionRunId) return;
+        if (!options.refresh) {
+          options.onMineObserved?.(mine);
+        }
+        const replacement = claimForTld(mine, expired.tld);
+        if (
+          replacement &&
+          replacement.requestId !== expired.requestId &&
+          replacement.label === expired.label &&
+          (replacement.state === "pending" || replacement.state === "consumed")
+        ) {
+          followClaim(replacement);
+          return;
+        }
+        fail(false);
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || runId !== sessionRunId) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        // Transient /mine read error: retry after a pause instead of reporting a possible replacement as failed.
+        pollTimer = setTimeout(() => {
+          handleObservedExpired(expired, runId);
+        }, pollIntervalMs());
+      });
+  };
+
+  const followClaim = (claim: MemberNameClaimView) => {
+    const runId = sessionRunId;
+    if (claim.state === "consumed") {
+      waitForIndexedHoldings(claim);
+      return;
+    }
+    if (claim.state === "expired-unconsumed") {
+      handleObservedExpired(claim, runId);
+      return;
+    }
+    activeRequestId = claim.requestId;
+    const pollOnce = () => {
+      if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId) return;
+      controller?.abort();
+      const current = new AbortController();
+      controller = current;
+      void options.client
+        .claimStatus(claim.requestId, current.signal)
+        .then((latest) => {
+          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
+          if (latest.state === "consumed") {
+            waitForIndexedHoldings(latest);
+            return;
+          }
+          if (latest.state === "expired-unconsumed") {
+            handleObservedExpired(latest, runId);
+            return;
+          }
+          pollTimer = setTimeout(pollOnce, pollIntervalMs());
+        })
+        .catch((error: unknown) => {
+          if (disposed || !active || runId !== sessionRunId || activeRequestId !== claim.requestId || controller !== current) return;
+          if (error instanceof MemberNamesError && error.code === "aborted") return;
+          if (error instanceof MemberNamesError && error.status === 404) {
+            const checkTlds = (): Promise<readonly MemberNameTld[]> =>
+              options.refresh
+                ? options.refresh({ invalidate: true }).then((snap) => snap.tlds)
+                : options.client.tlds().then((view) => view.tlds);
+            void checkTlds()
+              .then((tldsList) => {
+                if (disposed || !active || runId !== sessionRunId) return;
+                if (!tldsList.some((entry) => entry.tld === claim.tld)) {
+                  stopWork();
+                  setPhase(undefined);
+                  setActiveDisplay(null);
+                  options.onTransferredAway?.();
+                  return;
+                }
+                pollTimer = setTimeout(pollOnce, pollIntervalMs());
+              })
+              .catch(() => {
+                if (disposed || !active || runId !== sessionRunId) return;
+                pollTimer = setTimeout(pollOnce, pollIntervalMs());
+              });
+            return;
+          }
+          pollTimer = setTimeout(pollOnce, pollIntervalMs());
+        });
+    };
+    pollTimer = setTimeout(pollOnce, pollIntervalMs());
+  };
+
+  const recoverAfterAmbiguousSubmit = (
+    input: SubmitFreeClaimInput,
+    fromAlreadyClaimed: boolean,
+    priorExpiredRequestId: string | null,
+    failIfMissingOnMine = false,
+  ) => {
+    if (disposed || !active) return;
+    const runId = sessionRunId;
+    let current: AbortController | undefined;
+    const readMine = (): Promise<MemberNameMineView> => {
+      if (options.refresh) {
+        return options.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      controller?.abort();
+      current = new AbortController();
+      controller = current;
+      return options.client.mine(current.signal);
+    };
+
+    void readMine()
+      .then((mine) => {
+        if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
+        if (!options.refresh) {
+          options.onMineObserved?.(mine);
+        }
+        const found = claimForTld(mine, input.tld);
+        const isStalePriorExpired =
+          found?.state === "expired-unconsumed" &&
+          ((priorExpiredRequestId !== null && found.requestId === priorExpiredRequestId) ||
+            isObservedExpired(input.tld, found.requestId));
+        if (found && !isStalePriorExpired && found.label === input.label) {
+          followClaim(found);
+          return;
+        }
+        if (found && (found.state === "consumed" || found.state === "pending") && fromAlreadyClaimed) {
+          fail(false);
+          return;
+        }
+        // Any other readable 4xx (not 401/408/429/already_claimed) with no claim on /mine is a refusal.
+        if (failIfMissingOnMine) {
+          fail(false);
+          return;
+        }
+        // No new claim recorded yet on /mine: retry the exact same request & idempotencyKey after a pause.
+        pollTimer = setTimeout(() => {
+          sendSubmit(input, priorExpiredRequestId, true);
+        }, pollIntervalMs());
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || runId !== sessionRunId || (current && controller !== current)) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        pollTimer = setTimeout(() => {
+          recoverAfterAmbiguousSubmit(input, fromAlreadyClaimed, priorExpiredRequestId, failIfMissingOnMine);
+        }, pollIntervalMs());
+      });
+  };
+
+  const sendSubmit = (input: SubmitFreeClaimInput, priorExpiredRequestId: string | null, isReplay = false) => {
+    if (disposed || !active) return;
+    const runId = sessionRunId;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+
+    void options.client
+      .submitClaim(input, current.signal)
+      .then((claim) => {
+        if (disposed || !active || runId !== sessionRunId || controller !== current) return;
+        followClaim(claim);
+      })
+      .catch((error: unknown) => {
+        if (disposed || !active || runId !== sessionRunId || controller !== current) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        if (isClearClaimRefusal(error)) {
+          if (!isReplay) {
+            fail(false);
+            return;
+          }
+          // Replay refusal after a prior lost POST: check /mine once so a succeeded first POST is never reported failed.
+          recoverAfterAmbiguousSubmit(input, false, priorExpiredRequestId, true);
+          return;
+        }
+        const fromAlreadyClaimed =
+          error instanceof MemberNamesError && error.status === 409 && error.code === "already_claimed";
+        recoverAfterAmbiguousSubmit(
+          input,
+          fromAlreadyClaimed,
+          priorExpiredRequestId,
+          isOtherReadable4xx(error),
+        );
+      });
+  };
+
+  return {
+    phase,
+    activeDisplay,
+    isActive: () => active,
+    isObservedExpired,
+    submit(input, displayLabel, priorExpiredRequestId = null) {
+      if (active) return;
+      stopWork();
+      active = true;
+      setActiveDisplay({ label: displayLabel, tld: input.tld });
+      setPhase("waiting");
+      armSlowTimer();
+      sendSubmit(input, priorExpiredRequestId);
+    },
+    resumePending(claim, tlds) {
+      if (active && activeRequestId === claim.requestId) return;
+      // This session's own claim, found again after a lost answer: recovery follows it, the slow timer keeps running.
+      const own = untrack(activeDisplay);
+      if (active && activeRequestId === null && own?.tld === claim.tld && own.label === displayLabelFromClaim(claim, tlds)) return;
+      stopWork();
+      active = true;
+      setActiveDisplay({ label: displayLabelFromClaim(claim, tlds), tld: claim.tld });
+      setPhase("waiting");
+      armSlowTimer();
+      followClaim(claim);
+    },
+    resetTerminal() {
+      if (active) return;
+      setPhase(undefined);
+      setActiveDisplay(null);
+    },
+    dispose() {
+      disposed = true;
+      stopWork();
+    },
+  };
+}
+
+export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
+  const ownedSession = props.session
+    ? undefined
+    : createMemberClaimSession({
+        client: props.client,
+        refresh: props.refresh,
+        onClaimed: (holdings) => props.onClaimed?.(holdings),
+        onTransferredAway: () => props.onClose(),
+        onMineObserved: (mine) => {
+          setMineView(mine);
+          props.onMineUpdated?.(mine);
+        },
+        onClaimExpired: (expired) => {
+          setMineView((prev) => markExpiredClaimInMine(prev, expired));
+        },
+        pollIntervalMs: props.pollIntervalMs,
+        slowAfterMs: props.slowAfterMs,
+      });
+  const session = props.session ?? ownedSession!;
+
+  const [label, setLabel] = createSignal("");
+  const [selectedTld, setSelectedTld] = createSignal("");
+  const [mineView, setMineView] = createSignal<MemberNameMineView | null>(untrack(() => props.mine ?? null));
+  const [mineOpenState, setMineOpenState] = createSignal<"loading" | "ready" | "failed">("loading");
+  const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
+
+  let disposed = false;
+  let userPickedTld = false;
+  let currentTypedLabel = "";
+  let openRefreshSeq = 0;
+  let quoteDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let mineController: AbortController | undefined;
+  const quoteSequences = new Map<string, number>();
+  const quoteControllers = new Map<string, AbortController>();
+
+  const wireTldNames = () => props.tlds.map((entry) => entry.tld);
+  const shownTldNames = () => props.tlds.map((entry) => entry.shownTld ?? entry.tld);
+
+  const isTldPaused = (wireTld: string): boolean => {
+    const tldInfo = props.tlds.find((entry) => entry.tld === wireTld);
+    if (tldInfo && !tldInfo.claimsEnabled) return true;
+    const mineEntry = mineView()?.tlds?.find((entry) => entry.tld === wireTld);
+    if (mineEntry && !mineEntry.claimsEnabled) return true;
+    return false;
+  };
+
+  const isTldUsed = (wireTld: string): boolean => {
+    const claim = claimForTld(mineView(), wireTld);
+    if (!claim) return false;
+    if (session.isObservedExpired(wireTld, claim.requestId)) return false;
+    return claim.state === "consumed" || claim.state === "pending";
+  };
+
+  const pickDefaultWireTld = (): string => {
+    const list = props.tlds;
+    const openUnused = list.find((entry) => !isTldPaused(entry.tld) && !isTldUsed(entry.tld));
+    return openUnused?.tld ?? list[0]?.tld ?? "";
+  };
+
+  const abortAllQuotes = () => {
+    if (quoteDebounceTimer !== undefined) {
+      clearTimeout(quoteDebounceTimer);
+      quoteDebounceTimer = undefined;
+    }
+    for (const [wireTld, controller] of quoteControllers) {
+      quoteSequences.set(wireTld, (quoteSequences.get(wireTld) ?? 0) + 1);
+      controller.abort();
+    }
+    quoteControllers.clear();
+  };
+
+  onCleanup(() => {
+    disposed = true;
+    abortAllQuotes();
+    mineController?.abort();
+    mineController = undefined;
+    ownedSession?.dispose();
+  });
+
+  const answerForDisplayTld = (displayTld: string): NameAnswer => {
+    const wireTld = wireTldOf(props.tlds, displayTld);
+    const current = label();
+    if (current.length === 0) return { kind: "empty" };
+    const local = inspectLocalLabel(current);
+    if (local.kind === "invalid" || local.kind === "hyphens" || local.kind === "emoji") {
+      return { kind: local.kind };
+    }
+    if (isTldPaused(wireTld)) return { kind: "paused" };
+    if (local.kind === "short") return { kind: "short" };
+    if (mineOpenState() === "failed") return { kind: "unchecked" };
+    if (mineOpenState() === "loading") return { kind: "checking" };
+    if (isTldUsed(wireTld)) return { kind: "used" };
+    return quoteStates()[wireTld]?.answer ?? { kind: "checking" };
+  };
+
+  const renewalForDisplayTld = (displayTld: string): string => {
+    const wireTld = wireTldOf(props.tlds, displayTld);
+    return quoteStates()[wireTld]?.renewal ?? "0";
+  };
+
+  const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
+    if (userPickedTld) return;
+    const currentTld = untrack(selectedTld);
+    // Stay until this TLD has answered: the fastest answer must not move the choice.
+    const current = nextStates[currentTld]?.answer.kind;
+    if (current === "available" || current === "checking") return;
+    const availableTld = wireTldNames().find((wireTld) => nextStates[wireTld]?.answer.kind === "available");
+    if (availableTld) setSelectedTld(availableTld);
+  };
+
+  const runQuotesForLabel = (targetLabel: string, immediate: boolean) => {
+    abortAllQuotes();
+    if (targetLabel.length === 0) {
+      setQuoteStates({});
+      return;
+    }
+    const local = inspectLocalLabel(targetLabel);
+    if (local.kind !== "ok") {
+      setQuoteStates({});
+      return;
+    }
+
+    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld));
+    if (queryableTlds.length === 0) {
+      setQuoteStates({});
+      return;
+    }
+
+    const checkingMap: Record<string, TldQuoteState> = {};
+    for (const wireTld of queryableTlds) {
+      checkingMap[wireTld] = { forLabel: targetLabel, answer: { kind: "checking" }, renewal: "0" };
+    }
+    setQuoteStates(checkingMap);
+
+    const dispatch = () => {
+      quoteDebounceTimer = undefined;
+      if (disposed || !props.open || currentTypedLabel !== targetLabel) return;
+      for (const wireTld of queryableTlds) {
+        const seq = (quoteSequences.get(wireTld) ?? 0) + 1;
+        quoteSequences.set(wireTld, seq);
+        const controller = new AbortController();
+        quoteControllers.set(wireTld, controller);
+
+        void props.client
+          .quote(wireTld, targetLabel, controller.signal)
+          .then((quote) => {
+            if (disposed || quoteSequences.get(wireTld) !== seq || currentTypedLabel !== targetLabel) return;
+            const mapped = mapQuoteResponse(targetLabel, quote);
+            setQuoteStates((prev) => {
+              const next = { ...prev, [wireTld]: mapped };
+              maybeAutoSelectAvailableTld(next);
+              return next;
+            });
+          })
+          .catch((error: unknown) => {
+            if (disposed || quoteSequences.get(wireTld) !== seq || currentTypedLabel !== targetLabel) return;
+            if (error instanceof MemberNamesError && error.code === "aborted") return;
+            const answer: NameAnswer =
+              error instanceof MemberNamesError && error.status === 422 && error.code === "invalid_label"
+                ? classifyInvalidLabel(targetLabel)
+                : { kind: "unchecked" };
+            setQuoteStates((prev) => {
+              const next = { ...prev, [wireTld]: { forLabel: targetLabel, answer, renewal: "0" } };
+              maybeAutoSelectAvailableTld(next);
+              return next;
+            });
+          });
+      }
+    };
+
+    const delay = immediate ? 0 : (props.quoteDebounceMs ?? 220);
+    if (delay <= 0) {
+      dispatch();
+    } else {
+      quoteDebounceTimer = setTimeout(dispatch, delay);
+    }
+  };
+
+  createEffect(
+    () => props.mine,
+    (nextMine) => {
+      if (nextMine !== undefined) {
+        setMineView(nextMine);
+      }
+    },
+  );
+
+  const refreshMineForOpen = () => {
+    setMineOpenState("loading");
+    const seq = ++openRefreshSeq;
+    mineController?.abort();
+
+    const loadMine = (): Promise<MemberNameMineView> => {
+      if (props.refresh) {
+        return props.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      const controller = new AbortController();
+      mineController = controller;
+      return props.client.mine(controller.signal);
+    };
+
+    void loadMine()
+      .then((fetched) => {
+        if (disposed || !props.open || seq !== openRefreshSeq) return;
+        setMineView(fetched);
+        props.onMineUpdated?.(fetched);
+        setMineOpenState("ready");
+        const resumed = pendingClaimFromMine(fetched);
+        if (resumed && !session.isObservedExpired(resumed.tld, resumed.requestId)) {
+          abortAllQuotes();
+          session.resumePending(resumed, props.tlds);
+          return;
+        }
+        if (!userPickedTld) {
+          setSelectedTld(pickDefaultWireTld());
+        }
+        if (currentTypedLabel) {
+          runQuotesForLabel(currentTypedLabel, true);
+        }
+      })
+      .catch((error: unknown) => {
+        if (disposed || !props.open || seq !== openRefreshSeq) return;
+        if (error instanceof MemberNamesError && error.code === "aborted") return;
+        // Fail closed: never allow submission against a stale mine snapshot.
+        setMineOpenState("failed");
+      });
+  };
+
+  createEffect(
+    () => props.open,
+    (open) => {
+      if (!open) {
+        openRefreshSeq += 1;
+        abortAllQuotes();
+        mineController?.abort();
+        mineController = undefined;
+        setMineOpenState("loading");
+        if (!session.isActive()) {
+          session.resetTerminal();
+          currentTypedLabel = "";
+          setLabel("");
+          setQuoteStates({});
+          userPickedTld = false;
+        }
+        return;
+      }
+
+      // If an active claim is already running in the session, keep displaying it without resetting.
+      if (session.isActive()) {
+        setMineOpenState("ready");
+        return;
+      }
+
+      // Clear any terminal phase (e.g. background 'done' or 'failed' while sheet was closed)
+      // so reopening Add handle never shows a stale "Your handle is ready".
+      if (untrack(session.phase) !== undefined) {
+        session.resetTerminal();
+        currentTypedLabel = "";
+        setLabel("");
+        setQuoteStates({});
+        userPickedTld = false;
+      }
+
+      // If a known pending claim is already in props.mine (and not already observed expired), resume immediately.
+      const knownPending = pendingClaimFromMine(props.mine ?? untrack(mineView));
+      if (knownPending && !session.isObservedExpired(knownPending.tld, knownPending.requestId)) {
+        setMineOpenState("ready");
+        session.resumePending(knownPending, props.tlds);
+        return;
+      }
+
+      const currentSelected = untrack(selectedTld);
+      if (!currentSelected || !wireTldNames().includes(currentSelected)) {
+        setSelectedTld(pickDefaultWireTld());
+      }
+
+      // Read /mine (via page's serialized refresh() when mounted) on every sheet opening.
+      refreshMineForOpen();
+    },
+  );
+
+  const handleLabelInput = (raw: string) => {
+    const next = raw.toLowerCase();
+    userPickedTld = false;
+    currentTypedLabel = next;
+    setLabel(next);
+    if (mineOpenState() === "ready") {
+      runQuotesForLabel(next, false);
+    }
+  };
+
+  const handleTldSelect = (displayTld: string) => {
+    userPickedTld = true;
+    setSelectedTld(wireTldOf(props.tlds, displayTld));
+  };
+
+  const handleRetryCheck = () => {
+    if (mineOpenState() !== "ready") {
+      refreshMineForOpen();
+      return;
+    }
+    if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);
+  };
+
+  const handleSubmit = () => {
+    if (session.isActive() || session.phase() !== undefined) return;
+    if (mineOpenState() !== "ready") return;
+    const wireTld = selectedTld() || wireTldNames()[0] || "";
+    const state = quoteStates()[wireTld];
+    if (!state || state.answer.kind !== "available" || !state.quote) return;
+    if (state.quote.tld !== wireTld || state.forLabel !== currentTypedLabel) return;
+
+    const existing = claimForTld(untrack(mineView), wireTld);
+    const priorExpiredRequestId =
+      existing?.state === "expired-unconsumed" ? existing.requestId : null;
+
+    abortAllQuotes();
+    session.submit(
+      {
+        idempotencyKey: generateIdempotencyKey(),
+        tld: state.quote.tld,
+        label: state.quote.label,
+        maxAnnualRenewalPriceAtomic: state.quote.annualRenewalPriceAtomic,
+        renewalToken: state.quote.renewalToken,
+        maxRoyaltyBps: state.quote.royaltyBps,
+        selectAsPrimary: true,
+      },
+      currentTypedLabel,
+      priorExpiredRequestId,
+    );
+  };
+
+  const handleRetryAfterFailure = () => {
+    session.resetTerminal();
+    const pending = pendingClaimFromMine(untrack(mineView));
+    const stillPending = pending !== null && !session.isObservedExpired(pending.tld, pending.requestId);
+    if (mineOpenState() !== "ready" || stillPending) {
+      refreshMineForOpen();
+      return;
+    }
+    if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);
+  };
+
+  const shownLabel = () => session.activeDisplay()?.label ?? label();
+  const shownActiveTld = () => {
+    const activeTld = session.activeDisplay()?.tld;
+    if (activeTld) return displayTldOf(props.tlds, activeTld);
+    const wire = selectedTld() || wireTldNames()[0] || "";
+    return displayTldOf(props.tlds, wire);
+  };
+
+  return (
+    <ChooseHandleOnTld
+      open={props.open}
+      label={shownLabel()}
+      tld={shownActiveTld()}
+      tlds={shownTldNames()}
+      answer={answerForDisplayTld}
+      renewal={renewalForDisplayTld}
+      forceMobile={props.forceMobile}
+      phase={session.phase()}
+      onLabel={handleLabelInput}
+      onTld={handleTldSelect}
+      onSubmit={handleSubmit}
+      onCheck={handleRetryCheck}
+      onRetry={handleRetryAfterFailure}
+      onClose={props.onClose}
+    />
+  );
+}

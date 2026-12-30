@@ -21,7 +21,7 @@ import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type S
 import { verifyWeb2BootstrapRelease, type Web2BootstrapRelease } from "./installed-release.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
-import { requireNoFreeLive, requireSettledPaidLive } from "./web2-live-paid-state.ts";
+import { inspectFreeLiveState, inspectPaidLiveState } from "./web2-live-paid-state.ts";
 import { requirePrivateWriter, selectsPaidLive, validateWeb2LivePolicy } from "./web2-live-release.ts";
 import { requireNoOldRewardPayment } from "./web2-reward-payment-state.ts";
 import { renderSystemdSystemUnit, resolveSystemdBootExecStart } from "./web2-host-provision.ts";
@@ -197,7 +197,8 @@ const actions = {
 
   // A running peer has already read its token. Check the next boot's
   // files as the service account, then ask the current peer for the piece.
-  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string;
+  // A site that is down has no peer, and only its files are checked.
+  async "private-playback"(input: { current: string; stage: string; generation: number; liveSha256: string; running: boolean;
     originalBootstrap: string; pins: Record<string, string>; writerFiles: Record<string, string> }) {
     try {
       const { boot, backend, bootstrap, policy } = await installed(input.current);
@@ -241,6 +242,10 @@ const actions = {
 
       const token = (await readPrivateText(join(folder, "token"), 1026)).replace(/\r?\n$/, "");
       assert(/^[\x21-\x7e]{32,1024}$/.test(token) && hash(token) === writer.playbackHash);
+      if (input.running === false) {
+        await requirePlaybackRestart(nativeRuntimeDirectory, peer.policy, input.originalBootstrap, boot.trust);
+        return { code: null, application: null, reader: null };
+      }
       const directory = join(nativeRuntimeDirectory, "private-live");
       const { bootId, originalDigest } = await readPrivateJSON<{ bootId: string; originalDigest: string }>(
         join(directory, "reader.json"), 16_384);
@@ -282,12 +287,33 @@ const actions = {
   // The upgrade tool asks this too, but only once the site has stopped. By then
   // nobody finishes the work, and the refusal has cost an outage. A free live is
   // asked about only here, and again right after the stop.
-  async "live-work"(input: { service: string }) {
+  async "live-work"(input: { service: string; siteDown?: boolean; giveUpLive?: string }) {
     const { policy } = await installed(input.service);
+    const down = input.siteDown === true;
+    const options = down
+      ? { allowWaitingOrders: true, ...(typeof input.giveUpLive === "string" ? { abandonLiveId: input.giveUpLive } : {}) }
+      : undefined;
     try {
-      await requireSettledPaidLive(policy, Date.now());
-      await requireNoFreeLive(policy, Date.now());
-      return { code: null };
+      const now = Date.now();
+      const paid = await inspectPaidLiveState(policy, now, options);
+      if (paid.code) {
+        const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(paid.code);
+        return {
+          code: found?.[1] ?? "web2_live_paid_state_unavailable",
+          ...(paid.until ? { until: paid.until } : found?.[2] ? { until: found[2] } : {}),
+          ...(down && paid.blocking ? { blocking: paid.blocking } : {}),
+        };
+      }
+      const free = await inspectFreeLiveState(policy, now, options);
+      if (free.code) {
+        return { code: free.code, ...(down && free.blocking ? { blocking: free.blocking } : {}) };
+      }
+      const abandoned = paid.abandoned ?? free.abandoned;
+      return {
+        code: null,
+        ...(down && abandoned ? { abandoned } : {}),
+        ...(down && paid.waitingOrders ? { waitingOrders: paid.waitingOrders } : {}),
+      };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
       const found = /^(web2_live_[a-z_]+)(?:: replay pending until ([0-9TZ:.+-]+) .*)?$/.exec(text);

@@ -229,3 +229,67 @@ test("only a confirmed return to the same named login can reuse a lost Send", as
   expect(ids[1]).toBe(ids[0]);
   expect(ids[2]).not.toBe(ids[0]);
 });
+
+test("409 live_chat_paused shows pause immediately without losing sign-in, and sends after reopening (viewer and host)", async () => {
+  vi.useFakeTimers();
+  const signIn = vi.fn();
+  const token = "steady-token";
+
+  // Viewer path: send during the 2 s window before the next poll sees chatPaused.
+  const viewer = createLiveChat({ csrf: () => token, signIn });
+  stop.push(watchLiveChat({ postId }, viewer));
+  await readPublicLiveBroadcast(postId, async () => Response.json({ broadcast, chat: start }));
+  flush();
+  expect(viewer.paused()).toBe(false);
+  expect(viewer.access()).toBe("ready");
+
+  const viewerFetch = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ error: "live_chat_paused" }, { status: 409 }))
+    .mockResolvedValueOnce(Response.json({ message: second, chat: next }));
+  vi.stubGlobal("fetch", viewerFetch);
+
+  expect(await viewer.send("Still here")).toBe("paused");
+  flush();
+  expect(viewer.paused()).toBe(true);
+  expect(viewer.access()).toBe("ready");
+  expect(signIn).not.toHaveBeenCalled();
+
+  // Reopen arrives on poll; same session sends without signing in again.
+  await readPublicLiveBroadcast(postId, async () => Response.json({ broadcast, chat: start }));
+  flush();
+  expect(viewer.paused()).toBe(false);
+  expect(await viewer.send("Still here")).toBe("sent");
+  expect(viewer.access()).toBe("ready");
+
+  // Host path: send during the 2 s poll interval after pause, then reopen on poll, then send.
+  let pollCount = 0;
+  const hostFetch = vi.fn<typeof fetch>(async (input) => {
+    const url = String(input);
+    if (url.startsWith("/api/live-chat/")) {
+      return pollCount < 2
+        ? Response.json({ error: "live_chat_paused" }, { status: 409 })
+        : Response.json({ message: second, chat: next });
+    }
+    pollCount++;
+    return Response.json({ broadcast, chat: start });
+  });
+  vi.stubGlobal("fetch", hostFetch);
+  const host = hostChat({ csrf: () => token, signIn });
+  stop.push(() => host.dispose());
+  host.onGoLive({ postId });
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(host.chat.paused()).toBe(false);
+  expect(await host.chat.send("Host note")).toBe("paused");
+  flush();
+  expect(host.chat.paused()).toBe(true);
+  expect(host.chat.access()).toBe("ready");
+
+  // Next 2 s poll sees reopened chat; host sends cleanly without re-signing in.
+  await vi.advanceTimersByTimeAsync(2000);
+  flush();
+  expect(host.chat.paused()).toBe(false);
+  expect(await host.chat.send("Host note")).toBe("sent");
+  expect(host.chat.access()).toBe("ready");
+  expect(signIn).not.toHaveBeenCalled();
+});

@@ -2,11 +2,11 @@ import { parseTransaction } from "viem";
 import { canonical, CommunityError, hashJson, insist } from "../packages/community/common.ts";
 import { preparedOperation } from "../packages/community/publication.ts";
 import {
-  preparePosting,
   retireUnsentVideoFee,
   unsentVideoNonce,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import { preparePostingWithReserve } from "./posting-gas-reserve.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import type { MediaRecord, VideoJournal, VideoOperation } from "../packages/community-media/contracts.ts";
 import type { CommunityMedia } from "./community-media.ts";
@@ -69,7 +69,7 @@ export async function replaceUnsentCreate(
     prepared_json: null,
     status: "planned",
   };
-  const prepared = await preparePosting(next, ports), { replay } = prepared;
+  const prepared = await preparePostingWithReserve(next, ports), { replay } = prepared;
   insist(
     replay.kind === "same_signed_transaction" &&
       parseTransaction(replay.signedTransaction).nonce! > lost,

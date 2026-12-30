@@ -211,6 +211,60 @@ function dockerChange(prior: Policy, next: Policy) {
   return true;
 }
 
+/** One-attempt Live give-up record on target, checked field by field without extra imports. */
+function giveUpLiveChange(prior: Policy, next: Policy) {
+  const value = next.target.giveUpLive;
+  if (value === undefined) return undefined;
+  if (!prior.live?.enabled || typeof value !== "object" || value === null || Array.isArray(value))
+    return unexplained("target.giveUpLive");
+  const row = value as unknown as Record<string, unknown>;
+  const expectedKeys = [
+    "schema", "id", "code", "paid", "state", "replayUntil", "storageFundingUntil",
+    "paymentState", "consequences", "consequenceSha256", "approvalNonce",
+    ...(Object.hasOwn(row, "activeUpload") ? ["activeUpload"] : []),
+  ];
+  const keys = Object.keys(row);
+  if (keys.length !== expectedKeys.length || !expectedKeys.every((key) => Object.hasOwn(row, key)))
+    return unexplained("target.giveUpLive");
+  const priorPaid = Object.hasOwn(prior.live, "paidOwner");
+  const validCode = row.code === "web2_live_paid_capture_active" ||
+    row.code === "web2_live_paid_replay_unsettled" || row.code === "web2_live_capture_active";
+  const validState = row.state === "preparing" || row.state === "live" || row.state === "ended";
+  const validPayment = row.paymentState === "none" || row.paymentState === "releasable" ||
+    row.paymentState === "spent" || row.paymentState === "unknown";
+  if (
+    row.schema !== "pirate.web2-live-give-up/1" ||
+    typeof row.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(row.id) ||
+    !validCode ||
+    typeof row.paid !== "boolean" || row.paid !== (row.code !== "web2_live_capture_active") || row.paid !== priorPaid ||
+    !validState ||
+    !(row.replayUntil === null || (typeof row.replayUntil === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(row.replayUntil))) ||
+    row.storageFundingUntil !== null ||
+    !validPayment ||
+    (!row.paid && row.paymentState !== "none") ||
+    (row.activeUpload !== undefined && typeof row.activeUpload !== "boolean") ||
+    !Array.isArray(row.consequences) || row.consequences.length === 0 || row.consequences.length > 8 ||
+    !row.consequences.every((line) => typeof line === "string" && line.length > 0 && line.length <= 400 && !/[\p{Cc}\p{Cf}\ufffd]/u.test(line)) ||
+    !row.consequences.some((line) => (line as string).includes(row.id as string)) ||
+    typeof row.consequenceSha256 !== "string" || !/^[0-9a-f]{64}$/.test(row.consequenceSha256) ||
+    typeof row.approvalNonce !== "string" || !/^[0-9a-f]{64}$/.test(row.approvalNonce) ||
+    row.approvalNonce === prior.target.giveUpLive?.approvalNonce
+  ) return unexplained("target.giveUpLive");
+  const digest = profileDigest({
+    id: row.id,
+    code: row.code,
+    paid: row.paid,
+    state: row.state,
+    replayUntil: row.replayUntil,
+    storageFundingUntil: row.storageFundingUntil,
+    paymentState: row.paymentState,
+    ...(row.activeUpload !== undefined ? { activeUpload: row.activeUpload } : {}),
+    consequences: row.consequences,
+  });
+  if (row.consequenceSha256 !== digest) return unexplained("target.giveUpLive");
+  return value;
+}
+
 /** The background clock may only go from 300 to 60 seconds, under its record. */
 function clockChange(prior: Policy, next: Policy) {
   const before = prior.graph.maintenanceConfiguration, after = next.graph.maintenanceConfiguration;
@@ -403,9 +457,19 @@ export function describeUpgrade(input: {
   }
 
   const docker = dockerChange(prior, next);
+  const giveUp = giveUpLiveChange(prior, next);
+  if (giveUp) {
+    add("Live given up", `${giveUp.id} — ${giveUp.consequences[0]}`);
+    if (giveUp.consequences.length > 1) {
+      add("Live consequences", giveUp.consequences.slice(1).join(" "));
+    }
+    details.push({ label: "Live given up", text: giveUp.id });
+    details.push({ label: "Live consequence digest", text: giveUp.consequenceSha256 });
+    details.push({ label: "Live approval attempt", text: giveUp.approvalNonce });
+  }
   for (const key of changedKeys(prior.target, next.target)) {
     // Checked above. A record used by an earlier upgrade is dropped by the next.
-    if (["containers", "dockerSha256", "dockerBinaryTransition", "maintenanceTransition"].includes(key)) continue;
+    if (["containers", "dockerSha256", "dockerBinaryTransition", "maintenanceTransition", "giveUpLive"].includes(key)) continue;
     if (key === "ensPageChange" && changingPage) continue;
     if (key === "livePolicyDigest" && next.live?.enabled && next.target.livePolicyDigest === profileDigest(next.live))
       details.push({ label: "Live settings digest", text: next.target.livePolicyDigest });

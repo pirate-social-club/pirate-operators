@@ -158,7 +158,7 @@ export class TelegramNotifications {
             ],
           ],
         },
-        { grantId: grant.id, authorityVersion: fresh.authorityVersion, notice },
+        { grantId: grant.id, authorityVersion: fresh.authorityVersion, notice, longPauses: true },
       );
       grants.store.set(`notice:${id}`, { at: grants.now(), accountId, kind });
     });
@@ -205,6 +205,7 @@ export class TelegramNotifications {
             ? { grantId: grant.id, authorityVersion: grant.authorityVersion }
             : {}),
           notice,
+          longPauses: true,
         },
       );
       grants.store.set(`notice:${id}`, {

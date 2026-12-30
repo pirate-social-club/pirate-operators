@@ -28,6 +28,9 @@ export interface StudyAuthorization extends StudyOperatorAuthority {
   expiresAt: number;
   bodyHash: Hex;
   parameters: Record<string, unknown>;
+  /** Whether the learner has proven to be a person, by the community's own
+   * records. Beside the parameters, because those name the request for good. */
+  proven?: boolean;
 }
 export async function authorizeStudyRequest(
   authority: StudyOperatorAuthority,
@@ -36,6 +39,7 @@ export async function authorizeStudyRequest(
   parameters: Record<string, unknown>,
   privateKey: Hex,
   nowS: number,
+  proven?: boolean,
 ) {
   const request: StudyAuthorization = {
     ...authority,
@@ -46,6 +50,7 @@ export async function authorizeStudyRequest(
     expiresAt: nowS + 60,
     bodyHash: sha256(bytes),
     parameters,
+    ...(proven === undefined ? {} : { proven }),
   };
   return JSON.stringify({
     request,
@@ -99,7 +104,8 @@ export async function verifyStudyAuthorization(
       /^0x[0-9a-f]{64}$/.test(a.bodyHash) &&
       a.parameters &&
       typeof a.parameters === "object" &&
-      !Array.isArray(a.parameters),
+      !Array.isArray(a.parameters) &&
+      (a.proven === undefined || typeof a.proven === "boolean"),
     "invalid_study_authorization",
   );
   check(

@@ -4,6 +4,7 @@ import {
   authenticatedWrite,
 } from "../packages/community/accounts.ts";
 import { blockKey, isBlocked } from "../packages/community/blocks.ts";
+import { areMemberVideosStopped, stopMemberVideos } from "../packages/community-media/member-videos.ts";
 import { isHeldProfileText } from "../packages/community-profile/store.ts";
 import { exact, insist, jsonBody } from "../packages/community/common.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
@@ -122,4 +123,33 @@ export async function accountBlock(
   ).run();
   if (blocked) forgetChatAuthor(db, context.communityId, author);
   return { blocked };
+}
+
+/** The owner reads whether members may post videos, stops them all or lets them
+ * post again. The owner's own videos are never stopped. */
+export async function memberVideosSwitch(
+  request: Request,
+  { db, context, freshController, now = Date.now }: CommunityProfilePorts,
+) {
+  const write = request.method === "POST";
+  insist(write || request.method === "GET", "method_not_allowed", 405);
+  const read = () =>
+    write
+      ? authenticatedWrite(request, db, context)
+      : accountSession(request, db, context);
+  await read();
+  let stopped: unknown;
+  if (write) {
+    const body = await jsonBody(request, 1024);
+    exact(body, ["stopped"]);
+    stopped = body.stopped;
+    insist(typeof stopped === "boolean", "invalid_member_videos");
+  }
+  insist(freshController, "fresh_community_authority_required", 503);
+  const controller = (await freshController()).toLowerCase();
+  // Read again: the session may have ended during the authority read.
+  const session = await read();
+  insist(session.wallet.toLowerCase() === controller, "profile_operator_required", 403);
+  if (typeof stopped === "boolean") await stopMemberVideos(db, stopped, now());
+  return { stopped: stopped ?? (await areMemberVideosStopped(db)) };
 }

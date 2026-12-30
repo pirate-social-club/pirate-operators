@@ -20,8 +20,12 @@ test(
     };
     const source = await build({
       stdin: {
-        contents: `import {SpeechBudget} from './services/speech-budget.ts';
-    export {SpeechBudget};
+        contents: `import {SpeechBudget as Installed} from './services/speech-budget.ts';
+    export class SpeechBudget extends Installed {
+      proven() {
+        return this.ctx.storage.sql.exec("SELECT count(*) kept FROM speech_proven_member").one();
+      }
+    }
     export default {async fetch(request, env) {
       const {action,args}=await request.json();
       const budget=env.BUDGET.getByName(${JSON.stringify(speechAdmissionObjectName(config))});
@@ -103,6 +107,16 @@ test(
         "dispatched",
       );
       assert.equal((await call("dispatch", "web")).value.dispatch, false);
+
+      // The day is full, so the first proven member is refused. That one came is
+      // kept all the same, also when the object starts again: tomorrow's last
+      // quarter is theirs. Until a proven member came it was open to all.
+      assert.equal((await call("reserve", input("open", "website-study"), false)).value.error, "speech_budget_exhausted");
+      assert.equal((await call("proven")).value.kept, 0);
+      assert.equal((await call("reserve", input("late", "website-study"), true)).value.error, "speech_budget_exhausted");
+      await runtime.dispose();
+      runtime = make();
+      assert.equal((await call("proven")).value.kept, 1);
     } finally {
       await runtime.dispose();
       await rm(dir, { recursive: true, force: true });

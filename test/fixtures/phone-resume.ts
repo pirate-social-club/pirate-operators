@@ -15,6 +15,7 @@ export async function phoneResume(f: Awaited<ReturnType<typeof ingressFixture>>,
   const prefix = "/api/named/actions/", host = prefix + "live/broadcast/" + id;
   const resume = host + "/resume", beat = host + "/heartbeat";
   const job = prefix + "jobs/publication%3A" + id + "/resume";
+  const engagement = prefix + "posts/0x" + "a".repeat(64) + "/engagement";
   const authorization = "Bearer " + "a".repeat(64);
   const fields = { authorization, "content-type": "application/json", "x-live-capture": randomUUID() };
   function send(path: string, data = body, headers: Record<string, string> = fields, method = "POST",
@@ -121,6 +122,17 @@ export async function phoneResume(f: Awaited<ReturnType<typeof ingressFixture>>,
     const capture = req.headers["x-live-capture"];
     let text = "";
     for await (const chunk of req) text += chunk;
+    if (req.url === engagement && req.method === "POST") {
+      const parsed = JSON.parse(text);
+      if (parsed.verification === "open" || parsed.verification === "poll") {
+        await delay(27000);
+        res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": page });
+        return void res.end(JSON.stringify({ state: parsed.verification === "open" ? "pending" : "complete" }));
+      }
+      const at = performance.now();
+      res.once("close", () => { closed.engagement = Math.round(performance.now() - at); });
+      return;
+    }
     const control = req.method === "OPTIONS" ? "preflight" : req.url === job ? "publication" :
       capture === stuck ? "stuck" : capture === fields["x-live-capture"] ?
         (req.url === beat ? "heartbeat" : "malformed") : undefined;
@@ -172,15 +184,26 @@ export async function phoneResume(f: Awaited<ReturnType<typeof ingressFixture>>,
       return { state: String(error), elapsed: Math.round(performance.now() - started) };
     }
   };
-  const [answer] = await Promise.all([late(), ...[
-    send(resume, body, { ...fields, "x-live-capture": stuck }),
-    send(beat, '{"failed":false}'), send(job, "{}", { authorization, "content-type": "application/json" }),
-    send(resume, '{"revision":"bad"}'),
-    send(resume, "", { "Access-Control-Request-Method": "POST",
-      "Access-Control-Request-Headers": "authorization,content-type,x-live-capture" }, "OPTIONS"),
-  ].map(async pending => assert.notEqual(await pending.then(status, refusal), 200))]);
+  const engagementFields = { authorization, "content-type": "application/json" };
+  const [answer, palmOpen, palmPoll] = await Promise.all([
+    late(),
+    send(engagement, JSON.stringify({ kind: "comment", body: "hi", verification: "open" }), engagementFields),
+    send(engagement, JSON.stringify({ kind: "comment", body: "hi", verification: "poll" }), engagementFields),
+    ...[
+      send(resume, body, { ...fields, "x-live-capture": stuck }),
+      send(beat, '{"failed":false}'), send(job, "{}", engagementFields),
+      send(engagement, JSON.stringify({ kind: "comment", body: "hi" }), engagementFields),
+      send(resume, '{"revision":"bad"}'),
+      send(resume, "", { "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type,x-live-capture" }, "OPTIONS"),
+    ].map(async pending => assert.notEqual(await pending.then(status, refusal), 200)),
+  ]);
+  assert.equal(palmOpen.status, 200);
+  assert.deepEqual(await palmOpen.json(), { state: "pending" });
+  assert.equal(palmPoll.status, 200);
+  assert.deepEqual(await palmPoll.json(), { state: "complete" });
   // Observe upstream release even if the outer proxy lost its socket first.
-  for (let i = 0; i < 100 && (Object.keys(closed).length < 5 || !admissions); i++) await delay(50);
-  assert.deepEqual(Object.keys(closed).sort(), ["heartbeat", "malformed", "preflight", "publication", "stuck"]);
+  for (let i = 0; i < 100 && (Object.keys(closed).length < 6 || !admissions); i++) await delay(50);
+  assert.deepEqual(Object.keys(closed).sort(), ["engagement", "heartbeat", "malformed", "preflight", "publication", "stuck"]);
   return { ...answer, attempts, captures: captures.size, admissions, beats, slowMs, closed };
 }

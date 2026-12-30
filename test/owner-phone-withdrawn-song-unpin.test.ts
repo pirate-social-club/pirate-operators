@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { communityScheduled } from "../services/community-application.ts";
+import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+
+test("withdrawing a song unpins its files once via the pin queue, retries failure, and keeps shared CIDs", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+
+  const owner = await f.login();
+  const controller = await f.login("controller");
+  const first = await f.publish(owner);
+  assert.equal(first.job.phase, "published");
+  const firstPins = f.sentPins().map((pin) => ({ ...pin }));
+  assert.equal(firstPins.length, 3);
+
+  // Publish a second song using the same recording (shared audio CID, distinct manifest CID).
+  const second = await f.publish(owner);
+  assert.equal(second.job.phase, "published");
+  assert.equal((await f.application.fetch("/api/feed")).status, 200);
+  const secondPins = f.sentPins().slice(firstPins.length);
+  const audioUri = firstPins.find((pin) => pin.type === "audio/mpeg")!.uri;
+  const firstManifestUri = firstPins.filter((pin) => pin.type === "application/json").at(-1)!.uri;
+  const secondManifestUri = secondPins.filter((pin) => pin.type === "application/json").at(-1)!.uri;
+  assert.notEqual(firstManifestUri, secondManifestUri);
+  assert.ok(f.chain.contents.has(audioUri.slice(7)));
+  assert.ok(f.chain.contents.has(firstManifestUri.slice(7)));
+  assert.ok(f.chain.contents.has(secondManifestUri.slice(7)));
+
+  const postIdOf = async (submissionId: string) => {
+    const row = await f.application.db
+      .prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+      .bind(submissionId)
+      .first<{ post_id: string }>();
+    assert.ok(row?.post_id);
+    return row.post_id;
+  };
+  const firstPostId = await postIdOf(first.submissionId);
+  const secondPostId = await postIdOf(second.submissionId);
+
+  // Withdraw the first song as the controller.
+  const withdrawFirst = await controller.write(`/api/operator/songs/${firstPostId}/withdraw`, "POST", "{}", {
+    "content-type": "application/json",
+  });
+  assert.equal(withdrawFirst.status, 200, await withdrawFirst.clone().text());
+
+  // Inject one temporary failure on the first pin-removal attempt, then let the next tick retry.
+  const pinService = f.application.env.COMMUNITY_PIN_SERVICE!;
+  let failedOnce = false;
+  const removeCalls: string[] = [];
+  const wrappedPinService = {
+    ...pinService,
+    fetch: async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (new URL(url).pathname === "/v1/owner-releases/pin/remove") {
+        removeCalls.push(new URL(url).pathname);
+        if (!failedOnce) {
+          failedOnce = true;
+          return Response.json({ error: "temporary_pin_failure" }, { status: 503 });
+        }
+      }
+      return pinService.fetch(input as never, init as never);
+    },
+  } as typeof pinService;
+  const envWithFlakyPin = { ...f.application.env, COMMUNITY_PIN_SERVICE: wrappedPinService };
+
+  await communityScheduled(envWithFlakyPin).catch(() => {});
+  assert.equal(failedOnce, true, "withdrawn song unpin should have been attempted");
+  // Retry tick finishes the failed step.
+  await communityScheduled(envWithFlakyPin).catch(() => {});
+
+  // First song's unique manifest is unpinned; shared audio CID and second song's manifest remain pinned.
+  assert.equal(f.chain.contents.has(firstManifestUri.slice(7)), false, "withdrawn song manifest must be unpinned");
+  assert.equal(f.chain.contents.has(audioUri.slice(7)), true, "shared audio CID must remain pinned for second song");
+  assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), true, "second song manifest must remain pinned");
+
+  // Running scheduled maintenance again sends no further unpin requests for the already-unpinned song.
+  const callsBeforeIdle = removeCalls.length;
+  await communityScheduled(envWithFlakyPin).catch(() => {});
+  assert.equal(removeCalls.length, callsBeforeIdle, "completed unpin must not be repeated");
+
+  // Withdraw the second song; now the shared audio CID and second manifest are unpinned too.
+  const withdrawSecond = await controller.write(`/api/operator/songs/${secondPostId}/withdraw`, "POST", "{}", {
+    "content-type": "application/json",
+  });
+  assert.equal(withdrawSecond.status, 200, await withdrawSecond.clone().text());
+
+  await communityScheduled(envWithFlakyPin).catch(() => {});
+  assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), false, "second song manifest must be unpinned");
+  assert.equal(f.chain.contents.has(audioUri.slice(7)), false, "shared audio CID must be unpinned once no post uses it");
+});

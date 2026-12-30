@@ -423,8 +423,12 @@ export async function accountSession(
     insist(context.communityId === action.context.communityId && context.origin === action.context.origin &&
       action.session.expires_at > time, "session_required", 401);
     insist(evenBlocked || !action.session.blocked, "account_blocked", 403);
-    if (action.named && action.named.origin !== context.origin && new URL(request.url).pathname.startsWith("/api/karaoke/")) {
-      const current = await readSessionHash(db, action.named, action.session.session_hash, time, false);
+    const pathname = new URL(request.url).pathname;
+    if (action.named && action.named.origin !== context.origin &&
+        (pathname.startsWith("/api/karaoke/") || pathname.startsWith("/api/operator/") ||
+          pathname.startsWith("/api/profile/operator/") || pathname.startsWith("/api/live/") ||
+          pathname.startsWith("/api/media/"))) {
+      const current = await readSessionHash(db, action.named, action.session.session_hash, time, evenBlocked);
       insist(current.csrf_token === action.session.csrf_token && current.binding_id === action.session.binding_id &&
         current.account_id === action.session.account_id && current.wallet === action.session.wallet, "session_required", 401);
       return current;
@@ -529,4 +533,48 @@ export async function authenticatedWrite(
     403,
   );
   return s;
+}
+
+/** Return all EVM wallets currently bound to `accountId` in `credential_bindings` (server-proven only). */
+export async function listAccountWallets(
+  db: D1Database,
+  accountId: string,
+): Promise<Address[]> {
+  const rows = (
+    await db
+      .prepare(
+        "SELECT subject FROM credential_bindings WHERE account_id=? AND namespace='moss' AND network=6343 ORDER BY created_at ASC, binding_id ASC",
+      )
+      .bind(accountId)
+      .all<{ subject: string }>()
+  ).results;
+  const out: Address[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.subject === "string" && isAddress(row.subject)) {
+      const addr = getAddress(row.subject);
+      const lower = addr.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(addr);
+      }
+    }
+  }
+  return out;
+}
+
+/** Check whether `wallet` is currently bound to `accountId` in `credential_bindings`. */
+export async function isAccountWalletLinked(
+  db: D1Database,
+  accountId: string,
+  wallet: Address,
+): Promise<boolean> {
+  if (!isAddress(wallet)) return false;
+  const row = await db
+    .prepare(
+      "SELECT 1 AS linked FROM credential_bindings WHERE account_id=? AND namespace='moss' AND network=6343 AND lower(subject)=lower(?) LIMIT 1",
+    )
+    .bind(accountId, wallet)
+    .first<{ linked: number }>();
+  return row?.linked === 1;
 }

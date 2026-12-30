@@ -5,7 +5,7 @@
  * The signed manifest and the chain never change, so every reader applies this
  * after a song is proved. Only changed songs have a row. The rows share
  * karaoke_state, so an installed community needs no migration. */
-import { accountSession, authenticatedWrite } from "../packages/community/accounts.ts";
+import { accountSession, authenticatedWrite, sessionOrigin } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
@@ -176,7 +176,7 @@ export async function songChangeApi(
            WHERE community_id=? AND post_id=? AND quarantined=0)
          AND EXISTS (SELECT 1 FROM community_sessions s
            JOIN credential_bindings b ON b.binding_id=s.binding_id AND b.account_id=s.account_id
-           JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=s.community_origin
+           JOIN application_identity i ON i.id=1 AND i.community_id=s.community_id AND i.community_origin=?
            WHERE s.session_hash=? AND s.account_id=? AND s.binding_id=? AND s.csrf_token=?
              AND s.community_id=? AND s.community_origin=? AND s.expires_at>?
              AND b.namespace='moss' AND b.network=6343 AND b.subject=?)
@@ -192,12 +192,13 @@ export async function songChangeApi(
         JSON.stringify(change),
         context.communityId,
         postId,
+        context.origin,
         session.session_hash,
         session.account_id,
         session.binding_id,
         session.csrf_token,
         context.communityId,
-        context.origin,
+        sessionOrigin(request, context),
         at,
         controller,
       ),

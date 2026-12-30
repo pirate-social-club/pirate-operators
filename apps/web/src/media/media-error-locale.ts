@@ -52,8 +52,8 @@ export const mediaErrorsAr: Translations = {
     "غير متاح هنا.",
   ],
   media_video_invalid: [
-    "Choose an MP4, MOV or WebM video with a valid picture.",
-    "اختر فيديو MP4 أو MOV أو WebM بصورة سليمة.",
+    "Choose an MP4 or MOV video with a valid picture.",
+    "اختر فيديو MP4 أو MOV بصورة سليمة.",
   ],
   media_recording_mismatch: [
     "That file didn’t match. Choose it again.",
@@ -90,6 +90,10 @@ export const mediaErrorsAr: Translations = {
   media_capacity_full_community: [
     "Too many videos are being posted here. Try later.",
     "يُنشر هنا الكثير من الفيديوهات الآن. حاول لاحقًا.",
+  ],
+  media_capacity_full_members_stopped: [
+    "Only the owner can post videos here right now. Try later.",
+    "يمكن للمالك وحده نشر الفيديوهات هنا الآن. حاول لاحقًا.",
   ],
   media_capacity_full_today: [
     "You’ve posted the most videos for one day. Try tomorrow.",

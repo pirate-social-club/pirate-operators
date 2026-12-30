@@ -5,6 +5,7 @@ import { createSignal, flush } from "solid-js";
 import { vi } from "vitest";
 import { CommunityComposerHost } from "../../src/media/community-host.tsx";
 import { createCommunityComposerScope } from "../../src/media/community-composer-scope.ts";
+import type { UploadLeaseWait } from "../../src/media/community-song-controller.ts";
 import { browser, hostContext, mp3, service } from "../../src/media/community-song.fixtures.ts";
 export { browser, hostContext, mp3, service };
 
@@ -30,7 +31,13 @@ export async function until(check: () => unknown, what = "condition") {
 export function tab(
   server: ReturnType<typeof service>,
   store: ReturnType<typeof browser>,
-  options: { video?: boolean; liveHost?: boolean; observeIntervalMs?: number; refreshFeed?: () => Promise<void> } = {},
+  options: {
+    video?: boolean;
+    liveHost?: boolean;
+    observeIntervalMs?: number;
+    refreshFeed?: () => Promise<void>;
+    uploadWait?: UploadLeaseWait;
+  } = {},
 ) {
   const host = document.createElement("div");
   document.body.append(host);
@@ -48,6 +55,7 @@ export function tab(
       transport: server.transport,
       platform: store.platform,
       observeIntervalMs: options.observeIntervalMs ?? 60_000,
+      uploadWait: options.uploadWait,
     });
     return (
       <CommunityComposerHost

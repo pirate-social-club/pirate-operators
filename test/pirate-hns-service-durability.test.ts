@@ -93,16 +93,18 @@ function makeSyntheticV4Source(): {
   deployCalldata: Hex;
 } {
   const accounts = Array.from({ length: 6 }, (_, addressIndex) => mnemonicToAccount(TEST_MNEMONIC, { addressIndex }));
-  const [admin, paymentTokenAcc, treasury, deployerAcc] = accounts;
+  const [admin, paymentTokenAcc, treasury, deployerAcc, checkerAcc] = accounts;
   const registry = getContractAddress({ from: deployerAcc!.address, nonce: 0n });
+  const checkers = [checkerAcc!.address];
+  const threshold = 1;
   const deployCalldata = encodeDeployData({
     abi: sharedRegistryV4Abi,
     bytecode: sharedRegistryV4InitCode,
-    args: [admin!.address, paymentTokenAcc!.address, treasury!.address],
+    args: [admin!.address, paymentTokenAcc!.address, treasury!.address, checkers, threshold],
   });
   const source: SharedRegistrySourceV4 = {
-    schema: "pirate.shared-registry-source/4",
-    protocolVersion: 4,
+    schema: "pirate.shared-registry-source/5",
+    protocolVersion: 5,
     sourceCommit: v4RegistryArtifact.provenance.commit,
     sourceSha256: sharedRegistryV4Build.sourceSha256,
     abiSha256: sharedRegistryV4Build.abiSha256,
@@ -118,6 +120,8 @@ function makeSyntheticV4Source(): {
       admin: admin!.address,
       paymentToken: paymentTokenAcc!.address,
       treasury: treasury!.address,
+      checkers,
+      threshold,
     },
   };
   return {
@@ -282,6 +286,8 @@ test("Claim server logs one concise structured JSON line per HTTP 5xx without le
     logError: (line) => {
       loggedLines.push(line);
     },
+    startIndexerOnLaunch: false,
+    indexerIntervalSeconds: 0,
   });
 
   try {
@@ -368,6 +374,8 @@ test("Claim server logs one concise structured JSON line per HTTP 5xx without le
     sourceOptions: async () => {
       throw new V4RegistryError("rpc_error", secretRpcMessage);
     },
+    startIndexerOnLaunch: false,
+    indexerIntervalSeconds: 0,
   });
   try {
     const res = await fetch(`${defaultLogServer.url}/api/pirate-names/quote?label=alpha1234`, {

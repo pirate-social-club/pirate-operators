@@ -33,6 +33,7 @@ import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { replacePrivateFile, servePairedPage } from "./web2-paired-page.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import { parseWeb2GiveUpLiveTransition } from "./web2-live-paid-state.ts";
 import { describeUpgrade, type Web2UpgradeApprovalView } from "./web2-upgrade-approval-view.ts";
 import { releaseFolders } from "./web2-upgrade-release.ts";
 import { assertNoInProgressRenewalOrActivationRestart } from "./web2-renewal-upgrade.ts";
@@ -309,6 +310,9 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
     admissionFile: prepared.candidate.ensMirrorAdmission.file, optional: false, expectedSha256: next.ensMirrorAdmissionSha256,
     trust: boot.trust, installationId: prior.installationId, canonicalOrigin: prior.origin });
   const plan = (from: Web2BootstrapRelease) => releaseFile(from, "migration-plan.json", MAX, "web2_upgrade_approval_database_plan_mismatch");
+  const giveUp = next.target.giveUpLive === undefined
+    ? undefined
+    : parseWeb2GiveUpLiveTransition(next.target.giveUpLive, "web2_upgrade_approval_configuration_invalid");
   const { details, ...description } = describeUpgrade({
     prior, next, priorRelease, nextRelease: release,
     priorMigrationPlan: await plan(priorRelease), nextMigrationPlan: await plan(release),
@@ -321,6 +325,7 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
     note: await releaseNote(priorRelease, release),
     ...description,
     during: [
+      ...(giveUp ? giveUp.consequences : []),
       "Your site goes offline while the new version is put in place.",
       ...(reviewed
         ? ["If this fails before the new version starts, the old version comes back.",
@@ -356,7 +361,8 @@ export async function loadUpgradeReview(cfg: Web2UpgradeApprovalConfiguration, n
   await current();
   return { view, unsigned, data, controller, rpcUrl: backend.rpcTransportUrl, release, current, window,
     maxSafeBlockAgeSeconds: parsePolicyDocument(backend.wizard.policy).maxSafeBlockAgeSeconds,
-    prior: { installationId: prior.installationId, generation: prior.generation } };
+    prior: { installationId: prior.installationId, generation: prior.generation },
+    giveUpLive: giveUp };
 }
 type Review = Awaited<ReturnType<typeof loadUpgradeReview>>;
 
@@ -436,6 +442,8 @@ export async function createUpgradeApproval(cfg: Web2UpgradeApprovalConfiguratio
   const shown = options.review ?? await loadUpgradeReview(cfg, now);
   requireOpen(shown, now());
   const saved = await savedApproval(cfg);
+  // Giving up a Live always requires a fresh owner approval on this page.
+  if (shown.giveUpLive !== undefined) insist(saved === null, "web2_upgrade_approval_fresh_required", 409);
   // A saved approval ends the wait only if its signature is good.
   if (saved !== null)
     await requireOwnerSignature(shown, checkEnvelope(saved, cfg, shown).commitment.controllerSignature, now(), options.client);

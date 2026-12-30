@@ -16,6 +16,7 @@ const host = 1, live = uuid(999), mib = 1024 * 1024;
 
 export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>, p: PublicIngress, communityId: string) {
   const stored = new Map<string, number>(), early = new Set<string>(), late = new Set<string>();
+  const aborted = new Set<string>();
   const barriers = new Map<string, { promise: Promise<void>; release: () => void }>();
   const waitOn = new Map<string, string>();
   let puts = 0;
@@ -23,11 +24,14 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
     const member = Number.parseInt(req.headers.authorization!.slice(7), 16);
     res.setHeader("Access-Control-Allow-Origin", page);
     res.setHeader("Content-Type", "application/json");
-    if (req.url === actionPrefix + "profile/owner")
+    if (req.method === "GET" && req.url === actionPrefix + "profile/owner")
       return void res.end(JSON.stringify({ communityId, accountId: uuid(member) }));
+    if (req.method === "GET" && req.url === actionPrefix + "live/broadcast/" + live + "/owner")
+      return void res.end(JSON.stringify({ communityId, accountId: uuid(member), running: member === host }));
     if (req.url === actionPrefix + "live/active")
       return void res.writeHead(member === host ? 200 : 403).end('{"active":null}');
     puts++;
+    res.once("close", () => { if (!res.writableEnded) aborted.add(req.url!); });
     if (early.has(req.url!)) {
       await once(req, "data");
       await delay(200);
@@ -202,6 +206,131 @@ export async function phonePlaces(f: Awaited<ReturnType<typeof ingressFixture>>,
       assert.equal(await whole(seg(host, 600)), 200, "End repeat of missing piece n did not replace lingering attempt");
       assert.equal((await ended(stale, 500))?.status, 503, "lingering attempt of n was not ended");
       for (const { result } of waiting2) assert.equal((await result).status, 200, "End follower failed after n arrived");
+    });
+    await part("Study voice clips", async () => {
+      const video = (member: number, length = 2) => open(member, "media/" + uuid(serial++) + "/upload", {
+        "Content-Type": "video/mp4", "X-Media-Account": uuid(member),
+      }, [uuid(serial++), 0, length], length);
+      const clip = (member: number, length = 2) => open(
+        member,
+        "study/lessons/lesson-1234567890ab/attempts/attempt-" + String(serial++).padStart(10, "0") + "/audio",
+        { "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40), "X-Study-Duration-Ms": "1500" },
+        [uuid(serial++), 0, length],
+        length,
+      );
+      // 1. All six ordinary places taken by videos, and a clip still passes
+      //    (both for another account and for an account holding two videos).
+      const videos = [2, 2, 3, 3, 4, 4].map(member => video(member, 2));
+      for (const { client } of videos) client.write("a");
+      await delay(100);
+      assert.equal(await whole(video(5)), 429, "seventh video was not refused while six were active");
+      assert.equal(await whole(clip(5)), 200, "clip was blocked when six videos held ordinary places");
+      assert.equal(await whole(clip(2)), 200, "clip was blocked by account's own two videos");
+      for (const { client } of videos) client.end("b");
+      for (const { result } of videos) assert.equal((await result).status, 200);
+
+      // 2. Many clips active at once, and a video still passes.
+      const clips = [2, 2, 3, 3, 4, 4, 5, 5].map(member => clip(member, 2));
+      for (const { client } of clips) client.write("a");
+      await delay(100);
+      assert.equal(await whole(video(6)), 200, "video was blocked by active clips");
+      // 3. A third clip of one account is refused.
+      assert.equal(await whole(clip(2)), 429, "third clip of one account was not refused");
+      for (const { client } of clips) client.end("b");
+      for (const { result } of clips) assert.equal((await result).status, 200);
+      assert.equal(await whole(clip(2)), 200, "clip still refused after earlier clips finished");
+
+      // 4. Interrupted clips (mid-body or waiting on upstream) release their
+      //    places and upstream connections at once beside new arrivals.
+      const clipAt = (member: number, attempt: string, length = 2, total = length) => open(
+        member,
+        "study/lessons/lesson-1234567890ab/attempts/" + attempt + "/audio",
+        { "Content-Type": "audio/webm", "X-Study-Account": "0x" + "a".repeat(40), "X-Study-Duration-Ms": "1500" },
+        [uuid(serial++), 0, total],
+        length,
+      );
+      const partial = clipAt(2, "attempt-partial-0001", 1, 2);
+      partial.client.end("a");
+      assert.equal((await partial.result).status, 400, "partial clip was not refused");
+
+      const midAttempt = "attempt-interrupted-mid1";
+      const waitAttempt = "attempt-interrupted-wait";
+      const waitUrl = actionPrefix + "study/lessons/lesson-1234567890ab/attempts/" + waitAttempt + "/audio";
+      let releaseWait!: () => void;
+      barriers.set(waitUrl, { promise: new Promise<void>(resolve => { releaseWait = resolve; }), release: () => {} });
+      waitOn.set(waitUrl, waitUrl);
+      const mid = clipAt(2, midAttempt, 2);
+      mid.client.write("a");
+      const waiting = clipAt(2, waitAttempt, 2);
+      waiting.client.end("ab");
+      await delay(100);
+      assert.equal(await whole(clip(2)), 429, "third clip passed while two interrupted candidates were active");
+      mid.client.destroy();
+      waiting.client.destroy();
+      for (let i = 0; i < 40 && !aborted.has(waitUrl); i++) await delay(10);
+      assert(aborted.has(waitUrl), "waiting interrupted clip kept its upstream open");
+      releaseWait();
+      const fresh = [clip(2), clip(2)];
+      for (const { client } of fresh) client.write("a");
+      await delay(50);
+      for (const { client } of fresh) client.end("b");
+      for (const { result } of fresh) assert.equal((await result).status, 200, "interrupted clip kept its place");
+    });
+    await part("profile saves", async () => {
+      const video = (member: number, length = 2) => open(member, "media/" + uuid(serial++) + "/upload", {
+        "Content-Type": "video/mp4", "X-Media-Account": uuid(member),
+      }, [uuid(serial++), 0, length], length);
+      const profileSave = (member: number, peer = "192.0.2.10", length = 2) => open(member, "profile/owner", {
+        "Content-Type": "application/json", "X-Phone-Peer": peer,
+      }, [uuid(serial++), 0, length], length);
+      // 1. All six ordinary places held by videos: a new member's profile save
+      //    and a video uploader's own profile save still pass.
+      const videos = [2, 2, 3, 3, 4, 4].map(member => video(member, 2));
+      try {
+        for (const { client } of videos) client.write("a");
+        await delay(100);
+        assert.equal(await whole(video(5)), 429, "seventh video was not refused while six were active");
+        assert.equal(await whole(profileSave(5)), 200, "profile save was blocked by six active videos");
+        assert.equal(await whole(profileSave(2)), 200, "profile save was blocked by account's own two videos");
+      } finally {
+        for (const { client } of videos) client.end("b");
+      }
+      for (const { result } of videos) assert.equal((await result).status, 200);
+
+      // 2. One address may hold at most half (3 of 6) profile places, one per
+      //    account, 6 in all, and active profile saves never push out videos.
+      const peerA = [2, 3, 4].map(member => profileSave(member, "192.0.2.10", 2));
+      const peerB = [5, 6, 7].map(member => profileSave(member, "192.0.2.11", 2));
+      const saves = [...peerA, ...peerB];
+      try {
+        for (const { client } of peerA) client.write("a");
+        await delay(100);
+        assert.equal(await whole(profileSave(8, "192.0.2.10")), 429, "fourth profile save from one address was not refused");
+        assert.equal(await whole(profileSave(2, "192.0.2.11")), 429, "second concurrent profile save for one account was not refused");
+        for (const { client } of peerB) client.write("a");
+        await delay(100);
+        assert.equal(await whole(profileSave(9, "192.0.2.12")), 429, "seventh concurrent profile save was not refused");
+        assert.equal(await whole(video(8)), 200, "video was blocked by active profile saves");
+      } finally {
+        for (const { client } of saves) client.end("b");
+      }
+      for (const { result } of saves) assert.equal((await result).status, 200);
+      assert.equal(await whole(profileSave(2, "192.0.2.10")), 200, "profile save still refused after earlier saves finished");
+    });
+    await part("early upstream answer stops trickling part", async () => {
+      const uploadId = uuid(serial++), partId = uuid(serial++);
+      const target = "uploads/" + uploadId + "/audio";
+      early.add(actionPrefix + target);
+      const first = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 0, 2], 1);
+      first.client.end("a");
+      assert.equal((await first.result).status, 204);
+      const second = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 1, 2], 1);
+      const cut = await ended(second, 800);
+      second.client.destroy();
+      assert.equal(cut?.status, 503, "early upstream reply left trickling part open without a place: " + JSON.stringify(cut));
+      const retry = open(2, target, { "Content-Type": "audio/mpeg" }, [partId, 1, 2], 1);
+      retry.client.end("b");
+      assert.equal((await retry.result).status, 422, "retry after early-reply cut did not get kept 422 receipt");
     });
     // From here on every upload has its answer, or gets it while pieces arrive.
     const period = actionTimes.idleMs / scale, block = 64 * 1024;

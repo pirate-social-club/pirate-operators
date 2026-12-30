@@ -4,10 +4,12 @@ import { recheckSessionOn401 } from "../live/session-recheck.ts";
 export class CommunityPortError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string) {
+  readonly retryAfterMs?: number;
+  constructor(status: number, code: string, retryAfterMs?: number) {
     super(code);
     this.status = status;
     this.code = code;
+    if (retryAfterMs !== undefined) this.retryAfterMs = retryAfterMs;
   }
 }
 export function communityHttp(
@@ -44,14 +46,25 @@ export function communityHttp(
       signal: AbortSignal.any(signals),
     }, transport);
     if (response.status === 401) void recheckSessionOn401();
-    const body = (await response.json()) as { error?: unknown } | null;
-    if (!response.ok)
+    const body = (await response.json()) as {
+      error?: unknown;
+      retryAfterMs?: unknown;
+    } | null;
+    if (!response.ok) {
+      const retryAfterMs =
+        typeof body?.retryAfterMs === "number" &&
+        Number.isFinite(body.retryAfterMs) &&
+        body.retryAfterMs > 0
+          ? Math.ceil(body.retryAfterMs)
+          : undefined;
       throw new CommunityPortError(
         response.status,
         typeof body?.error === "string"
           ? body.error
           : "community_service_unavailable",
+        retryAfterMs,
       );
+    }
     // A late reply is returned for durable reconciliation. The operation owner
     // must persist it, then fence notifications and every subsequent command.
     return body as T;

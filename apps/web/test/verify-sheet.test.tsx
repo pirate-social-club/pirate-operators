@@ -157,3 +157,28 @@ test("Arabic reads right to left in Arabic", async () => {
   await ui.show({ step: "waiting", method: "palm" });
   expect(announced().textContent).toBe("في انتظار Very.org");
 });
+
+test.each([
+  ["en", "Scan with another phone", "Open Very.org app", palmCode],
+  ["ar", "امسح بهاتف آخر", "افتح تطبيق Very.org", "رمز QR لتطبيق Very.org"],
+] as const)("phone palm scan offers a second-phone code option (%s)", async (locale, otherLabel, openLabel, qrAlt) => {
+  const showCode = vi.fn();
+  const [showing, setShowing] = createSignal(false, { ownedWrite: true });
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => (
+    <VerifySheet state={{ step: "scan", method: "palm" }} device="iphone" locale={locale} qrSrc="/code.svg"
+      showingCode={showing()} onShowCode={showCode}
+      onChoose={vi.fn()} onOpenApp={vi.fn()} onBack={vi.fn()} onCancel={vi.fn()} onRetry={vi.fn()} onClose={vi.fn()} />
+  ), host);
+  await settle();
+  expect(names()).toContain(openLabel);
+  expect(names()).toContain(otherLabel);
+  expect(code()).toBeNull();
+  button(otherLabel).click();
+  expect(showCode).toHaveBeenCalledTimes(1);
+  setShowing(true);
+  await settle();
+  expect(code()).toBe(qrAlt);
+  expect(names()).not.toContain(openLabel);
+  expect(names()).not.toContain(otherLabel);
+});

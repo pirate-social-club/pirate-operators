@@ -1,0 +1,3543 @@
+import { render } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { ClaimHandleFlow, createMemberClaimSession } from "../src/shell/names/claim-handle-flow.tsx";
+import { HandlesPage } from "../src/shell/names/handles-page.tsx";
+import {
+  createMemberNamesClient,
+  type MemberHoldingItemV5,
+  type MemberHoldingsViewV5,
+  type MemberNameClaimView,
+  type MemberNameMineView,
+  type MemberNameQuoteView,
+  type MemberNameTldsView,
+} from "../src/shell/names/member-names-client.ts";
+import { nameDay, nameText } from "../src/shell/names/names-locale.ts";
+
+const RECIPIENT = "0x1111111111111111111111111111111111111111";
+const RENEWAL_TOKEN = "0x2222222222222222222222222222222222222222";
+const BLOCK_HASH = "0x" + "ab".repeat(32);
+const REQUEST_ID = "0x" + "12".repeat(32);
+const REQUEST_HASH = "0x" + "34".repeat(32);
+const TX_HASH = "0x" + "56".repeat(32);
+const NOW_MS = Date.UTC(2026, 11, 30, 12, 0, 0);
+
+interface RecordedRequest {
+  readonly url: string;
+  readonly method: string;
+  readonly credentials: RequestCredentials | undefined;
+  readonly headers: Record<string, string>;
+  readonly body: unknown;
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function makeQuote(overrides: Partial<MemberNameQuoteView> = {}): MemberNameQuoteView {
+  const tld = overrides.tld ?? "harbor";
+  const label = overrides.label ?? "nightowl";
+  return {
+    schema: "pirate.v4-name-quote/1",
+    tld,
+    label,
+    name: `${label}.${tld}`,
+    shownName: overrides.shownName ?? `${label}.${tld}`,
+    eligible: overrides.eligible ?? true,
+    ...(overrides.reason !== undefined ? { reason: overrides.reason } : {}),
+    generation: "1",
+    initialPriceAtomic: "0",
+    renewalToken: RENEWAL_TOKEN,
+    annualRenewalPriceAtomic: "0",
+    royaltyBps: 500,
+    minFreeLabelLength: 8,
+    namespaceClaimsRemaining: "100",
+    scopeClaimsRemaining: "10",
+    blockNumber: "1000",
+    blockHash: BLOCK_HASH,
+    ...overrides,
+  };
+}
+
+function makeClaim(overrides: Partial<MemberNameClaimView> = {}): MemberNameClaimView {
+  const tld = overrides.tld ?? "harbor";
+  const label = overrides.label ?? "nightowl";
+  const state = overrides.state ?? "pending";
+  return {
+    schema: "pirate.v4-name-claim/1",
+    requestId: REQUEST_ID,
+    requestHash: REQUEST_HASH,
+    tld,
+    label,
+    name: `${label}.${tld}`,
+    shownName: overrides.shownName ?? `${label}.${tld}`,
+    recipient: RECIPIENT,
+    state,
+    ...(state === "consumed"
+      ? {
+          transactionHash: TX_HASH,
+          receipt: {
+            tokenId: "42",
+            generation: "1",
+            expiry: String(Math.floor(Date.UTC(2027, 11, 30) / 1000)),
+            annualRenewalPriceAtomic: "0",
+            royaltyBps: 500,
+            renewalToken: RENEWAL_TOKEN,
+            blockNumber: "1001",
+            blockHash: BLOCK_HASH,
+            transactionHash: TX_HASH,
+          },
+        }
+      : {}),
+    automaticReissueAllowed: false,
+    ...overrides,
+  };
+}
+
+function makeHolding(overrides: Partial<MemberHoldingItemV5> = {}): MemberHoldingItemV5 {
+  const tld = overrides.tld ?? "harbor";
+  const label = overrides.label ?? "nightowl";
+  return {
+    tld,
+    label,
+    name: `${label}.${tld}`,
+    shownName: overrides.shownName ?? `${label}.${tld}`,
+    tokenId: "1",
+    generation: "1",
+    owner: RECIPIENT,
+    recordVersion: "1",
+    status: "active",
+    expiresAt: String(Math.floor(Date.UTC(2027, 11, 28) / 1000)),
+    graceEndsAt: String(Math.floor(Date.UTC(2028, 0, 27) / 1000)),
+    renewable: true,
+    selectable: true,
+    mintedKind: "free",
+    isChosen: false,
+    ...overrides,
+  };
+}
+
+function makeHoldings(
+  holdings: readonly MemberHoldingItemV5[],
+  overrides: Partial<MemberHoldingsViewV5> = {},
+): MemberHoldingsViewV5 {
+  const chosen = holdings.find((item) => item.isChosen) ?? null;
+  const revision = overrides.selectionRevision ?? 3;
+  return {
+    schema: "pirate.v5-member-holdings/1",
+    indexUpToDate: true,
+    indexedBlockNumber: "1005",
+    wallets: [RECIPIENT],
+    selectionRevision: revision,
+    primary: chosen
+      ? {
+          tld: chosen.tld,
+          label: chosen.label,
+          name: chosen.name,
+          shownName: chosen.shownName,
+          tokenId: chosen.tokenId,
+          generation: chosen.generation,
+          expectedRecordVersion: chosen.recordVersion,
+          chosenWallet: chosen.owner,
+          selectionRevision: revision,
+          chosenAtMs: NOW_MS,
+        }
+      : null,
+    holdings,
+    ...overrides,
+  };
+}
+
+function createTransport(
+  handler: (req: RecordedRequest, signal?: AbortSignal) => Promise<Response> | Response,
+) {
+  const requests: RecordedRequest[] = [];
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers: Record<string, string> = {};
+    if (init?.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((value, key) => {
+        headers[key.toLowerCase()] = value;
+      });
+    }
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    const rec: RecordedRequest = {
+      url,
+      method,
+      credentials: init?.credentials,
+      headers,
+      body,
+    };
+    requests.push(rec);
+    return handler(rec, init?.signal ?? undefined);
+  };
+  return { fetchMock, requests };
+}
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  flush();
+}
+
+function buttonByText(root: ParentNode, text: string): HTMLButtonElement | undefined {
+  return [...root.querySelectorAll<HTMLButtonElement>("button")].find(
+    (btn) => btn.textContent?.trim() === text,
+  );
+}
+
+const disposers: (() => void)[] = [];
+
+beforeEach(() => {
+  history.replaceState(null, "", "/");
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    matches: false,
+    media,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+});
+
+afterEach(() => {
+  for (const dispose of disposers.splice(0)) dispose();
+  document.body.replaceChildren();
+  history.replaceState(null, "", "/");
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("ClaimHandleFlow", () => {
+  test("maps all NameAnswer.kind states, counts graphemes via Intl.Segmenter, and prevents stale quote overwrite", async () => {
+    let resolveSlowQuote!: (res: Response) => void;
+    let resolveRetryQuote = false;
+    const tlds: MemberNameTldsView["tlds"] = [
+      { tld: "harbor", claimsEnabled: true, order: 0 },
+      { tld: "lights", claimsEnabled: false, order: 1 },
+      { tld: "tide", claimsEnabled: true, order: 2 },
+    ];
+    const mine: MemberNameMineView = {
+      schema: "pirate.v4-name-mine/1",
+      tld: "harbor",
+      claim: null,
+      tlds: [
+        { tld: "harbor", claimsEnabled: true, claim: null },
+        { tld: "lights", claimsEnabled: false, claim: null },
+        { tld: "tide", claimsEnabled: true, claim: makeClaim({ tld: "tide", label: "existing1", state: "consumed" }) },
+      ],
+    };
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse(mine);
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const tld = parsed.searchParams.get("tld") ?? "";
+        const label = parsed.searchParams.get("label") ?? "";
+        if (label === "slowname") {
+          return new Promise<Response>((resolve) => {
+            resolveSlowQuote = resolve;
+          });
+        }
+        if (label === "retryname") {
+          if (!resolveRetryQuote) {
+            return jsonResponse({ error: "unavailable" }, 503);
+          }
+          return jsonResponse(makeQuote({ tld, label, eligible: true }));
+        }
+        if (label === "takenname") {
+          return jsonResponse(makeQuote({ tld, label, eligible: false, reason: "name_taken" }));
+        }
+        if (label === "reserved1") {
+          return jsonResponse(makeQuote({ tld, label, eligible: false, reason: "name_reserved" }));
+        }
+        if (label === "notfree11") {
+          return jsonResponse(makeQuote({ tld, label, eligible: false, reason: "not_free" }));
+        }
+        if (label === "closedtld") {
+          return jsonResponse(makeQuote({ tld, label, eligible: false, reason: "claims_closed" }));
+        }
+        if (label === "budgetout") {
+          return jsonResponse(makeQuote({ tld, label, eligible: false, reason: "budget_exhausted" }));
+        }
+        if (label === "🌊bademoji") {
+          return jsonResponse({ error: "invalid_label" }, 422);
+        }
+        if (label === "paidrenew") {
+          return jsonResponse(
+            makeQuote({
+              tld,
+              label,
+              eligible: true,
+              annualRenewalPriceAtomic: "1500000",
+              paymentTokenDecimals: 6,
+            }),
+          );
+        }
+        if (label === "nodecimal") {
+          return jsonResponse(
+            makeQuote({
+              tld,
+              label,
+              eligible: true,
+              annualRenewalPriceAtomic: "1500000",
+            }),
+          );
+        }
+        return jsonResponse(
+          makeQuote({
+            tld,
+            label: label === "🌊nightowl" ? "xn--nightowl-9565g" : label,
+            shownName: `${label}.${tld}`,
+            eligible: true,
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-token-1",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={tlds}
+            mine={mine}
+            quoteDebounceMs={0}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    const statusText = () => document.body.querySelector("[role='status']")?.textContent?.trim();
+
+    // empty
+    expect(statusText()).toBe(nameText("hint", {}, "en"));
+    expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(true);
+
+    // invalid char
+    setInputValue(input, "ab!");
+    expect(statusText()).toBe(nameText("invalid", {}, "en"));
+
+    // hyphens (leading, trailing, pos 3-4)
+    setInputValue(input, "-nightowl");
+    expect(statusText()).toBe(nameText("hyphens", {}, "en"));
+    setInputValue(input, "nightowl-");
+    expect(statusText()).toBe(nameText("hyphens", {}, "en"));
+    setInputValue(input, "ab--cdef");
+    expect(statusText()).toBe(nameText("hyphens", {}, "en"));
+
+    // ZWJ emoji rejected locally -> emoji
+    setInputValue(input, "👨‍👩‍👧");
+    expect(statusText()).toBe(nameText("emoji", {}, "en"));
+
+    // Intl.Segmenter grapheme counting: 4 emojis have UTF-16 .length === 8, but only 4 visual chars -> short
+    setInputValue(input, "🌊🌊🌊🌊");
+    expect(statusText()).toBe(nameText("short", {}, "en"));
+    expect(requests.filter((r) => r.url.includes("quote"))).toHaveLength(0);
+
+    // 8 visual chars with 1 emoji + 7 ASCII -> queries /quote and becomes available
+    setInputValue(input, "🌊nightowl");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("freeLine", {}, "en"));
+    });
+    // Paused and used TLDs are marked accurately and disabled
+    expect(document.body.textContent).toContain(nameText("markPaused", {}, "en"));
+    expect(document.body.textContent).toContain(nameText("markUsed", {}, "en"));
+
+    // Server-rejected emoji (422 invalid_label) -> emoji
+    setInputValue(input, "🌊bademoji");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("emoji", {}, "en"));
+    });
+
+    // name_taken, name_reserved, not_free, claims_closed, budget_exhausted
+    setInputValue(input, "takenname");
+    await vi.waitFor(() => expect(statusText()).toBe(nameText("taken", {}, "en")));
+
+    setInputValue(input, "reserved1");
+    await vi.waitFor(() => expect(statusText()).toBe(nameText("reserved", {}, "en")));
+
+    setInputValue(input, "notfree11");
+    await vi.waitFor(() => expect(statusText()).toBe(nameText("short", {}, "en")));
+
+    setInputValue(input, "closedtld");
+    await vi.waitFor(() => expect(statusText()).toBe(nameText("paused", { tld: ".harbor" }, "en")));
+
+    setInputValue(input, "budgetout");
+    await vi.waitFor(() => expect(statusText()).toBe(nameText("paused", { tld: ".harbor" }, "en")));
+
+    // Verified non-zero renewal price with paymentTokenDecimals formats properly
+    setInputValue(input, "paidrenew");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("thenPerYear", { first: "Free", after: "$1.5" }, "en"));
+    });
+
+    // Non-zero renewal price without paymentTokenDecimals MUST NOT assume 6 decimals -> unchecked
+    setInputValue(input, "nodecimal");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("unchecked", {}, "en"));
+    });
+
+    // Network error -> unchecked, Try again retries -> available
+    setInputValue(input, "retryname");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("unchecked", {}, "en"));
+    });
+    resolveRetryQuote = true;
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))?.click();
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("freeLine", {}, "en"));
+    });
+
+    // Stale quote race protection: slowname stays checking, then wavemaker resolves available,
+    // then slowname resolves taken -> MUST NOT overwrite wavemaker's available answer.
+    setInputValue(input, "slowname");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("checking", {}, "en"));
+    });
+    setInputValue(input, "wavemaker");
+    await vi.waitFor(() => {
+      expect(statusText()).toBe(nameText("freeLine", {}, "en"));
+    });
+    resolveSlowQuote(jsonResponse(makeQuote({ tld: "harbor", label: "slowname", eligible: false, reason: "name_taken" })));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(statusText()).toBe(nameText("freeLine", {}, "en"));
+  });
+
+  test("locks double submit, sends exact quote bounds + CSRF, transitions waiting -> slow -> indexUpToDate gate -> done", async () => {
+    vi.useFakeTimers();
+    let claimPollCount = 0;
+    let holdingsPollCount = 0;
+    const onClaimed = vi.fn();
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(
+          makeQuote({
+            tld: "harbor",
+            label: "nightowl",
+            eligible: true,
+            annualRenewalPriceAtomic: "0",
+            renewalToken: RENEWAL_TOKEN,
+            royaltyBps: 750,
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "pending" }), 202);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        claimPollCount += 1;
+        return jsonResponse(makeClaim({ state: claimPollCount >= 2 ? "consumed" : "pending" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsPollCount += 1;
+        const indexed = holdingsPollCount >= 2;
+        return jsonResponse(
+          makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: indexed }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-secret-99",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null }}
+            quoteDebounceMs={0}
+            pollIntervalMs={15_000}
+            slowAfterMs={20_000}
+            onClaimed={onClaimed}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!;
+    setInputValue(input, "nightowl");
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const submitBtn = buttonByText(document.body, nameText("claim", {}, "en"))!;
+    expect(submitBtn.disabled).toBe(false);
+
+    // Synchronous double-click lock: only ONE POST /claims may fire.
+    submitBtn.click();
+    submitBtn.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const claimPosts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(claimPosts).toHaveLength(1);
+    expect(claimPosts[0]!.credentials).toBe("same-origin");
+    expect(claimPosts[0]!.headers["x-csrf-token"]).toBe("csrf-secret-99");
+    expect(claimPosts[0]!.headers["content-type"]).toBe("application/json");
+    expect(claimPosts[0]!.body).toMatchObject({
+      tld: "harbor",
+      label: "nightowl",
+      maxAnnualRenewalPriceAtomic: "0",
+      renewalToken: RENEWAL_TOKEN,
+      maxRoyaltyBps: 750,
+      selectAsPrimary: true,
+    });
+    expect(typeof (claimPosts[0]!.body as Record<string, unknown>).idempotencyKey).toBe("string");
+    expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
+
+    // First poll at 15s is still pending; at 20s switches to slow
+    await vi.advanceTimersByTimeAsync(20_000);
+    flush();
+    expect(document.body.textContent).toContain(nameText("stillClaiming", {}, "en"));
+    expect(buttonByText(document.body, nameText("next", {}, "en"))).toBeTruthy();
+
+    // Second claim poll at 30s returns consumed -> first holdings poll has indexUpToDate: false -> NOT done yet!
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
+    expect(claimPollCount).toBe(2);
+    expect(holdingsPollCount).toBe(1);
+    expect(onClaimed).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
+
+    // Second holdings poll at 45s returns indexUpToDate: true -> done + onClaimed fired!
+    await vi.advanceTimersByTimeAsync(15_000);
+    flush();
+    expect(holdingsPollCount).toBe(2);
+    expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+    expect(onClaimed).toHaveBeenCalledTimes(1);
+  });
+
+  test("resumes an existing pending claim from /mine in waiting without showing a second form, and recovers from expired-unconsumed", async () => {
+    let statusState: "pending" | "expired-unconsumed" = "pending";
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ state: statusState, label: "resumed1", shownName: "resumed1.harbor" }),
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(makeClaim({ state: statusState, label: "resumed1", shownName: "resumed1.harbor" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ label: "resumed1", eligible: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-token-2",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{
+              schema: "pirate.v4-name-mine/1",
+              tld: "harbor",
+              claim: makeClaim({ state: "pending", label: "resumed1", shownName: "resumed1.harbor" }),
+            }}
+            pollIntervalMs={20}
+            quoteDebounceMs={0}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    // Immediately shows waiting for the pending name, NOT the claim form
+    expect(document.body.querySelector("input[aria-label='Handle']")).toBeNull();
+    expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
+    expect(document.body.textContent).toContain("resumed1.harbor");
+
+    // Transition to expired-unconsumed -> failed -> Try again returns to form
+    statusState = "expired-unconsumed";
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+    });
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))?.click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy();
+    });
+  });
+
+  test("lost POST /claims answer where claim already settled on /mine ends in done without failing", async () => {
+    let postDone = false;
+    const onClaimed = vi.fn();
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: postDone ? makeClaim({ state: "consumed" }) : null,
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postDone = true;
+        throw new TypeError("network lost");
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-lost-1", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClaimed={onClaimed}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(1);
+    expect(onClaimed).toHaveBeenCalledTimes(1);
+  });
+
+  test("lost POST /claims answer with empty /mine retries with the exact same idempotencyKey and ends in done", async () => {
+    let postAttempt = 0;
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postAttempt += 1;
+        if (postAttempt === 1) return jsonResponse({ error: "gateway_timeout" }, 504);
+        return jsonResponse(makeClaim({ state: "consumed" }), 200);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-retry-1", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(2);
+    const key1 = (posts[0]!.body as Record<string, unknown>).idempotencyKey;
+    const key2 = (posts[1]!.body as Record<string, unknown>).idempotencyKey;
+    expect(key1).toBe(key2);
+  });
+
+  test("lost first POST -> empty /mine -> 409 already_claimed on same-key replay resolves to done", async () => {
+    let postCount = 0;
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        // First /mine on open and after lost first POST are empty; after 409 replay, /mine has the consumed claim.
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: postCount >= 2 ? makeClaim({ state: "consumed" }) : null,
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) throw new TypeError("network drop on first POST");
+        return jsonResponse({ error: "already_claimed" }, 409);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-409-1", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(2);
+    expect((posts[0]!.body as Record<string, unknown>).idempotencyKey).toBe(
+      (posts[1]!.body as Record<string, unknown>).idempotencyKey,
+    );
+  });
+
+  test("clear 4xx refusal (name_taken) shows failed and Try again returns to form", async () => {
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse({ error: "name_taken" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-taken-1", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+    await vi.waitFor(() => expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy());
+  });
+
+  test("displays shownTld for an emoji TLD while sending wire tld in requests", async () => {
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "xn--g6h", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const tld = parsed.searchParams.get("tld") ?? "";
+        const label = parsed.searchParams.get("label") ?? "";
+        return jsonResponse(
+          makeQuote({
+            tld,
+            label: label === "🌊nightowl" ? "xn--nightowl-9565g" : label,
+            shownName: `${label}.🌊`,
+            eligible: true,
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(
+          makeClaim({
+            tld: "xn--g6h",
+            label: "xn--nightowl-9565g",
+            shownName: "🌊nightowl.🌊",
+            state: "consumed",
+          }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(
+          makeHoldings(
+            [makeHolding({ tld: "xn--g6h", label: "xn--nightowl-9565g", shownName: "🌊nightowl.🌊", isChosen: true })],
+            { indexUpToDate: true },
+          ),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-emoji-tld", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "xn--g6h", shownTld: "🌊", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    // Shows readable emoji TLD, never raw xn--g6h
+    expect(document.body.textContent).toContain(".🌊");
+    expect(document.body.textContent).not.toContain("xn--g6h");
+
+    setInputValue(input, "🌊nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    const quoteReq = requests.find((r) => r.url.startsWith("/api/pirate-names/quote"));
+    expect(quoteReq?.url).toContain("tld=xn--g6h");
+
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).toContain("🌊nightowl.🌊");
+    expect(document.body.textContent).not.toContain("xn--g6h");
+
+    const postReq = requests.find((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect((postReq?.body as Record<string, unknown>).tld).toBe("xn--g6h");
+  });
+
+  test("waits past an older indexUpToDate holdings block until receipt block/holding lands", async () => {
+    let holdingsCalls = 0;
+    const onClaimed = vi.fn();
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "consumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsCalls += 1;
+        if (holdingsCalls === 1) {
+          // Older block (1000 < receipt block 1001) without the new holding, even though indexUpToDate is true
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        return jsonResponse(
+          makeHoldings([makeHolding({ tokenId: "42", isChosen: true })], {
+            indexUpToDate: true,
+            indexedBlockNumber: "1001",
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-block-gate", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={15}
+            onClaimed={onClaimed}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(holdingsCalls).toBe(2);
+    expect(onClaimed).toHaveBeenCalledTimes(1);
+  });
+
+  test("refreshes /mine after expired-unconsumed so Try again can quote and submit a fresh claim", async () => {
+    const expiredId = "0x" + "99".repeat(32);
+    const freshId = "0x" + "77".repeat(32);
+    let currentClaim: MemberNameClaimView = makeClaim({
+      requestId: expiredId,
+      label: "oldclaim1",
+      shownName: "oldclaim1.harbor",
+      state: "pending",
+    });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: currentClaim });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(expiredId)}`) {
+        currentClaim = makeClaim({
+          requestId: expiredId,
+          label: "oldclaim1",
+          shownName: "oldclaim1.harbor",
+          state: "expired-unconsumed",
+        });
+        return jsonResponse(currentClaim);
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const label = parsed.searchParams.get("label") ?? "";
+        return jsonResponse(makeQuote({ tld: "harbor", label, eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        const body = req.body as { label: string };
+        currentClaim = makeClaim({ requestId: freshId, label: body.label, shownName: `${body.label}.harbor`, state: "consumed" });
+        return jsonResponse(currentClaim);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ label: "freshone1", shownName: "freshone1.harbor", isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-exp-retry", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: currentClaim }}
+            quoteDebounceMs={0}
+            pollIntervalMs={15}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "freshone1");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).toContain("freshone1.harbor");
+  });
+
+  test("ignores prior expired-unconsumed requestId on lost POST for same label and retries with same idempotencyKey", async () => {
+    const priorExpiredId = "0x" + "88".repeat(32);
+    const freshId = "0x" + "66".repeat(32);
+    let postAttempts = 0;
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ requestId: priorExpiredId, label: "nightowl", state: "expired-unconsumed" }),
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postAttempts += 1;
+        if (postAttempts === 1) throw new TypeError("network drop");
+        return jsonResponse(makeClaim({ requestId: freshId, label: "nightowl", state: "consumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-prior-exp", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(2);
+    expect((posts[0]!.body as Record<string, unknown>).idempotencyKey).toBe(
+      (posts[1]!.body as Record<string, unknown>).idempotencyKey,
+    );
+  });
+
+  test("fails closed when opening /mine check returns 503 and recovers cleanly on Try again", async () => {
+    let failMine = true;
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        if (failMine) return jsonResponse({ error: "unavailable" }, 503);
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-fail-closed", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null }}
+            quoteDebounceMs={0}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => {
+      expect(document.body.querySelector("[role='status']")?.textContent?.trim()).toBe(nameText("unchecked", {}, "en"));
+    });
+    expect(buttonByText(document.body, nameText("claim", {}, "en"))).toBeUndefined();
+    expect(requests.filter((r) => r.method === "POST")).toHaveLength(0);
+
+    failMine = false;
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+    await vi.waitFor(() => {
+      expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false);
+    });
+  });
+
+  test("lost first POST -> empty /mine -> 429 and unknown 4xx on same-key replay reconcile to done", async () => {
+    let postCount = 0;
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: postCount >= 3 ? makeClaim({ state: "consumed" }) : null,
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) throw new TypeError("lost first POST");
+        if (postCount === 2) return jsonResponse({ error: "rate_limited" }, 429);
+        return jsonResponse({ error: "transient_proxy_code" }, 418);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-429", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(3);
+    const key0 = (posts[0]!.body as Record<string, unknown>).idempotencyKey;
+    expect((posts[1]!.body as Record<string, unknown>).idempotencyKey).toBe(key0);
+    expect((posts[2]!.body as Record<string, unknown>).idempotencyKey).toBe(key0);
+  });
+
+  test("records expired-unconsumed requestId synchronously even when expiry /mine refresh fails 503, then replays same key on fresh lost POST", async () => {
+    const expiredId = "0x" + "aa".repeat(32);
+    const freshId = "0x" + "bb".repeat(32);
+    let phaseStage: "initial" | "expired_503" | "fresh_lost" = "initial";
+    let freshPostCount = 0;
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        if (phaseStage === "initial") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (phaseStage === "expired_503") {
+          // Transient 503 once; retry confirms expired-unconsumed on /mine
+          phaseStage = "fresh_lost";
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        // During fresh_lost, /mine still returns the earlier expired requestId
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ requestId: expiredId, label: "nightowl", state: "expired-unconsumed" }),
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        if (phaseStage === "initial") {
+          return jsonResponse(makeClaim({ requestId: expiredId, label: "nightowl", state: "pending" }), 202);
+        }
+        freshPostCount += 1;
+        phaseStage = "fresh_lost";
+        if (freshPostCount === 1) throw new TypeError("lost fresh POST");
+        return jsonResponse(makeClaim({ requestId: freshId, label: "nightowl", state: "consumed" }), 200);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(expiredId)}`) {
+        phaseStage = "expired_503";
+        return jsonResponse(makeClaim({ requestId: expiredId, label: "nightowl", state: "expired-unconsumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-sync-exp", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    // First claim expires while expiry /mine refresh returns 503
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+
+    // Re-quote and submit fresh claim for the exact same label; first fresh POST loses answer
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    // Client MUST ignore the earlier expiredId on /mine, replay the SAME fresh idempotencyKey, and reach done
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+    expect(posts).toHaveLength(3);
+    const freshKey1 = (posts[1]!.body as Record<string, unknown>).idempotencyKey;
+    const freshKey2 = (posts[2]!.body as Record<string, unknown>).idempotencyKey;
+    expect(freshKey1).toBe(freshKey2);
+  });
+
+  test("resumes pending emoji-TLD claim from /mine showing readable emoji label and TLD", async () => {
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(
+          makeClaim({
+            tld: "xn--g6h",
+            label: "xn--nightowl-9565g",
+            shownName: "🌊nightowl.🌊",
+            state: "pending",
+          }),
+        );
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-emoji-resume", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "xn--g6h", shownTld: "🌊", claimsEnabled: true, order: 0 }]}
+            mine={{
+              schema: "pirate.v4-name-mine/1",
+              tld: "xn--g6h",
+              claim: makeClaim({
+                tld: "xn--g6h",
+                label: "xn--nightowl-9565g",
+                shownName: "🌊nightowl.🌊",
+                state: "pending",
+              }),
+            }}
+            pollIntervalMs={50}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    expect(document.body.textContent).toContain("🌊nightowl.🌊");
+    expect(document.body.textContent).not.toContain("xn--g6h");
+    expect(document.body.textContent).not.toContain("xn--nightowl-9565g");
+  });
+});
+
+describe("HandlesPage", () => {
+  test("handles loading, failure/reload, primary switch, 409 conflict with notKept, grace rows, omitted Renew, and hidden onAdd", async () => {
+    let failInitial = true;
+    let conflictPrimary = false;
+    let currentHoldings = makeHoldings(
+      [
+        makeHolding({
+          tld: "harbor",
+          label: "xn--nightowl-9565g",
+          shownName: "🌊nightowl.harbor",
+          isChosen: true,
+          expiresAt: String(Math.floor(Date.UTC(2027, 11, 28) / 1000)),
+        }),
+        makeHolding({
+          tld: "lights",
+          label: "nightowl",
+          shownName: "nightowl.lights",
+          isChosen: false,
+          expiresAt: String(Math.floor(Date.UTC(2027, 0, 10) / 1000)),
+        }),
+        makeHolding({
+          tld: "harbor",
+          label: "expired1",
+          shownName: "expired1.harbor",
+          status: "grace",
+          selectable: false,
+          isChosen: false,
+          expiresAt: String(Math.floor(Date.UTC(2026, 11, 20) / 1000)),
+          graceEndsAt: String(Math.floor(Date.UTC(2027, 0, 19) / 1000)),
+        }),
+      ],
+      { selectionRevision: 7 },
+    );
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        // Must NEVER include wallet/address/wallets query params
+        expect(parsed.search).toBe("");
+        if (failInitial) return jsonResponse({ error: "unavailable" }, 503);
+        return jsonResponse(currentHoldings);
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }) },
+            { tld: "lights", claimsEnabled: true, claim: makeClaim({ tld: "lights", label: "nightowl", state: "consumed" }) },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        if (conflictPrimary) {
+          currentHoldings = makeHoldings(
+            currentHoldings.holdings.map((h) => ({
+              ...h,
+              isChosen: h.shownName === "nightowl.lights",
+            })),
+            { selectionRevision: 9 },
+          );
+          return jsonResponse({ error: "selection_revision_conflict" }, 409);
+        }
+        const body = req.body as { tld: string; label: string; expectedSelectionRevision: number };
+        const updated = currentHoldings.holdings.map((h) => ({
+          ...h,
+          isChosen: h.tld === body.tld && h.label === body.label,
+        }));
+        currentHoldings = makeHoldings(updated, { selectionRevision: body.expectedSelectionRevision + 1 });
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: currentHoldings.selectionRevision,
+          primary: currentHoldings.primary,
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-handles-1",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    // Failed state on initial error -> Try again reloads
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(nameText("loadFailed", {}, "en"));
+    });
+    failInitial = false;
+    buttonByText(host, nameText("tryAgain", {}, "en"))?.click();
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("🌊nightowl.harbor");
+    });
+
+    // Renew button MUST NOT render in Q1
+    expect(buttonByText(host, nameText("renew", {}, "en"))).toBeUndefined();
+    // Add handle MUST be hidden since both TLDs have consumed free claims
+    expect(host.textContent).not.toContain(nameText("add", {}, "en"));
+
+    // Dates formatted via nameDay, grace row disabled
+    expect(host.textContent).toContain(
+      nameText("expiresOn", { date: nameDay(Date.UTC(2027, 11, 28), true, "en") }, "en"),
+    );
+    expect(host.textContent).toContain(
+      nameText("expired", { date: nameDay(Date.UTC(2027, 0, 19), false, "en") }, "en"),
+    );
+
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(radios).toHaveLength(3);
+    expect(radios[0]!.checked).toBe(true);
+    expect(radios[2]!.disabled).toBe(true);
+
+    // Switch shown name to nightowl.lights
+    radios[1]!.click();
+    await vi.waitFor(() => {
+      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
+      expect(puts).toHaveLength(1);
+      expect(puts[0]!.credentials).toBe("same-origin");
+      expect(puts[0]!.headers["x-csrf-token"]).toBe("csrf-handles-1");
+      expect(puts[0]!.body).toEqual({
+        tld: "lights",
+        label: "nightowl",
+        expectedSelectionRevision: 7,
+      });
+    });
+    // Wait for the PUT response microtasks + finally(switching = false) to settle
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flush();
+    const updatedRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(updatedRadios[1]!.checked).toBe(true);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+
+    // 409 conflict where server kept nightowl.lights restores mark to nightowl.lights and sets notKept alert
+    conflictPrimary = true;
+    updatedRadios[0]!.click();
+    await vi.waitFor(() => {
+      expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+    });
+    const afterConflictRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(afterConflictRadios[1]!.checked).toBe(true);
+  });
+
+  test("renders HandlesPage and ClaimHandleFlow in Arabic (?lang=ar) with RTL direction and Arabic dates", async () => {
+    history.replaceState(null, "", "?lang=ar");
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(
+          makeHoldings([
+            makeHolding({
+              tld: "harbor",
+              label: "nightowl",
+              shownName: "nightowl.harbor",
+              isChosen: true,
+              expiresAt: String(Math.floor(Date.UTC(2027, 11, 28) / 1000)),
+            }),
+          ]),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }) },
+            { tld: "lights", claimsEnabled: true, claim: null },
+          ],
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-ar-1",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} quoteDebounceMs={0} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("nightowl.harbor");
+    });
+
+    const rtlRoot = host.querySelector<HTMLElement>("[dir='rtl'][lang='ar']");
+    expect(rtlRoot).toBeTruthy();
+    expect(host.textContent).toContain(nameText("handles", {}, "ar"));
+    expect(host.textContent).toContain(nameDay(Date.UTC(2027, 11, 28), true, "ar"));
+    expect(host.textContent).toContain(nameText("add", {}, "ar"));
+    expect(host.textContent).not.toContain("Handles");
+    expect(host.textContent).not.toContain("Add handle");
+
+    // Open claim sheet in Arabic
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((btn) =>
+      btn.textContent?.includes(nameText("add", {}, "ar")),
+    );
+    expect(addBtn).toBeTruthy();
+    addBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(nameText("choose", {}, "ar"));
+    });
+    expect(document.body.textContent).toContain(nameText("hint", {}, "ar"));
+    expect(document.body.textContent).not.toContain("Choose your handle");
+  });
+
+  test("closing sheet in slow keeps polling, reopening shows waiting for that name, and settlement updates Handles without reload", async () => {
+    vi.useFakeTimers();
+    let settled = false;
+    let currentHoldings = makeHoldings([]);
+    let currentMine: MemberNameMineView = {
+      schema: "pirate.v4-name-mine/1",
+      tld: "harbor",
+      claim: null,
+      tlds: [{ tld: "harbor", claimsEnabled: true, claim: null }],
+    };
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(currentHoldings);
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse(currentMine);
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        currentMine = {
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ state: "pending" }),
+          tlds: [{ tld: "harbor", claimsEnabled: true, claim: makeClaim({ state: "pending" }) }],
+        };
+        return jsonResponse(makeClaim({ state: "pending" }), 202);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        if (settled) {
+          const consumed = makeClaim({ state: "consumed" });
+          currentMine = {
+            schema: "pirate.v4-name-mine/1",
+            tld: "harbor",
+            claim: consumed,
+            tlds: [{ tld: "harbor", claimsEnabled: true, claim: consumed }],
+          };
+          currentHoldings = makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true });
+          return jsonResponse(consumed);
+        }
+        return jsonResponse(makeClaim({ state: "pending" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({
+      fetch: fetchMock,
+      csrfToken: () => "csrf-slow-bg",
+      nowMs: () => NOW_MS,
+    });
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            quoteDebounceMs={0}
+            pollIntervalMs={5_000}
+            slowAfterMs={20_000}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    // Open Add handle sheet
+    const openAdd = () => {
+      const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(nameText("add", {}, "en")),
+      );
+      expect(btn).toBeTruthy();
+      btn!.click();
+      flush();
+    };
+    openAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const input = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!;
+    setInputValue(input, "nightowl");
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(20_000);
+    flush();
+    expect(document.body.textContent).toContain(nameText("stillClaiming", {}, "en"));
+
+    // Close the sheet via Continue while in slow
+    buttonByText(document.body, nameText("next", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    // Reopen Add handle before settlement: MUST show waiting/slow for nightowl.harbor, NOT an empty form
+    openAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    expect(document.body.querySelector("input[aria-label='Handle']")).toBeNull();
+    expect(document.body.textContent).toContain("nightowl.harbor");
+    expect(document.body.textContent).toContain(nameText("stillClaiming", {}, "en"));
+
+    // Close again, then let the claim settle in the background without any page reload
+    buttonByText(document.body, nameText("next", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    settled = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
+
+    // List now shows nightowl.harbor as chosen, and Add handle is hidden since harbor is used!
+    expect(host.textContent).toContain("nightowl.harbor");
+    const radio = host.querySelector<HTMLInputElement>("input[type='radio']");
+    expect(radio?.checked).toBe(true);
+    expect(host.textContent).not.toContain(nameText("add", {}, "en"));
+  });
+
+  test("accepts valid empty no-TLD /mine and /tlds and hides Add handle", async () => {
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([]));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds: [] });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "", claim: null, tlds: [] });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-empty", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain(nameText("none", {}, "en"));
+    });
+    expect(host.textContent).not.toContain(nameText("add", {}, "en"));
+    expect(host.textContent).not.toContain(nameText("loadFailed", {}, "en"));
+  });
+
+  test("delayed PUT /primary response after background claim completion does not wipe out the newly claimed handle", async () => {
+    let resolveDelayedPut!: (res: Response) => void;
+    let claimSettled = false;
+
+    const existingA = makeHolding({ tld: "harbor", label: "existinga", shownName: "existinga.harbor", tokenId: "1", isChosen: true });
+    const existingB = makeHolding({ tld: "harbor", label: "existingb", shownName: "existingb.harbor", tokenId: "2", isChosen: false });
+    const newClaimed = makeHolding({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", tokenId: "42", isChosen: true });
+
+    let currentHoldings = makeHoldings([existingA, existingB], { indexedBlockNumber: "1000", selectionRevision: 2 });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(currentHoldings);
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "lights",
+          claim: claimSettled
+            ? makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "consumed" })
+            : makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "pending" }),
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        if (claimSettled) {
+          return jsonResponse(makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "consumed" }));
+        }
+        return jsonResponse(makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "pending" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        return new Promise<Response>((resolve) => {
+          resolveDelayedPut = resolve;
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-order", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("existinga.harbor"));
+
+    // Start primary switch to existingb.harbor (delayed in flight)
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+    await vi.waitFor(() => expect(resolveDelayedPut).toBeTypeOf("function"));
+
+    // While PUT is still in flight, background claim settles at block 1001 with newclaim1.lights
+    claimSettled = true;
+    currentHoldings = makeHoldings(
+      [
+        { ...existingA, isChosen: false },
+        { ...existingB, isChosen: false },
+        newClaimed,
+      ],
+      { indexedBlockNumber: "1001", selectionRevision: 4 },
+    );
+    await vi.waitFor(() => expect(host.textContent).toContain("newclaim1.lights"));
+
+    // Now the older delayed PUT /primary resolves -> MUST NOT wipe out newclaim1.lights!
+    resolveDelayedPut(
+      jsonResponse({
+        schema: "pirate.v5-primary-handle/1",
+        selectionRevision: 3,
+        primary: {
+          tld: "harbor",
+          label: "existingb",
+          name: "existingb.harbor",
+          shownName: "existingb.harbor",
+          tokenId: "2",
+          generation: "1",
+          expectedRecordVersion: "1",
+          chosenWallet: RECIPIENT,
+          selectionRevision: 3,
+          chosenAtMs: NOW_MS,
+        },
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    flush();
+    expect(host.textContent).toContain("newclaim1.lights");
+  });
+
+  test("lost PUT /primary answer where reloaded /holdings shows picked name as chosen clears notKept with zero alert", async () => {
+    let putCalled = false;
+    let holdingsReads = 0;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        return jsonResponse(
+          makeHoldings(
+            putCalled
+              ? [{ ...h1, isChosen: false }, { ...h2, isChosen: true }]
+              : [h1, h2],
+            { selectionRevision: putCalled ? 4 : 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        putCalled = true;
+        throw new TypeError("lost primary response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-lost-put", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(putCalled).toBe(true);
+      expect(holdingsReads).toBe(2);
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flush();
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("reads /mine sequentially BEFORE /holdings inside refresh() (never parallel)", async () => {
+    const events: string[] = [];
+    const { fetchMock } = createTransport(async (req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        events.push("mine:start");
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        events.push("mine:end");
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        events.push("holdings:start");
+        events.push("holdings:end");
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })]));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-seq", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
+    expect(events).toEqual(["mine:start", "mine:end", "holdings:start", "holdings:end"]);
+  });
+
+  test("invalidated earlier refresh() is dropped and queued follow-up converges to authoritative server state", async () => {
+    let resolveStaleRefreshHoldings!: (res: Response) => void;
+    let holdingsCalls = 0;
+
+    const hA = makeHolding({ tld: "harbor", label: "existinga", shownName: "existinga.harbor", tokenId: "1", isChosen: true });
+    const hB = makeHolding({ tld: "harbor", label: "existingb", shownName: "existingb.harbor", tokenId: "2", isChosen: false });
+    const hNew = makeHolding({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", tokenId: "42", isChosen: false });
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsCalls += 1;
+        if (holdingsCalls === 1) {
+          // Initial load: block 1000, rev 2, hA chosen
+          return jsonResponse(makeHoldings([hA, hB], { indexedBlockNumber: "1000", selectionRevision: 2 }));
+        }
+        if (holdingsCalls === 2) {
+          // Claim-consumed refresh: held in flight while member switches primary to hB!
+          return new Promise<Response>((resolve) => {
+            resolveStaleRefreshHoldings = resolve;
+          });
+        }
+        // Queued follow-up refresh: authoritative block 1001, rev 3, hB chosen, hNew present
+        return jsonResponse(
+          makeHoldings(
+            [{ ...hA, isChosen: false }, { ...hB, isChosen: true }, hNew],
+            { indexedBlockNumber: "1001", selectionRevision: 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        const settled = holdingsCalls >= 2;
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "lights",
+          claim: makeClaim({
+            tld: "lights",
+            label: "newclaim1",
+            shownName: "newclaim1.lights",
+            state: settled ? "consumed" : "pending",
+          }),
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: makeClaim({ tld: "harbor", label: "existinga", state: "consumed" }) },
+            {
+              tld: "lights",
+              claimsEnabled: true,
+              claim: makeClaim({
+                tld: "lights",
+                label: "newclaim1",
+                shownName: "newclaim1.lights",
+                state: settled ? "consumed" : "pending",
+              }),
+            },
+          ],
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(
+          makeClaim({ tld: "lights", label: "newclaim1", shownName: "newclaim1.lights", state: "consumed" }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        const body = req.body as { tld: string; label: string; expectedSelectionRevision: number };
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: body.expectedSelectionRevision + 1,
+          primary: {
+            tld: body.tld,
+            label: body.label,
+            name: `${body.label}.${body.tld}`,
+            shownName: `${body.label}.${body.tld}`,
+            tokenId: body.label === "existingb" ? "2" : "1",
+            generation: "1",
+            expectedRecordVersion: "1",
+            chosenWallet: RECIPIENT,
+            selectionRevision: body.expectedSelectionRevision + 1,
+            chosenAtMs: NOW_MS,
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-one-reader", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={10} />,
+        host,
+      ),
+    );
+
+    // Wait for the claim-consumed refresh() to be in flight
+    await vi.waitFor(() => expect(resolveStaleRefreshHoldings).toBeTypeOf("function"));
+
+    // Member switches primary to existingb.harbor while claim-consumed refresh() is in flight:
+    // invalidates the in-flight refresh(), queues ONE follow-up, and waits until nothing is owed before PUT!
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    // Release the invalidated run with stale rev 2 (hA chosen) -> MUST be dropped, then follow-up runs and converges!
+    resolveStaleRefreshHoldings(
+      jsonResponse(makeHoldings([hA, hB, hNew], { indexedBlockNumber: "1001", selectionRevision: 2 })),
+    );
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("newclaim1.lights");
+      expect(holdingsCalls).toBe(3);
+    });
+    const finalRadios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(finalRadios[1]!.checked).toBe(true);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+    expect(host.textContent).not.toContain(nameText("add", {}, "en"));
+
+    // Next switch sends authoritative expectedSelectionRevision: 3 (not rolled back to 2!)
+    finalRadios[0]!.click();
+    await vi.waitFor(() => {
+      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
+      expect(puts).toHaveLength(1);
+      expect((puts[0]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(3);
+    });
+  });
+
+  test("lost PUT /primary rechecks with bounded backoff when immediate read still shows old revision, then confirms without notKept", async () => {
+    let holdingsReads = 0;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads <= 2) {
+          // Read 1 (initial) and Read 2 (immediate recheck after lost PUT) still show old rev 3
+          return jsonResponse(makeHoldings([h1, h2], { selectionRevision: 3 }));
+        }
+        // Read 3 (bounded backoff recheck) confirms server committed h2 at rev 4
+        return jsonResponse(
+          makeHoldings([{ ...h1, isChosen: false }, { ...h2, isChosen: true }], { selectionRevision: 4 }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        throw new TypeError("lost primary response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-recheck", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={15}
+            lostPutBackoffMs={[10, 20]}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(3);
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("transferred-away consumed claim stops catch-up polling once indexedBlockNumber >= receipt.blockNumber", async () => {
+    let holdingsReads = 0;
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Trailing block 1000 (< receipt block 1001)
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        // Caught up to block 1001, but token was transferred away (not in wallet)
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-xfer", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(holdingsReads).toBe(2));
+    // Wait several poll intervals to verify catch-up polling stopped cleanly!
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(holdingsReads).toBe(2);
+  });
+
+  test("resumes holdings catch-up on initial mount when /mine has a consumed claim trailing the indexed block", async () => {
+    let holdingsReads = 0;
+    const claimed = makeHolding({
+      tld: "harbor",
+      label: "nightowl",
+      shownName: "nightowl.harbor",
+      tokenId: "42",
+      isChosen: true,
+    });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Initial holdings: indexUpToDate: true at block 1000, BEFORE consumed receipt block 1001
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        return jsonResponse(makeHoldings([claimed], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-catchup", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    // Automatically catches up and shows nightowl.harbor without reloading
+    await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
+    expect(holdingsReads).toBe(2);
+  });
+
+  test("claimed handle transferred away before indexing closes the sheet cleanly without ready or failure text", async () => {
+    const onClose = vi.fn();
+    let holdingsReads = 0;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "consumed" }), 200);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        // Caught up to receipt block 1001, but token is no longer in member's holdings (transferred away)
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-xfer-sheet", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={onClose}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(holdingsReads).toBe(1);
+  });
+
+  test("PUT /primary 200 followed by another choice on refresh updates mark with zero failure alert", async () => {
+    let putDone = false;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+    const h3 = makeHolding({ tld: "tide", label: "thirdone", shownName: "thirdone.tide", tokenId: "3", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        // After PUT 200 for h2, another device chose h3 at rev 5
+        return jsonResponse(
+          makeHoldings(
+            putDone
+              ? [{ ...h1, isChosen: false }, { ...h2, isChosen: false }, { ...h3, isChosen: true }]
+              : [h1, h2, h3],
+            { selectionRevision: putDone ? 5 : 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        putDone = true;
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: 4,
+          primary: {
+            tld: "lights",
+            label: "secondone",
+            name: "secondone.lights",
+            shownName: "secondone.lights",
+            tokenId: "2",
+            generation: "1",
+            expectedRecordVersion: "1",
+            chosenWallet: RECIPIENT,
+            selectionRevision: 4,
+            chosenAtMs: NOW_MS,
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-200-other", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("thirdone.tide"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[2]!.checked).toBe(true);
+    });
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test.each(["accepted", "missed"] as const)(
+    "mounted HandlesPage keeps lost-POST recovery alive across a 503 refresh failure (%s POST)",
+    async (mode) => {
+      let postCount = 0;
+      let recoveryHoldingsFailures = 0;
+      let claimAcceptedOnServer = false;
+
+      const { fetchMock, requests } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          return jsonResponse({
+            schema: "pirate.v4-name-mine/1",
+            tld: "harbor",
+            claim: claimAcceptedOnServer ? makeClaim({ state: "consumed" }) : null,
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          // Fail the FIRST recovery refresh after the lost POST with 503
+          if (postCount === 1 && recoveryHoldingsFailures === 0) {
+            recoveryHoldingsFailures += 1;
+            return jsonResponse({ error: "unavailable" }, 503);
+          }
+          return jsonResponse(
+            claimAcceptedOnServer
+              ? makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true, indexedBlockNumber: "1001" })
+              : makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }),
+          );
+        }
+        if (parsed.pathname === "/api/pirate-names/quote") {
+          return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+        }
+        if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+          postCount += 1;
+          if (postCount === 1) {
+            if (mode === "accepted") claimAcceptedOnServer = true;
+            throw new TypeError("lost POST answer");
+          }
+          claimAcceptedOnServer = true;
+          return jsonResponse(makeClaim({ state: "consumed" }), 200);
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-lost-503", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(
+        render(
+          () => (
+            <HandlesPage
+              client={client}
+              market="https://opensea.io"
+              onBack={() => {}}
+              quoteDebounceMs={0}
+              pollIntervalMs={15}
+            />
+          ),
+          host,
+        ),
+      );
+
+      await vi.waitFor(() => expect(host.textContent).toContain(nameText("add", {}, "en")));
+      const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(nameText("add", {}, "en")),
+      )!;
+      addBtn.click();
+
+      const input = await vi.waitFor(() => {
+        const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      setInputValue(input, "nightowl");
+      await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+      buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+        expect(host.textContent).toContain("nightowl.harbor");
+      });
+      expect(recoveryHoldingsFailures).toBe(1);
+      const posts = requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims");
+      if (mode === "accepted") {
+        expect(posts).toHaveLength(1);
+      } else {
+        expect(posts).toHaveLength(2);
+        expect((posts[0]!.body as Record<string, unknown>).idempotencyKey).toBe(
+          (posts[1]!.body as Record<string, unknown>).idempotencyKey,
+        );
+      }
+    },
+  );
+
+  test("preserves consumed-claim catch-up timer across a transient 503 refresh failure", async () => {
+    let holdingsReads = 0;
+    const claimed = makeHolding({ tld: "harbor", label: "nightowl", shownName: "nightowl.harbor", tokenId: "42", isChosen: true });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1000" }));
+        }
+        if (holdingsReads === 2) {
+          // Transient 503 during catch-up
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse(makeHoldings([claimed], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-cu-503", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
+    expect(holdingsReads).toBe(3);
+  });
+
+  test("PUT /primary 200 followed by failed /mine refresh recovers authoritative revision 4 before next PUT", async () => {
+    let putCount = 0;
+    let failMineOnce = false;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        if (putCount === 0) {
+          return jsonResponse(makeHoldings([h1, h2], { selectionRevision: 3 }));
+        }
+        if (putCount === 1) {
+          return jsonResponse(makeHoldings([{ ...h1, isChosen: false }, { ...h2, isChosen: true }], { selectionRevision: 4 }));
+        }
+        return jsonResponse(makeHoldings([{ ...h1, isChosen: true }, { ...h2, isChosen: false }], { selectionRevision: 5 }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        if (failMineOnce) {
+          failMineOnce = false;
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        putCount += 1;
+        const body = req.body as { tld: string; label: string; expectedSelectionRevision: number };
+        if (putCount === 1) {
+          failMineOnce = true;
+        }
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: body.expectedSelectionRevision + 1,
+          primary: {
+            tld: body.tld,
+            label: body.label,
+            name: `${body.label}.${body.tld}`,
+            shownName: `${body.label}.${body.tld}`,
+            tokenId: body.label === "secondone" ? "2" : "1",
+            generation: "1",
+            expectedRecordVersion: "1",
+            chosenWallet: RECIPIENT,
+            selectionRevision: body.expectedSelectionRevision + 1,
+            chosenAtMs: NOW_MS,
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-rev4", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={500} />,
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+
+    // Switch 1: PUT 200 (rev 3 -> 4), follow-up /mine fails once with 503
+    radios[1]!.click();
+    await vi.waitFor(() => expect(putCount).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    flush();
+
+    // Switch 2 immediately after: MUST refresh authoritative rev 4 first, then send expectedSelectionRevision: 4!
+    const radiosAfter1 = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radiosAfter1[0]!.click();
+    await vi.waitFor(() => {
+      const puts = requests.filter((r) => r.method === "PUT" && r.url === "/api/pirate-names/primary");
+      expect(puts).toHaveLength(2);
+      expect((puts[1]!.body as Record<string, unknown>).expectedSelectionRevision).toBe(4);
+    });
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("lost PUT /primary confirmed by intervening sheet refresh during backoff shows zero failure alert even if final backoff read fails", async () => {
+    let holdingsReads = 0;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1 || holdingsReads === 2) {
+          // Initial load (1) and immediate lost-PUT recheck (2) still show old rev 3
+          return jsonResponse(makeHoldings([h1, h2], { selectionRevision: 3 }));
+        }
+        if (holdingsReads === 3) {
+          // Intervening refresh from opening the Claim sheet confirms h2 at rev 4!
+          return jsonResponse(
+            makeHoldings([{ ...h1, isChosen: false }, { ...h2, isChosen: true }], { selectionRevision: 4 }),
+          );
+        }
+        // Any subsequent backoff read fails with 503
+        return jsonResponse({ error: "unavailable" }, 503);
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        throw new TypeError("lost primary response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-intervene", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            lostPutBackoffMs={[60]}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("secondone.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    // Wait for immediate lost-PUT recheck (read 2) to finish while still in 60ms backoff pause
+    await vi.waitFor(() => expect(holdingsReads).toBe(2));
+
+    // Intervening refresh via opening the Claim sheet confirms h2 (read 3)
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(nameText("add", {}, "en")),
+    )!;
+    addBtn.click();
+    await vi.waitFor(() => expect(holdingsReads).toBe(3));
+
+    // Wait past the 60ms backoff window: MUST settle with h2 checked and ZERO alert!
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    flush();
+    const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(updated[1]!.checked).toBe(true);
+    expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("stale holdings wait for a completed claim on TLD A cannot stop or mark a different pending claim on TLD B as ready", async () => {
+    let resolveHoldingsA!: (res: Response) => void;
+    const reqA = "0x" + "1c".repeat(32);
+    const reqB = "0x" + "2d".repeat(32);
+    let claimBPolls = 0;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ requestId: reqA, tld: "harbor", label: "nameone1", state: "consumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return new Promise<Response>((resolve) => {
+          resolveHoldingsA = resolve;
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(reqB)}`) {
+        claimBPolls += 1;
+        return jsonResponse(makeClaim({ requestId: reqB, tld: "lights", label: "nametwo2", state: "pending" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-gen", nowMs: () => NOW_MS });
+    const session = createMemberClaimSession({ client, pollIntervalMs: 15 });
+    disposers.push(() => session.dispose());
+
+    // Start claim A -> consumed -> waitForIndexedHoldings is in flight for A
+    session.submit(
+      {
+        idempotencyKey: "key-claim-a-00000001",
+        tld: "harbor",
+        label: "nameone1",
+        maxAnnualRenewalPriceAtomic: "0",
+        renewalToken: RENEWAL_TOKEN,
+        maxRoyaltyBps: 500,
+        selectAsPrimary: true,
+      },
+      "nameone1",
+    );
+    await vi.waitFor(() => expect(resolveHoldingsA).toBeTypeOf("function"));
+
+    // Now session switches to pending claim B on TLD lights
+    session.resumePending(
+      makeClaim({ requestId: reqB, tld: "lights", label: "nametwo2", shownName: "nametwo2.lights", state: "pending" }),
+      [
+        { tld: "harbor", claimsEnabled: true, order: 0 },
+        { tld: "lights", claimsEnabled: true, order: 1 },
+      ],
+    );
+
+    // Resolve stale holdings wait for A -> MUST NOT stop B's poll or mark B as done!
+    resolveHoldingsA(
+      jsonResponse(
+        makeHoldings([makeHolding({ tld: "harbor", label: "nameone1", tokenId: "42", isChosen: true })], {
+          indexUpToDate: true,
+          indexedBlockNumber: "1001",
+        }),
+      ),
+    );
+
+    await vi.waitFor(() => expect(claimBPolls).toBeGreaterThanOrEqual(2));
+    expect(session.phase()).toBe("waiting");
+    expect(session.activeDisplay()).toEqual({ label: "nametwo2", tld: "lights" });
+  });
+
+  test("changed-terms 409 (renewal_price_changed) fails cleanly to Try again instead of replaying obsolete bounds", async () => {
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse({ error: "renewal_price_changed" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-terms", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(1);
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+    await vi.waitFor(() => expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy());
+  });
+
+  test("reopening Add handle after a background claim completed in slow shows a fresh form instead of stale ready", async () => {
+    vi.useFakeTimers();
+    let settled = false;
+    const claimA = makeClaim({ tld: "harbor", label: "nightowl", shownName: "nightowl.harbor", state: "consumed" });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(
+          settled
+            ? makeHoldings([makeHolding({ tld: "harbor", label: "nightowl", isChosen: true })], { indexUpToDate: true })
+            : makeHoldings([], { indexUpToDate: true }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: settled ? claimA : null,
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: settled ? claimA : null },
+            { tld: "lights", claimsEnabled: true, claim: null },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const tld = parsed.searchParams.get("tld") ?? "harbor";
+        const label = parsed.searchParams.get("label") ?? "nightowl";
+        return jsonResponse(makeQuote({ tld, label, eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "pending" }), 202);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(settled ? claimA : makeClaim({ state: "pending" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-bg-done", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            quoteDebounceMs={0}
+            pollIntervalMs={5_000}
+            slowAfterMs={20_000}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const clickAdd = () => {
+      const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(nameText("add", {}, "en")),
+      )!;
+      btn.click();
+      flush();
+    };
+
+    // Start claim on harbor, wait until slow, close sheet
+    clickAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    setInputValue(document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!, "nightowl");
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(20_000);
+    flush();
+    buttonByText(document.body, nameText("next", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    // Let claim settle in background while sheet is closed (sets session phase to 'done')
+    settled = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
+    expect(host.textContent).toContain("nightowl.harbor");
+
+    // Reopen Add handle for lights -> MUST show fresh form, NOT stale "Your handle is ready"!
+    clickAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy();
+    expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
+  });
+
+  test("unlisted readable 4xx refusal checks /mine once and fails cleanly without looping when no claim exists", async () => {
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse({ error: "unlisted_special_rule" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-unlisted", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(1);
+    expect(requests.filter((r) => r.url === "/api/pirate-names/mine")).toHaveLength(2);
+  });
+
+  test("pollStatus 404 when TLD is retired mid-poll ends cleanly so Add handle remains usable for remaining TLDs", async () => {
+    let retired = false;
+    const retiredReqId = "0x" + "5e".repeat(32);
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([], { indexUpToDate: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: retired
+            ? [{ tld: "lights", claimsEnabled: true, order: 1 }]
+            : [
+                { tld: "harbor", claimsEnabled: true, order: 0 },
+                { tld: "lights", claimsEnabled: true, order: 1 },
+              ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: retired ? "lights" : "harbor",
+          claim: retired ? null : makeClaim({ requestId: retiredReqId, tld: "harbor", label: "nightowl", state: "pending" }),
+          tlds: retired
+            ? [{ tld: "lights", claimsEnabled: true, claim: null }]
+            : [
+                {
+                  tld: "harbor",
+                  claimsEnabled: true,
+                  claim: makeClaim({ requestId: retiredReqId, tld: "harbor", label: "nightowl", state: "pending" }),
+                },
+                { tld: "lights", claimsEnabled: true, claim: null },
+              ],
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(retiredReqId)}`) {
+        retired = true;
+        return jsonResponse({ error: "not_found" }, 404);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-retire", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    // Wait for poll 404 -> refresh sees harbor retired -> Add handle opens fresh form for lights!
+    await vi.waitFor(() => expect(retired).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    flush();
+
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes(nameText("add", {}, "en")),
+    )!;
+    expect(addBtn).toBeTruthy();
+    addBtn.click();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy();
+      expect(document.body.textContent).toContain(".lights");
+    });
+  });
+
+  test("replay 409 claims_closed after prior lost POST checks /mine once and completes when first POST succeeded", async () => {
+    let postCount = 0;
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        // After lost first POST, /mine is briefly empty; by the time replay gets 409 claims_closed, /mine has the consumed claim!
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: postCount >= 2 ? makeClaim({ state: "consumed" }) : null,
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        postCount += 1;
+        if (postCount === 1) throw new TypeError("lost first POST");
+        return jsonResponse({ error: "claims_closed" }, 409);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-replay-409", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(2);
+  });
+
+  test("pollStatus expired-unconsumed follows server re-signed replacement requestId on /mine instead of failing", async () => {
+    const oldReqId = "0x" + "6a".repeat(32);
+    const newReqId = "0x" + "7b".repeat(32);
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        // Server already re-signed a replacement claim with newReqId for the same (harbor, nightowl)
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ requestId: newReqId, tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(oldReqId)}`) {
+        return jsonResponse(
+          makeClaim({ requestId: oldReqId, tld: "harbor", label: "nightowl", state: "expired-unconsumed" }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-resign", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{
+              schema: "pirate.v4-name-mine/1",
+              tld: "harbor",
+              claim: makeClaim({ requestId: oldReqId, tld: "harbor", label: "nightowl", state: "pending" }),
+            }}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+  });
+
+  test("keeps TLD 1 selected while its quote is still checking even when TLD 2 resolves faster", async () => {
+    let resolveHarborQuote!: (res: Response) => void;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: null,
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: null },
+            { tld: "lights", claimsEnabled: true, claim: null },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const tld = parsed.searchParams.get("tld") ?? "";
+        const label = parsed.searchParams.get("label") ?? "";
+        if (tld === "harbor") {
+          return new Promise<Response>((resolve) => {
+            resolveHarborQuote = resolve;
+          });
+        }
+        return jsonResponse(makeQuote({ tld, label, eligible: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-stay-tld1", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[
+              { tld: "harbor", claimsEnabled: true, order: 0 },
+              { tld: "lights", claimsEnabled: true, order: 1 },
+            ]}
+            quoteDebounceMs={0}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+
+    // lights resolves immediately as available while harbor is still checking -> MUST NOT jump to lights!
+    await vi.waitFor(() => expect(resolveHarborQuote).toBeTypeOf("function"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    flush();
+    const radiosWhileChecking = [...document.body.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    expect(radiosWhileChecking[1]!.checked).toBe(false);
+
+    // Now harbor resolves as available -> harbor stays selected!
+    resolveHarborQuote(jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true })));
+    await vi.waitFor(() => {
+      const radios = [...document.body.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(radios[0]!.checked).toBe(true);
+      expect(radios[1]!.checked).toBe(false);
+    });
+  });
+
+  test("pollStatus expired-unconsumed retries /mine after a transient 503 and follows the consumed replacement claim", async () => {
+    const oldReqId = "0x" + "8c".repeat(32);
+    const newReqId = "0x" + "9d".repeat(32);
+    let mineReads = 0;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        mineReads += 1;
+        if (mineReads === 1) {
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: makeClaim({ requestId: newReqId, tld: "harbor", label: "nightowl", state: "consumed" }),
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(oldReqId)}`) {
+        return jsonResponse(
+          makeClaim({ requestId: oldReqId, tld: "harbor", label: "nightowl", state: "expired-unconsumed" }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(makeHoldings([makeHolding({ isChosen: true })], { indexUpToDate: true }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-exp-503-retry", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            mine={{
+              schema: "pirate.v4-name-mine/1",
+              tld: "harbor",
+              claim: makeClaim({ requestId: oldReqId, tld: "harbor", label: "nightowl", state: "pending" }),
+            }}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("ready", {}, "en")));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(mineReads).toBe(2);
+  });
+
+  test("rechecks automatically when holdings indexUpToDate is false with empty /mine and clears stale transferred-away mark", async () => {
+    let holdingsReads = 0;
+    const staleHolding = makeHolding({
+      tld: "harbor",
+      label: "movedaway",
+      shownName: "movedaway.harbor",
+      tokenId: "99",
+      isChosen: true,
+    });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        if (holdingsReads === 1) {
+          // Indexer behind: stale chosen holding with indexUpToDate: false
+          return jsonResponse(makeHoldings([staleHolding], { indexUpToDate: false, indexedBlockNumber: "1000" }));
+        }
+        // Indexer caught up: token is gone and indexUpToDate: true
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-stale-idx", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        host,
+      ),
+    );
+
+    // Automatically rechecks without user action and clears the stale transferred-away holding
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(2);
+      expect(host.textContent).not.toContain("movedaway.harbor");
+    });
+    expect(host.querySelectorAll("input[type='radio']")).toHaveLength(0);
+    // Stops polling once indexUpToDate becomes true
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(holdingsReads).toBe(2);
+  });
+
+  test("automatic late read after lost-PUT backoff clears notKept and marks B when server commits late, and stops after 8 reads when unchanged", async () => {
+    // Part 1: server commits choice B (rev 4) on the next automatic late read after backoff exhausted
+    {
+      let holdingsReads = 0;
+      let commitLate = false;
+      const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+      const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+      const { fetchMock, requests } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          holdingsReads += 1;
+          if (!commitLate) {
+            return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+          }
+          return jsonResponse(
+            makeHoldings([{ ...hA, isChosen: false }, { ...hB, isChosen: true }], { selectionRevision: 4 }),
+          );
+        }
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+          throw new TypeError("lost PUT response");
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-commit", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      const dispose = render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={20}
+            lostPutBackoffMs={[10]}
+          />
+        ),
+        host,
+      );
+      disposers.push(dispose);
+
+      await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+      const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      radios[1]!.click();
+
+      // Backoff exhausts -> alert + rollback to A appear first
+      await vi.waitFor(() => {
+        expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+        const rolledBack = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+        expect(rolledBack[0]!.checked).toBe(true);
+      });
+      const readsBeforeLateCommit = holdingsReads;
+      commitLate = true;
+      // Next automatic late read sees rev 4 (choice B) -> B becomes marked and alert clears with NO user click or second PUT!
+      await vi.waitFor(() => {
+        expect(holdingsReads).toBeGreaterThan(readsBeforeLateCommit);
+        expect(host.querySelector("[role='alert']")).toBeNull();
+        const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+        expect(updated[1]!.checked).toBe(true);
+      });
+      expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+      dispose();
+      host.remove();
+    }
+
+    // Part 2: revision stays at 3 forever -> lateReads stops cleanly after exactly 8 automatic late reads
+    {
+      let holdingsReads = 0;
+      const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+      const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+      const { fetchMock } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          holdingsReads += 1;
+          return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+        }
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+          throw new TypeError("lost PUT response");
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-cap", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(
+        render(
+          () => (
+            <HandlesPage
+              client={client}
+              market="https://opensea.io"
+              onBack={() => {}}
+              pollIntervalMs={5}
+              lostPutBackoffMs={[5]}
+            />
+          ),
+          host,
+        ),
+      );
+
+      await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+      const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      radios[1]!.click();
+
+      // 1 (initial) + 1 (immediate) + 1 (backoff) + 8 (late reads) = 11 total holdings reads, then stops!
+      await vi.waitFor(() => expect(holdingsReads).toBe(11));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(holdingsReads).toBe(11);
+      expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+    }
+  });
+
+  test("503 failure on the 8th late read does not burn lateReads and recovers to B once service returns", async () => {
+    let holdingsReads = 0;
+    const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+    const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        // 1 (initial) + 1 (immediate) + 1 (backoff) + 7 (unchanged late reads) = reads 1..10 at rev 3 (choice A)
+        if (holdingsReads <= 10) {
+          return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+        }
+        // Read 11 (8th late read) fails with transient 503
+        if (holdingsReads === 11) {
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        // Read 12 (retried 8th late read) returns rev 4 with choice B saved!
+        return jsonResponse(
+          makeHoldings([{ ...hA, isChosen: false }, { ...hB, isChosen: true }], { selectionRevision: 4 }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        throw new TypeError("lost PUT response");
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-503", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={5}
+            lostPutBackoffMs={[5]}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      expect(holdingsReads).toBe(12);
+      expect(host.querySelector("[role='alert']")).toBeNull();
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[1]!.checked).toBe(true);
+    });
+    expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+  });
+});
