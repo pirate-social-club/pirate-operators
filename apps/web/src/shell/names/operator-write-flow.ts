@@ -821,7 +821,10 @@ export class OperatorWriteController {
     }
   }
 
-  private enqueueDelivery(entry: OperatorPendingHashDelivery): void {
+  private enqueueDelivery(
+    entry: OperatorPendingHashDelivery,
+    options: { readonly drain?: boolean } = {},
+  ): void {
     const list = this.readDeliveries(entry.tld);
     const next = [...list.filter((d) => d.attemptId !== entry.attemptId), entry];
     const ok = this.saveDeliveries(entry.tld, next);
@@ -831,7 +834,7 @@ export class OperatorWriteController {
     } else {
       this.memoryDeliveries.delete(entry.attemptId);
     }
-    if (!entry.conflict) {
+    if (!entry.conflict && options.drain !== false) {
       void this.drainDeliveries(entry.tld);
     }
   }
@@ -1682,14 +1685,17 @@ export class OperatorWriteController {
         transactionHash: sendResult.transactionHash,
       });
       if (!storedOk) {
-        this.enqueueDelivery({
-          attemptId,
-          tld: s.tld,
-          planId: ready.planId,
-          stepIndex: ready.completed,
-          transactionHash: sendResult.transactionHash,
-          conflict: false,
-        });
+        this.enqueueDelivery(
+          {
+            attemptId,
+            tld: s.tld,
+            planId: ready.planId,
+            stepIndex: ready.completed,
+            transactionHash: sendResult.transactionHash,
+            conflict: false,
+          },
+          { drain: false },
+        );
       }
       if (s.unsureTimer !== undefined) {
         clearTimeout(s.unsureTimer);

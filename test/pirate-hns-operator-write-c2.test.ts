@@ -558,11 +558,9 @@ test("C2 unsigned operator writes and canonical resume", { timeout: 150_000 }, a
     assert.equal(normalReady.expiresInSeconds, 60);
     const shortFork = await stack.testClient.snapshot();
     try {
-      const nearNow = await stack.currentNow();
-      const shortAuth = { ...refresh, expectedRevision: 2n, observedAt: nearNow,
-        submitBy: nearNow + 3600n, validUntil: nearNow + 25n };
-      await stack.writeReg(1, "refreshNamespace", [shortAuth, await stack.signAttestation(shortAuth)]);
+      await stack.testClient.increaseTime({ seconds: 30 * 86400 - 25 });
       await stack.settle();
+      await snapshot();
       const capped = await preview(royalty);
       assert.equal(capped.status, "ready");
       assert.equal(typeof capped.expiresInSeconds, "number");

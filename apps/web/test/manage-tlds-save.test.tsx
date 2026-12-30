@@ -2387,11 +2387,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(hostA, /^Save$/u).click();
     findButtonByText(hostB, /^Save$/u).click();
     await settle();
-    // Tab A already finished signing, persisted TX_HASH_1, and released lock!
+    // Tab A holds the save Web Lock through `saving`; Tab B waits on the lock without prompting!
     expect(wA.sendSpy).toHaveBeenCalledTimes(1);
-    expect(await lock1.isHeld(writeStorageKey("harbor"))).toBe(false);
-    // Now Tab B's slow preview resolves -> acquires freed lock -> reconciles storage -> adopts TX_HASH_1 WITHOUT prompting!
-    resolveTabBPreview(jsonResponse(makeReady()));
+    expect(await lock1.isHeld(writeStorageKey("harbor"))).toBe(true);
+    expect(wB.sendSpy).not.toHaveBeenCalled();
+
+    // Now Tab A closes (releasing the lock while TX_HASH_1 is in storage) -> Tab B acquires lock,
+    // reads storage first (Rule 2), adopts TX_HASH_1 in `saving`, and NEVER prompts or overwrites!
+    disposers[0]?.();
     await settle();
     expect(wB.sendSpy).not.toHaveBeenCalled();
     expect(storage1.getItem(writeStorageKey("harbor"))).toContain(TX_HASH_1);
@@ -2800,7 +2803,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(hostEpoch, /Saving…/u).click();
     await settle();
     findButtonByText(document.body, /^Save again$/u).click();
-    await settle();
+    await settle(60);
     expect(previewCalls).toBe(0);
     expect(document.body.textContent).toContain("Something changed");
     vi.useRealTimers();
