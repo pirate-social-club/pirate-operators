@@ -160,7 +160,7 @@ export function encodeRenewStep(intent: MemberPaymentIntentRecord): UnsignedPaym
 export type DecodedSimulationFailure =
   | { kind: "expiry_mismatch"; currentExpiry: bigint; expectedExpiry: bigint }
   | { kind: "unavailable" }
-  | { kind: "reserved"; reservedFor: Address }
+  | { kind: "reserved" }
   | { kind: "deadline_expired" }
   | { kind: "terms_changed"; errorName: string }
   | { kind: "not_renewable"; status: number }
@@ -193,7 +193,7 @@ export function decodeSimulationFailure(error: unknown): DecodedSimulationFailur
     switch (decoded.errorName) {
       case "ExpiryMismatch": return { kind: "expiry_mismatch", currentExpiry: args[0] as bigint, expectedExpiry: args[1] as bigint };
       case "Unavailable": return { kind: "unavailable" };
-      case "Reserved": return { kind: "reserved", reservedFor: getAddress(args[0] as Address) };
+      case "Reserved": return { kind: "reserved" };
       case "DeadlinePassed": return { kind: "deadline_expired" };
       case "CostAboveMax":
       case "RenewalPriceAboveMax":
