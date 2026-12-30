@@ -3851,6 +3851,7 @@ describe("HandlesPage", () => {
   );
 
   test("terminal 409 refusal on POST .../resume checks /mine once and transitions cleanly to failed without looping", async () => {
+    vi.useFakeTimers();
     let resumeAttempts = 0;
     let mineReads = 0;
     const unsignedClaim = makeClaim({ state: "pending", transactionHash: null });
@@ -3894,24 +3895,29 @@ describe("HandlesPage", () => {
     document.body.append(host);
     disposers.push(
       render(
-        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={1000} />,
         host,
       ),
     );
 
-    await vi.waitFor(() => expect(host.textContent).toContain(nameText("add", {}, "en")));
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
     const addBtn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
       b.textContent?.includes(nameText("add", {}, "en")),
     )!;
     addBtn.click();
+    flush();
+    expect(document.body.textContent).toContain(nameText("claiming", {}, "en"));
 
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
-      expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))).toBeTruthy();
-    });
+    // t = 1000ms: POST .../resume returns 409 -> checks /mine once -> transitions cleanly to failed
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+    expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en"));
+    expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))).toBeTruthy();
 
-    // Wait several poll intervals to prove it does NOT loop forever
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Advance several poll intervals to prove it does NOT loop forever
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
     expect(resumeAttempts).toBe(1);
     expect(mineReads).toBe(2);
   });
