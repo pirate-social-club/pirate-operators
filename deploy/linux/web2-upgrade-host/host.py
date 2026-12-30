@@ -502,6 +502,8 @@ def private_answers(h, generation, running):
                           originalBootstrap=str(KEYS / h.id / "signed/bootstrap.json"), generation=generation,
                           liveSha256=h.facts["primaryPlacement"]["liveSha256"], writerFiles=expected)
     except (Stop, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as error:
+        if isinstance(error, Stop) and error.reason == "command_timed_out":
+            raise
         program = error.facts.get("program") if isinstance(error, Stop) else None
         raise Stop(unavailable, **({"program": program} if program else {})) from None
     require(answer != {"code": incompatible}, incompatible,

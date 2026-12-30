@@ -19,6 +19,14 @@ from updates import Updates
 
 
 LOGS = 3  # Of each action.
+# Time limits against hanging forever: 3600s for DB-copying helpers, 900s for
+# private-playback (verifies an entire release tree), 300s for the rest.
+HELPER_DEFAULT_WAIT = 300
+HELPER_WAIT = {
+    "live-work": 3600,
+    "reward-payments": 3600,
+    "private-playback": 900,
+}
 
 
 class Machine:
@@ -363,10 +371,18 @@ class Machine:
         return self.run([*node, file, *args], user=True, **options)
 
     def helper(self, action, **request):
+        seconds = HELPER_WAIT.get(action, HELPER_DEFAULT_WAIT)
         try:
-            out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode())
+            out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode(), seconds=seconds)
         except KeyboardInterrupt:
             self.clear_copies()  # The program was killed, perhaps while it copied the database.
+            raise
+        except Stop as error:
+            if error.reason == "command_timed_out":
+                try:
+                    self.clear_copies()
+                except Stop as cleanup:
+                    say(warning="clear_copies_failed", reason=cleanup.reason)
             raise
         return json.loads(out.stdout)
 
