@@ -1368,7 +1368,7 @@ export class OperatorWriteController {
         if (!this.isCurrent(session, gen)) return;
         session.unsureStepIndex = ready.completed;
         session.pollAttempt = 0;
-        if (session.phase !== "unsure") session.phase = "saving";
+        if ((session.phase as SavePhase) !== "unsure") session.phase = "saving";
         this.callbacks.onStateChange();
         this.schedulePoll(session, gen, "resume");
       } finally {
