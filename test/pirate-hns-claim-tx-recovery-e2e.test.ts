@@ -1859,6 +1859,53 @@ test(
         })();
         assert.equal(nonceCountA, 0, "zero durable nonce row committed when TLD closes during pre-commit quote");
 
+        // Verify another open TLD (secondtld) on the same submitter submits & settles cleanly, AND
+        // assert that ZERO slow eligibility quotes run AFTER SQLite commits nonce custody during resume!
+        const memberC = privateKeyToAccount(`0x${"93".repeat(32)}`);
+        failNextGrant = true;
+        const initC = await fetch(`${server.url}/api/pirate-names/claims`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${await tokenFor("member-r4c", memberC.address)}`,
+          },
+          body: JSON.stringify({
+            idempotencyKey: "r4-member-c-0003",
+            tld: "secondtld",
+            label: "compass93",
+            selectAsPrimary: false,
+          }),
+        });
+        assert.equal(initC.status, 503);
+        const reqIdC = (() => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            return (ro.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='compass93'").get() as { request_id: Hex }).request_id;
+          } finally {
+            ro.close();
+          }
+        })();
+        let postCommitQuoteCalls = 0;
+        onVerifyScope = async () => {
+          const ro = new DatabaseSync(sqlitePath, { readOnly: true });
+          try {
+            const committed = (
+              ro.prepare("SELECT COUNT(*) AS n FROM pirate_v4_active_nonces WHERE request_id=?").get(reqIdC) as { n: number }
+            ).n;
+            if (committed > 0) postCommitQuoteCalls += 1;
+          } finally {
+            ro.close();
+          }
+        };
+        const resResumeC = await fetch(`${server.url}/api/pirate-names/claims/${reqIdC}/resume?tld=secondtld`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${await tokenFor("member-r4c", memberC.address)}` },
+        });
+        onVerifyScope = undefined;
+        assert.equal(resResumeC.status, 200);
+        assert.equal(((await resResumeC.json()) as PirateClaimView).state, "consumed");
+        assert.equal(postCommitQuoteCalls, 0, "no slow eligibility quote may run after SQLite commits nonce custody");
+
         // (b) Seed missing-grant claim B on secondtld, then advance clock to exact now === submitBy
         //     DURING the missing-grant eligibility quote (2nd verifyScope call: beforeGrant) ->
         //     assert 409 claim_expired, ZERO grant signer calls, and ZERO grant artifact!

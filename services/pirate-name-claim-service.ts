@@ -2200,7 +2200,15 @@ export class PirateNameClaimService {
                 }
               }
               if (originalRowOnly) {
-                await assertOriginalRowEligible();
+                // Full slow eligibility quote already ran immediately before SQLite committed nonce custody;
+                // between commit and sendRawTransaction run ONLY fast live canSend + strict cutoff checks.
+                if (driveOptions?.canSend && !(await driveOptions.canSend())) {
+                  throw new PirateClaimServiceError("claims_closed", 409, `claims are closed on .${this.config.tld}`);
+                }
+                const preBroadcastNow = await this.#currentNowSec(opts);
+                if (preBroadcastNow >= prepared.submitBy || preBroadcastNow >= prepared.claim.deadline) {
+                  throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
+                }
               }
               const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts, {
                 strictCutoff: originalRowOnly,
