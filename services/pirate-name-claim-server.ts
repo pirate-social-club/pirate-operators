@@ -92,6 +92,12 @@ import {
   type OperatorClaimsPricingState,
 } from "./pirate-operator-claims-api.ts";
 import { operatorNamesReadApi } from "./pirate-operator-names-read-api.ts";
+import {
+  checkOperatorReadEnrollment,
+  configuredOperatorReads,
+  parseOperatorReadConfig,
+  type OperatorReadConfig,
+} from "./pirate-operator-read-config.ts";
 import type { OperatorTldReadOptions } from "../packages/community-names/operator-tld-read.ts";
 import { syncOperatorPolicyIndex } from "../packages/community-names/operator-policy-index.ts";
 import { policyScope, type PolicyOptions } from "../packages/community-names/operator-policy-read.ts";
@@ -377,6 +383,7 @@ export interface PirateClaimServerConfig {
   operatorAuth?: OperatorAuthConfig;
   trustedOrigin?: string;
   operatorClaims?: PirateClaimServerOperatorClaimsConfig;
+  operatorNamesRead?: OperatorReadConfig;
   operatorPolicy?: PirateClaimServerOperatorPolicyConfig;
   operatorWrite?: PirateClaimServerOperatorWriteConfig;
   memberPayment?: PirateClaimServerMemberPaymentConfig;
@@ -531,6 +538,14 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
 
   const parseHsd = (rawHsdVal: unknown, label: string): HsdProofConfig => {
     const rawHsd = assertObject(rawHsdVal, label);
+    if (obj.operatorNamesRead !== undefined && (
+      (rawHsd.expectedHolderAddress !== undefined &&
+        (typeof rawHsd.expectedHolderAddress !== "string" || !rawHsd.expectedHolderAddress.trim())) ||
+      (rawHsd.expectedGlueAddresses !== undefined && (!Array.isArray(rawHsd.expectedGlueAddresses) ||
+        rawHsd.expectedGlueAddresses.some(ip => typeof ip !== "string" || !ip.trim())))
+    )) {
+      throw new Error(`invalid_config: invalid holder or glue in ${label}`);
+    }
     const expectedNetwork = rawHsd.expectedNetwork;
     if (expectedNetwork !== "main" && expectedNetwork !== "regtest") {
       throw new Error(`invalid_config: ${label}.expectedNetwork must be 'main' or 'regtest'`);
@@ -724,6 +739,9 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
       if (v !== null && typeof v !== "string") {
         throw new Error(`invalid_config: ${label}.${k} must be a string or null`);
       }
+      if (obj.operatorNamesRead !== undefined && Object.hasOwn(out, normalized)) {
+        throw new Error(`invalid_config: duplicate entrance policy for .${normalized}`);
+      }
       out[normalized] = v;
     }
     return out;
@@ -909,7 +927,7 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     });
   }
 
-  return {
+  const config: PirateClaimServerConfig = {
     host,
     port,
     tld: primaryTld,
@@ -940,6 +958,10 @@ export function parseClaimServerConfig(raw: unknown): PirateClaimServerConfig {
     ...(suggestRateLimit ? { suggestRateLimit } : {}),
     ...(indexerIntervalSeconds !== undefined ? { indexerIntervalSeconds } : {}),
   };
+  if (obj.operatorNamesRead !== undefined) {
+    config.operatorNamesRead = parseOperatorReadConfig(obj.operatorNamesRead, config);
+  }
+  return config;
 }
 
 export function createHsdScopeProofPort(
@@ -1198,10 +1220,15 @@ export interface RunningClaimServer {
 
 export async function startPirateNameClaimServer(options: StartClaimServerOptions): Promise<RunningClaimServer> {
   const config = parseClaimServerConfig(options.config);
+  if (config.operatorNamesRead && (options.operatorNamesRead || options.operatorPolicy || options.operatorWrite ||
+      options.memberPayment || options.fallingAuction || options.highestBidAuction)) {
+    throw new Error("invalid_config: configured operatorNamesRead cannot mix with injected record or entrance policies");
+  }
+  const managed = config.operatorNamesRead ? configuredOperatorReads(config, () => ownedSqlite!.sqlite) : undefined;
+  const resolvedOperatorReadOpts: PirateOperatorNamesReadServerOptions | undefined = managed ?? options.operatorNamesRead;
   const entranceLookupFromMap =
     (map?: Record<string, string | null>): ((tld: string) => string | null) =>
-    (tld) =>
-      map ? (map[tld.trim().toLowerCase()] ?? null) : null;
+      managed?.entranceLabel ?? ((tld) => map ? (map[tld.trim().toLowerCase()] ?? null) : null);
 
   const resolvedOperatorClaimsOpts: PirateOperatorClaimsServerOptions | undefined =
     options.operatorClaims ??
@@ -1259,7 +1286,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
   const needsOperatorAuth = Boolean(
     resolvedOperatorClaimsOpts ||
-      options.operatorNamesRead ||
+      resolvedOperatorReadOpts ||
       resolvedOperatorPolicyOpts ||
       resolvedOperatorWriteOpts ||
       resolvedFallingAuctionOpts ||
@@ -1408,6 +1435,18 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         scope.deploymentBlock !== dbScope.deploymentBlock) {
       throw new Error("invalid_config: operator policy source must match the claims registry scope");
     }
+  }
+
+  const readSourceOptions =
+    resolvedOperatorReadOpts?.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions;
+  if (resolvedOperatorReadOpts) {
+    assertFileBackedDbPath(config.sqlitePath, "sqlitePath");
+    const readSource = await readSourceOptions();
+    if (config.source.chainId === 4326 || readSource.expectedSourceSha256 !== config.expectedSourceSha256 ||
+        sharedSourceSha256V4(readSource.source) !== config.expectedSourceSha256) {
+      throw new Error("invalid_config: operator read source must match the claims registry scope");
+    }
+    if (managed) checkOperatorReadEnrollment(config, parseStoredAuth);
   }
 
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
@@ -2371,9 +2410,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     }
 
     let operatorNamesReadHandler: ((request: Request) => Promise<Response | null>) | undefined;
-    if (options.operatorNamesRead) {
-      const readOpts = options.operatorNamesRead;
-      const readSourceOptions = readOpts.sourceOptions ?? resolvedOperatorAuthOpts?.sourceOptions ?? defaultSourceOptions;
+    if (resolvedOperatorReadOpts) {
+      const readOpts = resolvedOperatorReadOpts;
       operatorNamesReadHandler = async (request: Request) =>
         operatorNamesReadApi(request, {
           claimsDbPath: fileBackedClaimsDbPath!,
