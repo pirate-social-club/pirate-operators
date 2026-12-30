@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as Bloom from "ox/Bloom";
 import { decodeEventLog, formatTransactionReceipt, getAddress, keccak256, numberToHex, toEventSelector,
   type Block, type Hex, type RpcLog, type Transaction, type TransactionReceipt } from "viem";
-import { canonicalReceiptTransaction, type CanonicalReceiptReference } from "../community/canonical-transaction.ts";
+import { canonicalReceiptTransaction, isBlockHash, type CanonicalReceiptReference } from "../community/canonical-transaction.ts";
 import type { Verified } from "./operator-policy-read.ts";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { unsignedCall, type Step } from "./operator-write-plan.ts";
@@ -285,19 +285,45 @@ async function settingsReceipt(v: Verified, plan: StoredPlan, step: Step, hash: 
   }, nonce);
 }
 
+// The receipt and full block can agree on a stale fork. Check the ordinary
+// numbered read and follow its parent links to the independently pinned head.
+async function verifyRevertChain(v: Verified, receipt: TransactionReceipt) {
+  const { client, block: safe } = v.reader;
+  const numbered = await client.getBlock({ blockNumber: receipt.blockNumber });
+  observed(numbered.number === receipt.blockNumber && numbered.hash === receipt.blockHash &&
+    numbered.transactions[receipt.transactionIndex] === receipt.transactionHash);
+  let parent = numbered.hash;
+  for (let n = receipt.blockNumber + 1n; n < safe.number; n++) {
+    v.checkTime();
+    const block = await client.getBlock({ blockNumber: n });
+    observed(block.number === n && block.parentHash === parent && isBlockHash(block.hash));
+    parent = block.hash;
+  }
+  observed(parent === (receipt.blockNumber === safe.number ? safe.hash : safe.parentHash));
+}
+
 export async function confirm(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {
   const { client, block: head } = v.reader;
   const receipt = plan.intent.gift ? await client.getTransactionReceipt({ hash }) :
     await settingsReceipt(v, plan, step, hash);
   const { block, transaction: tx } = await canonicalReceiptTransaction(client, { hash, receipt, head: head.number });
   const call = unsignedCall(plan.scope, step);
-  if (!plan.intent.gift && receipt.status === "reverted") {
-    check(afterReview(plan, receipt.blockNumber, receipt.transactionIndex) && matchesCall(call, tx), "transaction_mismatch");
-    observed(Number.isSafeInteger(tx.nonce) && tx.nonce >= 0 &&
-      (plan.pendingNonce === undefined || plan.pendingNonce === BigInt(tx.nonce)) &&
-      receipt.to && getAddress(receipt.to) === call.to && getAddress(receipt.from) === call.from &&
-      receipt.logs.length === 0 && typeof receipt.logsBloom === "string" && /^0x0{512}$/.test(receipt.logsBloom));
-    throw new SettingsObservation("reverted", BigInt(tx.nonce));
+  // Missing fields are not proof of a different call. A later resume can
+  // still reconcile this hash when the node supplies the complete transaction.
+  if (!plan.intent.gift) {
+    observed(tx.chainId !== undefined && Number.isSafeInteger(tx.chainId) && tx.chainId > 0 &&
+      tx.to && receipt.to && getAddress(tx.to) === getAddress(receipt.to) &&
+      getAddress(tx.from) === getAddress(receipt.from) &&
+      typeof tx.value === "bigint" && tx.value >= 0n &&
+      typeof tx.input === "string" && /^0x(?:[0-9a-f]{2})*$/i.test(tx.input) &&
+      Number.isSafeInteger(tx.nonce) && tx.nonce >= 0 &&
+      (plan.pendingNonce === undefined || plan.pendingNonce === BigInt(tx.nonce)));
+    if (receipt.status === "reverted") {
+      observed(receipt.logs.length === 0 && typeof receipt.logsBloom === "string" && /^0x0{512}$/.test(receipt.logsBloom));
+      await verifyRevertChain(v, receipt);
+      check(afterReview(plan, receipt.blockNumber, receipt.transactionIndex) && matchesCall(call, tx), "transaction_mismatch");
+      throw new SettingsObservation("reverted", BigInt(tx.nonce));
+    }
   }
   check(receipt.status === "success" && afterReview(plan, receipt.blockNumber, receipt.transactionIndex) &&
     matchesCall(call, tx), "transaction_mismatch");

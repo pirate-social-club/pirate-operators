@@ -37,6 +37,8 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
   let lag: Hex | undefined;
   let fault: "receipt" | "lookup" | "orphan" | "status" | "missing" | "absent" | "count" | undefined;
   let alter: Record<string, unknown> | undefined;
+  let fork: { hash: Hex; number: Hex; numbered?: boolean } | undefined;
+  let omit: { hash: Hex; field: string } | undefined;
   let pause: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -51,6 +53,21 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
+    // The receipt and its full block agree with each other. Safe and ordinary
+    // numbered reads keep the actual Anvil chain.
+    if (receipt && fork && params[0] === fork.hash) reply.result.blockHash = communityId;
+    if (method === "eth_getBlockByNumber" && fork?.numbered && params[0] === fork.number && !params[1]) {
+      reply.result.hash = communityId;
+    }
+    if (method === "eth_getBlockByNumber" && params[1]) {
+      if (fork && params[0] === fork.number) {
+        reply.result.hash = communityId;
+        for (const tx of reply.result.transactions) tx.blockHash = communityId;
+      }
+      if (omit) for (const tx of reply.result.transactions) {
+        if (tx.hash === omit.hash) delete tx[omit.field];
+      }
+    }
     if (receipt && fault === "orphan") reply.result.blockHash = communityId;
     if (receipt && fault === "status") delete reply.result.status;
     if (receipt && fault === "missing") reply.result = null;
@@ -193,6 +210,57 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     }
     assert.equal(plans().get(planId)?.pending, hash);
   });
+
+  for (const earlier of [false, true]) {
+    await t.test(`a forked receipt and full block cannot prove a revert ${earlier ? "below" : "at"} safe`, async context => {
+      context.after(() => { fork = undefined; lag = undefined; });
+      const { planId, call } = await preview({ royaltyBps: earlier ? 321 : 320 });
+      const hash = await send(call.data, "0x6000");
+      await stack.settle();
+      const receipt = await publicClient.getTransactionReceipt({ hash });
+      assert.equal(receipt.status, "reverted");
+      if (earlier) await stack.settle();
+      const height = earlier ? receipt.blockNumber + 2n : receipt.blockNumber;
+      lag = numberToHex(height);
+      fork = { hash, number: numberToHex(receipt.blockNumber) };
+      assert.deepEqual((await resume(planId, hash)).evidence, { transactionHash: hash, stepIndex: 0, state: "unknown" });
+      assert.equal(plans().get(planId)?.pending, hash);
+      assert.equal(plans().get(planId)?.conflict, undefined);
+      if (earlier) {
+        // Even if the numbered block joins the fork, its child still points at the real parent.
+        fork.numbered = true;
+        assert.equal((await resume(planId)).evidence.state, "unknown");
+        assert.equal(plans().get(planId)?.conflict, undefined);
+      }
+      fork = undefined;
+      assert.equal((await resume(planId, undefined, 409)).evidence.state, "reverted");
+    });
+  }
+
+  for (const revert of [true, false]) {
+    await t.test(`incomplete transaction identity can recover after restart on ${revert ? "revert" : "success"}`, async context => {
+      context.after(() => { omit = undefined; });
+      const { planId, call } = await preview({ royaltyBps: revert ? 330 : 331 });
+      const hash = await send(call.data, revert ? "0x6000" : undefined);
+      await stack.settle();
+      const receipt = await publicClient.getTransactionReceipt({ hash });
+      assert.equal(receipt.status, revert ? "reverted" : "success");
+      for (const field of ["chainId", "from", "to", "value", "input", "nonce"]) {
+        omit = { hash, field };
+        assert.deepEqual((await resume(planId, hash)).evidence, { transactionHash: hash, stepIndex: 0, state: "unknown" });
+        assert.equal(plans().get(planId)?.pending, hash);
+        assert.equal(plans().get(planId)?.conflict, undefined);
+      }
+      omit = undefined;
+      await review();
+      const corrected = await resume(planId, undefined, revert ? 409 : 200);
+      if (revert) assert.equal(corrected.evidence.state, "reverted");
+      else {
+        assert.equal(corrected.status, "complete");
+        assert.equal(corrected.confirmed[0].hashTx, hash);
+      }
+    });
+  }
 
   await t.test("gifts have no settings evidence and an enrollment change discards an in-flight observation", async () => {
     const gift = await preview({ gift: { label: "cargo", recipient: stack.accounts.memberA.address } });
