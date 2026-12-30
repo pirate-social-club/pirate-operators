@@ -3340,4 +3340,133 @@ describe("HandlesPage", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(holdingsReads).toBe(2);
   });
+
+  test("automatic late read after lost-PUT backoff clears notKept and marks B when server commits late, and stops after 8 reads when unchanged", async () => {
+    // Part 1: server commits choice B (rev 4) on the first automatic late read after backoff exhausted
+    {
+      let holdingsReads = 0;
+      const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+      const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+      const { fetchMock, requests } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          holdingsReads += 1;
+          // Read 1 (initial) + Read 2 (immediate) + Read 3 (backoff 1) stay at rev 3 (choice A);
+          // Read 4 (first automatic late read) returns rev 4 (choice B)!
+          if (holdingsReads <= 3) {
+            return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+          }
+          return jsonResponse(
+            makeHoldings([{ ...hA, isChosen: false }, { ...hB, isChosen: true }], { selectionRevision: 4 }),
+          );
+        }
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+          throw new TypeError("lost PUT response");
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-commit", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      const dispose = render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={15}
+            lostPutBackoffMs={[10]}
+          />
+        ),
+        host,
+      );
+      disposers.push(dispose);
+
+      await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+      const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      radios[1]!.click();
+
+      // Backoff exhausts -> alert + rollback to A appear first
+      await vi.waitFor(() => {
+        expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+      });
+      // Next automatic late read (read 4) sees rev 4 (choice B) -> B becomes marked and alert clears with NO user click or second PUT!
+      await vi.waitFor(() => {
+        expect(holdingsReads).toBe(4);
+        expect(host.querySelector("[role='alert']")).toBeNull();
+        const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+        expect(updated[1]!.checked).toBe(true);
+      });
+      expect(requests.filter((r) => r.method === "PUT")).toHaveLength(1);
+      dispose();
+      host.remove();
+    }
+
+    // Part 2: revision stays at 3 forever -> lateReads stops cleanly after exactly 8 automatic late reads
+    {
+      let holdingsReads = 0;
+      const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
+      const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
+
+      const { fetchMock } = createTransport((req) => {
+        const parsed = new URL(req.url, "https://community.example");
+        if (parsed.pathname === "/api/pirate-names/holdings") {
+          holdingsReads += 1;
+          return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
+        }
+        if (parsed.pathname === "/api/pirate-names/tlds") {
+          return jsonResponse({
+            schema: "pirate.v4-name-tlds/1",
+            tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+          });
+        }
+        if (parsed.pathname === "/api/pirate-names/mine") {
+          return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+        }
+        if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+          throw new TypeError("lost PUT response");
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-late-cap", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(
+        render(
+          () => (
+            <HandlesPage
+              client={client}
+              market="https://opensea.io"
+              onBack={() => {}}
+              pollIntervalMs={5}
+              lostPutBackoffMs={[5]}
+            />
+          ),
+          host,
+        ),
+      );
+
+      await vi.waitFor(() => expect(host.textContent).toContain("choiceb2.lights"));
+      const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      radios[1]!.click();
+
+      // 1 (initial) + 1 (immediate) + 1 (backoff) + 8 (late reads) = 11 total holdings reads, then stops!
+      await vi.waitFor(() => expect(holdingsReads).toBe(11));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(holdingsReads).toBe(11);
+      expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+    }
+  });
 });

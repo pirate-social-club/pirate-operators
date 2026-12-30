@@ -28,6 +28,8 @@ import { NamesPage } from "./names-parts.tsx";
 const DAY_MS = 86_400_000;
 /** Default growing pauses (~15 s total) when rechecking a lost PUT /primary answer. */
 const DEFAULT_LOST_PUT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
+/** After those: one read every 8 s for about a minute, in case the lost PUT is saved very late. */
+const LATE_READS = 8;
 
 export interface HandlesPageProps {
   readonly client: MemberNamesClient;
@@ -94,6 +96,9 @@ export function HandlesPage(props: HandlesPageProps) {
   let lastAppliedSnapshot: MemberNamesSnapshot | null = null;
   let optimisticShown: string | null = null;
   let lastNotKeptTarget: string | null = null;
+  // Reads left after a lost choice was shown as failed: the server can still save it for a while.
+  let lateReads = 0;
+  let lateReadPrePutRevision: number | null = null;
   let settlePendingSwitchIfConfirmed: ((holdings: MemberHoldingsViewV5) => void) | null = null;
   let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
   let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
@@ -140,8 +145,10 @@ export function HandlesPage(props: HandlesPageProps) {
         consumedClaimsFromMine(lastAppliedSnapshot.mine).some((claim) =>
           needsIndexCatchUp(lastAppliedSnapshot!.holdings, claim),
         ));
-    if (!readOwed && !trailing) return;
-    const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : 1500);
+    const late = lateReads > 0;
+    if (!readOwed && !trailing && !late) return;
+    if (late && !readOwed && !trailing) lateReads -= 1;
+    const baseMs = props.pollIntervalMs ?? (lastRunFailed ? 1000 : trailing ? 1500 : 8_000);
     const delayMs = lastRunFailed
       ? Math.min(baseMs * 2 ** Math.min(retryAttempt, 3), 8_000)
       : baseMs;
@@ -192,7 +199,17 @@ export function HandlesPage(props: HandlesPageProps) {
             setShown(serverChosen);
             if (lastNotKeptTarget !== null && serverChosen === lastNotKeptTarget) {
               lastNotKeptTarget = null;
+              lateReads = 0;
+              lateReadPrePutRevision = null;
               setNotKept(false);
+            } else if (
+              lateReads > 0 &&
+              holdings.indexUpToDate &&
+              lateReadPrePutRevision !== null &&
+              holdings.selectionRevision > lateReadPrePutRevision
+            ) {
+              lateReads = 0;
+              lateReadPrePutRevision = null;
             }
           }
           const pending = pendingClaimFromMine(mine);
@@ -362,6 +379,8 @@ export function HandlesPage(props: HandlesPageProps) {
     switching = true;
     optimisticShown = targetShownName;
     lastNotKeptTarget = null;
+    lateReads = 0;
+    lateReadPrePutRevision = null;
     setNotKept(false);
     setShown(targetShownName);
 
@@ -488,6 +507,11 @@ export function HandlesPage(props: HandlesPageProps) {
             return;
           }
           settle(false);
+          if (isLostAnswer) {
+            lateReads = LATE_READS;
+            lateReadPrePutRevision = prePutRevision;
+            scheduleCatchUpIfNeeded(false);
+          }
         }
       }
     })().finally(() => {
