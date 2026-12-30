@@ -147,8 +147,12 @@ function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave
     active.attemptId === expected.attemptId && active.planId === expected.planId &&
     active.stepIndex === expected.stepIndex && active.state === expected.state &&
     active.createdAtMs === expected.createdAtMs && active.transactionHash === expected.transactionHash &&
-    active.state !== "delivering" && active.state !== "confirming" &&
     sameAttempt(active.fallback, expected.fallback ?? null);
+}
+
+function canPrompt(record: SaveRecord, expected: ActiveSave | null): boolean {
+  return !record.receipts.length && !(record.active && hasPendingReceipt(record.active)) &&
+    sameAttempt(record.active, expected);
 }
 
 function confirmations(active: ActiveSave | null): HashDelivery[] {
@@ -164,7 +168,7 @@ function confirmations(active: ActiveSave | null): HashDelivery[] {
 function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   let { active, unacked } = record;
   if (event.kind === "reserve") {
-    if (!sameAttempt(active, event.expected)) return null;
+    if (!canPrompt(record, event.expected)) return null;
     return { ...record, active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined } };
   }
 
@@ -224,8 +228,8 @@ export class OperatorSaveStore {
     return fallback === (seen.fallback ?? null) ? seen : { ...seen, fallback: fallback ?? undefined };
   }
 
-  matches(active: ActiveSave | null | undefined, seen: ActiveSave | null): boolean {
-    return sameAttempt(active, this.afterDeclines(seen));
+  canPrompt(record: SaveRecord, seen: ActiveSave | null): boolean {
+    return canPrompt(record, this.afterDeclines(seen));
   }
 
   private read(tld: string): { raw: string | null; record: SaveRecord; legacy: boolean } {
@@ -290,7 +294,7 @@ export class OperatorSaveStore {
     }
   }
 
-  apply(tld: string, event: Event): boolean {
+  apply(tld: string, event: Event, review?: { prior: ActiveSave | null }): boolean {
     let raw: string | null = null;
     let record: SaveRecord | null = null;
     try {
@@ -301,6 +305,11 @@ export class OperatorSaveStore {
       record = reduce(current.record, event);
       if (!record || record === current.record) return false;
       if (this.persist(tld, record, event.kind === "reserve")) {
+        // Carry a review through our own reservation or receipt transition only
+        // when the complete input chain (including every hash) still matches.
+        if (review && sameAttempt(current.record.active, this.afterDeclines(review.prior))) {
+          review.prior = record.active;
+        }
         if (event.kind === "decline" && event.rejected && event.expected) {
           this.declines.set(attemptKey(event.expected), event.expected.createdAtMs);
           if (this.declines.size > MAX_RECENT_DECLINES) this.declines.delete(this.declines.keys().next().value!);

@@ -999,11 +999,17 @@ export class OperatorWriteController {
       }
 
       // Confirm and Save again apply only to the exact attempt shown before the lock.
-      const stored = this.store.inspect(tld).active;
+      const record = this.store.inspect(tld);
+      const stored = record.active;
+      if (record.receipts.length) {
+        this.checkDetachedReceipts(tld, true);
+        this.showChanged(s);
+        return;
+      }
       run.prior = stored;
       const reviewedReplacement = action.kind === "again" && reviewedAttempt &&
         reviewedAttempt.attemptId === expectedAttemptId && reviewedAttempt.planId === uncertainPlanId &&
-        reviewedAttempt.stepIndex === confirmedStep && this.store.matches(stored, reviewedAttempt);
+        reviewedAttempt.stepIndex === confirmedStep && this.store.canPrompt(record, reviewedAttempt);
       if (stored) {
         const sameStep = stored.attemptId === expectedAttemptId && stored.planId === uncertainPlanId &&
           stored.stepIndex === confirmedStep;
@@ -1014,6 +1020,11 @@ export class OperatorWriteController {
           isStrictlyNewerBlock(againReview.safeBlockNumber,
             maxBlockNumber(stored.checkedBlockNumber, stored.request.review.safeBlockNumber));
         if (!confirm && !replace) {
+          if (action.kind === "again" && sameStep && stored.state === "pending_send" &&
+              !hasPendingReceipt(stored) && !reviewedReplacement) {
+            this.showChanged(s);
+            return;
+          }
           this.adoptCurrentAttempt(stored, { openSheet: true, keepReleaseLock: s.releaseLock });
           return;
         }
@@ -1193,17 +1204,17 @@ export class OperatorWriteController {
   }
 
   // A hash POST and a later read of its acknowledged receipt use the same transition.
-  private reconcileDeliveryOutcome(item: HashDelivery, response: OperatorWriteResponse): void {
+  private reconcileDeliveryOutcome(item: HashDelivery, response: OperatorWriteResponse, review?: SaveRun): void {
     if (response.planId && response.planId !== item.planId) return;
     if (response.status === "ready" && response.completed > item.stepIndex) {
       this.store.apply(item.tld, {
         kind: "advance", id: item.attemptId, planId: response.planId, step: response.completed,
         total: response.effects.length, block: response.checkedBlock?.number, item,
-      });
+      }, review);
     } else if (response.status === "complete" || response.status === "noop" || response.status === "conflict") {
-      this.store.apply(item.tld, { kind: "ack", item, outcome: response.status });
+      this.store.apply(item.tld, { kind: "ack", item, outcome: response.status }, review);
     } else if (response.status === "waiting" && response.httpStatus !== 503 && response.reason === "receipt_unconfirmed") {
-      this.store.apply(item.tld, { kind: "ack", item, outcome: "receipt_unconfirmed" });
+      this.store.apply(item.tld, { kind: "ack", item, outcome: "receipt_unconfirmed" }, review);
     }
   }
 
@@ -1412,6 +1423,8 @@ export class OperatorWriteController {
     s.releaseLock = opts.keepReleaseLock ?? null;
     s.sheetOpen = opts.openSheet;
     s.planId = record.planId;
+    // Adopt the whole chain before opening the sheet can start a policy read.
+    s.run.prior = record;
     s.activeAttemptId = record.attemptId;
     s.stepCheckedBlock = record.checkedBlockNumber ?? record.request?.review.safeBlockNumber ?? null;
     s.steps = Math.max(record.totalSteps, 1);
@@ -1467,13 +1480,9 @@ export class OperatorWriteController {
     if (!request) return;
     this.callbacks.onSnapshot?.(s.tld, fresh);
     const check = validateReplacementSnapshot(request, fresh, s.stepCheckedBlock, s.baseline);
-    const current = this.store.inspect(s.tld).active;
-    // Keep the reviewed chain through stale previews. A fresh policy read alone
-    // cannot explain a missing attempt or an unexpected change of predecessor.
-    if (current && current.attemptId === s.activeAttemptId && s.run.prior?.attemptId !== s.activeAttemptId) {
-      s.run.prior = current;
-    }
-    const awaitingReceipt = current && current.attemptId === s.activeAttemptId && hasPendingReceipt(current);
+    const { active, receipts } = this.store.inspect(s.tld);
+    if (receipts.length) this.checkDetachedReceipts(s.tld, true);
+    const awaitingReceipt = receipts.length > 0 || (active && hasPendingReceipt(active));
     const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
     const eligible = check.status === "eligible" && !awaitingReceipt;
     s.replacement = eligible ? {
@@ -1573,7 +1582,7 @@ export class OperatorWriteController {
     if (!prior?.transactionHash) return;
     const response = await this.client.writeResume(s.tld, { planId: prior.planId });
     if (!stillCurrent() || this.store.inspect(s.tld).active?.attemptId !== current.attemptId) return;
-    this.reconcileDeliveryOutcome({ ...prior, transactionHash: prior.transactionHash }, response);
+    this.reconcileDeliveryOutcome({ ...prior, transactionHash: prior.transactionHash }, response, s.run);
   }
 
   private async runUnsureCheck(
@@ -2145,8 +2154,9 @@ export class OperatorWriteController {
         return;
       }
       try {
-        const current = this.store.inspect(s.tld).active;
-        if (!this.store.matches(current, run.prior)) {
+        const record = this.store.inspect(s.tld);
+        if (!this.store.canPrompt(record, run.prior)) {
+          const current = record.active;
           if (current) this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
           else this.showChanged(s);
           return;
@@ -2244,7 +2254,8 @@ export class OperatorWriteController {
       createdAtMs: this.client.nowMs(),
       transactionHash: null,
     };
-    if (!this.store.apply(s.tld, { kind: "reserve", expected: run.prior, attempt: attemptBase })) {
+    const prior = run.prior;
+    if (!this.store.apply(s.tld, { kind: "reserve", expected: prior, attempt: attemptBase }, run)) {
       const current = this.store.inspect(s.tld).active;
       if (current) {
         this.adoptCurrentAttempt(current, { openSheet: s.sheetOpen, keepReleaseLock: s.releaseLock });
@@ -2275,10 +2286,8 @@ export class OperatorWriteController {
       sendResult = await this.wallet.sendCall(ready.call, {
         canStillPrompt: () => {
           if (!isPromptAllowed()) return false;
-          const reserved = this.store.inspect(s.tld).active;
-          if (!reserved || reserved.attemptId !== attemptId || reserved.planId !== ready.planId ||
-              reserved.stepIndex !== ready.completed || reserved.state !== "pending_send" ||
-              reserved.transactionHash !== null || !this.store.matches(reserved.fallback, run.prior)) return false;
+          const record = this.store.inspect(s.tld);
+          if (record.active?.attemptId !== attemptId || !this.store.canPrompt(record, run.prior)) return false;
           if (s.phase === "unsure") return false;
           if (s.walletDeadlineMonoMs !== null && this.monotonicNowMs() >= s.walletDeadlineMonoMs) {
             return false;
@@ -2350,6 +2359,7 @@ export class OperatorWriteController {
     }
 
     if (declined) {
+      run.prior = prior;
       const previous = this.store.inspect(s.tld).active;
       s.activeAttemptId = previous?.attemptId ?? null;
       if (previous && (previous.state !== "next_part" || sendResult.status === "cancelled")) {
