@@ -2563,7 +2563,7 @@ test("saved closing intent at an empty slot with 2 s slot reads and 7 s feed loo
 
 async function assertBackupCheckPasses(
   db: Awaited<ReturnType<Miniflare["getD1Database"]>>,
-  media: Awaited<ReturnType<Miniflare["getR2Bucket"]>>,
+  media: { get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; customMetadata?: Record<string, string> } | null> },
   communityId: string,
   broadcastId: string,
 ) {
@@ -2636,6 +2636,7 @@ test("End returning 503 before grace expiry settles identical closing playlist o
   const readerProof = hashJson(identity);
   const authorProof = hashJson({ ...identity, role: "author" });
   const unexpected: string[] = [];
+  let storageOutage = false;
 
   const mf = new Miniflare({
     cf: false, modules: true, script: site.script,
@@ -2652,6 +2653,9 @@ test("End returning 503 before grace expiry settles identical closing playlist o
       COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
         const path = new URL(req.url).pathname;
         if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        if (storageOutage && (path === "/bzz" || path.startsWith("/soc/") || path.startsWith("/feeds/") || path.startsWith("/chunks/"))) {
+          return new LocalResponse(null, { status: 503, headers: { [header]: authorProof } });
+        }
         return bee.handle(req, { [header]: authorProof });
       },
       UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
@@ -2707,7 +2711,7 @@ test("End returning 503 before grace expiry settles identical closing playlist o
   const socAtAdmission = bee.socPosts.length;
 
   // Outage hits before the last piece and closing playlist are confirmed; host uploads both and presses End.
-  bee.down = true;
+  storageOutage = true;
   await putFile(mf, site.origin, host, broadcast.id, captureId, "segment-2.m4s", segBytes(2), "video/mp4", `2.000000,${t2}`);
   const hostClosingBytes = new TextEncoder().encode(timedLivePlaylist([{ n: 1, date: t1 }, { n: 2, date: t2 }], true, true));
   const hostClosingDigest = sha256(hostClosingBytes);
@@ -2725,7 +2729,7 @@ test("End returning 503 before grace expiry settles identical closing playlist o
   await waitIdle();
 
   // Storage recovers, grace expires, and scheduled recovery confirms the last piece and closes the replay.
-  bee.down = false;
+  storageOutage = false;
   await db.prepare(
     "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
   ).bind(Date.now() - 45_000, broadcast.id).run();
@@ -2797,6 +2801,7 @@ test("already-hanging Live heals on next round without resending, normal End sta
   const readerProof = hashJson(identity);
   const authorProof = hashJson({ ...identity, role: "author" });
   const unexpected: string[] = [];
+  let storageOutage = false;
 
   const mf = new Miniflare({
     cf: false, modules: true, script: site.script,
@@ -2813,6 +2818,9 @@ test("already-hanging Live heals on next round without resending, normal End sta
       COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
         const path = new URL(req.url).pathname;
         if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        if (storageOutage && (path === "/bzz" || path.startsWith("/soc/") || path.startsWith("/feeds/") || path.startsWith("/chunks/"))) {
+          return new LocalResponse(null, { status: 503, headers: { [header]: authorProof } });
+        }
         return bee.handle(req, { [header]: authorProof });
       },
       UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
@@ -3035,7 +3043,7 @@ test("already-hanging Live heals on next round without resending, normal End sta
     "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
   ).bind(Date.now() - 45_000, b3Start.broadcast.id).run();
   await (await mf.dispatchFetch(site.origin + "/__test_errors")).text();
-  bee.down = true;
+  storageOutage = true;
   await runTick();
   await runTick();
   const rawLogs = await (await mf.dispatchFetch(site.origin + "/__test_errors")).json() as string[];
@@ -3049,7 +3057,7 @@ test("already-hanging Live heals on next round without resending, normal End sta
     broadcastId: b3Start.broadcast.id,
     cause: "http_503",
   });
-  bee.down = false;
+  storageOutage = false;
   await runTick();
   const b3Row = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
     .bind(b3Start.broadcast.id).first<{ broadcast_json: string }>();
