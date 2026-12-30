@@ -188,7 +188,7 @@ export function ownerPostsFixture(
         blockNumber: t.block,
         blockHash: blockHash(t.block),
         gasUsed: 250000n,
-        effectiveGasPrice: 1000000n,
+        effectiveGasPrice: parseTransaction(t.raw).gasPrice ?? 1000000n,
         logs: [log(t)],
       };
     },

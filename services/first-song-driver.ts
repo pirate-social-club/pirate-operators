@@ -42,11 +42,11 @@ import {
   type ReleasePorts,
 } from "../packages/community/publication-release.ts";
 import {
-  preparePosting,
   reconcilePosting,
   validatePosting,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import { preparePostingWithReserve } from "./posting-gas-reserve.ts";
 import { executePostingAndLook, type ReceiptPause } from "./posting-receipt.ts";
 import type {
   ExternalOperation,
@@ -479,7 +479,7 @@ export function firstSongDriver(
           throw error;
         }
         await ownerForPlanning();
-        return preparePosting(operation, { ...plannedPosting(), transport: ports.release.ipfs });
+        return preparePostingWithReserve(operation, { ...plannedPosting(), transport: ports.release.ipfs });
       }
       return {
         replay: {

@@ -9,12 +9,12 @@ import {
 import { preparePin } from "../packages/community/ipfs.ts";
 import { preparedOperation } from "../packages/community/publication.ts";
 import {
-  preparePosting,
   reconcilePosting,
   retireUnsentVideoFee,
   unsentVideoNonce,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import { preparePostingWithReserve } from "./posting-gas-reserve.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import type {
   MediaRecord,
@@ -262,7 +262,7 @@ export async function replaceFailedHide(
     prepared_json: null,
     status: "planned",
   };
-  const prepared = await preparePosting(next, ports, (maximumFee) =>
+  const prepared = await preparePostingWithReserve(next, ports, (maximumFee) =>
     checkReplacementFunding(operation, next, ports, maximumFee),
   );
   next.prepared_json = canonical(prepared);
@@ -415,7 +415,7 @@ export async function replaceOutdatedHide(
     status: "planned",
   };
   next.prepared_json = canonical(
-    await preparePosting(next, ports, (maximumFee) =>
+    await preparePostingWithReserve(next, ports, (maximumFee) =>
       checkReplacementFunding(operation, next, ports, maximumFee, reason === "unsent"),
     ),
   );
