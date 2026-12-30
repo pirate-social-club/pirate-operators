@@ -332,6 +332,123 @@ test("submitted allowances survive a lost reply, restart, competing resume, expi
     assert.equal((await resume(quoteId)).claimedPaymentTxHash, first);
   });
 
+  async function unrelated() {
+    const wrong = await mined(await send(memberA, { to: memberA.address, data: "0x" }));
+    await stack.settle();
+    return wrong;
+  }
+
+  for (const missingReset of [false, true]) {
+    await t.test(`approval correction needs no earlier reset hash, unsigned reset ${missingReset}`, async t => {
+      const id = await testClient.snapshot();
+      t.after(async () => { await testClient.revert({ id }); });
+      const allowance = async (amount: bigint) => {
+        await mined(await wallet(memberB).writeContract({
+          address: paymentToken, abi: parseAbi(["function approve(address,uint256) returns (bool)"]), functionName: "approve", args: [registry, amount],
+        }));
+        await stack.settle();
+      };
+      await allowance(0n);
+      const zero = await testClient.snapshot();
+      await allowance(1n);
+      const quote = await renew();
+      assert.equal(quote.call.kind, "reset");
+      if (missingReset) {
+        await testClient.revert({ id: zero });
+        await testClient.mine({ blocks: 6 });
+      } else {
+        await mined(await send(memberB, quote.call));
+      }
+      await stack.settle();
+      const approval = await resume(quote.quoteId);
+      assert.equal(approval.call.kind, "approve");
+      const approved = await mined(await send(memberB, approval.call));
+      await stack.settle();
+      const lost = await resume(quote.quoteId, approved);
+      assert.equal(lost.call.kind, "renew");
+      assert.equal((await resume(quote.quoteId, await unrelated())).error, "transaction_mismatch");
+      const corrected = await resume(quote.quoteId, approved);
+      const reopened = await resume(quote.quoteId);
+      assert.deepEqual([corrected.call, reopened.call], [lost.call, lost.call]);
+    });
+  }
+
+  for (const delayed of [false, true]) {
+    await t.test(`eight unrelated transfers leave room for the real approval, delayed evidence ${delayed}`, async t => {
+      const id = await testClient.snapshot();
+      t.after(async () => { await testClient.revert({ id }); });
+      const quote = await renew();
+      const reset = await mined(await send(memberB, quote.call));
+      await stack.settle();
+      const approval = await resume(quote.quoteId, reset);
+      assert.equal(approval.call.kind, "approve");
+      const approved = await mined(await send(memberB, approval.call));
+      await stack.settle();
+      const n = await publicClient.getTransactionCount({ address: memberA.address });
+      const transfers = [];
+      for (let i = 0; i < 8; i++) {
+        const serializedTransaction = await memberA.signTransaction({
+          type: "legacy", chainId: testClient.chain.id, gasPrice: 3_000_000_000n, gas: 21_000n, nonce: n + i, to: memberA.address,
+        });
+        const broadcast = async () => mined(await wallet(memberA).sendRawTransaction({ serializedTransaction }));
+        if (delayed) transfers.push(broadcast);
+        else { await broadcast(); await stack.settle(); }
+        const answer = await resume(quote.quoteId, keccak256(serializedTransaction));
+        assert.equal(delayed ? answer.status : answer.error, delayed ? "waiting" : "transaction_mismatch");
+      }
+      for (const broadcast of transfers) await broadcast();
+      await stack.settle();
+      const corrected = await resume(quote.quoteId, approved);
+      const reopened = await resume(quote.quoteId);
+      assert.deepEqual([corrected, reopened].map(r => [r.error, r.call?.kind]), [[undefined, "renew"], [undefined, "renew"]]);
+    });
+  }
+
+  await t.test("a known unrelated transfer cannot displace the eighth pending renewal", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const { quoteId, debit } = await readyRenewal();
+    assert.equal((await resume(quoteId, await unrelated())).error, "transaction_mismatch");
+    const n = await nonce();
+    const candidates = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+      sign(debit, n, BigInt(20 + i) * 1_000_000_000n)));
+    const answers = [];
+    for (const tx of candidates) answers.push(await resume(quoteId, keccak256(tx)));
+    const paid = await submit(candidates[7]!);
+    await stack.settle();
+    const recovered = await resume(quoteId);
+    assert.deepEqual([answers[7].status, recovered.status, recovered.claimedPaymentTxHash], ["waiting", "settled", paid]);
+  });
+
+  await t.test("a pending renewal retry takes precedence over an earlier revert through restart", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const { quoteId, debit } = await readyRenewal();
+    // The exact debit runs out of gas without changing allowance or expiry.
+    const failed = await wallet(memberB).sendTransaction({ to: debit.to, data: debit.data, gas: 30_000n });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: failed, pollingInterval: 100, timeout: 10_000 });
+    assert.equal(receipt.status, "reverted");
+    await stack.settle();
+    const lone = await resume(quoteId, failed);
+    assert.equal(lone.error, "transaction_reverted");
+    assert.equal(lone.proof.txHash, failed);
+    const retry = await sign(debit, await nonce(), 31_000_000_000n);
+    const hash = keccak256(retry);
+    const pending = await resume(quoteId, hash);
+    const reopened = await resume(quoteId);
+    await submit(retry);
+    await stack.settle();
+    const paid = await resume(quoteId);
+    assert.equal(paid.status, "settled");
+    assert.equal(paid.claimedPaymentTxHash, hash);
+    assert.deepEqual([pending.status, reopened.status], ["waiting", "waiting"]);
+    for (const answer of [pending, reopened]) {
+      waiting(answer, hash);
+      assert.equal(answer.proof, undefined);
+      assert.equal(answer.error, undefined);
+    }
+  });
+
   const renewal = await renew();
   const other = await renew();
   assert.equal(renewal.call.kind, "reset");
