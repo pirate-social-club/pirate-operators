@@ -687,7 +687,15 @@ export function doesSafeSnapshotMatchRequest(
     return false;
   }
 
-  const { changes } = request;
+  return snapshotContainsChanges(request.changes, policy, overrides);
+}
+
+/** Compare values only. A confirmed save can refresh its form without proving completion again. */
+export function snapshotContainsChanges(
+  changes: OperatorWriteChanges,
+  policy: OperatorPolicyResponse,
+  overrides: OperatorOverridesResponse | null | undefined,
+): boolean {
   if (changes.salesEnabled !== undefined && policy.salesEnabled !== changes.salesEnabled) {
     return false;
   }
@@ -729,9 +737,10 @@ export function doesSafeSnapshotMatchRequest(
       const wire = canonicalLabelAscii(p.label) ?? p.label.toLowerCase();
       const got = byWire.get(wire);
       if (p.price === null) {
-        if (got && got.primaryPrice !== null) return false;
+        if (got && (got.hasPremiumPrice || got.isBlocked || got.primaryPrice !== null)) return false;
       } else {
-        if (!got || got.primaryPrice !== p.price.primary || got.annualRenewalPrice !== p.price.renewal) {
+        if (!got?.hasPremiumPrice || got.isBlocked !== (p.price.primary === "not_for_sale") ||
+            got.primaryPrice !== p.price.primary || got.annualRenewalPrice !== p.price.renewal) {
           return false;
         }
       }

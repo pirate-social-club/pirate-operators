@@ -1,7 +1,7 @@
 // Planned. Usernames in Manage, after Paper Names/Manage (a2QCW): one line for
 // each TLD, and behind it its prices, premium names, reserved names and records.
 import type { JSX } from "@solidjs/web";
-import { For, Match, Show, Switch as Choose, createSignal, untrack } from "solid-js";
+import { For, Match, Show, Switch as Choose, createEffect, createSignal, untrack } from "solid-js";
 import {
   Button,
   IconButton,
@@ -256,6 +256,7 @@ function LengthList(props: {
   forceMobile?: boolean;
   /** Stories only: open one length. */
   editing?: number;
+  onEditingChange?: (editing: boolean) => void;
   /** Without it the prices are only shown. */
   onPrice?: (index: number, price: NamePrice) => void;
 }) {
@@ -263,6 +264,7 @@ function LengthList(props: {
   const [draft, setDraft] = createSignal<NamePrice>(untrack(() => props.prices[props.editing ?? 0] ?? { first: "" }));
   const problem = () => priceProblem(props.prices);
   const free = () => at() === 0;
+  createEffect(() => at() !== null, (editing) => { props.onEditingChange?.(editing); });
   return (
     <>
       <Rows label="Prices in USDm">
@@ -306,6 +308,7 @@ export function PricePage(props: {
   /** Stories only: open one length, and on a phone. */
   editing?: number;
   forceMobile?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   /** Without it the page only shows what is set, and follows it. */
   onSave?: (prices: LengthPrices, percents: NamePercents) => void;
 }) {
@@ -315,11 +318,14 @@ export function PricePage(props: {
   const wrong = (value: string) => value.trim() !== "" && !isPercent(value);
   const same = () => prices().every((price, at) => samePrice(price, props.prices[at]!))
     && Number(percents().discount) === Number(props.percents.discount) && Number(percents().royalty) === Number(props.percents.royalty);
+  const [editingPrice, setEditingPrice] = createSignal(false);
+  createEffect(() => editingPrice() || !same(), (dirty) => { props.onDirtyChange?.(dirty); });
   const blocked = () => same() || priceProblem(prices()) !== null || wrong(percents().discount) || wrong(percents().royalty);
   return (
     <>
       <Group label="Per year, in $USDm">
         <LengthList prices={props.onSave ? prices() : props.prices} editing={props.editing} forceMobile={props.forceMobile}
+          onEditingChange={setEditingPrice}
           onPrice={props.onSave ? (index, price) => setPrices((now) => now.map((one, at) => (at === index ? price : one))) : undefined} />
       </Group>
       <Rows>
@@ -385,6 +391,7 @@ export function PremiumNamesPage(props: {
   /** Stories only: open the sheet, and on a phone. */
   adding?: PremiumName;
   forceMobile?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
   /** Without it the page only shows the names, and follows them. */
   onSave?: (names: readonly PremiumName[]) => void;
 }) {
@@ -400,6 +407,7 @@ export function PremiumNamesPage(props: {
     return !before || !now ? before !== now : !samePrice(before, now);
   };
   const changes = () => [...new Set([...props.names, ...names()].map((one) => one.label))].filter(changed).length;
+  createEffect(() => Boolean(draft()) || changes() > 0, (dirty) => { props.onDirtyChange?.(dirty); });
   const full = () => changes() >= PER_SAVE;
   // At the limit only what is already part of this save can still be changed.
   const canOpen = (item: PremiumName) => props.onSave && item.by === undefined && (!full() || changed(item.label));
@@ -470,6 +478,7 @@ export function ReservedNamesPage(props: {
   names: readonly string[];
   /** Kept for one wallet or an auction. `by` says which, such as "For an auction". */
   held?: readonly { readonly label: string; readonly by: string }[];
+  onDirtyChange?: (dirty: boolean) => void;
   /** Without it the names are only shown, and followed. */
   onSave?: (names: readonly string[]) => void;
 }) {
@@ -477,6 +486,7 @@ export function ReservedNamesPage(props: {
   const [draft, setDraft] = createSignal("");
   const shown = () => (props.onSave ? names() : props.names);
   const changes = () => names().filter((one) => !props.names.includes(one)).length + props.names.filter((one) => !names().includes(one)).length;
+  createEffect(() => Boolean(draft()) || changes() > 0, (dirty) => { props.onDirtyChange?.(dirty); });
   const full = () => changes() >= PER_SAVE;
   const add = () => {
     const name = draft().trim().toLowerCase();

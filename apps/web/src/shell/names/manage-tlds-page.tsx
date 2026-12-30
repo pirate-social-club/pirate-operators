@@ -34,6 +34,7 @@ import {
   type OperatorNamesClient,
   type OperatorOverridesResponse,
   type OperatorPolicyResponse,
+  type OperatorWritePreviewRequest,
   type OperatorTldRecordsResponse,
   type OperatorTldSummary,
 } from "./operator-names-client.ts";
@@ -44,11 +45,13 @@ import {
   buildPriceChanges,
   buildReservedChanges,
   buildWriteReview,
+  snapshotContainsChanges,
   isPricePolicyEditable,
   mapBlockedPriceToLengthRow,
 } from "./operator-write-codec.ts";
 import {
   OperatorWriteController,
+  remainingDraftChanges,
   type OperatorWriteBaseline,
   type OperatorWriteLock,
   type OperatorWriteStorage,
@@ -304,6 +307,61 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   let overridesRetryAttempt = 0;
   let appliedOverrides: { readonly tld: string; readonly data: OperatorOverridesResponse } | null = null;
 
+  // A dirty form keeps its starting values even while the latest review pin advances.
+  type Draft = {
+    key: string;
+    policy: OperatorPolicyResponse;
+    overrides: OperatorOverridesResponse | null;
+    completed?: OperatorWritePreviewRequest;
+  };
+  let draft: Draft | null = null;
+  let submittedDraft: Draft | null = null;
+  const [formDraft, setFormDraft] = createSignal<Draft | null>(null);
+  const trackDraft = (key: string, dirty: boolean) => {
+    if (!dirty) {
+      if (draft?.key === key) {
+        draft = null;
+        setFormDraft(null);
+      }
+      return;
+    }
+    if (!draft && appliedPolicy && currentView.page !== "list" && appliedPolicy.tld === currentView.tld) {
+      draft = { key, policy: appliedPolicy.data, overrides: appliedOverrides?.data ?? null };
+      setFormDraft(draft);
+    }
+  };
+
+  // Advance only the fields that this save actually changed. Other rows still
+  // belong to the original form, including rows added elsewhere during the save.
+  const reconcileDraft = () => {
+    const request = draft?.completed;
+    const policy = appliedPolicy?.data;
+    const overrides = appliedOverrides?.data;
+    if (!draft || !request || !policy || draft.policy.tld !== policy.tld ||
+        policy.operator?.toLowerCase() !== request.review.operator.toLowerCase() ||
+        policy.enrollmentEpoch !== request.review.enrollmentEpoch ||
+        !snapshotContainsChanges(request.changes, policy, overrides)) return;
+    const { tiers, royaltyBps, premiums, reservations } = request.changes;
+    const labels = new Set([...(premiums ?? []), ...(reservations ?? [])].map((item) => item.label));
+    const before = draft.overrides;
+    draft = {
+      key: draft.key,
+      policy: {
+        ...draft.policy,
+        ...(tiers ? { lengthPrices: policy.lengthPrices } : {}),
+        ...(royaltyBps !== undefined ? { royaltyBps: policy.royaltyBps } : {}),
+      },
+      overrides: before && overrides && labels.size ? {
+        ...before,
+        overrides: [
+          ...before.overrides.filter((item) => !labels.has(item.label)),
+          ...overrides.overrides.filter((item) => labels.has(item.label)),
+        ],
+      } : before,
+    };
+    setFormDraft(draft);
+  };
+
   const clearRetryTimer = () => {
     if (retryTimer !== undefined) {
       clearTimeout(retryTimer);
@@ -506,15 +564,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       }
       policyRetryAttempt = 0;
       const prevPolicy = appliedPolicy;
-      const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
-      if (hasActiveSaveBanner && prevPolicy?.tld === wireTld) {
-        if (policyController === controller) {
-          policyController = undefined;
-        }
-        reconcilePolicyOverridesPins(wireTld);
-        return;
-      }
       appliedPolicy = { tld: wireTld, data: response };
+      reconcileDraft();
       setPolicySignal(appliedPolicy);
       setPolicyPhase("ready");
       if (
@@ -617,15 +668,8 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       }
       overridesRetryAttempt = 0;
       const prevOverrides = appliedOverrides;
-      const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
-      if (hasActiveSaveBanner && prevOverrides?.tld === wireTld) {
-        if (overridesController === controller) {
-          overridesController = undefined;
-        }
-        reconcilePolicyOverridesPins(wireTld);
-        return;
-      }
       appliedOverrides = { tld: wireTld, data: response };
+      reconcileDraft();
       setOverridesSignal(appliedOverrides);
       setOverridesPhase("ready");
       if (
@@ -956,6 +1000,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       writeController?.withdrawPreSendPrompt(prevView.tld);
     }
     actionGen += 1;
+    draft = null;
+    submittedDraft = null;
+    setFormDraft(null);
     currentView = next;
     // Do NOT abort an in-flight claim-switch POST when changing views; let the save finish and refresh.
     setClaimsError(null);
@@ -1266,14 +1313,28 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const review = buildWriteReview(policy, summary);
     if (!review) return;
     const overrides = appliedOverrides?.tld === wireTld ? appliedOverrides.data : null;
+    if (draft && (draft.policy !== policy || draft.overrides !== overrides)) {
+      const original = buildWriteReview(draft.policy);
+      const remaining = original && policy?.paymentTokenDecimals === draft.policy.paymentTokenDecimals && remainingDraftChanges(
+        { review: original, changes },
+        { policy, overrides },
+        buildWriteBaseline(changes, draft.policy, draft.overrides),
+      );
+      if (!remaining || !Object.keys(remaining).length) {
+        setSaveFormError({ tld: wireTld, page: currentView.page, message: "Something changed. Reopen the page and review the changes." });
+        return;
+      }
+      changes = remaining;
+    }
     const baseline = buildWriteBaseline(changes, policy, overrides);
+    if (!hasPendingBanner) submittedDraft = draft;
     writeController.startSave(wireTld, { review, changes }, baseline);
   };
 
   const handleSavePrices = (nextPrices: LengthPrices, nextPercents: NamePercents) => {
     if (disposed || forbidden || !writeController || currentView.page === "list") return;
     const wireTld = currentView.tld;
-    const policy = appliedPolicy?.tld === wireTld ? appliedPolicy.data : null;
+    const policy = draft?.policy ?? (appliedPolicy?.tld === wireTld ? appliedPolicy.data : null);
     if (!policy) return;
     setBlockedPriceAlert(null);
     setSaveFormError(null);
@@ -1297,7 +1358,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       return;
     }
     setSaveFormError(null);
-    const built = buildPremiumChanges(nextNames, overrides!, policy!);
+    const built = buildPremiumChanges(nextNames, draft?.overrides ?? overrides!, draft?.policy ?? policy!);
     if (!built.changes) {
       if (built.error) {
         setSaveFormError({ tld: wireTld, page: "premium", message: formatWriteCodecError(built.error) });
@@ -1317,7 +1378,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       return;
     }
     setSaveFormError(null);
-    const built = buildReservedChanges(nextNames, overrides!, policy!);
+    const built = buildReservedChanges(nextNames, draft?.overrides ?? overrides!, draft?.policy ?? policy!);
     if (!built.changes) {
       if (built.error) {
         setSaveFormError({ tld: wireTld, page: "reserved", message: formatWriteCodecError(built.error) });
@@ -1386,7 +1447,6 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               }
               const policy = policyResult.status === "fulfilled" ? policyResult.value : null;
               const overrides = overridesResult.status === "fulfilled" ? overridesResult.value : null;
-              const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
               // Use the same policy validation as initial load so an unknown/null policy never erases a live draft!
               const isValidPolicy =
                 policy !== null &&
@@ -1395,37 +1455,11 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 mapOperatorPolicyToScreen(policy) !== null;
               const isValidOverrides =
                 overrides !== null && !overrides.retired && overrides.snapshotReady;
-              // R8/R9: While an active save banner is open, keep any already-loaded baseline
-              // untouched (never silently swap it to newer external data that would turn an external
-              // addition into a deletion/rollback on a later form Save!). Controller still receives
-              // the fresh `{ policy, overrides }` return value for Save again / Check again.
-              if (hasActiveSaveBanner) {
-                if (
-                  isValidPolicy &&
-                  isValidOverrides &&
-                  !overridesMatchPolicySnapshot(policy, overrides) &&
-                  policy.safeBlockNumber !== null &&
-                  overrides.safeBlockNumber !== null
-                ) {
-                  try {
-                    const pNum = BigInt(policy.safeBlockNumber);
-                    const oNum = BigInt(overrides.safeBlockNumber);
-                    if (oNum < pNum && overridesRetryTimer === undefined && !overridesController) {
-                      scheduleOverridesRetry(wireTld, overridesGen);
-                    } else if (pNum < oNum && policyRetryTimer === undefined && !policyController) {
-                      schedulePolicyRetry(wireTld, policyGen);
-                    }
-                  } catch {
-                    // Ignore non-numeric block strings.
-                  }
-                }
-              }
-              if (
-                isValidPolicy &&
-                currentView.page !== "list" &&
-                currentView.tld === wireTld &&
-                !(hasActiveSaveBanner && appliedPolicy?.tld === wireTld)
-              ) {
+              return { policy: isValidPolicy ? policy : null, overrides: isValidOverrides ? overrides : null };
+            },
+            onSnapshot: (wireTld, { policy, overrides }) => {
+              if (disposed || forbidden || currentView.page === "list" || currentView.tld !== wireTld) return;
+              if (policy) {
                 const policyChanged =
                   !appliedPolicy ||
                   appliedPolicy.tld !== wireTld ||
@@ -1435,16 +1469,11 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 appliedPolicy = { tld: wireTld, data: policy };
                 setPolicySignal(appliedPolicy);
                 setPolicyPhase("ready");
-                if (policyChanged && !hasActiveSaveBanner) {
+                if (policyChanged) {
                   setPolicyRevisionTick((n) => n + 1);
                 }
               }
-              if (
-                isValidOverrides &&
-                currentView.page !== "list" &&
-                currentView.tld === wireTld &&
-                !(hasActiveSaveBanner && appliedOverrides?.tld === wireTld)
-              ) {
+              if (overrides) {
                 const overridesChanged =
                   !appliedOverrides ||
                   appliedOverrides.tld !== wireTld ||
@@ -1454,15 +1483,20 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 appliedOverrides = { tld: wireTld, data: overrides };
                 setOverridesSignal(appliedOverrides);
                 setOverridesPhase("ready");
-                if (overridesChanged && !hasActiveSaveBanner) {
+                if (overridesChanged) {
                   setOverridesRevisionTick((n) => n + 1);
                 }
               }
+              reconcileDraft();
               reconcilePolicyOverridesPins(wireTld);
-              return { policy, overrides };
             },
             onStateChange: () => setWriteTick((n) => n + 1),
-            onSaveCompleted: (wireTld) => {
+            onSaveCompleted: (wireTld, request) => {
+              if (draft && draft === submittedDraft && draft.policy.tld === wireTld && request) {
+                draft.completed = request;
+                reconcileDraft();
+              }
+              if (submittedDraft?.policy.tld === wireTld) submittedDraft = null;
               if (blockedPriceAlert()?.tld === wireTld) {
                 setBlockedPriceAlert(null);
               }
@@ -1551,7 +1585,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   });
 
   const mappedPolicy = createMemo<MappedOperatorPolicy | null>(() => {
-    const policy = matchedPolicy();
+    const policy = formDraft()?.policy ?? matchedPolicy();
     if (!policy) return null;
     return mapOperatorPolicyToScreen(policy);
   });
@@ -1564,10 +1598,10 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   });
 
   const mappedOverrides = createMemo<MappedOperatorOverrides | null>(() => {
-    const overrides = matchedOverrides();
+    const overrides = formDraft()?.overrides ?? matchedOverrides();
     if (!overrides) return null;
     return mapOperatorOverridesToScreen(overrides, {
-      operator: matchedPolicy()?.operator ?? null,
+      operator: (formDraft()?.policy ?? matchedPolicy())?.operator ?? null,
     });
   });
 
@@ -1655,7 +1689,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
 
   const priceFormKey = createMemo<string | null>(() => {
     if (!mappedPolicy()) return null;
-    return `${activeTld() ?? ""}:${policyRevisionTick()}`;
+    return formDraft()?.key ?? `${activeTld() ?? ""}:${policyRevisionTick()}`;
   });
 
   // R9: Include coherent operator identity so a slow policy read arriving after overrides
@@ -1665,12 +1699,12 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
   const premiumFormKey = createMemo<string | null>(() => {
     const overrides = mappedOverrides();
     if (!overrides || overrides.premium === null) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}`;
+    return formDraft()?.key ?? `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}`;
   });
 
   const reservedFormKey = createMemo<string | null>(() => {
     if (!mappedOverrides()) return null;
-    return `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}:${entranceOpen() ? "open" : "ok"}`;
+    return formDraft()?.key ?? `${activeTld() ?? ""}:${overridesRevisionTick()}:${operatorBaselineKey()}:${entranceOpen() ? "open" : "ok"}`;
   });
 
   return (
@@ -1777,6 +1811,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                   <PricePage
                     prices={mappedPolicy()!.prices}
                     percents={mappedPolicy()!.percents}
+                    onDirtyChange={(dirty) => trackDraft(_key, dirty)}
                     onSave={canSavePriceCurrentTld() ? handleSavePrices : undefined}
                   />
                 )}
@@ -1832,6 +1867,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                   <PremiumNamesPage
                     tld={currentDisplayTld()}
                     names={mappedOverrides()!.premium!}
+                    onDirtyChange={(dirty) => trackDraft(_key, dirty)}
                     onSave={canSaveOverridesCurrentTld() ? handleSavePremium : undefined}
                   />
                 )}
@@ -1891,6 +1927,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                     onReserveOwn={canSaveOverridesCurrentTld() && entranceOpen() ? handleReserveOwn : undefined}
                     names={mappedOverrides()!.reserved}
                     held={mappedOverrides()!.held}
+                    onDirtyChange={(dirty) => trackDraft(_key, dirty)}
                     onSave={canSaveOverridesCurrentTld() ? handleSaveReserved : undefined}
                   />
                 )}
