@@ -545,18 +545,15 @@ test(
     const proofs: V4ScopeProofPort = {
       async verifyNamespace(ctx) {
         return {
-          tld: ctx.tld,
-          namespaceId: ctx.namespaceId,
-          controller: ctx.controller,
-          evidenceHash: ctx.evidenceHash,
-          validUntil: ctx.validUntil,
+          namespaceAuthorizationHash: ctx.authority.authorizationHash,
+          validUntil: ctx.authority.validUntil,
           finish: async () => {},
         };
       },
       async verifyScope(ctx) {
         return {
           evidenceHash: ctx.authorization.evidenceHash,
-          validUntil: ctx.validUntil,
+          validUntil: ctx.authority.validUntil,
           finish: async () => {},
         };
       },
@@ -612,7 +609,7 @@ test(
         },
         pdns: {
           async getZone() {
-            return { data: null };
+            return { status: 404, data: null };
           },
           async getCryptokeys() {
             return [];
