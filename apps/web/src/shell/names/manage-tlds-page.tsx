@@ -352,7 +352,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     const advanced = {
       policy: {
         ...previous.policy,
-        ...(tiers ? { lengthPrices: policy.lengthPrices } : {}),
+        // Prices submits the entire schedule. A remounted form still holds
+        // old rows, so keep its original tier baseline and require review on drift.
+        ...(tiers && !completion.restored ? { lengthPrices: policy.lengthPrices } : {}),
         ...(royaltyBps !== undefined ? { royaltyBps: policy.royaltyBps } : {}),
       },
       overrides: before && overrides && labels.size ? {

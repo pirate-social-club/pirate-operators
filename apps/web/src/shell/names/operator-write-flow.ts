@@ -22,6 +22,7 @@ import { buildWriteReview, doesSafeSnapshotMatchRequest } from "./operator-write
 import {
   OperatorSaveStore,
   sameAttempt,
+  sameDelivery,
   hasPendingReceipt,
   writeStorageKey,
   type ActiveSave,
@@ -705,6 +706,7 @@ export class OperatorWriteController {
   private readonly readyFreshnessMs: number;
   private readonly callbacks: OperatorWriteControllerOptions;
   private readonly sessions = new Map<string, TldSaveSession>();
+  private readonly receiptReads = new Map<string, ReturnType<typeof setTimeout> | null>();
   private readonly deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly deliveryAttempts = new Map<string, number>();
   private readonly drainingTlds = new Set<string>();
@@ -830,6 +832,7 @@ export class OperatorWriteController {
       }
     }
     if (unacked.length) void this.drainDeliveries(tld);
+    this.checkDetachedReceipts(tld, true);
   }
 
   hasPersistedPending(tld: string): boolean {
@@ -897,6 +900,8 @@ export class OperatorWriteController {
     for (const s of [...this.sessions.values()]) this.endSession(s);
     for (const t of this.deliveryTimers.values()) clearTimeout(t);
     this.deliveryTimers.clear();
+    for (const timer of this.receiptReads.values()) if (timer !== null) clearTimeout(timer);
+    this.receiptReads.clear();
     this.callbacks.onStateChange();
   }
 
@@ -915,6 +920,8 @@ export class OperatorWriteController {
     }
     for (const t of this.deliveryTimers.values()) clearTimeout(t);
     this.deliveryTimers.clear();
+    for (const timer of this.receiptReads.values()) if (timer !== null) clearTimeout(timer);
+    this.receiptReads.clear();
   }
 
   // --- Single entry point for Save, Confirm, Save again, Try again (Clarification B) ---
@@ -1236,15 +1243,49 @@ export class OperatorWriteController {
     return promise;
   }
 
+  // A superseded receipt has no session, lock or prompt. Each read backs off
+  // independently so a slow predecessor cannot stall the current save.
+  private checkDetachedReceipts(tld: string, immediate = false): void {
+    if (this.disposed || this.forbidden) return;
+    for (const item of this.store.inspect(tld).receipts) {
+      const key = hashPostKey(tld, item.attemptId, item.transactionHash);
+      if (this.receiptReads.has(key)) continue;
+      const pending = () => this.store.inspect(tld).receipts.some((entry) => sameDelivery(entry, item));
+      const read = async (attempt: number) => {
+        this.receiptReads.set(key, null);
+        try {
+          if (pending()) {
+            const response = await this.client.writeResume(tld, { planId: item.planId });
+            if (!this.forbidden && pending()) this.reconcileDeliveryOutcome(item, response);
+          }
+        } catch (error: unknown) {
+          if (error instanceof OperatorNamesError && error.status === 403 && !this.disposed && !this.forbidden) {
+            this.enterForbidden();
+            this.callbacks.onForbidden();
+          }
+        }
+        if (this.disposed || this.forbidden || !pending()) {
+          this.receiptReads.delete(key);
+          return;
+        }
+        const delay = Math.min(this.pollBaseMs * 2 ** Math.min(attempt, 3), this.maxPollMs);
+        this.receiptReads.set(key, setTimeout(() => void read(attempt + 1), delay));
+      };
+      if (immediate) void read(0);
+      else this.receiptReads.set(key, setTimeout(() => void read(1), this.pollBaseMs));
+    }
+  }
+
   /** Shared delivery response handler backed by `postAttemptHashOnce` so remounts join in-flight POSTs and propagate retries. */
   private async deliverOneEntry(item: HashDelivery): Promise<"done" | "conflict" | "retry"> {
     if (this.forbidden) return "done";
     const stillPending = this.store.inspect(item.tld).unacked.find(
-      (d) => d.attemptId === item.attemptId,
+      (d) => sameDelivery(d, item),
     );
     if (!stillPending) return "done";
 
     const result = await this.postAttemptHashOnce(stillPending);
+    this.checkDetachedReceipts(item.tld);
     if (this.forbidden) return "done";
     if (result.kind === "forbidden") {
       if (!this.disposed) {
@@ -1846,7 +1887,10 @@ export class OperatorWriteController {
       }
       const refusedContinuation = run.prior?.state === "next_part" && run.prior.planId === s.planId &&
         run.prior.stepIndex === s.saved && (!response.planId || response.planId === s.planId);
-      if (!hadSubmittedHash && s.activeAttemptId && (s.supersededPlanId !== null || refusedContinuation)) {
+      // A replacement preview can retire a terminal conflict, but says
+      // nothing about an earlier prompt that might still return a hash.
+      const refusedConflictRetry = s.supersededPlanId !== null && run.prior?.state === "conflict";
+      if (!hadSubmittedHash && s.activeAttemptId && (refusedConflictRetry || refusedContinuation)) {
         this.store.apply(s.tld, { kind: "finish", id: s.activeAttemptId, expected: run.prior });
       }
       this.releaseSaveLock(s);
@@ -2247,6 +2291,7 @@ export class OperatorWriteController {
         transactionHash: sendResult.transactionHash,
       };
       this.store.apply(s.tld, { kind: "hash", item });
+      this.checkDetachedReceipts(s.tld);
       if (!isStillActiveRun) {
         if (this.disposed && !this.forbidden) void this.deliverPostUnmount(item, 0);
         else {

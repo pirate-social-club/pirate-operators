@@ -23,6 +23,8 @@ export interface ActiveSave extends Omit<OperatorCurrentAttemptRecord, "awaiting
 interface SaveRecord {
   readonly active: ActiveSave | null;
   readonly unacked: readonly HashDelivery[];
+  /** Acknowledged hashes no longer represented by the current prompt or its fallback. */
+  readonly receipts: readonly HashDelivery[];
 }
 
 type Event =
@@ -35,6 +37,11 @@ type Event =
 
 function delivery({ attemptId, tld, planId, stepIndex, transactionHash }: HashDelivery): HashDelivery {
   return { attemptId, tld, planId, stepIndex, transactionHash };
+}
+
+export function sameDelivery(a: HashDelivery, b: HashDelivery): boolean {
+  return a.tld === b.tld && a.attemptId === b.attemptId && a.planId === b.planId &&
+    a.stepIndex === b.stepIndex && a.transactionHash === b.transactionHash;
 }
 
 function hasId(value: unknown, tld: string): value is HashDelivery {
@@ -85,7 +92,7 @@ function upgrade(tld: string, value: unknown, queue: unknown): SaveRecord {
   if (active?.state === "delivering" && active.transactionHash && !match) {
     unacked.push(delivery({ ...active, transactionHash: active.transactionHash }));
   }
-  return { active, unacked };
+  return { active, unacked, receipts: [] };
 }
 
 export function hasPendingReceipt(save: ActiveSave): boolean {
@@ -109,6 +116,7 @@ function transition(active: ActiveSave, event: Event): ActiveSave | null {
   }
   if (active.state === "conflict") return active;
   if (event.kind === "advance") {
+    if (event.item && (active.transactionHash !== event.item.transactionHash || active.stepIndex !== event.item.stepIndex)) return active;
     if (active.planId !== event.planId || event.step <= active.stepIndex) return active;
     if (!event.item && active.transactionHash) return active;
     return { ...active, state: "next_part", stepIndex: event.step, totalSteps: event.total,
@@ -135,19 +143,44 @@ export function sameAttempt(active: ActiveSave | null | undefined, expected: Act
     active.transactionHash === expected.transactionHash && !hasPendingReceipt(active);
 }
 
+function confirmations(active: ActiveSave | null): HashDelivery[] {
+  const items: HashDelivery[] = [];
+  for (let save = active; save; save = save.fallback ?? null) {
+    if (save.state === "confirming" && save.transactionHash) {
+      items.push(delivery({ ...save, transactionHash: save.transactionHash }));
+    }
+  }
+  return items;
+}
+
 function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   let { active, unacked } = record;
   if (event.kind === "reserve") {
     if (!sameAttempt(active, event.expected)) return null;
-    return { active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined }, unacked };
+    return { ...record, active: { ...event.attempt, state: "pending_send", fallback: active ?? undefined } };
   }
+
+  // A new hash retires a fallback's UI, never its unsettled receipt. Only the
+  // exact delivery can create receipt evidence or retire it on a terminal reply.
+  let receipts = [...record.receipts, ...confirmations(active)];
   if (active) active = transition(active, event);
   if ("item" in event && event.item) {
     const item = event.item;
-    unacked = unacked.filter((entry) => entry.attemptId !== item.attemptId || entry.transactionHash !== item.transactionHash);
-    if (event.kind === "hash") unacked = [...unacked, delivery(item)];
+    const matches = (entry: HashDelivery) => sameDelivery(entry, item);
+    if (event.kind === "hash") {
+      if (!unacked.some(matches) && !receipts.some(matches)) unacked = [...unacked, delivery(item)];
+    } else {
+      if (event.kind === "ack" && event.outcome === "receipt_unconfirmed") {
+        if (unacked.some(matches) && !receipts.some(matches)) receipts.push(delivery(item));
+      } else {
+        receipts = receipts.filter((entry) => !matches(entry));
+      }
+      unacked = unacked.filter((entry) => !matches(entry));
+    }
   }
-  return { active, unacked };
+  const represented = confirmations(active);
+  receipts = receipts.filter((entry) => !represented.some((current) => sameDelivery(current, entry)));
+  return { active, unacked, receipts };
 }
 
 const memory = new WeakMap<OperatorWriteStorage, Map<string, { raw: string | null; record: SaveRecord }>>();
@@ -176,10 +209,20 @@ export class OperatorSaveStore {
     } else {
       const active = readActive(parsed.active, tld);
       if (parsed.active && !active) throw new Error("invalid_save");
-      record = { active, unacked: parsed.unacked.filter((item: unknown) => hasId(item, tld) && typeof item.transactionHash === "string") };
+      const valid = (item: unknown) => hasId(item, tld) && typeof item.transactionHash === "string";
+      record = {
+        active,
+        unacked: parsed.unacked.filter(valid),
+        receipts: Array.isArray(parsed.receipts) ? parsed.receipts.filter(valid) : [],
+      };
     }
     if (fallback) {
       for (const item of fallback.record.unacked) record = reduce(record, { kind: "hash", item })!;
+      for (const item of fallback.record.receipts) {
+        if (!record.receipts.some((entry) => sameDelivery(entry, item))) {
+          record = { ...record, receipts: [...record.receipts, item] };
+        }
+      }
     }
     return { raw, record, legacy };
   }
@@ -191,7 +234,7 @@ export class OperatorSaveStore {
     const padding = reserve && record.active
       ? "f".repeat(66 + JSON.stringify(delivery({ ...record.active, transactionHash: "f".repeat(66) })).length)
       : undefined;
-    const raw = !record.active && !record.unacked.length ? null : JSON.stringify({ ...record, padding });
+    const raw = !record.active && !record.unacked.length && !record.receipts.length ? null : JSON.stringify({ ...record, padding });
     if (!raw) this.storage.removeItem(key);
     else this.storage.setItem(key, raw);
     if (this.storage.getItem(key) !== raw) return false;
@@ -211,7 +254,7 @@ export class OperatorSaveStore {
       }
       return record;
     } catch {
-      return this.pending.get(tld)?.record ?? { active: null, unacked: [] };
+      return this.pending.get(tld)?.record ?? { active: null, unacked: [], receipts: [] };
     }
   }
 
@@ -229,7 +272,7 @@ export class OperatorSaveStore {
       }
     } catch { /* Never grant a prompt on a failed reservation. */ }
     if (event.kind !== "reserve") {
-      const prior = this.pending.get(tld)?.record ?? { active: null, unacked: [] };
+      const prior = this.pending.get(tld)?.record ?? { active: null, unacked: [], receipts: [] };
       this.pending.set(tld, { raw, record: record ?? reduce(prior, event)! });
     }
     return false;

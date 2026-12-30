@@ -290,6 +290,7 @@ function readSave(storage: OperatorWriteStorage) {
   return JSON.parse(storage.getItem(writeStorageKey("harbor")) ?? '{"active":null,"unacked":[]}') as {
     active: (OperatorCurrentAttemptRecord & { state: string }) | null;
     unacked: { transactionHash: string }[];
+    receipts?: { planId: string; transactionHash: string }[];
   };
 }
 
@@ -4699,7 +4700,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     vi.useRealTimers();
   });
 
-  test("34. Retry decisions: step checkedBlock floor, stale snapshot reread + permanent refusal cleanup, and delivery kept on progress_changed / missing_hash / 503", async () => {
+  test("34. Retry decisions: step checkedBlock floor, stale snapshot reread + refused replacement, and delivery kept on progress_changed / missing_hash / 503", async () => {
     vi.useFakeTimers();
 
     // A. Step-2 checkedBlock ("105") overrides initial review block ("100") as the retry floor!
@@ -4771,7 +4772,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(previewCalls).toBe(1);
 
-    // B2. Permanent refusal (409 protected_hold) clears the stuck null-hash record so a later unrelated save can proceed!
+    // B2. A refusal of the replacement preview proves nothing about the earlier unanswered step.
     previewMode = "permanent";
     policyBlock = "107";
     await vi.advanceTimersByTimeAsync(200);
@@ -4779,7 +4780,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(40);
     expect(document.body.textContent).toContain("Something changed");
-    expect(storageA.getItem(writeStorageKey("harbor"))).toBeNull();
+    expect(readSave(storageA).active).toMatchObject({
+      attemptId: "att-step2-105", state: "pending_send", checkedBlockNumber: "105", transactionHash: null,
+    });
 
     // C. Delivery MUST NOT drop entry on progress_changed, missing_transaction_hash, or 503; retires ONLY on genuine 200 receipt_unconfirmed!
     for (const d of disposers) d();
@@ -6177,6 +6180,17 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       second({ status: "sent", transactionHash: TX_HASH_2 });
       await settle(60);
       expect(resumes).toContainEqual({ planId: thirdPlan, transactionHash: TX_HASH_2 });
+      expect(readSave(writeStorage).active).toBeNull();
+      expect(readSave(writeStorage).receipts).toEqual([
+        expect.objectContaining({ planId: thirdPlan, transactionHash: TX_HASH_2 }),
+      ]);
+      disposers.pop()!();
+      state.resume = async (body) => {
+        resumes.push(body);
+        return jsonResponse({ status: "complete", planId: thirdPlan, completed: 1, effects: [], confirmed: [] });
+      };
+      expect((await mount(wallet)).textContent).not.toContain("Saving…");
+      expect(resumes.at(-1)).toEqual({ planId: thirdPlan });
       expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
       expect(writeStorage.getItem(key)).toBeNull();
     });
@@ -6376,6 +6390,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       await settle();
       expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
       expect(readSave(writeStorage).unacked).toEqual([]);
+      expect(readSave(writeStorage).receipts).toEqual([
+        expect.objectContaining({ planId: PLAN_ID, transactionHash: TX_HASH_1, stepIndex: 0 }),
+      ]);
       disposers.pop()!();
       reads.length = 0;
       settled.add(order === "earlier" ? PLAN_ID : thirdPlan);
