@@ -1,9 +1,18 @@
-// Same-origin browser client and pure server-to-screen mappers for operator TLD management (Q2a).
+// Same-origin browser client and pure server-to-screen mappers for operator TLD management (Q2a + Q2b).
 // Wire shapes match services/pirate-operator-names-read-api.ts,
-// packages/community-names/operator-tld-read.ts, and services/pirate-operator-claims-api.ts.
+// packages/community-names/operator-tld-read.ts, services/pirate-operator-claims-api.ts,
+// services/pirate-operator-policy-api.ts, packages/community-names/operator-policy-read.ts,
+// and packages/community-names/operator-policy-index.ts.
 import { recheckSessionOn401 } from "../../live/session-recheck.ts";
-import type { TldRecord } from "./manage-names.tsx";
-import type { TldState, UsernameTld } from "./names-model.ts";
+import type { NamePercents, TldRecord } from "./manage-names.tsx";
+import {
+  priceRange,
+  type LengthPrices,
+  type NamePrice,
+  type PremiumName,
+  type TldState,
+  type UsernameTld,
+} from "./names-model.ts";
 
 export type OperatorRecordType = "TXT" | "NS" | "GLUE4" | "GLUE6" | "DS";
 export type OperatorRecordStatus = "ok" | "wrong" | "missing" | "unknown";
@@ -95,6 +104,83 @@ export interface OperatorSetClaimsEnabledResponse {
   readonly auditId?: string;
 }
 
+export interface OperatorLengthPrice {
+  readonly length: number;
+  readonly repeats: boolean;
+  readonly primaryPrice: string;
+  readonly annualRenewalPrice: string;
+}
+
+export interface OperatorPolicyResponse {
+  readonly tld: string;
+  readonly displayTld: string;
+  readonly retired: boolean;
+  readonly entranceLabel: string | null;
+  readonly safeBlockNumber: string | null;
+  readonly safeBlockHash: string | null;
+  readonly authorityStatus: OperatorAuthorityStatus;
+  readonly paymentTokenDecimals: number | null;
+  readonly salesEnabled: boolean | null;
+  readonly royaltyBps: number | null;
+  readonly minFreeLabelLength: number | null;
+  readonly lengthPrices: readonly OperatorLengthPrice[] | null;
+  readonly hasExtraTiers: boolean | null;
+  readonly distinctLongRenewals: boolean | null;
+}
+
+export interface OperatorOverrideItem {
+  readonly label: string;
+  readonly displayLabel: string;
+  readonly visibleLength: number | null;
+  readonly hasPremiumPrice: boolean;
+  readonly primaryPrice: string | null;
+  readonly annualRenewalPrice: string | null;
+  readonly isBlocked: boolean;
+  readonly reservedFor: string | null;
+  readonly isCommunityEntrance: boolean;
+}
+
+export interface OperatorOverridesResponse {
+  readonly tld: string;
+  readonly displayTld: string;
+  readonly retired: boolean;
+  readonly entranceLabel: string | null;
+  readonly safeBlockNumber: string | null;
+  readonly safeBlockHash: string | null;
+  readonly indexedBlockNumber: string | null;
+  readonly overrideEpoch: string | null;
+  readonly paymentTokenDecimals: number | null;
+  readonly indexUpToDate: boolean;
+  readonly snapshotReady: boolean;
+  readonly countsKnown: boolean;
+  readonly pricedCount: number | null;
+  readonly reservedCount: number | null;
+  readonly sellers: readonly string[] | null;
+  readonly overrides: readonly OperatorOverrideItem[];
+  readonly nextCursor: string | null;
+}
+
+export interface MappedOperatorPolicy {
+  readonly prices: LengthPrices;
+  readonly percents: NamePercents;
+  readonly priceSummary: string;
+}
+
+export interface MappedHeldName {
+  readonly label: string;
+  readonly by: string;
+}
+
+export interface MappedOperatorOverrides {
+  readonly displayTld: string;
+  readonly own?: string;
+  readonly premium: readonly PremiumName[] | null;
+  readonly reserved: readonly string[];
+  readonly held: readonly MappedHeldName[];
+  readonly pricedCount: number | undefined;
+  readonly reservedCount: number | undefined;
+}
+
 export class OperatorNamesError extends Error {
   readonly code: string;
   readonly status: number;
@@ -126,10 +212,21 @@ export interface OperatorNamesClient {
     body: OperatorSetClaimsEnabledRequest,
     signal?: AbortSignal,
   ): Promise<OperatorSetClaimsEnabledResponse>;
+  getPolicy(tld: string, signal?: AbortSignal): Promise<OperatorPolicyResponse>;
+  getOverrides(
+    tld: string,
+    options?: { readonly limit?: number; readonly cursor?: string },
+    signal?: AbortSignal,
+  ): Promise<OperatorOverridesResponse>;
+  getAllOverrides(tld: string, signal?: AbortSignal): Promise<OperatorOverridesResponse>;
 }
 
 export const DEFAULT_OPERATOR_TIMEOUT_MS = 10_000;
 export const DEFAULT_MIN_CONFIRMATIONS = 6;
+const OVERRIDES_PAGE_LIMIT = 100;
+const MAX_OVERRIDES_RESTARTS = 3;
+const MAX_OVERRIDES_PAGES = 500;
+const MAX_TOKEN_DECIMALS = 18;
 
 const RECORD_TYPES = new Set<string>(["TXT", "NS", "GLUE4", "GLUE6", "DS"]);
 const RECORD_STATUSES = new Set<string>(["ok", "wrong", "missing", "unknown"]);
@@ -320,6 +417,157 @@ function parseSetClaimsEnabledResponse(value: unknown): OperatorSetClaimsEnabled
   };
 }
 
+function parseLengthPrice(value: unknown): OperatorLengthPrice | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.length !== "number" ||
+    !Number.isSafeInteger(value.length) ||
+    value.length < 1 ||
+    typeof value.repeats !== "boolean" ||
+    typeof value.primaryPrice !== "string" ||
+    typeof value.annualRenewalPrice !== "string"
+  ) {
+    return null;
+  }
+  return {
+    length: value.length,
+    repeats: value.repeats,
+    primaryPrice: value.primaryPrice,
+    annualRenewalPrice: value.annualRenewalPrice,
+  };
+}
+
+function parsePolicyResponse(value: unknown): OperatorPolicyResponse | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.tld !== "string" ||
+    typeof value.displayTld !== "string" ||
+    typeof value.retired !== "boolean" ||
+    !isStringOrNull(value.entranceLabel) ||
+    !isStringOrNull(value.safeBlockNumber) ||
+    !isStringOrNull(value.safeBlockHash) ||
+    typeof value.authorityStatus !== "string" ||
+    !AUTHORITY_STATUSES.has(value.authorityStatus) ||
+    !isNumberOrNull(value.paymentTokenDecimals) ||
+    !isBooleanOrNull(value.salesEnabled) ||
+    !isNumberOrNull(value.royaltyBps) ||
+    !isNumberOrNull(value.minFreeLabelLength) ||
+    !isBooleanOrNull(value.hasExtraTiers) ||
+    !isBooleanOrNull(value.distinctLongRenewals)
+  ) {
+    return null;
+  }
+  let lengthPrices: OperatorLengthPrice[] | null = null;
+  if (value.lengthPrices !== null) {
+    if (!Array.isArray(value.lengthPrices)) return null;
+    lengthPrices = [];
+    for (const item of value.lengthPrices) {
+      const parsed = parseLengthPrice(item);
+      if (!parsed) return null;
+      lengthPrices.push(parsed);
+    }
+  }
+  return {
+    tld: value.tld,
+    displayTld: value.displayTld,
+    retired: value.retired,
+    entranceLabel: value.entranceLabel,
+    safeBlockNumber: value.safeBlockNumber,
+    safeBlockHash: value.safeBlockHash,
+    authorityStatus: value.authorityStatus as OperatorAuthorityStatus,
+    paymentTokenDecimals: value.paymentTokenDecimals,
+    salesEnabled: value.salesEnabled,
+    royaltyBps: value.royaltyBps,
+    minFreeLabelLength: value.minFreeLabelLength,
+    lengthPrices,
+    hasExtraTiers: value.hasExtraTiers,
+    distinctLongRenewals: value.distinctLongRenewals,
+  };
+}
+
+function parseOverrideItem(value: unknown): OperatorOverrideItem | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.label !== "string" ||
+    typeof value.displayLabel !== "string" ||
+    !isNumberOrNull(value.visibleLength) ||
+    typeof value.hasPremiumPrice !== "boolean" ||
+    !isStringOrNull(value.primaryPrice) ||
+    !isStringOrNull(value.annualRenewalPrice) ||
+    typeof value.isBlocked !== "boolean" ||
+    !isStringOrNull(value.reservedFor) ||
+    typeof value.isCommunityEntrance !== "boolean"
+  ) {
+    return null;
+  }
+  return {
+    label: value.label,
+    displayLabel: value.displayLabel,
+    visibleLength: value.visibleLength,
+    hasPremiumPrice: value.hasPremiumPrice,
+    primaryPrice: value.primaryPrice,
+    annualRenewalPrice: value.annualRenewalPrice,
+    isBlocked: value.isBlocked,
+    reservedFor: value.reservedFor,
+    isCommunityEntrance: value.isCommunityEntrance,
+  };
+}
+
+function parseOverridesResponse(value: unknown): OperatorOverridesResponse | null {
+  if (!isRecord(value) || !Array.isArray(value.overrides)) return null;
+  if (
+    typeof value.tld !== "string" ||
+    typeof value.displayTld !== "string" ||
+    typeof value.retired !== "boolean" ||
+    !isStringOrNull(value.entranceLabel) ||
+    !isStringOrNull(value.safeBlockNumber) ||
+    !isStringOrNull(value.safeBlockHash) ||
+    !isStringOrNull(value.indexedBlockNumber) ||
+    !isStringOrNull(value.overrideEpoch) ||
+    !isNumberOrNull(value.paymentTokenDecimals) ||
+    typeof value.indexUpToDate !== "boolean" ||
+    typeof value.snapshotReady !== "boolean" ||
+    typeof value.countsKnown !== "boolean" ||
+    !isNumberOrNull(value.pricedCount) ||
+    !isNumberOrNull(value.reservedCount) ||
+    !isStringOrNull(value.nextCursor)
+  ) {
+    return null;
+  }
+  let sellers: string[] | null = null;
+  if (value.sellers !== null) {
+    if (!Array.isArray(value.sellers) || value.sellers.some((item) => typeof item !== "string")) {
+      return null;
+    }
+    sellers = [...value.sellers];
+  }
+  const overrides: OperatorOverrideItem[] = [];
+  for (const item of value.overrides) {
+    const parsed = parseOverrideItem(item);
+    if (!parsed) return null;
+    overrides.push(parsed);
+  }
+  return {
+    tld: value.tld,
+    displayTld: value.displayTld,
+    retired: value.retired,
+    entranceLabel: value.entranceLabel,
+    safeBlockNumber: value.safeBlockNumber,
+    safeBlockHash: value.safeBlockHash,
+    indexedBlockNumber: value.indexedBlockNumber,
+    overrideEpoch: value.overrideEpoch,
+    paymentTokenDecimals: value.paymentTokenDecimals,
+    indexUpToDate: value.indexUpToDate,
+    snapshotReady: value.snapshotReady,
+    countsKnown: value.countsKnown,
+    pricedCount: value.pricedCount,
+    reservedCount: value.reservedCount,
+    sellers,
+    overrides,
+    nextCursor: value.nextCursor,
+  };
+}
+
 function readErrorCodeFromText(text: string, status: number): string {
   try {
     const body = JSON.parse(text) as unknown;
@@ -478,6 +726,94 @@ export function createOperatorNamesClient(options: OperatorNamesClientOptions = 
         parseSetClaimsEnabledResponse,
       );
     },
+    getPolicy(tld, signal) {
+      return requestJson(
+        `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/policy`,
+        { method: "GET", signal },
+        parsePolicyResponse,
+      );
+    },
+    getOverrides(tld, options, signal) {
+      const limit = options?.limit ?? OVERRIDES_PAGE_LIMIT;
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (options?.cursor !== undefined) {
+        params.set("cursor", options.cursor);
+      }
+      return requestJson(
+        `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/overrides?${params.toString()}`,
+        { method: "GET", signal },
+        parseOverridesResponse,
+      );
+    },
+    async getAllOverrides(tld, signal) {
+      for (let attempt = 0; attempt <= MAX_OVERRIDES_RESTARTS; attempt += 1) {
+        try {
+          const first = await requestJson(
+            `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/overrides?limit=${OVERRIDES_PAGE_LIMIT}`,
+            { method: "GET", signal },
+            parseOverridesResponse,
+          );
+          if (first.retired || !first.snapshotReady || first.nextCursor === null) {
+            return first;
+          }
+
+          const combined: OperatorOverrideItem[] = [...first.overrides];
+          const seenCursors = new Set<string>();
+          let cursor: string | null = first.nextCursor;
+          let snapshotMismatch = false;
+          let pages = 1;
+
+          while (cursor !== null) {
+            if (seenCursors.has(cursor) || pages >= MAX_OVERRIDES_PAGES) {
+              throw new OperatorNamesError("invalid_response", 200);
+            }
+            seenCursors.add(cursor);
+            pages += 1;
+
+            const params: URLSearchParams = new URLSearchParams({
+              limit: String(OVERRIDES_PAGE_LIMIT),
+              cursor,
+            });
+            const page: OperatorOverridesResponse = await requestJson(
+              `/api/pirate-names/operator/tlds/${encodeURIComponent(tld)}/overrides?${params.toString()}`,
+              { method: "GET", signal },
+              parseOverridesResponse,
+            );
+            if (page.retired) {
+              return page;
+            }
+            if (
+              !page.snapshotReady ||
+              page.safeBlockHash !== first.safeBlockHash ||
+              page.overrideEpoch !== first.overrideEpoch
+            ) {
+              snapshotMismatch = true;
+              break;
+            }
+            combined.push(...page.overrides);
+            cursor = page.nextCursor;
+          }
+
+          if (!snapshotMismatch) {
+            return { ...first, overrides: combined, nextCursor: null };
+          }
+          if (attempt === MAX_OVERRIDES_RESTARTS) {
+            throw new OperatorNamesError("snapshot_changed", 409);
+          }
+        } catch (error: unknown) {
+          if (
+            error instanceof OperatorNamesError &&
+            error.status === 409 &&
+            error.code === "snapshot_changed" &&
+            attempt < MAX_OVERRIDES_RESTARTS
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw new OperatorNamesError("snapshot_changed", 409);
+    },
   };
 }
 
@@ -529,11 +865,12 @@ export function toRecordsRowStatus(
 export const deriveOperatorTldState = toRecordsRowStatus;
 
 /** Map a server TLD summary to ManageNames's UsernameTld.
- * Omits `sales` in Q2a (needs wallet in Q2c) and leaves `claimed` undefined when unknown (never 0). */
+ * Leaves `claimed` undefined when unknown (never 0) and passes `sales` only when explicitly provided. */
 export function mapOperatorTldToUsernameTld(
   summary: OperatorTldSummary,
   options: {
     readonly claimsOverride?: boolean;
+    readonly salesOverride?: boolean;
     readonly minConfirmations?: number;
     readonly stateMode?: "list" | "records";
   } = {},
@@ -548,6 +885,7 @@ export function mapOperatorTldToUsernameTld(
     name: summary.displayTld,
     state,
     claims: options.claimsOverride ?? summary.claimsEnabled,
+    ...(options.salesOverride !== undefined ? { sales: options.salesOverride } : {}),
     ...(claimed !== undefined ? { claimed } : {}),
   };
 }
@@ -583,4 +921,189 @@ export function isTldClaimsRefusalError(error: unknown): error is OperatorNamesE
     error.code === "tld_retired" ||
     error.code === "identity_mismatch"
   );
+}
+
+/** Format an atomic token integer string with `decimals` using BigInt only (never float/Number).
+ * Trims trailing fractional zeros. Returns null if `decimals` or `atomic` is invalid. */
+export function formatTokenAmount(atomic: string, decimals: number | null): string | null {
+  if (
+    decimals === null ||
+    typeof decimals !== "number" ||
+    !Number.isInteger(decimals) ||
+    decimals < 0 ||
+    decimals > MAX_TOKEN_DECIMALS
+  ) {
+    return null;
+  }
+  if (!/^\d+$/u.test(atomic)) {
+    return null;
+  }
+  const value = BigInt(atomic);
+  if (decimals === 0) {
+    return value.toString();
+  }
+  const scale = 10n ** BigInt(decimals);
+  const whole = value / scale;
+  const fraction = value % scale;
+  if (fraction === 0n) {
+    return whole.toString();
+  }
+  const fracStr = fraction.toString().padStart(decimals, "0").replace(/0+$/u, "");
+  return `${whole.toString()}.${fracStr}`;
+}
+
+/** Format basis points (0..10000) as an exact decimal percent string via integer math (e.g. 250 -> "2.5"). */
+export function formatRoyaltyPercent(royaltyBps: number | null): string | null {
+  if (
+    royaltyBps === null ||
+    typeof royaltyBps !== "number" ||
+    !Number.isInteger(royaltyBps) ||
+    royaltyBps < 0 ||
+    royaltyBps > 10_000
+  ) {
+    return null;
+  }
+  const whole = Math.trunc(royaltyBps / 100);
+  const remainder = royaltyBps % 100;
+  if (remainder === 0) {
+    return String(whole);
+  }
+  const frac = String(remainder).padStart(2, "0").replace(/0+$/u, "");
+  return `${whole}.${frac}`;
+}
+
+/** Shorten an EVM address for read-only display (e.g. 0x1234…abcd). */
+export function formatShortAddress(address: string): string {
+  return address.length > 12 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address;
+}
+
+/** Map server policy response to PricePage props and TldPage price summary.
+ * Returns null if decimals, length prices, minFreeLabelLength, or royalty cannot be formatted reliably. */
+export function mapOperatorPolicyToScreen(policy: OperatorPolicyResponse): MappedOperatorPolicy | null {
+  if (
+    policy.paymentTokenDecimals === null ||
+    policy.lengthPrices === null ||
+    policy.minFreeLabelLength === null ||
+    !Number.isInteger(policy.minFreeLabelLength) ||
+    policy.minFreeLabelLength < 1
+  ) {
+    return null;
+  }
+  const royalty = formatRoyaltyPercent(policy.royaltyBps);
+  if (royalty === null) {
+    return null;
+  }
+  if (formatTokenAmount("0", policy.paymentTokenDecimals) === null) {
+    return null;
+  }
+
+  const minFree = policy.minFreeLabelLength;
+  const byLength = new Map<number, OperatorLengthPrice>();
+  for (const tier of policy.lengthPrices) {
+    byLength.set(tier.length, tier);
+  }
+  const finalTier = policy.lengthPrices.at(-1);
+  const repeatingTail = finalTier?.repeats ? finalTier : undefined;
+  const tierForLength = (len: number): OperatorLengthPrice | undefined =>
+    byLength.get(len) ?? (repeatingTail && len > repeatingTail.length ? repeatingTail : undefined);
+
+  const prices: NamePrice[] = [];
+  const tier8 = tierForLength(8);
+  if (minFree > 8 || policy.distinctLongRenewals === true || !tier8) {
+    prices.push({ first: "0", varies: true });
+  } else {
+    const renewal8 = formatTokenAmount(tier8.annualRenewalPrice, policy.paymentTokenDecimals);
+    if (renewal8 === null) return null;
+    prices.push(renewal8 === "0" ? { first: "0" } : { first: "0", after: renewal8 });
+  }
+
+  for (let len = 7; len >= 1; len -= 1) {
+    const tier = tierForLength(len);
+    if (!tier) {
+      prices.push({ first: "0", varies: true });
+      continue;
+    }
+    if (len >= minFree) {
+      const renewal = formatTokenAmount(tier.annualRenewalPrice, policy.paymentTokenDecimals);
+      if (renewal === null) return null;
+      prices.push(renewal === "0" ? { first: "0" } : { first: "0", after: renewal });
+      continue;
+    }
+    if (tier.primaryPrice === "not_for_sale") {
+      prices.push({ first: "0", off: true });
+      continue;
+    }
+    const first = formatTokenAmount(tier.primaryPrice, policy.paymentTokenDecimals);
+    const renewal = formatTokenAmount(tier.annualRenewalPrice, policy.paymentTokenDecimals);
+    if (first === null || renewal === null) return null;
+    prices.push(renewal === first ? { first } : { first, after: renewal });
+  }
+
+  return {
+    prices,
+    percents: { discount: "0", royalty },
+    priceSummary: priceRange(prices),
+  };
+}
+
+/** Map server overrides response to PremiumNamesPage, ReservedNamesPage, and TldPage counts.
+ * Returns `premium: null` when priced overrides exist but `paymentTokenDecimals` is null/invalid. */
+export function mapOperatorOverridesToScreen(response: OperatorOverridesResponse): MappedOperatorOverrides {
+  const sellerSet = new Set((response.sellers ?? []).map((address) => address.toLowerCase()));
+  const premiumList: PremiumName[] = [];
+  const reserved: string[] = [];
+  const held: MappedHeldName[] = [];
+  let premiumReadable = true;
+  let entranceDisplay: string | null = null;
+
+  for (const item of response.overrides) {
+    if (item.isCommunityEntrance && (item.isBlocked || item.reservedFor !== null)) {
+      entranceDisplay = item.displayLabel;
+    }
+
+    const isPriced =
+      item.primaryPrice !== null &&
+      item.primaryPrice !== "not_for_sale" &&
+      item.primaryPrice !== "0";
+
+    if (isPriced) {
+      const first = formatTokenAmount(item.primaryPrice!, response.paymentTokenDecimals);
+      const renewal =
+        item.annualRenewalPrice !== null
+          ? formatTokenAmount(item.annualRenewalPrice, response.paymentTokenDecimals)
+          : null;
+      if (first === null || (item.annualRenewalPrice !== null && renewal === null)) {
+        premiumReadable = false;
+      } else {
+        const price: NamePrice = renewal !== null && renewal !== first ? { first, after: renewal } : { first };
+        premiumList.push({ label: item.displayLabel, price });
+      }
+    }
+
+    if (!item.isCommunityEntrance) {
+      if (item.reservedFor !== null) {
+        const by = sellerSet.has(item.reservedFor.toLowerCase())
+          ? "For an auction"
+          : formatShortAddress(item.reservedFor);
+        held.push({ label: item.displayLabel, by });
+      } else if (item.isBlocked) {
+        reserved.push(item.displayLabel);
+      }
+    }
+  }
+
+  const pricedCount =
+    response.countsKnown && typeof response.pricedCount === "number" ? response.pricedCount : undefined;
+  const reservedCount =
+    response.countsKnown && typeof response.reservedCount === "number" ? response.reservedCount : undefined;
+
+  return {
+    displayTld: response.displayTld,
+    ...(entranceDisplay !== null ? { own: entranceDisplay } : {}),
+    premium: premiumReadable ? premiumList : null,
+    reserved,
+    held,
+    pricedCount,
+    reservedCount,
+  };
 }

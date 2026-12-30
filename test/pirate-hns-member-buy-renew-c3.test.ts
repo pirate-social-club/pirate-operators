@@ -360,6 +360,9 @@ async function createMockChainFixture(t: TestContext) {
 
     if (to === USDM_ASSET) {
       const decoded = decodeFunctionData({ abi: ERC20_PAYMENT_ABI, data });
+      if (decoded.functionName === "decimals") {
+        return { result: encodeFunctionResult({ abi: ERC20_PAYMENT_ABI, functionName: "decimals", result: 6 }) };
+      }
       if (decoded.functionName === "allowance") {
         const owner = getAddress(decoded.args[0] as Address).toLowerCase();
         const overrideVal = isLatestPin ? latestAllowanceOverride?.get(owner) : undefined;

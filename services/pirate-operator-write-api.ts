@@ -10,7 +10,7 @@ import { planSteps, unsignedCall } from "../packages/community-names/operator-wr
 import { localBinding, matchesState, observe, type State } from "../packages/community-names/operator-write-state.ts";
 import type { StoredPlan, WritePlans } from "../packages/community-names/operator-write-store.ts";
 import { V4RegistryError } from "../packages/community-names/v4-codec.ts";
-import { verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
+import { readVerifiedPaymentTokenDecimals, verifySharedSourceV4 } from "../packages/community-names/v4-source.ts";
 import type { OperatorNamesReadApiOptions } from "./pirate-operator-names-read-api.ts";
 
 export interface OperatorWriteOptions extends PolicyOptions {
@@ -43,15 +43,21 @@ function completed(plan: StoredPlan) {
     plan.confirmed.length === planSteps(plan.scope, plan.baseline, plan.intent).length;
 }
 
-function problem(error: unknown, plan?: StoredPlan) {
+function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: number) {
   if (error instanceof V4RegistryError && error.code === "indexer_scope_mismatch") {
     return json({ error: error.code }, 503);
   }
   const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
   const code = error instanceof WriteIssue ? error.status : 503;
+  const resolvedDecimals = paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals;
   if (plan && code !== 403 && completed(plan)) {
     return json({ status: "complete", planId: plan.planId, scope: plan.scope,
-      effects: planSteps(plan.scope, plan.baseline, plan.intent).map(step => step.effect),
+      ...(resolvedDecimals !== undefined
+        ? {
+            paymentTokenDecimals: resolvedDecimals,
+            effects: planSteps(plan.scope, plan.baseline, plan.intent).map(step => step.effect),
+          }
+        : {}),
       completed: plan.confirmed.length, confirmed: plan.confirmed, drift: code === 409 ? true : null,
       reason }, code === 503 ? 503 : 200);
   }
@@ -60,7 +66,9 @@ function problem(error: unknown, plan?: StoredPlan) {
       code === 202 ? 200 : code);
   }
   return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId,
-    blockedPrice: error instanceof WriteIssue ? error.blockedPrice : undefined }, code);
+    ...(error instanceof WriteIssue && error.blockedPrice !== undefined && resolvedDecimals !== undefined
+      ? { blockedPrice: error.blockedPrice, paymentTokenDecimals: resolvedDecimals }
+      : {}) }, code);
 }
 
 /** Unmounted. Only the host selects the authenticated surface, source and stores. */
@@ -69,6 +77,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
   const match = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/write-(preview|resume)$/.exec(url.pathname);
   if (!match) return null;
   let plan: StoredPlan | undefined;
+  let paymentTokenDecimals: number | undefined;
   try {
     const auth = await options.authenticate(request);
     if (auth === "unauthenticated") return json({ error: "unauthenticated" }, 401);
@@ -117,6 +126,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
       const v = await verifySharedSourceV4(options.sourceOptions);
       let finished = false;
       try {
+        paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken);
         const { number, hash } = v.reader.block;
         if (plan) await canonicalPins(v, plan);
         else check(review.safeBlockNumber === number && review.safeBlockHash === hash);
@@ -179,6 +189,9 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
               step.state.labels[intent.gift!.label].tokenId, "gift_simulation_changed");
           } else evidence(result === "0x", "simulation_unconfirmed");
         }
+        if (state.paymentToken.toLowerCase() !== v.source.constructor.paymentToken.toLowerCase()) {
+          paymentTokenDecimals = await readVerifiedPaymentTokenDecimals(v.reader, state.paymentToken);
+        }
         await Promise.all([latest.verifyCanonical(), v.finish()]);
         finished = true;
         checkAuthority();
@@ -198,7 +211,7 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
           expiresAt: requiresFresh && expires > validUntil ? validUntil : expires,
           freshPreSignCheckRequired: true,
           warning: "V5 has no on-chain revision or deadline guard. Expiry is advisory. Recheck before signing.",
-          paymentToken: state.paymentToken, policyRevision: state.policy.revision,
+          paymentToken: state.paymentToken, paymentTokenDecimals, policyRevision: state.policy.revision,
           authorityValidUntil: validUntil, controller: baseline.authority.controller,
           effects: steps.map(step => step.effect), completed: confirmed.length, confirmed,
           drift, call,
@@ -227,6 +240,6 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         return json({ error: "plan_store_unavailable" }, 503);
       }
     }
-    return problem(error, plan);
+    return problem(error, plan, paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals);
   }
 }

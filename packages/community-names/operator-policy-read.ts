@@ -4,7 +4,7 @@ import { NOT_FOR_SALE } from "./tld-admission.ts";
 import { openReadOnlyClaimsDb, type ReadOnlyClaimsDbHandle, type StoredTldRecord } from "./tld-store.ts";
 import type { AuthorityStateV4, ScopeStateV4 } from "./v4-claims.ts";
 import { requireV4, sharedNamespaceIdFor, V4RegistryError } from "./v4-codec.ts";
-import { parseSharedRegistrySourceV4, verifySharedSourceV4, type SharedV4SourceOptions } from "./v4-source.ts";
+import { parseSharedRegistrySourceV4, readVerifiedPaymentTokenDecimals, verifySharedSourceV4, type SharedV4SourceOptions } from "./v4-source.ts";
 
 export interface PolicyOptions {
   claimsDbPath: string;
@@ -85,7 +85,7 @@ export async function readOverride(v: Verified, namespaceId: Hex, label: string)
 const unknown = {
   safeBlockNumber: null, safeBlockHash: null, authorityStatus: "unknown", authorityValidUntil: null,
   authorityRevision: null, bindingRevision: null, policyRevision: null, controller: null, operator: null,
-  payee: null, paymentToken: null, issuanceEnabled: null, salesEnabled: null, royaltyBps: null, pirateFeeBps: null,
+  payee: null, paymentToken: null, paymentTokenDecimals: null, issuanceEnabled: null, salesEnabled: null, royaltyBps: null, pirateFeeBps: null,
   totalClaimLimit: null, totalClaims: null, scopeClaimLimit: null, scopeTotalClaims: null, scopeEnabled: null,
   minFreeLabelLength: null, configured: null, successor: null, lengthPrices: null, hasExtraTiers: null,
   distinctLongRenewals: null, entranceProtectionDrift: null,
@@ -102,18 +102,19 @@ export async function readOperatorPolicy(options: PolicyOptions, row: StoredTldR
       return { ...local, ...unknown, ...pin, authorityStatus: "unopened" };
     }
     const read = (name: string, ...args: Hex[]) => v.reader.read(v.source.registry, v.abi, name, [row.namespaceId, ...args]);
-    const [sale, policy, scope, successor, tiers, paymentToken, entrance] = await Promise.all([
+    const [sale, policy, scope, successor, tiers, paymentToken, paymentTokenDecimals, entrance] = await Promise.all([
       read("saleConfig") as Promise<{ operator: Address; payee: Address; pirateFeeBps: number; salesEnabled: boolean; royaltyBps: number }>,
       read("policy") as Promise<{ revision: bigint; totalClaimLimit: bigint; totalClaims: bigint; minFreeLabelLength: number; configured: boolean }>,
       read("scope", options.communityId) as Promise<ScopeStateV4>,
       read("successor"),
       read("lengthPrices") as Promise<Array<{ primaryPrice: bigint; annualRenewalPrice: bigint }>>,
       v.reader.read(v.source.registry, v.abi, "paymentToken"),
+      readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken),
       local.entranceLabel && readOverride(v, row.namespaceId, local.entranceLabel),
     ]);
     await v.finish();
     return {
-      ...local, ...pin, ...sale, paymentToken, successor,
+      ...local, ...pin, ...sale, paymentToken, paymentTokenDecimals, successor,
       authorityStatus: a.paused ? "paused" : a.validUntil <= v.checkTime() ? "expired" : "open",
       authorityValidUntil: a.validUntil, authorityRevision: a.revision, bindingRevision: a.bindingRevision,
       controller: a.controller, issuanceEnabled: a.issuanceEnabled, policyRevision: policy.revision,

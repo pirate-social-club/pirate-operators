@@ -252,9 +252,7 @@ export async function pirateNamesCommunityProxyApi(
   }
 
   // Classify supported routes strictly before forwarding anything upstream.
-  // No member gift, sell, or send route is exposed; only member reads, free claims,
-  // primary-handle selection, and operator claims-enabled switch.
-  let routeKind:
+  type ProxyRouteKind =
     | "tlds"
     | "mine"
     | "holdings"
@@ -267,25 +265,83 @@ export async function pirateNamesCommunityProxyApi(
     | "claims"
     | "claim_status"
     | "operator_claims_enabled_get"
-    | "operator_claims_enabled_post";
+    | "operator_claims_enabled_post"
+    | "operator_tlds"
+    | "operator_tld_detail"
+    | "operator_tld_records"
+    | "operator_policy"
+    | "operator_overrides"
+    | "operator_gift_recipient"
+    | "operator_write_preview"
+    | "operator_write_resume"
+    | "member_payment_quote"
+    | "member_payment_resume"
+    | "member_reminders"
+    | "auctions_list"
+    | "auctions_resume"
+    | "operator_falling_resume"
+    | "operator_falling_create"
+    | "operator_falling_cancel"
+    | "member_falling_buy"
+    | "highest_bid_auctions_list"
+    | "highest_bid_auctions_resume"
+    | "operator_highest_resume"
+    | "operator_highest_create"
+    | "operator_highest_cancel"
+    | "member_highest_bid"
+    | "member_highest_settle"
+    | "member_highest_refund_expired"
+    | "member_highest_claim_refund";
+  let routeKind: ProxyRouteKind;
   let claimRequestId: string | undefined;
   let operatorTld: string | undefined;
+  let lotId: string | undefined;
   let method: "GET" | "POST" | "PUT" | "DELETE";
+
+  const decodePathTld = (rawSegment: string): string | null => {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return null;
+    }
+    if (decoded.includes("/")) return null;
+    const normalized = decoded.trim().toLowerCase();
+    return isCanonicalTldLabel(normalized) ? normalized : null;
+  };
+
   const operatorClaimsMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/claims-enabled$/.exec(path);
+  const operatorTldDetailMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)$/.exec(path);
+  const operatorTldRecordsMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/records$/.exec(path);
+  const operatorPolicyMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/policy$/.exec(path);
+  const operatorOverridesMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/overrides$/.exec(path);
+  const operatorWritePreviewMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/write-preview$/.exec(path);
+  const operatorWriteResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/write-resume$/.exec(path);
+  const operatorFallingCreateMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/create$/.exec(path);
+  const operatorFallingCancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
+  const operatorFallingResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/resume$/.exec(path);
+  const memberFallingBuyMatch = /^\/api\/pirate-names\/member\/auctions\/([1-9][0-9]*)\/buy$/.exec(path);
+  const operatorHighestCreateMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/create$/.exec(path);
+  const operatorHighestCancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
+  const operatorHighestResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/resume$/.exec(path);
+  const memberHighestBidMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/bid$/.exec(path);
+  const memberHighestSettleMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/settle$/.exec(path);
+  const memberHighestRefundExpiredMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/refund-expired$/.exec(path);
+
   if (path === "/api/pirate-names/tlds") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "tlds";
   } else if (path === "/api/pirate-names/mine") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "mine";
   } else if (path === "/api/pirate-names/holdings") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "holdings";
   } else if (path === "/api/pirate-names/received") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "received";
   } else if (path === "/api/pirate-names/primary") {
@@ -299,49 +355,202 @@ export async function pirateNamesCommunityProxyApi(
       method = "DELETE";
       routeKind = "primary_delete";
     } else {
-      return reply({ error: "method_not_allowed" }, 405);
+      return reply({ error: "method_not_allowed" }, 405, { allow: "GET, PUT, DELETE" });
     }
   } else if (path === "/api/pirate-names/suggest") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "suggest";
   } else if (path === "/api/pirate-names/quote") {
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "quote";
   } else if (path === "/api/pirate-names/claims") {
-    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
     method = "POST";
     routeKind = "claims";
   } else if (operatorClaimsMatch) {
     if (request.method !== "GET" && request.method !== "POST") {
       return reply({ error: "method_not_allowed" }, 405, { allow: "GET, POST" });
     }
-    let rawOperatorTld: string;
-    try {
-      rawOperatorTld = decodeURIComponent(operatorClaimsMatch[1]!);
-    } catch {
-      return reply({ error: "invalid_tld" }, 400);
-    }
-    const normalizedOperatorTld = rawOperatorTld.trim().toLowerCase();
-    if (!isCanonicalTldLabel(normalizedOperatorTld)) {
-      return reply({ error: "invalid_tld" }, 400);
-    }
-    if (url.search) {
-      return reply({ error: "invalid_request" }, 400);
-    }
+    const normalizedOperatorTld = decodePathTld(operatorClaimsMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
     operatorTld = normalizedOperatorTld;
-    if (request.method === "GET") {
-      method = "GET";
-      routeKind = "operator_claims_enabled_get";
-    } else {
-      method = "POST";
-      routeKind = "operator_claims_enabled_post";
-    }
+    method = request.method === "GET" ? "GET" : "POST";
+    routeKind = request.method === "GET" ? "operator_claims_enabled_get" : "operator_claims_enabled_post";
+  } else if (path === "/api/pirate-names/operator/tlds") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "GET";
+    routeKind = "operator_tlds";
+  } else if (operatorTldDetailMatch) {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    const normalizedOperatorTld = decodePathTld(operatorTldDetailMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "GET";
+    routeKind = "operator_tld_detail";
+  } else if (operatorTldRecordsMatch) {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    const normalizedOperatorTld = decodePathTld(operatorTldRecordsMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "GET";
+    routeKind = "operator_tld_records";
+  } else if (operatorPolicyMatch) {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    const normalizedOperatorTld = decodePathTld(operatorPolicyMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "GET";
+    routeKind = "operator_policy";
+  } else if (operatorOverridesMatch) {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    const normalizedOperatorTld = decodePathTld(operatorOverridesMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "GET";
+    routeKind = "operator_overrides";
+  } else if (path === "/api/pirate-names/operator/gift-recipient") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "operator_gift_recipient";
+  } else if (operatorWritePreviewMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorWritePreviewMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_write_preview";
+  } else if (operatorWriteResumeMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorWriteResumeMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_write_resume";
+  } else if (path === "/api/pirate-names/member/payments/quote") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "member_payment_quote";
+  } else if (path === "/api/pirate-names/member/payments/resume") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "member_payment_resume";
+  } else if (path === "/api/pirate-names/member/reminders") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    method = "GET";
+    routeKind = "member_reminders";
+  } else if (path === "/api/pirate-names/auctions") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    method = "GET";
+    routeKind = "auctions_list";
+  } else if (path === "/api/pirate-names/auctions/resume") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "auctions_resume";
+  } else if (operatorFallingResumeMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorFallingResumeMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_falling_resume";
+  } else if (operatorFallingCreateMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorFallingCreateMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_falling_create";
+  } else if (operatorFallingCancelMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorFallingCancelMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    lotId = operatorFallingCancelMatch[2]!;
+    method = "POST";
+    routeKind = "operator_falling_cancel";
+  } else if (memberFallingBuyMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    lotId = memberFallingBuyMatch[1]!;
+    method = "POST";
+    routeKind = "member_falling_buy";
+  } else if (path === "/api/pirate-names/highest-bid-auctions") {
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+    method = "GET";
+    routeKind = "highest_bid_auctions_list";
+  } else if (path === "/api/pirate-names/highest-bid-auctions/resume") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "highest_bid_auctions_resume";
+  } else if (operatorHighestResumeMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorHighestResumeMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_highest_resume";
+  } else if (operatorHighestCreateMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorHighestCreateMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    method = "POST";
+    routeKind = "operator_highest_create";
+  } else if (operatorHighestCancelMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorHighestCancelMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
+    lotId = operatorHighestCancelMatch[2]!;
+    method = "POST";
+    routeKind = "operator_highest_cancel";
+  } else if (memberHighestBidMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    lotId = memberHighestBidMatch[1]!;
+    method = "POST";
+    routeKind = "member_highest_bid";
+  } else if (memberHighestSettleMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    lotId = memberHighestSettleMatch[1]!;
+    method = "POST";
+    routeKind = "member_highest_settle";
+  } else if (memberHighestRefundExpiredMatch) {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    lotId = memberHighestRefundExpiredMatch[1]!;
+    method = "POST";
+    routeKind = "member_highest_refund_expired";
+  } else if (path === "/api/pirate-names/member/highest-bid-auctions/claim-refund") {
+    if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    if (url.search) return reply({ error: "invalid_request" }, 400);
+    method = "POST";
+    routeKind = "member_highest_claim_refund";
   } else {
     const claimMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})$/.exec(path);
     if (!claimMatch) return reply({ error: "not_found" }, 404);
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405);
+    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
     method = "GET";
     routeKind = "claim_status";
     claimRequestId = claimMatch[1]!;
@@ -355,15 +564,33 @@ export async function pirateNamesCommunityProxyApi(
       ? await authenticatedWrite(request, ports.db, ports.context)
       : await accountSession(request, ports.db, ports.context, now);
 
-    // Reject client-supplied wallet query parameters explicitly on holdings/received.
+    // Reject client-supplied wallet query parameters explicitly on holdings/received/reminders/listings/overrides.
     if (
-      (routeKind === "holdings" || routeKind === "received") &&
+      (routeKind === "holdings" ||
+        routeKind === "received" ||
+        routeKind === "member_reminders" ||
+        routeKind === "auctions_list" ||
+        routeKind === "highest_bid_auctions_list" ||
+        routeKind === "operator_overrides") &&
       (url.searchParams.has("wallet") || url.searchParams.has("address") || url.searchParams.has("wallets"))
     ) {
       return reply(
         { error: "wallet_parameter_forbidden", message: "wallet addresses cannot be supplied by clients" },
         400,
       );
+    }
+    if (routeKind === "member_reminders" && url.search) {
+      return reply({ error: "invalid_request" }, 400);
+    }
+    if (routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list") {
+      for (const key of url.searchParams.keys()) {
+        if (key !== "tld") return reply({ error: "invalid_request" }, 400);
+      }
+    }
+    if (routeKind === "operator_overrides") {
+      for (const key of url.searchParams.keys()) {
+        if (key !== "limit" && key !== "cursor") return reply({ error: "invalid_request" }, 400);
+      }
     }
 
     const rawTldParam = url.searchParams.get("tld");
@@ -374,9 +601,15 @@ export async function pirateNamesCommunityProxyApi(
         return reply({ error: "invalid_tld", message: "invalid tld query parameter" }, 400);
       }
       queryTld = normalized;
+    } else if (
+      (routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list") &&
+      url.searchParams.has("tld")
+    ) {
+      return reply({ error: "invalid_tld", message: "invalid tld query parameter" }, 400);
     }
 
     let upstreamPath: string;
+    let tokenPath: string | undefined;
     if (routeKind === "tlds") {
       upstreamPath = "/api/pirate-names/tlds";
     } else if (routeKind === "mine") {
@@ -411,6 +644,68 @@ export async function pirateNamesCommunityProxyApi(
       upstreamPath = "/api/pirate-names/claims";
     } else if (routeKind === "operator_claims_enabled_get" || routeKind === "operator_claims_enabled_post") {
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/claims-enabled`;
+    } else if (routeKind === "operator_tlds") {
+      upstreamPath = "/api/pirate-names/operator/tlds";
+    } else if (routeKind === "operator_tld_detail") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}`;
+    } else if (routeKind === "operator_tld_records") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/records`;
+    } else if (routeKind === "operator_policy") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/policy`;
+    } else if (routeKind === "operator_overrides") {
+      tokenPath = `/api/pirate-names/operator/tlds/${operatorTld!}/overrides`;
+      const forwardedParams = new URLSearchParams();
+      for (const [k, v] of url.searchParams.entries()) {
+        if (k === "limit" || k === "cursor") forwardedParams.append(k, v);
+      }
+      const qs = forwardedParams.toString();
+      upstreamPath = qs ? `${tokenPath}?${qs}` : tokenPath;
+    } else if (routeKind === "operator_gift_recipient") {
+      upstreamPath = "/api/pirate-names/operator/gift-recipient";
+    } else if (routeKind === "operator_write_preview") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/write-preview`;
+    } else if (routeKind === "operator_write_resume") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/write-resume`;
+    } else if (routeKind === "member_payment_quote") {
+      upstreamPath = "/api/pirate-names/member/payments/quote";
+    } else if (routeKind === "member_payment_resume") {
+      upstreamPath = "/api/pirate-names/member/payments/resume";
+    } else if (routeKind === "member_reminders") {
+      upstreamPath = "/api/pirate-names/member/reminders";
+    } else if (routeKind === "auctions_list") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/auctions?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/auctions";
+    } else if (routeKind === "auctions_resume") {
+      upstreamPath = "/api/pirate-names/auctions/resume";
+    } else if (routeKind === "operator_falling_resume") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/resume`;
+    } else if (routeKind === "operator_falling_create") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/create`;
+    } else if (routeKind === "operator_falling_cancel") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/${lotId!}/cancel`;
+    } else if (routeKind === "member_falling_buy") {
+      upstreamPath = `/api/pirate-names/member/auctions/${lotId!}/buy`;
+    } else if (routeKind === "highest_bid_auctions_list") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/highest-bid-auctions?tld=${encodeURIComponent(queryTld)}`
+        : "/api/pirate-names/highest-bid-auctions";
+    } else if (routeKind === "highest_bid_auctions_resume") {
+      upstreamPath = "/api/pirate-names/highest-bid-auctions/resume";
+    } else if (routeKind === "operator_highest_resume") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/resume`;
+    } else if (routeKind === "operator_highest_create") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/create`;
+    } else if (routeKind === "operator_highest_cancel") {
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/${lotId!}/cancel`;
+    } else if (routeKind === "member_highest_bid") {
+      upstreamPath = `/api/pirate-names/member/highest-bid-auctions/${lotId!}/bid`;
+    } else if (routeKind === "member_highest_settle") {
+      upstreamPath = `/api/pirate-names/member/highest-bid-auctions/${lotId!}/settle`;
+    } else if (routeKind === "member_highest_refund_expired") {
+      upstreamPath = `/api/pirate-names/member/highest-bid-auctions/${lotId!}/refund-expired`;
+    } else if (routeKind === "member_highest_claim_refund") {
+      upstreamPath = "/api/pirate-names/member/highest-bid-auctions/claim-refund";
     } else {
       upstreamPath = queryTld
         ? `/api/pirate-names/claims/${claimRequestId!}?tld=${encodeURIComponent(queryTld)}`
@@ -552,6 +847,34 @@ export async function pirateNamesCommunityProxyApi(
         claimsEnabled: body.claimsEnabled,
         reviewedVersion: body.reviewedVersion,
       });
+    } else if (routeKind === "operator_gift_recipient") {
+      const body = await jsonBody(request, 1024);
+      forwardBody = JSON.stringify(body);
+    } else if (
+      routeKind === "operator_write_preview" ||
+      routeKind === "operator_write_resume" ||
+      routeKind === "member_payment_quote" ||
+      routeKind === "member_payment_resume"
+    ) {
+      const body = await jsonBody(request, 16_384);
+      forwardBody = JSON.stringify(body);
+    } else if (
+      routeKind === "auctions_resume" ||
+      routeKind === "operator_falling_resume" ||
+      routeKind === "operator_falling_create" ||
+      routeKind === "operator_falling_cancel" ||
+      routeKind === "member_falling_buy" ||
+      routeKind === "highest_bid_auctions_resume" ||
+      routeKind === "operator_highest_resume" ||
+      routeKind === "operator_highest_create" ||
+      routeKind === "operator_highest_cancel" ||
+      routeKind === "member_highest_bid" ||
+      routeKind === "member_highest_settle" ||
+      routeKind === "member_highest_refund_expired" ||
+      routeKind === "member_highest_claim_refund"
+    ) {
+      const body = await jsonBody(request, 32_768);
+      forwardBody = JSON.stringify(body);
     }
 
     let signingKey: CryptoKey;
@@ -571,7 +894,23 @@ export async function pirateNamesCommunityProxyApi(
 
     const iat = Math.floor(now / 1000);
     const isOperatorRoute =
-      routeKind === "operator_claims_enabled_get" || routeKind === "operator_claims_enabled_post";
+      routeKind === "operator_claims_enabled_get" ||
+      routeKind === "operator_claims_enabled_post" ||
+      routeKind === "operator_tlds" ||
+      routeKind === "operator_tld_detail" ||
+      routeKind === "operator_tld_records" ||
+      routeKind === "operator_policy" ||
+      routeKind === "operator_overrides" ||
+      routeKind === "operator_gift_recipient" ||
+      routeKind === "operator_write_preview" ||
+      routeKind === "operator_write_resume" ||
+      routeKind === "operator_falling_resume" ||
+      routeKind === "operator_falling_create" ||
+      routeKind === "operator_falling_cancel" ||
+      routeKind === "operator_highest_resume" ||
+      routeKind === "operator_highest_create" ||
+      routeKind === "operator_highest_cancel";
+    const signedOperatorPath = tokenPath ?? upstreamPath;
     let token: string;
     if (isOperatorRoute) {
       // Fail closed at the community edge unless live operator authority is proven.
@@ -609,7 +948,7 @@ export async function pirateNamesCommunityProxyApi(
             role: "tld_delegate",
             delegatedTlds: delegated,
             method,
-            path: upstreamPath,
+            path: signedOperatorPath,
             csrfVerified: isWrite,
             iat,
             exp: iat + config.operatorTokenLifetimeSeconds,
@@ -628,7 +967,7 @@ export async function pirateNamesCommunityProxyApi(
             bindingId: session.binding_id,
             role: "community_admin",
             method,
-            path: upstreamPath,
+            path: signedOperatorPath,
             csrfVerified: isWrite,
             iat,
             exp: iat + config.operatorTokenLifetimeSeconds,
@@ -661,7 +1000,7 @@ export async function pirateNamesCommunityProxyApi(
       authorization: `Bearer ${token}`,
       ...(forwardBody !== undefined ? { "content-type": "application/json" } : {}),
     };
-    if (isOperatorRoute && method === "POST") {
+    if (method === "POST") {
       const originHeader = request.headers.get("origin");
       if (originHeader !== null) upstreamHeaders.origin = originHeader;
       const secFetchSite = request.headers.get("sec-fetch-site");

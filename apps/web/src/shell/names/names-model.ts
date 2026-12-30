@@ -9,6 +9,8 @@ export interface NamePrice {
   readonly after?: string;
   /** Nobody can get a name of this length. */
   readonly off?: boolean;
+  /** Set outside this app in a way one price can't say. Only ever shown. */
+  readonly varies?: boolean;
 }
 
 /** Prices by length: index 0 is 8 or more characters, index 7 is one character. */
@@ -23,18 +25,20 @@ export const LENGTHS = [
 /** A percentage from 0 to 100. */
 export const isPercent = (text: string): boolean => /^\d{1,3}(\.\d+)?$/u.test(text.trim()) && Number(text) <= 100;
 
-const amount = (price: string): number | null => {
+/** A price as a whole number, exact to 36 decimals: $USDm has 18, too many for a JavaScript number. */
+const amount = (price: string): bigint | null => {
   const text = price.trim().replaceAll(",", "");
-  if (/^free$/iu.test(text)) return 0;
-  return /^\d+(\.\d+)?$/u.test(text) ? Number(text) : null;
+  if (/^free$/iu.test(text)) return 0n;
+  const [, whole, part = ""] = /^(\d+)(?:\.(\d{1,36}))?$/u.exec(text) ?? [];
+  return whole === undefined ? null : BigInt(whole + part.padEnd(36, "0"));
 };
 
 /** Costs nothing, written as 0 or as Free. */
-export const isFree = (price: string): boolean => amount(price) === 0;
+export const isFree = (price: string): boolean => amount(price) === 0n;
 
-/** A dollar sign goes before a number, and 0 is Free. */
+/** A dollar sign goes before a number, 0 is Free, and 7.5 is $7.50. */
 export const dollars = (price: string): string =>
-  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${price.trim()}`;
+  isFree(price) ? nameText("free") : amount(price) === null ? price.trim() : `$${price.trim().replace(/\.\d$/u, "$&0")}`;
 
 /** What a name costs, in one line. */
 export const yearly = (first: string, after: string): string => {
@@ -45,17 +49,17 @@ export const yearly = (first: string, after: string): string => {
 /** Under a price in a list, only when later years cost something else. */
 export const thenPrice = (price: NamePrice): string | undefined =>
   price.off || price.after === undefined || amount(price.after) === amount(price.first) ? undefined
-    : `then ${amount(price.after) === 0 ? "free" : dollars(price.after)}`;
+    : `then ${amount(price.after) === 0n ? "free" : dollars(price.after)}`;
 
 /** Whether one price can be kept. Only names of 8 or more characters can be free. */
 export const complete = (price: NamePrice, canBeFree: boolean): boolean =>
-  Boolean(price.off) || (amount(price.first) !== null && (canBeFree || amount(price.first)! > 0)
+  Boolean(price.off) || (amount(price.first) !== null && (canBeFree || amount(price.first)! > 0n)
     && (price.after === undefined || amount(price.after) !== null));
 
 /** The first price that can't be saved. The contract refuses a shorter name that
  * costs less than a longer one; a length that is off is skipped. */
 export function priceProblem(prices: LengthPrices): { index: number; line: string } | null {
-  let most = 0;
+  let most = 0n;
   let shown = "";
   for (const [index, price] of prices.entries()) {
     if (price.off) continue;
@@ -70,6 +74,7 @@ export function priceProblem(prices: LengthPrices): { index: number; line: strin
 
 /** Such as "Free–$500". */
 export function priceRange(prices: LengthPrices): string {
+  if (prices.some((price) => price.varies)) return "Varies";
   const known = prices.filter((price) => !price.off);
   if (!known.length) return "Off";
   const [first, last] = [dollars(known[0]!.first), dollars(known.at(-1)!.first)];
