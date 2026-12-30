@@ -3449,14 +3449,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(host1, /^Save$/u).click();
     await settle();
-    // Unmount while wallet is open, then resolve with hash -> 409 marks conflict: true.
+    // Unmount while wallet is open, then resolve with hash (WITHOUT deleting current record!) -> 409 marks conflict: true & clears current record!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    storage.removeItem(writeStorageKey("harbor"));
     resolveUnmountWallet({ status: "sent", transactionHash: TX_HASH_1 });
     await settle(40);
     expect(resumeCalls).toBe(1);
+    expect(storage.getItem(writeStorageKey("harbor"))).toBeNull();
     expect(storage.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
 
     // B. Remount / reload -> MUST surface `unsure` with ZERO automatic write-resume replay!
@@ -3585,7 +3585,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
               safeBlockNumber: "100",
               safeBlockHash: BLOCK_HASH,
             },
-            changes: { premiums: [{ label: "gold", price: E18("50") }] },
+            changes: {
+              premiums: [{ label: "gold", price: { primaryPrice: E18("50"), annualRenewalPrice: E18("50") } }],
+            },
           },
         }),
       ),
@@ -3616,11 +3618,23 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t check for updates");
     expect(previewCalls).toBe(0);
 
-    // 3. Third calm poll gets BOTH policy 101 + overrides 101 -> alert clears, Save again enables, replacement body uses block 101!
+    // 3. Third calm poll gets BOTH policy 101 + overrides 101 -> alert clears, Save again enables!
     await vi.advanceTimersByTimeAsync(200);
     await settle(40);
     expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     expect(document.body.querySelector('[role="alert"]')).toBeNull();
+
+    // 4. R6 Rule 3: Manual Check again fails overrides 503 -> MUST invalidate cached review (disable Save again!) and resume bounded polling!
+    failOverridesNext = true;
+    findButtonByText(document.body, /^Check again$/u).click();
+    await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t check for updates");
+
+    // Bounded poll recovers on next tick -> Save again enables again, replacement body uses block 101!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(40);
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(false);
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(60);
     expect(previewCalls).toBe(1);
@@ -3753,6 +3767,104 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain("att-tabB-live");
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain(tabBHash);
     expect(sharedStorage.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+
+    // C. R6 Rule 2: Conflict-only tab pressing Save again at block 102 MUST NOT overwrite Tab 1's unresolved null attempt at 101!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const sharedStorageC = createMemoryWriteStorage();
+    sharedStorageC.setItem(
+      writeDeliveryQueueKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-conflict-old",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          transactionHash: TX_HASH_1,
+          conflict: true,
+          request: makeStoredAttempt().request,
+        },
+      ] satisfies OperatorPendingHashDelivery[]),
+    );
+    let previewCallsC = 0;
+    const fetchConflictAgain = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: "102", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewCallsC += 1;
+        return jsonResponse(makeReady({ planId: tabBPlan }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostConflictAgain = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchConflictAgain }),
+      wallet: makeWallet().wallet,
+      writeStorage: sharedStorageC,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostConflictAgain, /Saving…/u).click();
+    await settle(40);
+    // Tab 1 leaves an unresolved null-hash attempt at block 101 in shared storage!
+    sharedStorageC.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify(
+        makeStoredAttempt({
+          attemptId: "att-tab1-unresolved-101",
+          planId: tabBPlan,
+          checkedBlockNumber: "101",
+          transactionHash: null,
+        }),
+      ),
+    );
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(40);
+    expect(previewCallsC).toBe(0);
+    expect(sharedStorageC.getItem(writeStorageKey("harbor"))).toContain("att-tab1-unresolved-101");
+
+    // D. R6 Rule 2: Replacement preview returning `noop` clears supersededAttemptId so a later unrelated save works!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageNoop = createMemoryWriteStorage();
+    storageNoop.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify(makeStoredAttempt({ attemptId: "att-superseded-noop", transactionHash: null })),
+    );
+    const fetchNoop = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        return jsonResponse({ status: "noop", planId: tabBPlan, completed: 0, effects: [], confirmed: [] });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostNoop = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchNoop }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageNoop,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostNoop, /Saving…/u).click();
+    await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(40);
+    expect(document.body.textContent).toContain("Saved");
+    expect(storageNoop.getItem(writeStorageKey("harbor"))).toBeNull();
     vi.useRealTimers();
   });
 
@@ -3857,6 +3969,68 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await vi.advanceTimersByTimeAsync(74_000);
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
+
+    // C. R6 Rule 1: Real adapter final eth_accounts read held past 2m after a 110s switch -> NEVER calls eth_sendTransaction and releases lock!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let monoMsC = 20_000;
+    let chainHexC = "0x1";
+    let innerAccountCallsC = 0;
+    let sendTxCountC = 0;
+    let resolveInnerAccountsC!: (accounts: string[]) => void;
+    let resolveSwitchC!: () => void;
+    const lockC = createMemoryWriteLock();
+    const adapterC = createEip1193OperatorWallet({
+      request: async ({ method }) => {
+        if (method === "eth_accounts") {
+          innerAccountCallsC += 1;
+          // 1st: outer before switch; 2nd: post-switch check; 3rd: outer after refresh; 4th: adapter's own pre-send check!
+          if (innerAccountCallsC === 4) {
+            return new Promise<string[]>((resolve) => { resolveInnerAccountsC = resolve; });
+          }
+          return [OPERATOR_ADDR];
+        }
+        if (method === "eth_chainId") return chainHexC;
+        if (method === "wallet_switchEthereumChain") {
+          return new Promise<void>((resolve) => { resolveSwitchC = resolve; });
+        }
+        if (method === "eth_sendTransaction") {
+          sendTxCountC += 1;
+          return TX_HASH_1;
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+    const hostC = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchR5_3 }),
+      wallet: adapterC,
+      monotonicNowMs: () => monoMsC,
+      writeStorage: createMemoryWriteStorage(),
+      writeLock: lockC,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostC.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostC, /^Save$/u).click();
+    await settle();
+    // Switch succeeds at 110s; refreshed ready finishes; adapter's own eth_accounts is held past 120s!
+    monoMsC += 110_000;
+    await vi.advanceTimersByTimeAsync(110_000);
+    chainHexC = "0x18c7";
+    resolveSwitchC();
+    await settle(40);
+    // Cross 120s while adapter's own eth_accounts is STILL pending -> unsure + lock released!
+    monoMsC += 11_000;
+    await vi.advanceTimersByTimeAsync(11_000);
+    await settle();
+    expect(document.body.textContent).toContain("Not confirmed yet");
+    expect(await lockC.isHeld(writeStorageKey("harbor"))).toBe(false);
+    // Adapter's eth_accounts finally resolves at 121s -> MUST NOT call eth_sendTransaction!
+    resolveInnerAccountsC([OPERATOR_ADDR]);
+    await settle(40);
+    expect(sendTxCountC).toBe(0);
+    expect(await lockC.isHeld(writeStorageKey("harbor"))).toBe(false);
     vi.useRealTimers();
   });
 
@@ -3994,16 +4168,15 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     findButtonByText(hostC, /^Save$/u).click();
     await settle();
-    // Unmount -> wallet resolves -> first post-unmount delivery fails offline and schedules 500ms retry timer!
+    // Unmount -> wallet resolves (WITHOUT manually deleting current record!) -> first post-unmount delivery fails offline and schedules 500ms retry timer!
     for (const d of disposers) d();
     disposers = [];
     document.body.replaceChildren();
-    storageTimer.removeItem(writeStorageKey("harbor"));
     resolveWalletC({ status: "sent", transactionHash: TX_HASH_1 });
     await settle(40);
     expect(resumeCountC).toBe(1);
 
-    // Remount BEFORE the 500ms timer fires -> new worker delivers and gets 409 (marks conflict: true)!
+    // Remount BEFORE the 500ms timer fires -> new worker delivers and gets 409 (marks conflict: true & clears current record)!
     await mountPage({
       client: createOperatorNamesClient({ fetch: fetchTimer }),
       wallet: makeWallet().wallet,
@@ -4012,13 +4185,14 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       initialView: { page: "tld", tld: "harbor" },
     });
     await settle(40);
-    expect(resumeCountC).toBe(2);
+    expect(storageTimer.getItem(writeStorageKey("harbor"))).toBeNull();
     expect(storageTimer.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
+    const callsAfterConflict = resumeCountC;
 
-    // Old post-unmount 500ms timer fires -> re-checks pending list -> ZERO third request!
+    // Old post-unmount 500ms timer fires -> re-checks pending list -> ZERO extra replay!
     await vi.advanceTimersByTimeAsync(1_000);
     await settle(40);
-    expect(resumeCountC).toBe(2);
+    expect(resumeCountC).toBe(callsAfterConflict);
     vi.useRealTimers();
   });
 

@@ -1268,8 +1268,12 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
                 client.getAllOverrides(wireTld),
               ]);
               if (
-                (policyResult.status === "rejected" && isForbiddenError(policyResult.reason)) ||
-                (overridesResult.status === "rejected" && isForbiddenError(overridesResult.reason))
+                (policyResult.status === "rejected" &&
+                  policyResult.reason instanceof OperatorNamesError &&
+                  policyResult.reason.status === 403) ||
+                (overridesResult.status === "rejected" &&
+                  overridesResult.reason instanceof OperatorNamesError &&
+                  overridesResult.reason.status === 403)
               ) {
                 enterForbidden();
                 writeController?.enterForbidden();
@@ -1278,7 +1282,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               const policy = policyResult.status === "fulfilled" ? policyResult.value : null;
               const overrides = overridesResult.status === "fulfilled" ? overridesResult.value : null;
               const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
-              if (policy && !policy.retired && currentView.page !== "list" && currentView.tld === wireTld) {
+              // Use the same policy validation as initial load so an unknown/null policy never erases a live draft!
+              const isValidPolicy =
+                policy !== null &&
+                !policy.retired &&
+                policy.authorityStatus !== "unknown" &&
+                mapOperatorPolicyToScreen(policy) !== null;
+              if (isValidPolicy && currentView.page !== "list" && currentView.tld === wireTld) {
                 const policyChanged =
                   !appliedPolicy ||
                   appliedPolicy.tld !== wireTld ||

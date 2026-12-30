@@ -14,9 +14,13 @@ export interface OperatorWalletSendOptions {
   readonly signal?: AbortSignal;
   /** Rechecked immediately before invoking eth_sendTransaction after wallet state reads. */
   readonly canStillPrompt?: () => boolean;
+  /** Invoked synchronously immediately before eth_sendTransaction is issued to the provider. */
+  readonly onBeforeSendTransaction?: () => void;
 }
 
 export interface OperatorWalletSigner {
+  /** True when sendCall invokes options.onBeforeSendTransaction at the exact eth_sendTransaction boundary. */
+  readonly reportsSendBoundary?: boolean;
   getAccount(signal?: AbortSignal): Promise<string | null>;
   getChainId(signal?: AbortSignal): Promise<number | null>;
   switchChain?(chainId: number, signal?: AbortSignal): Promise<void>;
@@ -73,6 +77,7 @@ function parseHexChainId(value: unknown): number | null {
 /** Wrap a standard EIP-1193 provider as an OperatorWalletSigner. */
 export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): OperatorWalletSigner {
   return {
+    reportsSendBoundary: true,
     async getAccount() {
       const accounts = await provider.request({ method: "eth_accounts" });
       if (!Array.isArray(accounts) || typeof accounts[0] !== "string" || !ADDRESS_RE.test(accounts[0])) {
@@ -120,6 +125,7 @@ export function createEip1193OperatorWallet(provider: Eip1193ProviderLike): Oper
       if (options?.canStillPrompt && !options.canStillPrompt()) {
         return { status: "cancelled" };
       }
+      options?.onBeforeSendTransaction?.();
       try {
         const result = await provider.request({
           method: "eth_sendTransaction",

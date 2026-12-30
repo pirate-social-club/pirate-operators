@@ -437,7 +437,9 @@ interface TldSaveSession {
   sheetOpen: boolean;
   planId: string | null;
   activeAttemptId: string | null;
-  /** Non-null only for a restored conflict-only view so it can clear ONLY its own delivery entry (Finding 2). */
+  /** Exact ID of the superseded null-hash attempt, kept until replacement has a final outcome. */
+  supersededAttemptId: string | null;
+  /** Non-null only for a restored conflict-only view so it can clear ONLY its own delivery entry. */
   conflictDeliveryId: string | null;
   /** Plan ID that Save again must NOT reuse (Rule 4). */
   supersededPlanId: string | null;
@@ -484,6 +486,7 @@ export class OperatorWriteController {
   private readonly memoryDeliveries: Map<string, OperatorPendingHashDelivery>;
   private readonly deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly deliveryAttempts = new Map<string, number>();
+  private readonly drainingTlds = new Set<string>();
   private nextRunId = 0;
   private nextAttemptSeq = 0;
   private disposed = false;
@@ -604,8 +607,22 @@ export class OperatorWriteController {
     }
     const current = this.readCurrentAttempt(tld);
     if (current) {
+      const matchingDelivery = deliveries.find((d) => d.attemptId === current.attemptId);
+      if (matchingDelivery?.conflict) {
+        this.removeCurrentAttempt(tld, current.attemptId);
+        this.adoptConflictDelivery(matchingDelivery, { openSheet: false });
+        return;
+      }
       if (current.transactionHash !== null) {
         this.adoptCurrentAttempt(current, { openSheet: false, phase: "saving" });
+        return;
+      }
+      if (matchingDelivery && !matchingDelivery.conflict) {
+        this.reconcileCurrentAttemptHash(tld, current.attemptId, matchingDelivery.transactionHash);
+        this.adoptCurrentAttempt(
+          { ...current, transactionHash: matchingDelivery.transactionHash },
+          { openSheet: false, phase: "saving" },
+        );
         return;
       }
       void this.restoreNullHashAttempt(tld, current);
@@ -703,6 +720,7 @@ export class OperatorWriteController {
     }
 
     const expectedAttemptId = s.activeAttemptId;
+    const expectedSupersededId = action.kind === "again" ? (expectedAttemptId ?? s.supersededAttemptId) : s.supersededAttemptId;
     const againReview = action.kind === "again" ? s.newerReviewForAgain : null;
     const uncertainReq = s.initialRequest;
     const uncertainPlanId = s.planId;
@@ -716,6 +734,7 @@ export class OperatorWriteController {
     s.sheetOpen = true;
     s.phase = "preparing";
     if (action.kind === "again") {
+      s.supersededAttemptId = expectedSupersededId;
       s.newerReviewForAgain = null;
       s.unsureStepIndex = null;
       s.pendingHash = null;
@@ -740,26 +759,45 @@ export class OperatorWriteController {
         newlyAcquiredLock = true;
       }
 
-      // First step under the lock: read storage and reconcile (Rule 2 & Findings 1/2).
+      // First step under the lock: read storage & delivery evidence and reconcile (Rule 2).
       const stored = this.readCurrentAttempt(tld);
       if (stored) {
+        const matchingDelivery = this.readDeliveries(tld).find((d) => d.attemptId === stored.attemptId);
+        if (matchingDelivery?.conflict) {
+          this.removeCurrentAttempt(tld, stored.attemptId);
+          this.releaseSaveLock(s);
+          this.adoptConflictDelivery(matchingDelivery, { openSheet: true });
+          return;
+        }
         if (stored.transactionHash !== null) {
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "saving", keepReleaseLock: s.releaseLock });
+          return;
+        }
+        if (matchingDelivery && !matchingDelivery.conflict) {
+          this.reconcileCurrentAttemptHash(tld, stored.attemptId, matchingDelivery.transactionHash);
+          this.adoptCurrentAttempt(
+            { ...stored, transactionHash: matchingDelivery.transactionHash },
+            { openSheet: true, phase: "saving", keepReleaseLock: s.releaseLock },
+          );
           return;
         }
         if (action.kind !== "again") {
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: s.releaseLock });
           return;
         }
-        if (newlyAcquiredLock && expectedAttemptId !== null && stored.attemptId !== expectedAttemptId) {
+        // Conflict-only tab (expectedSupersededId === null) NEVER replaces another tab's unresolved attempt!
+        if (expectedSupersededId === null || (newlyAcquiredLock && stored.attemptId !== expectedSupersededId)) {
           this.adoptCurrentAttempt(stored, { openSheet: true, phase: "unsure", keepReleaseLock: s.releaseLock });
           return;
         }
         if (againReview) {
           if (!sameBinding(againReview, stored.request.review)) {
+            const conflictId = s.conflictDeliveryId;
             this.newRun(s);
             this.removeCurrentAttempt(tld, stored.attemptId);
-            this.clearConflictDeliveries(tld);
+            if (conflictId !== null) this.removeDelivery(tld, conflictId);
+            s.conflictDeliveryId = null;
+            s.supersededAttemptId = null;
             this.releaseSaveLock(s);
             s.phase = "changed";
             this.callbacks.onStateChange();
@@ -884,6 +922,7 @@ export class OperatorWriteController {
       sheetOpen: true,
       planId: null,
       activeAttemptId: null,
+      supersededAttemptId: null,
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
@@ -971,15 +1010,17 @@ export class OperatorWriteController {
     }
   }
 
-  /** Reconcile a matching null-hash current attempt with its returned hash without ever touching another attempt. */
+  /** Reconcile a matching null-hash current attempt with its returned hash without ever touching another attempt.
+   * Returns true if no matching null record exists or the hash is now durably written; false if storage failed. */
   private reconcileCurrentAttemptHash(
     tld: string,
     expectedAttemptId: string,
     transactionHash: string,
-  ): void {
+  ): boolean {
     const current = this.readCurrentAttempt(tld);
-    if (!current || current.attemptId !== expectedAttemptId || current.transactionHash !== null) return;
-    this.writeCurrentAttemptDurable({ ...current, transactionHash });
+    if (!current || current.attemptId !== expectedAttemptId) return true;
+    if (current.transactionHash !== null) return true;
+    return this.writeCurrentAttemptDurable({ ...current, transactionHash });
   }
 
   private readDeliveries(tld: string): OperatorPendingHashDelivery[] {
@@ -1037,18 +1078,33 @@ export class OperatorWriteController {
     if (next.length !== list.length) this.saveDeliveries(tld, next);
   }
 
-  private clearConflictDeliveries(tld: string): void {
-    const list = this.readDeliveries(tld);
-    const next = list.filter((d) => !d.conflict);
-    for (const d of list) {
-      if (d.conflict) this.memoryDeliveries.delete(d.attemptId);
+  /** Single reconciliation path across mounted, late, and restored delivery responses (Review 6 Rule 2). */
+  private reconcileDeliveryOutcome(
+    item: OperatorPendingHashDelivery,
+    outcome: "complete" | "noop" | "receipt_unconfirmed" | "step_advanced" | "conflict",
+  ): void {
+    if (outcome === "conflict") {
+      this.enqueueDelivery({ ...item, conflict: true }, { drain: false });
+      this.removeCurrentAttempt(item.tld, item.attemptId);
+      return;
     }
-    if (next.length !== list.length) this.saveDeliveries(tld, next);
+    if (outcome === "receipt_unconfirmed") {
+      const savedToCurrent = this.reconcileCurrentAttemptHash(
+        item.tld,
+        item.attemptId,
+        item.transactionHash,
+      );
+      if (savedToCurrent) {
+        this.removeDelivery(item.tld, item.attemptId);
+      }
+      return;
+    }
+    // "complete" | "noop" | "step_advanced"
+    this.removeCurrentAttempt(item.tld, item.attemptId);
+    this.removeDelivery(item.tld, item.attemptId);
   }
 
-  /** Shared delivery response handler decoupled from page lifecycle (Finding 6).
-   * Always checks that the exact entry is still pending before sending, and never discards
-   * durable 200/409 outcomes just because the page unmounted mid-flight. */
+  /** Shared delivery response handler decoupled from page lifecycle. */
   private async deliverOneEntry(item: OperatorPendingHashDelivery): Promise<"done" | "conflict" | "retry"> {
     if (this.forbidden) return "done";
     const stillPending = this.readDeliveries(item.tld).find(
@@ -1063,38 +1119,33 @@ export class OperatorWriteController {
       });
       if (this.forbidden) return "done";
       if (res.status === "conflict") {
-        const conflictEntry: OperatorPendingHashDelivery = { ...stillPending, conflict: true };
-        this.enqueueDelivery(conflictEntry, { drain: false });
+        this.reconcileDeliveryOutcome(stillPending, "conflict");
         if (!this.disposed) {
           const active = this.sessions.get(item.tld);
           if (active && active.activeAttemptId === item.attemptId) {
             this.clearTimers(active);
             active.pendingHash = null;
             active.walletDeadlineMonoMs = null;
+            active.conflictDeliveryId = item.attemptId;
             this.enterUnsure(active, active.run);
           } else if (!active) {
-            this.adoptConflictDelivery(conflictEntry, { openSheet: false });
+            this.adoptConflictDelivery({ ...stillPending, conflict: true }, { openSheet: false });
           }
         }
         return "conflict";
       }
-      const isAcknowledgedWaiting =
-        res.status === "waiting" &&
-        res.httpStatus !== 503 &&
-        res.reason === "receipt_unconfirmed";
-      if (
-        res.status === "complete" ||
-        res.status === "noop" ||
-        isAcknowledgedWaiting ||
-        (res.status === "ready" && res.completed > stillPending.stepIndex)
-      ) {
-        if (isAcknowledgedWaiting) {
-          // Ensure a matching null-hash current record keeps the acknowledged hash before retiring delivery!
-          this.reconcileCurrentAttemptHash(item.tld, item.attemptId, stillPending.transactionHash);
-        } else if (res.status === "complete" || res.status === "noop") {
-          this.removeCurrentAttempt(item.tld, item.attemptId);
-        }
-        this.removeDelivery(item.tld, item.attemptId);
+      if (res.status === "complete" || res.status === "noop") {
+        this.reconcileDeliveryOutcome(stillPending, res.status);
+        this.deliveryAttempts.delete(item.tld);
+        return "done";
+      }
+      if (res.status === "waiting" && res.httpStatus !== 503 && res.reason === "receipt_unconfirmed") {
+        this.reconcileDeliveryOutcome(stillPending, "receipt_unconfirmed");
+        this.deliveryAttempts.delete(item.tld);
+        return "done";
+      }
+      if (res.status === "ready" && res.completed > stillPending.stepIndex) {
+        this.reconcileDeliveryOutcome(stillPending, "step_advanced");
         this.deliveryAttempts.delete(item.tld);
         return "done";
       }
@@ -1108,10 +1159,9 @@ export class OperatorWriteController {
         return "done";
       }
       if (error instanceof OperatorNamesError && error.status === 409) {
-        const conflictEntry: OperatorPendingHashDelivery = { ...stillPending, conflict: true };
-        this.enqueueDelivery(conflictEntry, { drain: false });
+        this.reconcileDeliveryOutcome(stillPending, "conflict");
         if (!this.disposed && !this.sessions.get(item.tld)) {
-          this.adoptConflictDelivery(conflictEntry, { openSheet: false });
+          this.adoptConflictDelivery({ ...stillPending, conflict: true }, { openSheet: false });
         }
         return "conflict";
       }
@@ -1130,15 +1180,19 @@ export class OperatorWriteController {
   }
 
   private async drainDeliveries(tld: string): Promise<void> {
-    if (this.disposed || this.forbidden) return;
+    if (this.disposed || this.forbidden || this.drainingTlds.has(tld)) return;
     const pending = this.readDeliveries(tld).filter((d) => !d.conflict);
     if (pending.length === 0) return;
-
+    this.drainingTlds.add(tld);
     let needsRetry = false;
-    for (const item of pending) {
-      if (this.disposed || this.forbidden) return;
-      const outcome = await this.deliverOneEntry(item);
-      if (outcome === "retry") needsRetry = true;
+    try {
+      for (const item of pending) {
+        if (this.disposed || this.forbidden) return;
+        const outcome = await this.deliverOneEntry(item);
+        if (outcome === "retry") needsRetry = true;
+      }
+    } finally {
+      this.drainingTlds.delete(tld);
     }
 
     if (needsRetry && !this.disposed && !this.forbidden) {
@@ -1198,6 +1252,7 @@ export class OperatorWriteController {
       sheetOpen: opts.openSheet,
       planId: record.planId,
       activeAttemptId: record.attemptId,
+      supersededAttemptId: null,
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
@@ -1269,6 +1324,7 @@ export class OperatorWriteController {
 
   private async pollUnsureSnapshot(s: TldSaveSession, run: SaveRun, attempt: number): Promise<void> {
     const checkedAttemptId = s.activeAttemptId;
+    const checkedSupersededId = s.supersededAttemptId;
     const checkedConflictId = s.conflictDeliveryId;
     const isSameUnsureOwner = () =>
       this.isActiveRun(s, run) &&
@@ -1299,6 +1355,7 @@ export class OperatorWriteController {
         return;
       }
       if (!isSameUnsureOwner()) return;
+      s.newerReviewForAgain = null;
       s.snapshotReadFailed = true;
       this.callbacks.onStateChange();
       scheduleNext();
@@ -1311,10 +1368,13 @@ export class OperatorWriteController {
       this.newRun(s);
       this.clearTimers(s);
       if (checkedAttemptId !== null) this.removeCurrentAttempt(s.tld, checkedAttemptId);
+      if (checkedSupersededId !== null) this.removeCurrentAttempt(s.tld, checkedSupersededId);
       if (checkedConflictId !== null) this.removeDelivery(s.tld, checkedConflictId);
+      s.supersededAttemptId = null;
       s.conflictDeliveryId = null;
       this.releaseSaveLock(s);
       s.walletDeadlineMonoMs = null;
+      s.newerReviewForAgain = null;
       s.snapshotReadFailed = false;
       s.phase = "changed";
       this.callbacks.onStateChange();
@@ -1328,11 +1388,13 @@ export class OperatorWriteController {
       return;
     }
     if (check.status === "incomplete") {
+      s.newerReviewForAgain = null;
       s.snapshotReadFailed = true;
       this.callbacks.onStateChange();
       scheduleNext();
       return;
     }
+    s.newerReviewForAgain = null;
     if (s.snapshotReadFailed) {
       s.snapshotReadFailed = false;
       this.callbacks.onStateChange();
@@ -1366,12 +1428,21 @@ export class OperatorWriteController {
     run: SaveRun,
     checkedAttemptId: string | null,
   ): Promise<void> {
+    const checkedSupersededId = s.supersededAttemptId;
     const checkedConflictId = s.conflictDeliveryId;
     const isSameUnsureOwner = () =>
       this.isActiveRun(s, run) &&
       s.activeAttemptId === checkedAttemptId &&
       s.phase === "unsure" &&
       s.pendingHash === null;
+
+    const restartBoundedPoll = () => {
+      if (!isSameUnsureOwner() || !s.sheetOpen || s.unsureSnapshotTimer !== undefined) return;
+      s.unsureSnapshotTimer = setTimeout(() => {
+        s.unsureSnapshotTimer = undefined;
+        void this.pollUnsureSnapshot(s, run, 1);
+      }, this.pollBaseMs);
+    };
 
     if (!isSameUnsureOwner()) return;
     if (s.planId) {
@@ -1407,7 +1478,9 @@ export class OperatorWriteController {
           this.newRun(s);
           this.clearTimers(s);
           if (checkedAttemptId !== null) this.removeCurrentAttempt(s.tld, checkedAttemptId);
+          if (checkedSupersededId !== null) this.removeCurrentAttempt(s.tld, checkedSupersededId);
           if (checkedConflictId !== null) this.removeDelivery(s.tld, checkedConflictId);
+          s.supersededAttemptId = null;
           s.conflictDeliveryId = null;
           this.releaseSaveLock(s);
           s.pendingHash = null;
@@ -1423,16 +1496,33 @@ export class OperatorWriteController {
           return;
         }
         const check = validateReplacementSnapshot(s.initialRequest, fresh, s.stepCheckedBlock);
+        if (check.status === "binding_changed") {
+          this.newRun(s);
+          this.clearTimers(s);
+          if (checkedAttemptId !== null) this.removeCurrentAttempt(s.tld, checkedAttemptId);
+          if (checkedSupersededId !== null) this.removeCurrentAttempt(s.tld, checkedSupersededId);
+          if (checkedConflictId !== null) this.removeDelivery(s.tld, checkedConflictId);
+          s.supersededAttemptId = null;
+          s.conflictDeliveryId = null;
+          this.releaseSaveLock(s);
+          s.walletDeadlineMonoMs = null;
+          s.newerReviewForAgain = null;
+          s.snapshotReadFailed = false;
+          s.phase = "changed";
+          this.callbacks.onStateChange();
+          this.callbacks.onSaveConflict(s.tld);
+          return;
+        }
         if (check.status === "eligible") {
           s.newerReviewForAgain = check.review;
           s.snapshotReadFailed = false;
           this.callbacks.onStateChange();
-        } else if (check.status === "incomplete") {
-          s.snapshotReadFailed = true;
+        } else {
+          // Rule 3: invalidate cached review on incomplete or not-newer read and resume bounded polling!
+          s.newerReviewForAgain = null;
+          s.snapshotReadFailed = check.status === "incomplete";
           this.callbacks.onStateChange();
-        } else if (s.snapshotReadFailed) {
-          s.snapshotReadFailed = false;
-          this.callbacks.onStateChange();
+          restartBoundedPoll();
         }
       } catch (error: unknown) {
         if (error instanceof OperatorNamesError && error.status === 403) {
@@ -1441,18 +1531,19 @@ export class OperatorWriteController {
           return;
         }
         if (!isSameUnsureOwner()) return;
+        s.newerReviewForAgain = null;
         s.snapshotReadFailed = true;
         this.callbacks.onStateChange();
+        restartBoundedPoll();
       }
     }
   }
 
   // --- Timers & C2 network calls ---
 
-  /** Findings 3 & 7: Single non-resetting monotonic 2m deadline per prompt.
-   * If 2m elapses BEFORE `eth_sendTransaction` was invoked (stalled account/chain/switch),
-   * immediately invalidate the pre-send run & release the lock so a late switch/account answer
-   * can never prompt a send, enter infinite Saving, or strand the lock. */
+  /** Findings 3 & 7 & R6 Rule 1: Single non-resetting monotonic 2m deadline per prompt.
+   * If 2m elapses BEFORE `eth_sendTransaction` was actually issued (`!s.hasInvokedSendTransaction`),
+   * immediately invalidate the pre-send run, remove any pre-reserved null attempt, & release the lock. */
   private ensureUnsureDeadlineTimer(s: TldSaveSession, run: SaveRun): void {
     const now = this.monotonicNowMs();
     if (s.walletDeadlineMonoMs === null) {
@@ -1465,8 +1556,10 @@ export class OperatorWriteController {
       if (!this.isActiveRun(s, run) || s.pendingHash !== null) return;
       if (s.phase === "wallet" || s.phase === "saving" || s.phase === "preparing") {
         if (!s.hasInvokedSendTransaction) {
+          const preSendAttemptId = s.activeAttemptId;
           const nextRun = this.newRun(s);
           this.clearTimers(s);
+          if (preSendAttemptId !== null) this.removeCurrentAttempt(s.tld, preSendAttemptId);
           s.walletDeadlineMonoMs = null;
           s.unsureStepIndex = null;
           this.releaseSaveLock(s);
@@ -1613,6 +1706,7 @@ export class OperatorWriteController {
 
     if (response.status === "complete" || response.status === "noop") {
       const completedAttemptId = s.activeAttemptId;
+      const completedSupersededId = s.supersededAttemptId;
       const completedConflictId = s.conflictDeliveryId;
       this.newRun(s);
       this.clearTimers(s);
@@ -1620,10 +1714,13 @@ export class OperatorWriteController {
         this.removeCurrentAttempt(s.tld, completedAttemptId);
         this.removeDelivery(s.tld, completedAttemptId);
       }
+      if (completedSupersededId !== null) {
+        this.removeCurrentAttempt(s.tld, completedSupersededId);
+      }
       if (completedConflictId !== null) {
         this.removeDelivery(s.tld, completedConflictId);
       }
-      this.clearConflictDeliveries(s.tld);
+      s.supersededAttemptId = null;
       s.conflictDeliveryId = null;
       this.releaseSaveLock(s);
       s.planId = response.planId;
@@ -1659,7 +1756,7 @@ export class OperatorWriteController {
       this.clearTimers(s);
       const hadSubmittedHash = s.pendingHash !== null;
       if (hadSubmittedHash && s.planId && s.activeAttemptId) {
-        this.enqueueDelivery(
+        this.reconcileDeliveryOutcome(
           {
             attemptId: s.activeAttemptId,
             tld: s.tld,
@@ -1669,9 +1766,9 @@ export class OperatorWriteController {
             conflict: true,
             ...(s.initialRequest ? { request: s.initialRequest } : {}),
           },
-          { drain: false },
+          "conflict",
         );
-        this.removeCurrentAttempt(s.tld, s.activeAttemptId);
+        s.conflictDeliveryId = s.activeAttemptId;
       }
       const isStaleSaveAgainSnapshot =
         !hadSubmittedHash &&
@@ -1690,6 +1787,10 @@ export class OperatorWriteController {
       if (!hadSubmittedHash && !response.blockedPrice && s.supersededPlanId !== null) {
         // Permanent replacement refusal (e.g. protected_hold): clear only our own matching stuck null-hash record
         // under ownership so a later unrelated save is permitted without losing any returned hash.
+        if (s.supersededAttemptId !== null) {
+          this.removeCurrentAttempt(s.tld, s.supersededAttemptId);
+          s.supersededAttemptId = null;
+        }
         const current = this.readCurrentAttempt(s.tld);
         if (
           current &&
@@ -1733,10 +1834,22 @@ export class OperatorWriteController {
       if (
         s.activeAttemptId &&
         s.pendingHash !== null &&
+        s.planId !== null &&
         response.httpStatus !== 503 &&
         response.reason === "receipt_unconfirmed"
       ) {
-        this.removeDelivery(s.tld, s.activeAttemptId);
+        this.reconcileDeliveryOutcome(
+          {
+            attemptId: s.activeAttemptId,
+            tld: s.tld,
+            planId: s.planId,
+            stepIndex: s.pendingStepIndex ?? s.saved,
+            transactionHash: s.pendingHash,
+            conflict: false,
+            ...(s.initialRequest ? { request: s.initialRequest } : {}),
+          },
+          "receipt_unconfirmed",
+        );
       }
       const isMissingHash = response.reason === "missing_transaction_hash" || response.httpStatus === 202;
       if (isMissingHash) {
@@ -2040,7 +2153,11 @@ export class OperatorWriteController {
 
     s.activeAttemptId = attemptId;
     s.phase = "wallet";
-    s.hasInvokedSendTransaction = true;
+    // R6 Rule 1: when using the real EIP-1193 adapter, mark hasInvokedSendTransaction ONLY at the actual
+    // eth_sendTransaction boundary (after adapter eth_accounts/eth_chainId preflight completes!).
+    if (!this.wallet.reportsSendBoundary) {
+      s.hasInvokedSendTransaction = true;
+    }
     this.ensureUnsureDeadlineTimer(s, run);
     this.callbacks.onStateChange();
 
@@ -2050,11 +2167,18 @@ export class OperatorWriteController {
       sendResult = await this.wallet.sendCall(ready.call, {
         canStillPrompt: () => {
           if (!isPromptAllowed()) return false;
+          if (s.phase === "unsure") return false;
+          if (s.walletDeadlineMonoMs !== null && this.monotonicNowMs() >= s.walletDeadlineMonoMs) {
+            return false;
+          }
           if (isExpired()) {
             expiredDuringWalletReads = true;
             return false;
           }
           return true;
+        },
+        onBeforeSendTransaction: () => {
+          s.hasInvokedSendTransaction = true;
         },
       });
     } catch (error: unknown) {
