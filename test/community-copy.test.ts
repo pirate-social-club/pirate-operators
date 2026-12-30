@@ -1627,7 +1627,7 @@ test("withdrawn song removal permits complete copies and return while shared aud
   await withStore(folder, async media => {
     for (const song of [first, second]) {
       const key = await db.prepare("SELECT object_key FROM media_submissions WHERE submission_id=?").bind(song.submissionId).first<string>("object_key");
-      await media.put(key!, song.audio);
+      await media.put(key!, song.audio, { customMetadata: (await env.MEDIA.head(key!))!.customMetadata });
     }
   });
   const { opened, done } = await savedStorageCopy(folder);
@@ -1645,8 +1645,20 @@ test("withdrawn song removal permits complete copies and return while shared aud
   const loss = (await savedStorageCopy(folder)).done.notComplete;
   assert.equal(loss.length, 1);
   assert.match(loss[0]!.reason, new RegExp("new losses: 1.*song audio purchase " + active));
+  const changeKey = `publicSong:${communityId}:${post}`;
+  const { value } = (await db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(changeKey).first<{ value: string }>())!;
+  for (const bad of ["{", '{"withdrawnAt":true}', '{"withdrawnAt":0}']) {
+    changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE karaoke_state SET value=? WHERE key=?").run(bad, changeKey));
+    assert.match((await savedStorageCopy(folder)).done.notComplete[0]!.reason, /new losses: 4/);
+  }
+  changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE karaoke_state SET value=? WHERE key=?").run(value, changeKey));
+  changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE external_operations SET request_json=json_set(request_json,'$.publication.postId',?) WHERE step='publication' AND job_id=?")
+    .run(h("e"), first.jobId));
+  assert.match((await savedStorageCopy(folder)).done.notComplete[0]!.reason, /new losses: 4/);
+  changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE external_operations SET request_json=json_set(request_json,'$.publication.postId',?) WHERE step='publication' AND job_id=?")
+    .run(post, first.jobId));
   changeDb(join(folder, mediaDb), copy => copy.prepare("UPDATE karaoke_state SET key=? WHERE key=?")
-    .run(`publicSong:${h("a")}:${post}`, `publicSong:${communityId}:${post}`));
+    .run(`publicSong:${h("a")}:${post}`, changeKey));
   assert.match((await savedStorageCopy(folder)).done.notComplete[0]!.reason, /new losses: 4/);
 });
 
