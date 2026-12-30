@@ -71,7 +71,7 @@ async function fixture(t: TestContext) {
   async function claim() {
     return fetch(server!.url + "/api/pirate-names/claims", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ tld: "dock", label: "anchor100", idempotencyKey: "hold-anchor100", selectAsPrimary: false }),
+      body: JSON.stringify({ tld: "dock", label: "anchor100", idempotencyKey: "restore-hold-anchor100", selectAsPrimary: false }),
     });
   }
   return { start, stop, reef, dock, config, dir, sql, claim };
