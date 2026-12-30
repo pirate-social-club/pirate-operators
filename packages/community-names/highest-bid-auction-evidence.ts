@@ -2,11 +2,12 @@
 // 3-state safe pin checks, and canonical safe receipt & USDm balance-delta verification.
 import { readFileSync } from "node:fs";
 import {
-  decodeErrorResult, decodeEventLog, decodeFunctionResult, encodeFunctionData, getAddress, hexToBytes, keccak256, numberToHex, pad, parseAbi,
-  stringToHex, toEventSelector, type Abi, type Address, type Hex, type Log,
+  decodeErrorResult, decodeEventLog, decodeFunctionData, decodeFunctionResult, encodeFunctionData, getAddress, hexToBytes, keccak256, numberToHex, pad, parseAbi,
+  stringToHex, toEventSelector, zeroAddress, type Abi, type Address, type Hex, type Log, type RpcLog, type TransactionReceipt,
 } from "viem";
-import { CanonicalTransactionError, canonicalReceiptTransaction, isEarlyReceipt } from "../community/canonical-transaction.ts";
-import type { ConfirmedHighestBidStep, ExecutedHighestBidTerms, HighestBidStepKind, StoredHighestBidIntent } from "./highest-bid-auction-store.ts";
+import { CanonicalTransactionError, type CanonicalTransactionMatch, canonicalReceiptTransaction, isBlockHash, isEarlyReceipt } from "../community/canonical-transaction.ts";
+import type { BidObservation, ConfirmedHighestBidStep, ExecutedHighestBidTerms, HighestBidPin, HighestBidStepKind, StoredHighestBidIntent } from "./highest-bid-auction-store.ts";
+import { checkReceiptPin } from "./receipt-pin.ts";
 import { requireNonzeroAddress, requireV4 } from "./v4-codec.ts";
 import { PinnedV4Reader, sharedRegistryV4Abi, type verifySharedSourceV4 } from "./v4-source.ts";
 
@@ -124,7 +125,11 @@ export const encodeClaimRefundCall = (auction: Address, chainId: number, from: A
   mkCall(chainId, from, auction, sharedHighestBidAuctionV5Abi, "claimRefund", [getAddress(to)]);
 
 export async function readHighestBidLot(reader: Pick<PinnedV4Reader, "read">, auction: Address, lotId: bigint): Promise<OnChainHighestBidLot> {
-  const r = (await reader.read(auction, sharedHighestBidAuctionV5Abi, "getLot", [lotId])) as Record<string, unknown>;
+  return decodeLot(lotId, await reader.read(auction, sharedHighestBidAuctionV5Abi, "getLot", [lotId]));
+}
+
+function decodeLot(lotId: bigint, result: unknown): OnChainHighestBidLot {
+  const r = result as Record<string, unknown>;
   return {
     lotId, namespaceId: String(r.namespaceId).toLowerCase() as Hex, labelHash: String(r.labelHash).toLowerCase() as Hex, label: String(r.label),
     years: Number(r.years_), maxRoyaltyBps: Number(r.maxRoyaltyBps), winnerMaxRoyaltyBps: Number(r.winnerMaxRoyaltyBps),
@@ -136,6 +141,16 @@ export async function readHighestBidLot(reader: Pick<PinnedV4Reader, "read">, au
     startPrice: BigInt(r.startPrice as bigint), highestBid: BigInt(r.highestBid as bigint),
     maxRenewalPrice: BigInt(r.maxRenewalPrice as bigint), winnerMaxRenewalPrice: BigInt(r.winnerMaxRenewalPrice as bigint),
   };
+}
+
+async function lotAtHash(reader: PinnedV4Reader, auction: Address, lotId: bigint, blockHash: Hex) {
+  requireV4(isBlockHash(blockHash), "auction_pin_changed");
+  const abi = sharedHighestBidAuctionV5Abi;
+  const data = encodeFunctionData({ abi, functionName: "getLot", args: [lotId] });
+  const raw = await reader.client.request({ method: "eth_call", params: [
+    { to: auction, data }, { blockHash, requireCanonical: true },
+  ] } as never) as Hex;
+  return decodeLot(lotId, decodeFunctionResult({ abi, functionName: "getLot", data: raw }));
 }
 
 async function scanAuctionLogs(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, topics: readonly unknown[]) {
@@ -162,26 +177,189 @@ export async function findHighestBidLotSettledAtSafe(reader: PinnedV4Reader, auc
   return out;
 }
 
-export async function findMatchingBidTxAtSafe(
-  reader: PinnedV4Reader, auction: Address, fromBlock: bigint, lotId: bigint, expectedLotHash: Hex, bidder: Address, amount: bigint,
-): Promise<{ ok: true; txHash: Hex | null } | { ok: false }> {
-  if (fromBlock > reader.block.number) return { ok: false };
-  const lotTopic = pad(numberToHex(lotId), { size: 32 });
-  let lotCreatedBlock: bigint | null = null;
-  for (const log of await scanAuctionLogs(reader, auction, fromBlock, [LOT_CREATED_SELECTOR, lotTopic])) {
-    const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-    if (d.eventName === "LotCreated" && (d.args as unknown as { lotHash: Hex }).lotHash.toLowerCase() === expectedLotHash.toLowerCase()) { lotCreatedBlock = BigInt(log.blockNumber); break; }
-  }
-  if (lotCreatedBlock === null) return { ok: false };
-  const target = getAddress(bidder);
-  for (const log of await scanAuctionLogs(reader, auction, lotCreatedBlock, [BID_PLACED_SELECTOR, lotTopic, pad(target, { size: 32 })])) {
-    const d = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: log.data, topics: log.topics as [Hex, ...Hex[]], strict: true });
-    if (d.eventName === "BidPlaced") {
-      const a = d.args as unknown as { lotId: bigint; bidder: Address; amount: bigint };
-      if (BigInt(a.lotId) === lotId && getAddress(a.bidder) === target && BigInt(a.amount) === amount) return { ok: true, txHash: log.transactionHash.toLowerCase() as Hex };
+function tryDecode(log: Log, target: Address, abi: Abi) {
+  if (getAddress(log.address) !== target) return null;
+  try { return decodeEventLog({ abi, data: log.data, topics: log.topics, strict: true }); } catch { return null; }
+}
+
+function tokenMovement(logs: readonly Log[], token: Address) {
+  const transfers: Array<{ from: Address; to: Address; value: bigint }> = [];
+  for (const log of logs) {
+    const d = tryDecode(log, token, ERC20_MIN_ABI);
+    if (d?.eventName === "Transfer") {
+      const t = d.args as unknown as { from: Address; to: Address; value: bigint };
+      transfers.push({ from: getAddress(t.from), to: getAddress(t.to), value: t.value });
     }
   }
-  return { ok: true, txHash: null };
+  const netDelta = (addr: Address) => transfers.reduce((s, t) => s + (t.to === addr ? t.value : 0n) - (t.from === addr ? t.value : 0n), 0n);
+  return { transfers, netDelta };
+}
+
+// Apply the same deposit and refund checks to supplied hashes and recovered bids.
+function bidPayment(logs: readonly Log[], auction: Address, { transfers, netDelta }: ReturnType<typeof tokenMovement>) {
+  let bid: BidEv | undefined, refund: RefAmtEv | undefined, paid = false;
+  for (const log of logs) {
+    const event = tryDecode(log, auction, sharedHighestBidAuctionV5Abi);
+    if (event?.eventName === "BidPlaced") {
+      if (bid) return null;
+      bid = event.args as unknown as BidEv;
+    } else if (event?.eventName === "RefundPaid" || event?.eventName === "RefundCredited") {
+      if (refund) return null;
+      refund = event.args as unknown as RefAmtEv;
+      paid = event.eventName === "RefundPaid";
+    }
+  }
+  if (!bid || bid.amount <= 0n) return null;
+  const bidder = getAddress(bid.bidder), amount = bid.amount;
+  const paidAmount = paid && refund ? refund.amount : 0n;
+  if (refund && (refund.lotId !== bid.lotId || refund.amount <= 0n || getAddress(refund.bidder) === bidder ||
+    netDelta(getAddress(refund.bidder)) !== paidAmount)) return null;
+  if (!transfers.some((t) => t.from === bidder && t.to === auction && t.value === amount) ||
+    netDelta(bidder) !== -bid.amount || netDelta(auction) !== bid.amount - paidAmount) return null;
+  return { bid: { ...bid, bidder }, refund: refund && { ...refund, bidder: getAddress(refund.bidder) }, paid };
+}
+
+type ReceiptEvidence = CanonicalTransactionMatch & { receipt: TransactionReceipt };
+
+// A filtered log can omit the signer or even substitute another bidder while
+// preserving the count. Match each event to its receipt and canonical slot.
+async function verifyHistoryLog(
+  reader: PinnedV4Reader, auction: Address, log: RpcLog, from: bigint, to: bigint, supplied?: ReceiptEvidence,
+) {
+  requireV4(!log.removed && getAddress(log.address) === auction && log.blockNumber && isBlockHash(log.blockHash) &&
+    log.transactionHash && log.transactionIndex && log.logIndex, "auction_log_mismatch");
+  const blockNumber = BigInt(log.blockNumber);
+  requireV4(blockNumber >= from && blockNumber <= to && (!supplied || log.blockHash === supplied.receipt.blockHash), "auction_log_mismatch");
+  const known = supplied?.receipt.transactionHash === log.transactionHash ? supplied : undefined;
+  const receipt = known?.receipt ?? await reader.client.getTransactionReceipt({ hash: log.transactionHash });
+  requireV4(receipt.status === "success" && !isEarlyReceipt(receipt) && receipt.blockNumber === blockNumber && receipt.blockHash === log.blockHash &&
+    receipt.transactionIndex === Number(log.transactionIndex) && checkOrderedLogs(receipt.logs, receipt), "auction_log_mismatch");
+  const { block, transaction } = known ?? await canonicalReceiptTransaction(reader.client, {
+    hash: log.transactionHash, receipt, head: reader.block.number,
+  });
+  const event = receipt.logs.find((row) => row.logIndex === Number(log.logIndex));
+  requireV4(event && getAddress(event.address) === auction && event.data === log.data &&
+    event.topics.length === log.topics.length && event.topics.every((topic, i) => topic === log.topics[i]), "auction_log_mismatch");
+  const decoded = decodeEventLog({ abi: sharedHighestBidAuctionV5Abi, data: event.data, topics: event.topics, strict: true });
+  return { decoded, receipt, transaction, block };
+}
+
+type TxInput = {
+  hash: Hex; intent: StoredHighestBidIntent;
+  candidates: readonly { step: HighestBidStepKind; call: UnsignedAuctionCall; expectedAllowance?: bigint }[];
+};
+
+// Assumes the stored preview is intact and the configured reader serves
+// canonical headers, receipts and state at the requested hashes. Reconcile logs
+// with the count and winner even for an empty lot. A provider fabricating
+// mutually consistent state and history cannot be detected by these checks.
+export async function findMatchingBidTxAtSafe(
+  reader: PinnedV4Reader, deployment: bigint, lot: OnChainHighestBidLot,
+  intent: StoredHighestBidIntent, candidates: TxInput["candidates"],
+): Promise<{ ok: true; match: CanonicalHighestBidTxResult | null } | { ok: false }> {
+  const { pin, payload, scope } = intent;
+  const to = reader.block.number;
+  if (payload.kind !== "bid" || pin.number < deployment || pin.number > to || !isBlockHash(pin.hash)) return { ok: false };
+
+  // Pre-upgrade rows have a real preview hash but no saved lot. Read that
+  // exact state only while its numbered header is still canonical.
+  const header = await reader.client.getBlock({ blockNumber: pin.number });
+  if (header.number !== pin.number || !isBlockHash(header.hash)) return { ok: false };
+  let observed: BidObservation | undefined;
+  if (header.hash === pin.hash) {
+    observed = payload.observed;
+    if (!observed) {
+      const legacy = await lotAtHash(reader, scope.auction, payload.lotId, pin.hash);
+      if (legacy.lotHash !== payload.expectedLotHash || legacy.status !== LOT_STATUS.Active ||
+        legacy.namespaceId !== scope.namespaceId || legacy.label !== payload.label) return { ok: false };
+      observed = legacy;
+    }
+  }
+  // A replaced preview requires the whole lot inside the same bounded range.
+  const from = observed ? pin.number + 1n : to - deployment < 10_000n ? deployment : to - 9_999n;
+  const history = await reconcileBids(reader, intent, lot, from, to, observed);
+  if (!history.ok) return history;
+  if (!history.match) return { ok: true, match: null };
+  const { match } = history;
+  return { ok: true, match: await verifyObservedTx(reader, {
+    hash: match.receipt.transactionHash, intent, candidates,
+  }, match, true) };
+}
+
+// Replay every bid in order from the initial leader to the closing state.
+// For a supplied or saved hash this range is exactly the receipt block.
+async function reconcileBids(
+  reader: PinnedV4Reader, intent: StoredHighestBidIntent, lot: OnChainHighestBidLot,
+  from: bigint, to: bigint, observed?: BidObservation, supplied?: ReceiptEvidence,
+): Promise<{ ok: true; match?: ReceiptEvidence } | { ok: false }> {
+  const { payload, scope: { auction, paymentToken: token, signerWallet } } = intent;
+  if (payload.kind !== "bid" || lot.lotHash !== payload.expectedLotHash || to > reader.block.number) return { ok: false };
+  const count = lot.bidCount - (observed?.bidCount ?? 0n);
+  if (from > to || to - from >= 10_000n || count < 0n || count > 64n) return { ok: false };
+  if (observed) {
+    const empty = observed.bidCount === 0n;
+    if (observed.highestBid >= payload.amount || (observed.highestBid === 0n) !== empty ||
+      (observed.highestBidder === zeroAddress) !== empty || (observed.highestRecipient === zeroAddress) !== empty) return { ok: false };
+  }
+  const logs = await reader.client.request({ method: "eth_getLogs", params: [{
+    address: auction, fromBlock: numberToHex(from), toBlock: numberToHex(to),
+    topics: [observed ? BID_PLACED_SELECTOR : [LOT_CREATED_SELECTOR, BID_PLACED_SELECTOR], numberToHex(lot.lotId, { size: 32 })],
+  }] } as never) as RpcLog[];
+  if (!Array.isArray(logs) || BigInt(logs.length) !== count + (observed ? 0n : 1n)) return { ok: false };
+
+  let previous = observed && observed.bidCount > 0n
+    ? { amount: observed.highestBid, bidder: observed.highestBidder, endTime: observed.endTime } : undefined;
+  let recipient = observed?.highestRecipient ?? zeroAddress;
+  let match: ReceiptEvidence | undefined;
+  for (let start = 0; start < logs.length; start += 4) {
+    const events = await Promise.all(logs.slice(start, start + 4).map((log) => verifyHistoryLog(reader, auction, log, from, to, supplied)));
+    for (const [offset, evidence] of events.entries()) {
+      const { decoded: event, receipt, transaction } = evidence;
+      const i = start + offset, log = logs[i];
+      if (!observed && i === 0) {
+        const created = event.args as unknown as { lotId: bigint; lotHash: Hex };
+        if (event.eventName !== "LotCreated" || created.lotId !== lot.lotId || created.lotHash !== lot.lotHash) return { ok: false };
+        continue;
+      }
+      const prior = logs[i - 1];
+      if (prior) {
+        const height = BigInt(prior.blockNumber!);
+        if (receipt.blockNumber < height) return { ok: false };
+        if (receipt.blockNumber === height && (receipt.blockHash !== prior.blockHash ||
+          receipt.transactionIndex <= Number(prior.transactionIndex) || BigInt(log.logIndex!) <= BigInt(prior.logIndex!))) return { ok: false };
+      }
+      const proof = bidPayment(receipt.logs, auction, tokenMovement(receipt.logs, token));
+      if (!proof || event.eventName !== "BidPlaced") return { ok: false };
+      const { bid, refund } = proof;
+      const call = decodeFunctionData({ abi: sharedHighestBidAuctionV5Abi, data: transaction.input });
+      if (getAddress(transaction.from) !== bid.bidder || getAddress(receipt.from) !== bid.bidder ||
+        !transaction.to || getAddress(transaction.to) !== auction || !receipt.to || getAddress(receipt.to) !== auction ||
+        transaction.value !== 0n || call.functionName !== "bid" || !call.args || call.args[0] !== lot.lotId ||
+        call.args[1] !== lot.lotHash || call.args[3] !== bid.amount || bid.lotId !== lot.lotId || bid.amount < lot.startPrice ||
+        refund?.bidder !== previous?.bidder || refund?.amount !== previous?.amount ||
+        (previous && bid.amount <= previous.amount)) return { ok: false };
+      if (bid.bidder === signerWallet && bid.amount === payload.amount) match = evidence;
+      recipient = getAddress(call.args[2] as Address);
+      previous = bid;
+    }
+  }
+  if ((previous?.amount ?? 0n) !== lot.highestBid || (previous?.bidder ?? zeroAddress) !== lot.highestBidder ||
+    recipient !== lot.highestRecipient || (previous?.endTime ?? observed?.endTime ?? lot.originalEndTime) !== lot.endTime) return { ok: false };
+  return { ok: true, match };
+}
+
+async function verifyBidBlock(reader: PinnedV4Reader, intent: StoredHighestBidIntent, supplied: ReceiptEvidence) {
+  const { scope, payload } = intent;
+  if (payload.kind !== "bid") return false;
+  const { block, receipt } = supplied;
+  const [before, after] = await Promise.all([
+    lotAtHash(reader, scope.auction, payload.lotId, block.parentHash),
+    lotAtHash(reader, scope.auction, payload.lotId, receipt.blockHash),
+  ]);
+  if (before.status !== LOT_STATUS.None && (before.lotHash !== payload.expectedLotHash || before.status !== LOT_STATUS.Active)) return false;
+  const history = await reconcileBids(reader, intent, after, receipt.blockNumber, receipt.blockNumber,
+    before.status === LOT_STATUS.None ? undefined : before, supplied);
+  return history.ok && history.match?.receipt === receipt;
 }
 
 export function displayHighestBidLot(lot: OnChainHighestBidLot, tld: string, ts: bigint, minBidIncrement: bigint): ListedHighestBidLot {
@@ -245,9 +423,38 @@ type RegEv = { namespaceId: Hex; label: string; tokenId: bigint; recipient: Addr
 type LotRefEv = { lotId: bigint; bidder: Address; amount: bigint; invalidated: boolean };
 type ClaimEv = { bidder: Address; to: Address; amount: bigint };
 
+// Individually canonical headers can still arrive under reversed tags.
+export function validCreationHeads(safe: HighestBidPin, latest: HighestBidPin): boolean {
+  if (typeof safe?.number !== "bigint" || typeof latest?.number !== "bigint" || safe.number < 0n ||
+    latest.number < safe.number || !isBlockHash(safe.hash) || !isBlockHash(latest.hash)) return false;
+  const safeHash = safe.hash.toLowerCase(), latestHash = latest.hash.toLowerCase();
+  if (latest.parentHash !== undefined && !isBlockHash(latest.parentHash)) return false;
+  const parent = latest.parentHash?.toLowerCase();
+  if (parent === latestHash) return false;
+  if (safe.number === latest.number) {
+    return safeHash === latestHash && (!parent || !safe.parentHash || safe.parentHash.toLowerCase() === parent);
+  }
+  if (safeHash === latestHash) return false;
+  if (latest.number === safe.number + 1n) return !parent || parent === safeHash;
+  return parent !== safeHash;
+}
+
+// Do not let an unverified parent from the latest tag prove that a surviving
+// receipt was re-included. Check both numbered headers before saving the pair.
+export async function verifiedCreationParent(latest: PinnedV4Reader): Promise<HighestBidPin | null> {
+  const { number, hash, parentHash } = latest.block;
+  if (number < 1n || !isBlockHash(parentHash)) return null;
+  const [tip, parent] = await Promise.all([
+    latest.client.getBlock({ blockNumber: number }),
+    latest.client.getBlock({ blockNumber: number - 1n }),
+  ]).catch(() => [null, null] as const);
+  if (!tip || !parent || tip.number !== number || tip.hash !== hash || tip.parentHash !== parentHash ||
+    parent.number !== number - 1n || parent.hash !== parentHash) return null;
+  return { number: parent.number, hash: parent.hash };
+}
+
 export async function verifyCanonicalHighestBidTx(
-  reader: PinnedV4Reader,
-  input: { hash: Hex; intent: StoredHighestBidIntent; candidates: readonly { step: HighestBidStepKind; call: UnsignedAuctionCall; expectedAllowance?: bigint }[] },
+  reader: PinnedV4Reader, input: TxInput,
 ): Promise<CanonicalHighestBidTxResult> {
   let receipt;
   try { receipt = await reader.client.getTransactionReceipt({ hash: input.hash }); } catch { return { status: "waiting", reason: "receipt_unconfirmed" }; }
@@ -256,11 +463,33 @@ export async function verifyCanonicalHighestBidTx(
   try { ({ block, transaction: tx } = await canonicalReceiptTransaction(reader.client, { hash: input.hash, receipt, head: reader.block.number })); } catch (error) {
     return { status: "waiting", reason: error instanceof CanonicalTransactionError ? error.code : "receipt_unconfirmed" };
   }
-  if (receipt.blockNumber <= input.intent.pin.number) {
-    if (reader.block.number < input.intent.pin.number) return { status: "waiting", reason: "receipt_unconfirmed" };
-    const pinBlock = await reader.client.getBlock({ blockNumber: input.intent.pin.number }).catch(() => null);
-    if (!pinBlock?.hash) return { status: "waiting", reason: "receipt_unconfirmed" };
-    if (pinBlock.hash.toLowerCase() === input.intent.pin.hash.toLowerCase()) return { status: "mismatch", reason: "receipt_at_or_before_pin" };
+  return verifyObservedTx(reader, input, { receipt, block, transaction: tx }, false);
+}
+
+async function verifyObservedTx(
+  reader: PinnedV4Reader, input: TxInput, evidence: ReceiptEvidence, checkedHistory: boolean,
+): Promise<CanonicalHighestBidTxResult> {
+  const { receipt, block, transaction: tx } = evidence;
+  const { pin, creationSafe, creationParent } = input.intent;
+  if (creationParent && (!creationSafe || !isBlockHash(creationParent.hash) || creationParent.number !== pin.number - 1n || creationParent.hash !== pin.parentHash)) {
+    return { status: "waiting", reason: "heads_unsettled" };
+  }
+  if (creationSafe !== undefined && !validCreationHeads(creationSafe, pin)) return { status: "waiting", reason: "heads_unsettled" };
+  if (receipt.blockNumber <= pin.number) {
+    if (creationSafe && receipt.blockNumber < creationSafe.number) {
+      const safe = await checkReceiptPin(reader.client, reader.block.number, receipt, creationSafe);
+      if (safe === "waiting") return { status: "waiting", reason: "receipt_unconfirmed" };
+      if (safe === "mismatch") return { status: "mismatch", reason: "receipt_at_or_before_pin" };
+    }
+    // Earlier rows did not check the parent independently. Never use that
+    // unverified field to prove a fork through an earlier receipt.
+    const boundary = creationSafe && !creationParent ? { number: pin.number, hash: pin.hash } : pin;
+    const result = await checkReceiptPin(reader.client, reader.block.number, receipt, boundary, creationSafe);
+    if (result === "mismatch") return { status: "mismatch", reason: "receipt_at_or_before_pin" };
+    // Older creation intents have no evidence for a fork below the latest pin.
+    if (result === "waiting" || (input.intent.payload.kind === "create" && !creationSafe && receipt.blockNumber < pin.number)) {
+      return { status: "waiting", reason: "receipt_unconfirmed" };
+    }
     if (input.intent.payload.kind === "claimRefund") return { status: "reverted", step: "claimRefund", reason: "preview_replaced" };
   }
   const matched = input.candidates.find(
@@ -278,19 +507,8 @@ export async function verifyCanonicalHighestBidTx(
   };
   const { scope, payload } = input.intent;
   const execTs = BigInt(block.timestamp);
-  const transfers: Array<{ from: Address; to: Address; value: bigint }> = [];
-  const tryDecode = (log: Log, target: Address, abi: Abi) => {
-    if (getAddress(log.address) !== target) return null;
-    try { return decodeEventLog({ abi, data: log.data, topics: log.topics, strict: true }); } catch { return null; }
-  };
-  for (const log of receipt.logs) {
-    const d = tryDecode(log, scope.paymentToken, ERC20_MIN_ABI);
-    if (d?.eventName === "Transfer") {
-      const t = d.args as unknown as { from: Address; to: Address; value: bigint };
-      transfers.push({ from: getAddress(t.from), to: getAddress(t.to), value: t.value });
-    }
-  }
-  const netDelta = (addr: Address) => transfers.reduce((s, t) => s + (t.to === addr ? t.value : 0n) - (t.from === addr ? t.value : 0n), 0n);
+  const movement = tokenMovement(receipt.logs, scope.paymentToken);
+  const { transfers, netDelta } = movement;
 
   if (matched.step === "resetAllowance" || matched.step === "approveAllowance") {
     const ok = receipt.logs.some((log) => {
@@ -333,29 +551,23 @@ export async function verifyCanonicalHighestBidTx(
   }
 
   if (matched.step === "bid" && payload.kind === "bid") {
-    let bidEv: BidEv | null = null, paidEv: RefAmtEv | null = null, creditedEv: RefAmtEv | null = null;
-    for (const log of receipt.logs) {
-      const d = tryDecode(log, scope.auction, sharedHighestBidAuctionV5Abi);
-      if (d?.eventName === "BidPlaced") bidEv = d.args as unknown as BidEv;
-      else if (d?.eventName === "RefundPaid") paidEv = d.args as unknown as RefAmtEv;
-      else if (d?.eventName === "RefundCredited") creditedEv = d.args as unknown as RefAmtEv;
-    }
-    const paidAmt = paidEv ? BigInt(paidEv.amount) : 0n;
-    const paidOk = !paidEv || (BigInt(paidEv.lotId) === payload.lotId && getAddress(paidEv.bidder) !== scope.signerWallet && paidAmt > 0n && netDelta(getAddress(paidEv.bidder)) === paidAmt);
-    const credOk = !creditedEv || (BigInt(creditedEv.lotId) === payload.lotId && !paidEv && BigInt(creditedEv.amount) > 0n);
-    const hasDeposit = transfers.some((t) => t.from === scope.signerWallet && t.to === scope.auction && t.value === payload.amount);
-    if (!bidEv || execTs > payload.deadline || BigInt(bidEv.lotId) !== payload.lotId || getAddress(bidEv.bidder) !== scope.signerWallet ||
-      BigInt(bidEv.amount) !== payload.amount || BigInt(bidEv.endTime) > payload.lotHardEndTime ||
-      !paidOk || !credOk || !hasDeposit || netDelta(scope.signerWallet) !== -payload.amount || netDelta(scope.auction) !== payload.amount - paidAmt) {
+    const proof = bidPayment(receipt.logs, scope.auction, movement);
+    if (!proof || execTs > payload.deadline || proof.bid.lotId !== payload.lotId || proof.bid.bidder !== scope.signerWallet ||
+      getAddress(receipt.from) !== scope.signerWallet || proof.bid.amount !== payload.amount || proof.bid.endTime > payload.lotHardEndTime) {
       return { status: "mismatch", reason: "bid_verification_failed" };
+    }
+    const { bid: bidEv, refund, paid } = proof;
+    // A missing credit leaves deposit deltas unchanged. Verify displacement
+    // even when the supplied receipt claims no previous bidder.
+    if (!checkedHistory && !await verifyBidBlock(reader, input.intent, evidence).catch(() => false)) {
+      return { status: "waiting", reason: "refund_unconfirmed" };
     }
     const endTime = BigInt(bidEv.endTime);
     return { status: "confirmed", confirmed, executedTerms: {
       kind: "bid", lotId: payload.lotId, bidder: scope.signerWallet, recipient: payload.recipient, amount: payload.amount,
       endTime, settleDeadline: endTime + SETTLE_WINDOW,
-      refundedBidder: paidEv ? getAddress(paidEv.bidder) : creditedEv ? getAddress(creditedEv.bidder) : null,
-      refundedAmount: paidEv ? paidAmt : creditedEv ? BigInt(creditedEv.amount) : 0n,
-      refundMode: paidEv ? "paid" : creditedEv ? "credited" : "none",
+      refundedBidder: refund?.bidder ?? null, refundedAmount: refund?.amount ?? 0n,
+      refundMode: paid ? "paid" : refund ? "credited" : "none",
     } };
   }
 

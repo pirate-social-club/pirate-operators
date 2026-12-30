@@ -2,12 +2,13 @@
 // Refuses claims, policy, or payment databases; uses atomic BEGIN IMMEDIATE versioned updates.
 import { DatabaseSync } from "node:sqlite";
 import type { Address, Hex } from "viem";
+import type { ReceiptPin } from "./receipt-pin.ts";
 
 export type HighestBidIntentKind = "create" | "cancel" | "bid" | "settle" | "refundExpired" | "claimRefund";
 export type HighestBidStepKind =
   | "createLot" | "cancelLot" | "resetAllowance" | "approveAllowance" | "bid"
   | "settle" | "settleTo" | "refundExpired" | "refundExpiredTo" | "claimRefund";
-export type HighestBidPin = { readonly number: bigint; readonly hash: Hex };
+export type HighestBidPin = ReceiptPin;
 
 export type ConfirmedHighestBidStep = {
   readonly step: HighestBidStepKind; readonly txHash: Hex; readonly blockNumber: bigint;
@@ -28,10 +29,15 @@ export type HighestBidIntentScope = {
   readonly namespaceId: Hex | null; readonly enrollmentEpoch: number | null; readonly signerWallet: Address;
 };
 
+export type BidObservation = {
+  readonly bidCount: bigint; readonly highestBid: bigint; readonly highestBidder: Address;
+  readonly highestRecipient: Address; readonly endTime: bigint;
+};
+
 export type HighestBidIntentPayload =
   | { readonly kind: "create"; readonly label: string; readonly years: number; readonly startPrice: bigint; readonly startTime: bigint; readonly endTime: bigint; readonly maxRenewalPrice: bigint; readonly maxRoyaltyBps: number }
   | { readonly kind: "cancel"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string }
-  | { readonly kind: "bid"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string; readonly years: number; readonly recipient: Address; readonly amount: bigint; readonly maxRenewalPrice: bigint; readonly maxRoyaltyBps: number; readonly deadline: bigint; readonly lotMaxRenewalPrice: bigint; readonly lotMaxRoyaltyBps: number; readonly lotHardEndTime: bigint }
+  | { readonly kind: "bid"; readonly observed?: BidObservation; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly label: string; readonly years: number; readonly recipient: Address; readonly amount: bigint; readonly maxRenewalPrice: bigint; readonly maxRoyaltyBps: number; readonly deadline: bigint; readonly lotMaxRenewalPrice: bigint; readonly lotMaxRoyaltyBps: number; readonly lotHardEndTime: bigint }
   | { readonly kind: "settle"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly namespaceId: Hex; readonly label: string; readonly years: number; readonly mode: "settle" | "settleTo"; readonly recipient: Address; readonly expectedBid: bigint; readonly winnerMaxRenewalPrice: bigint; readonly winnerMaxRoyaltyBps: number }
   | { readonly kind: "refundExpired"; readonly lotId: bigint; readonly expectedLotHash: Hex; readonly mode: "refundExpired" | "refundExpiredTo"; readonly to: Address | null; readonly expectedBidder: Address; readonly expectedBid: bigint; readonly expectedPending: bigint }
   | { readonly kind: "claimRefund"; readonly to: Address; readonly expectedAmount: bigint };
@@ -39,7 +45,10 @@ export type HighestBidIntentPayload =
 export type HighestBidIntentProgress = { readonly pendingTxHashes: readonly Hex[]; readonly claimedFinalTxHash: Hex | null };
 export type StoredHighestBidIntent = {
   readonly intentId: Hex; readonly scope: HighestBidIntentScope; readonly payload: HighestBidIntentPayload;
-  readonly pin: HighestBidPin; readonly createdAtMs: number; readonly progress: HighestBidIntentProgress; readonly version: number;
+  readonly pin: HighestBidPin; // Latest preview block, including on legacy rows.
+  readonly creationSafe?: HighestBidPin;
+  readonly creationParent?: HighestBidPin; // Independently checked by height on new creations.
+  readonly createdAtMs: number; readonly progress: HighestBidIntentProgress; readonly version: number;
 };
 export type FinalHighestBidTxClaim = { readonly chainId: number; readonly txHash: Hex; readonly kind: string };
 export type HighestBidAdvanceResult =
