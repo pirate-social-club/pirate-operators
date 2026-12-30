@@ -1381,6 +1381,465 @@ describe("ClaimHandleFlow", () => {
 });
 
 describe("HandlesPage", () => {
+  test.each([
+    "late", "selected", "empty", "pending", "sent",
+    "pause-pending", "pause-switch", "pause-reopen", "pause-idle",
+    "pause-type", "pause-return", "return", "idle-later", "idle-signed",
+    "unselected", "pause-late", "pause-clear", "pause-clear-explicit", "pause-stale", "expired",
+  ] as const)(
+    "an open handle survives TLD retirement or pause during catch-up (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const explicit = scenario === "selected" || scenario === "pause-clear-explicit";
+      const harbor = { tld: "harbor", claimsEnabled: true, order: explicit ? 2 : 0 };
+      const lights = { tld: "lights", claimsEnabled: true, order: 1 };
+      const pause = scenario.startsWith("pause-");
+      const unrelated = scenario === "pending" || scenario === "pause-pending" || scenario === "pause-idle";
+      let changed = false;
+      let reopened = false;
+      let laterPending = false;
+      let expired = false;
+      const signed = makeClaim({ tld: "lights", label: "wavecrest", requestId: "0x" + "78".repeat(32) });
+      let release!: () => void;
+      const { fetchMock, requests } = createTransport((req) => {
+        const url = new URL(req.url, "https://community.example");
+        const tlds = pause ? [
+          { ...harbor, claimsEnabled: !changed || reopened },
+          { ...lights, claimsEnabled: scenario !== "pause-switch" || changed },
+        ] : !changed || reopened ? [harbor, lights]
+          : scenario === "unselected" ? [harbor] : scenario === "empty" ? [] : [lights];
+        if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
+        if (url.pathname.endsWith("/mine")) {
+          if (scenario === "expired" || (scenario === "pause-stale" && changed)) {
+            const first = reopened ? makeClaim({ transactionHash: null })
+              : scenario === "pause-stale" ? makeClaim({ state: "superseded" })
+              : expired ? makeClaim({ state: "expired-unconsumed" }) : makeClaim();
+            return jsonResponse({
+              schema: "pirate.v4-name-mine/1", tld: "harbor", claim: first,
+              tlds: [{ ...tlds[0], claim: first }, { ...lights, claim: reopened ? signed : null }],
+            });
+          }
+          const claim = (changed && unrelated) || laterPending
+            ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: scenario === "idle-signed" ? TX_HASH : null })
+            : null;
+          return jsonResponse({
+            schema: "pirate.v4-name-mine/1", tld: tlds[0]?.tld ?? "", claim: tlds[0]?.tld === "lights" ? claim : null,
+            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : null })),
+          });
+        }
+        if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: false }));
+        if (url.pathname.endsWith("/quote")) {
+          const tld = url.searchParams.get("tld")!;
+          const quote = makeQuote({ tld, royaltyBps: reopened ? 700 : changed ? 600 : 500 });
+          if (tld === "lights" && ((scenario === "late" && !changed) || (scenario === "pause-late" && !reopened))) {
+            return new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(quote)); });
+          }
+          return jsonResponse(quote);
+        }
+        if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
+        if (url.pathname.endsWith(signed.requestId)) return jsonResponse(signed);
+        if (url.pathname.endsWith(REQUEST_ID)) {
+          if (scenario === "expired") {
+            expired = true;
+            return jsonResponse(makeClaim({ state: "expired-unconsumed" }));
+          }
+          return jsonResponse(scenario === "idle-signed" ? makeClaim({ tld: "lights", label: "wavecrest" }) : makeClaim());
+        }
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+        host,
+      ));
+      const advance = async (ms = 10) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        flush();
+      };
+      const radios = () => document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+      const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
+      const posts = () => requests.filter((req) => req.method === "POST");
+      await advance();
+      if (scenario !== "expired") {
+        buttonByText(host, nameText("add", {}, "en"))!.click();
+        await advance();
+      }
+      if (scenario === "pause-stale" || scenario === "expired") {
+        changed = scenario === "pause-stale";
+        await advance(1100);
+        if (scenario === "expired") expect(expired).toBe(true);
+        else expect(input()?.value).toBe("");
+        reopened = true;
+        await advance(3100);
+        expect(posts()).toHaveLength(0);
+        expect(requests.some((req) => req.url.includes(signed.requestId))).toBe(true);
+        return;
+      }
+      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      if (scenario === "pause-type" || scenario === "pause-late") {
+        changed = true;
+        await advance(1100);
+        setInputValue(input()!, "nightowl");
+        await advance();
+        expect(quotes("lights")).toHaveLength(1);
+        reopened = true;
+        laterPending = scenario === "pause-type";
+        await advance(2100);
+        if (scenario === "pause-late") {
+          release();
+          await advance();
+          expect(radios()[1].checked).toBe(false);
+        }
+        expect(input()?.value).toBe("nightowl");
+        expect(posts()).toHaveLength(0);
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[0].checked).toBe(false);
+        expect(submit()?.disabled).toBe(true);
+        if (scenario === "pause-late") {
+          radios()[1].click();
+          await advance();
+          expect(posts()).toHaveLength(0);
+          submit()!.click();
+          await advance();
+          expect(posts()).toHaveLength(1);
+          expect(posts()[0].body).toMatchObject({ tld: "lights", maxRoyaltyBps: 700 });
+        }
+        return;
+      }
+      if (scenario === "pause-idle" || scenario === "idle-later" || scenario === "idle-signed") {
+        changed = true;
+        if (scenario !== "pause-idle") {
+          await advance(1100);
+          expect(input()?.value).toBe("");
+          laterPending = true;
+        }
+        await advance(2100);
+        if (scenario === "idle-signed") {
+          expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(true);
+          expect(posts()).toHaveLength(0);
+          expect(document.body.textContent).toContain("wavecrest.lights");
+          return;
+        }
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+        return;
+      }
+      setInputValue(input()!, "nightowl");
+      await advance();
+      if (explicit) {
+        radios()[1].click();
+        flush();
+      }
+      const chosen = radios()[explicit ? 1 : 0];
+      expect(chosen.checked).toBe(true);
+      expect(chosen.closest("label")?.textContent).toContain("nightowl.harbor");
+      expect(submit()?.disabled).toBe(false);
+      if (scenario === "sent") submit()!.click();
+      changed = true;
+      await advance(2100);
+      if (scenario === "unselected") {
+        expect(submit()?.disabled).toBe(false);
+        reopened = true;
+        await advance(2100);
+        expect(radios()[0].checked).toBe(true);
+        radios()[1].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ tld: "lights", maxRoyaltyBps: 700 });
+        expect(quotes("lights")).toHaveLength(2);
+        return;
+      }
+      if (scenario === "sent") {
+        expect(document.body.textContent).toContain("nightowl.harbor");
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(true);
+        expect(posts()).toHaveLength(1);
+        return;
+      }
+      expect(input()?.value).toBe("nightowl");
+      expect(document.body.querySelector("form [role='status']")?.textContent).toContain(
+        pause ? nameText("paused", { tld: ".harbor" }, "en") : ".harbor is no longer available",
+      );
+      expect(submit()?.disabled).toBe(true);
+      expect(posts()).toHaveLength(0);
+      expect(radios()).toHaveLength(pause ? 2 : scenario === "empty" ? 0 : 1);
+      if (scenario === "empty") return;
+      if (scenario === "pause-clear" || scenario === "pause-clear-explicit") {
+        setInputValue(input()!, "");
+        laterPending = true;
+        await advance(2100);
+        if (explicit) {
+          expect(posts()).toHaveLength(0);
+          expect(input()?.value).toBe("");
+        } else {
+          expect(posts()).toHaveLength(1);
+          expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+        }
+        return;
+      }
+      const alternative = radios()[pause ? 1 : 0];
+      expect(alternative.checked).toBe(false);
+      if (unrelated) {
+        expect(alternative.disabled).toBe(true);
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(false);
+        return;
+      }
+      if (scenario === "late") release();
+      await advance();
+      if (scenario === "pause-return" || scenario === "return") {
+        alternative.click();
+        await advance();
+        expect(submit()?.disabled).toBe(false);
+        reopened = true;
+        await advance(2100);
+        expect(input()?.value).toBe("nightowl");
+        expect(quotes("harbor")).toHaveLength(2);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[1].checked).toBe(true);
+        expect(posts()).toHaveLength(0);
+        radios()[0].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ tld: "harbor", label: "nightowl", maxRoyaltyBps: 700 });
+        return;
+      }
+      if (scenario === "pause-switch") {
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(quotes("lights")).toHaveLength(1);
+      }
+      if (scenario === "pause-reopen") {
+        expect(quotes("lights")).toHaveLength(2);
+        reopened = true;
+        await advance(2100);
+        expect(quotes("harbor")).toHaveLength(2);
+        expect(radios()[0].checked).toBe(false);
+        expect(input()?.value).toBe("nightowl");
+      }
+      expect(submit()?.disabled).toBe(true);
+      radios()[scenario === "pause-switch" ? 1 : 0].click();
+      await advance();
+      expect(posts()).toHaveLength(0);
+      expect(submit()?.disabled).toBe(false);
+      submit()!.click();
+      await advance();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toMatchObject({
+        tld: reopened ? "harbor" : "lights", label: "nightowl", maxRoyaltyBps: reopened ? 700 : 600,
+      });
+    },
+  );
+
+  test.each([
+    "subset", "opening", "one", "resume", "signed", "gone", "edit", "explicit", "retry-quote", "working-quote",
+    "retry-proof", "retry-proof-failure",
+  ] as const)(
+    "an open handle survives TLD changes across completed refreshes (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const opening = scenario === "opening" || scenario === "one";
+      let rows = opening ? ["harbor"] : scenario === "subset" ? ["harbor", "lights", "tide"] : ["harbor", "lights"];
+      let paused = false;
+      let settled = false;
+      let royaltyBps = 500;
+      let consumed: MemberNameClaimView | null = null;
+      const needsProof = scenario === "retry-proof" || scenario === "retry-proof-failure";
+      let proofReads = 0;
+      let pending = false;
+      let hold = false;
+      let release!: () => void;
+      const signed = makeClaim({ tld: "lights", label: "wavecrest" });
+      const { fetchMock, requests } = createTransport((req) => {
+        const url = new URL(req.url, "https://community.example");
+        const tlds = rows.map((tld, order) => ({ tld, order, claimsEnabled: tld !== "harbor" || !paused }));
+        if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
+        if (url.pathname.endsWith("/mine")) {
+          let claim = !pending ? null : scenario === "signed" ? signed : { ...signed, transactionHash: null };
+          if (needsProof && consumed) {
+            proofReads += 1;
+            if (proofReads === 4 && scenario === "retry-proof-failure") return jsonResponse({ error: "unavailable" }, 503);
+            const predecessor = { tld: "lights", requestId: "0x" + "89".repeat(32) };
+            claim = proofReads === 2
+              ? makeClaim({ ...predecessor, state: "pending", transactionHash: null })
+              : makeClaim({ ...predecessor, state: "superseded" });
+          }
+          const result = jsonResponse({
+            schema: "pirate.v4-name-mine/1", tld: rows[0] ?? "", claim: rows[0] === "lights" ? claim : consumed,
+            tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : consumed })),
+          });
+          if (hold) return new Promise<Response>((resolve) => { release = () => resolve(result); });
+          return result;
+        }
+        if (url.pathname.endsWith("/holdings")) {
+          if (proofReads >= 3) return jsonResponse(makeHoldings([makeHolding({ label: "wavecrest", tokenId: "42" })]));
+          return jsonResponse(makeHoldings([], { indexUpToDate: settled }));
+        }
+        if (url.pathname.endsWith("/quote")) {
+          const tld = url.searchParams.get("tld")!;
+          if (tld === "lights" && (((scenario === "retry-quote" || needsProof) && quotes(tld).length === 2) ||
+            (scenario === "working-quote" && quotes(tld).length === 1))) {
+            return jsonResponse({ error: "unavailable" }, 503);
+          }
+          return jsonResponse(makeQuote({ tld, label: url.searchParams.get("label")!, royaltyBps }));
+        }
+        if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
+        if (url.pathname.includes(REQUEST_ID)) return jsonResponse(signed);
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+        host,
+      ));
+      const advance = async (ms = 10) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        flush();
+      };
+      const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      const radios = () => document.body.querySelectorAll<HTMLInputElement>("form input[type='radio']");
+      const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
+      const posts = () => requests.filter((req) => req.method === "POST");
+      const reads = () => requests.filter((req) => req.url.endsWith("/mine")).length;
+      const quotes = (tld: string) => requests.filter((req) => req.url.includes("/quote?tld=" + tld + "&"));
+      await advance();
+      if (opening) rows = [];
+      buttonByText(host, nameText("add", {}, "en"))!.click();
+      await advance();
+      if (scenario === "retry-quote" || scenario === "working-quote" || needsProof) {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        expect(radios()[0].checked).toBe(true);
+        expect(submit()?.disabled).toBe(false);
+        if (scenario === "working-quote") {
+          expect(radios()[1].disabled).toBe(true);
+          expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))).toBeUndefined();
+          return;
+        }
+        expect(radios()[1].disabled).toBe(false);
+        consumed = makeClaim({ state: "consumed", label: "wavecrest" });
+        await advance(3100);
+        expect(quotes("lights")).toHaveLength(2);
+        expect(radios()[0].disabled).toBe(true);
+        expect(radios()[1].disabled).toBe(true);
+        const retry = buttonByText(document.body, nameText("tryAgain", {}, "en"));
+        expect(retry?.disabled).toBe(false);
+        if (needsProof) expect(proofReads).toBe(3);
+        const before = reads();
+        retry!.click();
+        await advance();
+        expect(reads()).toBe(before + (needsProof ? 1 : 0));
+        expect(input()?.value).toBe("nightowl");
+        if (scenario === "retry-proof-failure") {
+          await advance(4100);
+          expect(proofReads).toBe(4);
+          expect(quotes("lights")).toHaveLength(2);
+          expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))?.disabled).toBe(false);
+          expect(posts()).toHaveLength(0);
+          return;
+        }
+        expect(radios()[1].disabled).toBe(false);
+        expect(submit()?.disabled).toBe(false);
+        await advance(2100);
+        if (needsProof) expect(proofReads).toBe(4);
+        expect(quotes("harbor")).toHaveLength(1);
+        expect(quotes("lights")).toHaveLength(3);
+        expect(posts()).toHaveLength(0);
+        return;
+      }
+      if (opening || scenario === "subset") {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        if (scenario === "subset") {
+          rows = ["lights", "tide"];
+          await advance(1100);
+          expect(quotes("lights")).toHaveLength(2);
+        } else {
+          expect(quotes("harbor")).toHaveLength(0);
+        }
+        rows = scenario === "opening" ? ["harbor", "lights"] : ["lights"];
+        royaltyBps = 600;
+        await advance(2100);
+        expect(input()?.value).toBe("nightowl");
+        expect(radios()).toHaveLength(rows.length);
+        expect(radios()[0].disabled).toBe(false);
+        expect(radios()[0].checked).toBe(false);
+        expect(submit()?.disabled).toBe(true);
+        if (scenario === "opening") {
+          expect(quotes("harbor")).toHaveLength(1);
+          expect(quotes("lights")).toHaveLength(1);
+          pending = true;
+          await advance(2100);
+          expect(posts()).toHaveLength(0);
+          expect(input()?.value).toBe("nightowl");
+          expect(radios()[1].disabled).toBe(true);
+        }
+        radios()[0].click();
+        await advance();
+        expect(posts()).toHaveLength(0);
+        submit()!.click();
+        await advance();
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].body).toMatchObject({ label: "nightowl", tld: rows[0], maxRoyaltyBps: 600 });
+        if (scenario === "subset") expect(quotes("lights")).toHaveLength(3);
+        return;
+      }
+
+      if (scenario === "explicit") {
+        setInputValue(input()!, "nightowl");
+        await advance();
+        radios()[1].click();
+        await advance();
+        radios()[0].click();
+        await advance();
+      } else {
+        paused = true;
+        await advance(1100);
+        setInputValue(input()!, "nightowl");
+        await advance();
+      }
+      paused = false;
+      pending = settled = true;
+      await advance(2100);
+      expect(input()?.value).toBe("nightowl");
+      expect(posts()).toHaveLength(0);
+      const before = reads();
+      if (scenario === "gone") pending = false;
+      hold = scenario === "edit";
+      setInputValue(input()!, "");
+      await advance();
+      expect(reads()).toBe(before + (scenario === "explicit" ? 0 : 1));
+      if (scenario === "edit") {
+        setInputValue(input()!, "newlabel");
+        release();
+      }
+      await advance(4100);
+      expect(reads()).toBe(before + (scenario === "explicit" ? 0 : 1));
+      if (scenario === "resume") {
+        expect(posts()).toHaveLength(1);
+        expect(posts()[0].url).toContain(REQUEST_ID + "/resume");
+      } else {
+        expect(posts()).toHaveLength(0);
+      }
+      if (scenario === "resume" || scenario === "signed") {
+        expect(requests.some((req) => req.method === "GET" && req.url.includes(REQUEST_ID))).toBe(true);
+        expect(document.body.textContent).toContain("wavecrest.lights");
+      } else {
+        expect(input()?.value).toBe(scenario === "edit" ? "newlabel" : "");
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(false);
+      }
+    },
+  );
+
   test("handles loading, failure/reload, primary switch, 409 conflict with notKept, grace rows, omitted Renew, and hidden onAdd", async () => {
     let failInitial = true;
     let conflictPrimary = false;
