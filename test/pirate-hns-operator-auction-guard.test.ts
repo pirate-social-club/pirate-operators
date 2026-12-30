@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { createWalletClient, decodeFunctionData, encodeFunctionData, getAddress, http, numberToHex,
+import { createWalletClient, decodeFunctionData, decodeFunctionResult, encodeFunctionData,
+  encodeFunctionResult, getAddress, http, numberToHex,
   parseAbi, zeroAddress, type Abi, type Address, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sharedFallingAuctionV5Abi as fallingAbi, sharedFallingAuctionV5InitCode } from "../packages/community-names/falling-auction-evidence.ts";
@@ -55,10 +56,13 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
     (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms)
     VALUES (?, ?, 0, 1, 0, 1, 0)`).run(tld, ns);
 
-  // Drop just the second falling lot, exaggerate the counter, or lag safe behind a bid.
+  // Relay only reads. Substitute real returned rows without changing the counter or slot mapping.
+  const getLot = (id: bigint) => encodeFunctionData({ abi: fallingAbi, functionName: "getLot", args: [id] });
+  let substitute: { address: Address; rows: Map<Hex, Hex>; pin?: Hex } | undefined;
+  let changeClosedStatusAt: Hex | undefined;
   let fault: "gap" | "limit" | undefined;
   let lag: Hex | undefined;
-  const second = encodeFunctionData({ abi: fallingAbi, functionName: "getLot", args: [2n] });
+  const second = getLot(2n);
   const counter = encodeFunctionData({ abi: fallingAbi, functionName: "nextLotId" });
   const relay = createServer(async (req, res) => {
     const chunks = [];
@@ -67,10 +71,18 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
     const { method, params } = rpc;
     assert.match(method, /^eth_(chainId|get[A-Za-z]+|call)$/);
     if (lag && method === "eth_getBlockByNumber" && params[0] === "safe") params[0] = lag;
+    if (substitute && method === "eth_call" && getAddress(params[0].to) === substitute.address &&
+        (!substitute.pin || params[1].blockHash === substitute.pin)) {
+      params[0].data = substitute.rows.get(params[0].data) ?? params[0].data;
+    }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
     if (method === "eth_call" && getAddress(params[0].to) === falling) {
+      if (changeClosedStatusAt && params[1].blockHash === changeClosedStatusAt && params[0].data === getLot(4n)) {
+        const lot = decodeFunctionResult({ abi: fallingAbi, functionName: "getLot", data: reply.result }) as object;
+        reply.result = encodeFunctionResult({ abi: fallingAbi, functionName: "getLot", result: { ...lot, status: 2 } });
+      }
       if (fault === "gap" && params[0].data === second) reply.result = "0x";
       if (fault === "limit" && params[0].data === counter) reply.result = numberToHex(10_000n, { size: 32 });
     }
@@ -116,6 +128,23 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
     await snapshot();
     return tx.transactionHash;
   }
+  async function cancel(address: Address, abi: Abi, id: bigint) {
+    const { lotHash } = await publicClient.readContract({ address, abi, functionName: "getLot", args: [id] }) as { lotHash: Hex };
+    await mined(await wallet(admin).writeContract({ address, abi, functionName: "cancelLot", args: [id, lotHash] }));
+  }
+  async function expectGap(address: Address, changes: unknown, rows: Map<Hex, Hex>, at?: "safe" | "latest") {
+    const review = await snapshot();
+    await stack.settle();
+    lag = numberToHex(BigInt(review.safeBlockNumber));
+    const latest = await publicClient.getBlock();
+    assert.notEqual(latest.hash, review.safeBlockHash);
+    substitute = { address, rows, pin: at === "safe" ? review.safeBlockHash : at === "latest" ? latest.hash : undefined };
+    try {
+      const result = await post({ review, changes }, 503);
+      assert.equal(result.reason, "auction_coverage_incomplete");
+      assert.ok(!("call" in result));
+    } finally { substitute = undefined; lag = undefined; }
+  }
   const first = await preview({ tiers: tiers("100"), ...royalty(650) });
   assert.equal(first.call.method, "setLengthPrices");
   const transactionHash = await execute(first.call);
@@ -152,16 +181,27 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
     } finally { fault = undefined; }
   });
 
-  await mined(await wallet(admin).writeContract({ address: highestBid, abi: highestAbi, functionName: "createLot",
-    args: [ns, "sail", 1, 10_000_000n, start, end, 200n, 450] }));
+  await cancel(falling, fallingAbi, 2n);
+  await mined(await wallet(admin).writeContract({ address: falling, abi: fallingAbi, functionName: "createLot",
+    args: [ns, "port", 1, 20_000_000n, 10_000_000n, start, end, 200n, 500] }));
+  await t.test("a cancelled falling lot cannot replace its live relisting at both pins", async () => {
+    assert.equal((await preview(royalty(650), 409)).auction.lotId, "3");
+    await expectGap(falling, royalty(650), new Map([[getLot(3n), second]]));
+  });
+
+  const list = () => wallet(admin).writeContract({ address: highestBid, abi: highestAbi, functionName: "createLot",
+    args: [ns, "sail", 1, 10_000_000n, start, end, 200n, 450] });
+  await mined(await list());
+  await cancel(highestBid, highestAbi, 1n);
+  await mined(await list());
   const { lotHash } = await publicClient.readContract({ address: highestBid, abi: highestAbi,
-    functionName: "getLot", args: [1n] }) as { lotHash: Hex };
+    functionName: "getLot", args: [2n] }) as { lotHash: Hex };
   const token = { address: stack.paymentToken, abi: parseAbi(["function mint(address,uint256)", "function approve(address,uint256) returns (bool)"]) };
   await mined(await wallet(admin).writeContract({ ...token, functionName: "mint", args: [memberA.address, 10_000_000n] }));
   await mined(await wallet(memberA).writeContract({ ...token, functionName: "approve", args: [highestBid, 10_000_000n] }));
   const review = await snapshot();
   await mined(await wallet(memberA).writeContract({ address: highestBid, abi: highestAbi, functionName: "bid",
-    args: [1n, lotHash, memberA.address, 10_000_000n, 120n, 300, start + 1800n] }));
+    args: [2n, lotHash, memberA.address, 10_000_000n, 120n, 300, start + 1800n] }));
   await t.test("a bid only at latest withholds a new call", async () => {
     lag = numberToHex(BigInt(review.safeBlockNumber));
     try {
@@ -190,6 +230,10 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
     assert.equal((await preview(off, 409)).auction.label, "sail");
     assert.equal((await preview(royalty(301), 409)).error, "auction_royalty_limit");
   });
+  await t.test("a repeated cancelled lot cannot hide a winner during settlement", async () => {
+    assert.equal((await preview(royalty(301), 409)).auction.lotId, "2");
+    await expectGap(highestBid, royalty(301), new Map([[second, getLot(1n)]]));
+  });
   await stack.writeReg(0, "setReservations", [ns, ["sail"], [zeroAddress]]);
   await t.test("an externally removed hold cannot expose the name or exceed the winning renewal", async () => {
     const price = (renewal: string) => ({ premiums: [{ label: "sail", price: { primary: "not_for_sale", renewal } }] });
@@ -206,5 +250,39 @@ test("Settings protects both auction contracts across signatures", { timeout: 12
   await t.test("after expiry ordinary edits resume and existing holds stay protected", async () => {
     for (const edit of [off, revoke(highestBid), royalty(900)]) assert.equal((await preview(edit)).status, "ready");
     assert.equal((await preview({ premiums: [{ label: "port", price: null }] }, 409)).error, "protected_hold");
+  });
+
+  // IDs 4 through 9 have identical creation terms in another namespace.
+  const { namespaceId: other } = await stack.admitTld({
+    tld: "reef", communityId, authTag: "reef", scopeTag: "other", salesEnabled: true,
+    premiumLabels: [{ label: "port", price: stack.NOT_FOR_SALE, renewalPrice: 100n }],
+  });
+  await stack.writeReg(0, "setSeller", [other, falling, true]);
+  await stack.writeReg(0, "setReservations", [other, ["port"], [falling]]);
+  const relist = await stack.currentNow();
+  for (let id = 4n; id <= 9n; id++) {
+    await mined(await wallet(admin).writeContract({ address: falling, abi: fallingAbi, functionName: "createLot",
+      args: [other, "port", 1, 20_000_000n, 10_000_000n, relist, relist + 3600n, 200n, 500] }));
+    await cancel(falling, fallingAbi, id);
+  }
+  await t.test("distinct closed lots in another namespace cannot swap IDs across batches", async () => {
+    assert.equal((await preview(off)).status, "ready");
+    await expectGap(falling, off, new Map([[getLot(4n), getLot(9n)], [getLot(9n), getLot(4n)]]));
+  });
+  for (const pin of ["safe", "latest"] as const) {
+    await t.test(`a repeated slot across batches at ${pin} alone invalidates coverage`, async () => {
+      await expectGap(falling, off, new Map([[getLot(9n), getLot(4n)]]), pin);
+    });
+  }
+  await t.test("even a closed out-of-scope row must agree at safe and latest", async () => {
+    const review = await snapshot();
+    await stack.settle();
+    lag = numberToHex(BigInt(review.safeBlockNumber));
+    changeClosedStatusAt = (await publicClient.getBlock()).hash;
+    try {
+      const result = await post({ review, changes: off });
+      assert.equal(result.reason, "auction_heads_unsettled");
+      assert.ok(!("call" in result));
+    } finally { changeClosedStatusAt = undefined; lag = undefined; }
   });
 });
