@@ -282,7 +282,7 @@ export async function verifyCanonicalStepReceipt(
 export async function verifyIssuedStepReceipt(
   safeClient: PublicClient, safeHeadNumber: bigint,
   issued: readonly { intent: MemberPaymentIntentRecord; step: UnsignedPaymentStep }[], txHash: Hex,
-): Promise<CanonicalReceiptOutcome & { issuedIndex?: number }> {
+): Promise<CanonicalReceiptOutcome & { issuedIndex?: number; unrelated?: boolean }> {
   const waiting = { state: "waiting", reason: "receipt_unconfirmed" } as const;
   let receipt: TransactionReceipt | null = null;
   try { receipt = await safeClient.getTransactionReceipt({ hash: txHash }); } catch { return waiting; }
@@ -297,12 +297,17 @@ export async function verifyIssuedStepReceipt(
   }
 
   const { transaction: tx } = matched;
+  if (tx.to === undefined || typeof tx.value !== "bigint" || typeof tx.input !== "string") return waiting;
   const txTo = tx.to ? getAddress(tx.to) : zeroAddress;
   let issuedIndex = -1;
+  let sameCall = false;
   for (const [index, { intent, step }] of issued.entries()) {
-    if (receipt.blockNumber < intent.pinnedBlockNumber ||
-        (tx.chainId !== undefined && tx.chainId !== step.chainId) || getAddress(tx.from) !== getAddress(step.from) ||
+    if ((tx.chainId !== undefined && tx.chainId !== step.chainId) || getAddress(tx.from) !== getAddress(step.from) ||
         txTo !== getAddress(step.to) || tx.value !== 0n || tx.input.toLowerCase() !== step.data.toLowerCase()) continue;
+    // Only a different transaction body rules out this hash permanently.
+    // A fork can change the inclusion block and the receipt's events.
+    sameCall = true;
+    if (receipt.blockNumber < intent.pinnedBlockNumber) continue;
     if ((step.kind === "reset" || step.kind === "approve") &&
         (!intent.latestPin || !isBlockHash(intent.latestPin.hash) || !isBlockHash(intent.pinnedBlockHash) ||
          intent.latestPin.number < intent.pinnedBlockNumber)) return waiting;
@@ -316,7 +321,7 @@ export async function verifyIssuedStepReceipt(
     if (issuedIndex !== -1) return waiting;
     issuedIndex = index;
   }
-  if (issuedIndex === -1) return { state: "mismatch", reason: "transaction_mismatch" };
+  if (issuedIndex === -1) return { state: "mismatch", reason: "transaction_mismatch", unrelated: !sameCall };
   const { intent, step: expectedStep } = issued[issuedIndex]!;
 
   const baseProof = {

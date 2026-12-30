@@ -14,12 +14,16 @@ Resume checks the exact call and its receipt against the instructions
 already issued when the hash arrived. A delayed reset can still match its
 original handout after the member loses the response containing the next
 approval. A hash cannot confirm a later instruction. An unrelated transaction
-returns a conflict and the member can submit the correct hash.
+returns a conflict and the member can submit the correct hash. Once the
+canonical transaction body rules out every eligible call, its hash frees
+a slot. A wrong hash alone cannot release another allowance instruction.
+Correcting it does not require receipts for older unsigned steps.
 
 A missing original, ambiguous handout or exact token call with incomplete
 or contradictory events stays unresolved even if another candidate succeeds.
-A rollback can put an earlier step back into waiting. A verified revert
-reports the failure. Only a separately verified final receipt can settle a
+A rollback can put an earlier step back into waiting. A lone verified
+revert reports the failure. While a retry is pending, resume returns its
+hash and waits. Only a separately verified final receipt can settle a
 payment. If that receipt disappears, resume checks even the hashes received
 during an allowance step for a replacement debit. Both settlement claims
 remain permanent.
