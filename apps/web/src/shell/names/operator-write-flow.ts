@@ -1177,7 +1177,8 @@ export class OperatorWriteController {
       return Promise.resolve({ kind: "conflict" });
     }
 
-    const promise: Promise<HashPostResult> = (async () => {
+    let promise!: Promise<HashPostResult>;
+    promise = (async () => {
       try {
         const res = await this.client.writeResume(item.tld, {
           planId: item.planId,
