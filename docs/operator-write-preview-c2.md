@@ -58,3 +58,43 @@ is a separate transaction.
 Run `node --test test/pirate-hns-operator-write-c2.test.ts` for the
 repeatable local example. The fixture performs its own writes and decodes
 the unsigned data independently. It requires no external provider.
+
+## Open auctions
+
+When auctions are enabled, the host must supply `OperatorWriteOptions.auctions`
+on preview and resume for both surfaces. Set `falling` and `highestBid` to
+the trusted V5 contract addresses for the supported types. Include contracts
+with outstanding lots even if new starts are disabled. Omitting the option
+selects the nonauction path. The request cannot select contracts.
+
+Before offering each unsigned call, Settings checks the remaining steps
+against the same safe and latest pins as the policy. It verifies the contract
+bindings, reads every ID from 1 through each contract's `nextLotId` and
+checks the active ID for each open lot in this namespace. Scheduled lots
+are protected through the inclusive end. A highest bid also protects the
+winner through the inclusive seven-day settlement deadline after the
+extended end. The lower of the bid and lot limits applies from the bid.
+
+A conflict returns HTTP 409 with an `auction` containing the label, kind,
+lot ID and applicable limits. Paid names and that seller must stay enabled.
+Royalty and renewal can decrease even from above a limit. Price and
+reservation edits must preserve the lock and hold. Existing
+`protected_hold` checks still apply after closure. This path cannot release
+an auction hold.
+
+A disagreement returns `waiting` with `auction_heads_unsettled`. Missing
+or invalid evidence returns HTTP 503 with `auction_coverage_incomplete`.
+The scan admits at most 128 historical lots per contract across all TLDs,
+in batches of eight per pin with a five-second read budget. Exceeding a
+bound returns HTTP 503 with `auction_read_limit`. A larger deployment
+needs a complete verified index or a revised bound before using this path.
+An auction refusal preserves earlier verified steps. Resume with a fresh
+check after the conflict clears.
+
+The checks cover the pinned heads only. Another operator can start a lot
+or change policy, or a bidder can tighten the limits, between the check
+and mining. V5 cannot revoke exported calls or enforce this ordering.
+Recheck immediately before signing and reconcile every submitted part.
+
+Run `node --test test/pirate-hns-operator-auction-guard.test.ts` with the
+local fixture dependencies to exercise both contracts and the write routes.
