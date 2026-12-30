@@ -1151,7 +1151,6 @@ function parseStoredAuth(json: string): ScopeAuthorizationV4 {
 export interface PendingClaimRecoverySummary {
   rebroadcastCount: number;
   settledCount: number;
-  resumedCount: number;
   skippedCount: number;
   uncertainCount: number;
 }
@@ -1759,17 +1758,17 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       });
     };
 
-    // Bounded, non-overlapping recovery pass for dropped/unmined blocking nonces (phase 1,
-    // under the submitter lock via each claim's own TLD service) and waiting unsigned pending
-    // claims across all TLDs (phase 2, strictly outside the submitter lock).
-    // Enforces chain 4326 refusal, live TLD claimsEnabled + !retired state, per-pass row bounds
-    // with fair rotation across rows/TLDs, and short bounded receipt waits (<= 1.5s).
+    // Bounded, non-overlapping SIGNED-ONLY background recovery pass for dropped/unmined
+    // blocking nonces (under the submitter lock via each claim's own TLD service).
+    // NEVER autonomously signs grants, NEVER signs transactions, and NEVER creates nonce
+    // reservations; waiting unsigned claims are resumed only via the authenticated member
+    // POST /api/pirate-names/claims/:requestId/resume route.
     const maxRecoveryRowsPerPass = Math.max(
       1,
       Math.min(32, Math.trunc(options.recoveryMaxRowsPerPass ?? 8)),
     );
     const recoveryReceiptWaitTimeoutMs = 1_500;
-    let unsignedRotationOffset = 0;
+    let signedCursor: { nonce: number; requestId: Hex } | null = null;
 
     const isTldOpenForRecoverySend = async (tld: string): Promise<boolean> => {
       if (config.source.chainId === 4326) return false;
@@ -1782,6 +1781,17 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       return stored !== null && stored.claims_enabled === 1 && stored.retired === 0;
     };
 
+    const listEligibleOpenEntries = async (): Promise<PirateTldRouteEntry[]> => {
+      if (config.source.chainId === 4326) return [];
+      const openRows = (
+        await db
+          .prepare("SELECT tld FROM pirate_v4_tlds WHERE claims_enabled = 1 AND retired = 0")
+          .all<{ tld: string }>()
+      ).results;
+      const openSet = new Set(openRows.map((r) => r.tld.toLowerCase()));
+      return [...tldEntries].filter((e) => e.claimsEnabled && openSet.has(e.tld.toLowerCase()));
+    };
+
     let activePendingClaimRecoveryPromise: Promise<PendingClaimRecoverySummary> | null = null;
     const recoverPendingClaims = (): Promise<PendingClaimRecoverySummary> => {
       if (activePendingClaimRecoveryPromise) return activePendingClaimRecoveryPromise;
@@ -1789,7 +1799,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         const summary: PendingClaimRecoverySummary = {
           rebroadcastCount: 0,
           settledCount: 0,
-          resumedCount: 0,
           skippedCount: 0,
           uncertainCount: 0,
         };
@@ -1807,50 +1816,96 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           );
           if (shuttingDown) return summary;
 
-          // Pre-launch safety refusal: never autonomously sign, send, or rebroadcast on chain 4326.
+          // Pre-launch safety refusal: never autonomously rebroadcast on chain 4326.
           if (config.source.chainId === 4326) {
             return summary;
           }
 
-          const entriesByNamespace = new Map<string, PirateTldRouteEntry>();
-          for (const entry of [...tldEntries]) {
-            entriesByNamespace.set(entry.service.namespaceId.toLowerCase(), entry);
+          const eligibleEntries = await listEligibleOpenEntries();
+          if (eligibleEntries.length === 0) {
+            return summary;
           }
+          const entriesByNamespace = new Map<string, PirateTldRouteEntry>();
+          const eligibleNsIds: string[] = [];
+          for (const entry of eligibleEntries) {
+            const nsLower = entry.service.namespaceId.toLowerCase();
+            entriesByNamespace.set(nsLower, entry);
+            eligibleNsIds.push(nsLower);
+          }
+          const nsPlaceholders = eligibleNsIds.map(() => "?").join(",");
 
-          const activeNonces = (
-            await db
-              .prepare(
-                `SELECT n.chain_id, n.sender, n.nonce, n.request_id, n.transaction_hash, c.namespace_id
-                 FROM pirate_v4_active_nonces n
-                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
-                 WHERE n.chain_id = ?
-                   AND n.sender = ?
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_claim_observations o
-                     WHERE o.request_id = n.request_id
-                       AND o.state IN ('consumed', 'expired-unconsumed')
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_slot_releases sr
-                     WHERE sr.request_id = n.request_id
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_nonce_releases nr
-                     WHERE nr.request_id = n.request_id
-                   )
-                 ORDER BY CAST(n.nonce AS INTEGER) ASC
-                 LIMIT ?`,
-              )
-              .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase(), maxRecoveryRowsPerPass)
-              .all<{
-                chain_id: number;
-                sender: string;
-                nonce: string;
-                request_id: Hex;
-                transaction_hash: Hex;
-                namespace_id: Hex;
-              }>()
-          ).results;
+          // Bounded SQL page of signed active nonces strictly on eligible open namespaces,
+          // rotating via signedCursor so a stuck mempool tx never starves later dropped txs.
+          type ActiveNonceCandidate = {
+            chain_id: number;
+            sender: string;
+            nonce: string;
+            request_id: Hex;
+            transaction_hash: Hex;
+            namespace_id: Hex;
+          };
+          const senderLower = getAddress(submitterAddress).toLowerCase();
+          const querySignedPage = async (
+            after: { nonce: number; requestId: Hex } | null,
+            limit: number,
+          ): Promise<ActiveNonceCandidate[]> => {
+            if (limit <= 0) return [];
+            const cursorClause = after
+              ? "AND (CAST(n.nonce AS INTEGER) > ? OR (CAST(n.nonce AS INTEGER) = ? AND n.request_id > ?))"
+              : "";
+            const bindValues: unknown[] = [
+              config.source.chainId,
+              senderLower,
+              ...eligibleNsIds,
+              ...(after ? [after.nonce, after.nonce, after.requestId] : []),
+              limit,
+            ];
+            return (
+              await db
+                .prepare(
+                  `SELECT n.chain_id, n.sender, n.nonce, n.request_id, n.transaction_hash, c.namespace_id
+                   FROM pirate_v4_active_nonces n
+                   JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                   WHERE n.chain_id = ?
+                     AND n.sender = ?
+                     AND lower(c.namespace_id) IN (${nsPlaceholders})
+                     AND NOT EXISTS (
+                       SELECT 1 FROM pirate_v4_claim_observations o
+                       WHERE o.request_id = n.request_id
+                         AND o.state IN ('consumed', 'expired-unconsumed')
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM pirate_v4_slot_releases sr
+                       WHERE sr.request_id = n.request_id
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM pirate_v4_nonce_releases nr
+                       WHERE nr.request_id = n.request_id
+                     )
+                     ${cursorClause}
+                   ORDER BY CAST(n.nonce AS INTEGER) ASC, n.request_id ASC
+                   LIMIT ?`,
+                )
+                .bind(...bindValues)
+                .all<ActiveNonceCandidate>()
+            ).results;
+          };
+
+          let activeNonces = await querySignedPage(signedCursor, maxRecoveryRowsPerPass);
+          if (activeNonces.length === 0 && signedCursor !== null) {
+            signedCursor = null;
+            activeNonces = await querySignedPage(null, maxRecoveryRowsPerPass);
+          }
+          if (activeNonces.length > 0) {
+            const lastSigned = activeNonces[activeNonces.length - 1]!;
+            const lastNonceNum = Number(lastSigned.nonce);
+            signedCursor =
+              activeNonces.length >= maxRecoveryRowsPerPass && Number.isSafeInteger(lastNonceNum)
+                ? { nonce: lastNonceNum, requestId: lastSigned.request_id }
+                : null;
+          } else {
+            signedCursor = null;
+          }
 
           const rebroadcasted: Array<{ entry: PirateTldRouteEntry; requestId: Hex; txHash: Hex }> = [];
           const toReconcile: Array<{ entry: PirateTldRouteEntry; requestId: Hex }> = [];
@@ -1926,98 +1981,6 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               ) {
                 throw err;
               }
-            }
-          }
-
-          if (shuttingDown) return summary;
-
-          // Phase 2 (strictly outside the submitter lock): resume waiting unsigned pending claims
-          // across all mounted OPEN TLDs (including selectAsPrimary: false) using each claim's own
-          // TLD service, bounded per pass with round-robin + offset rotation so later rows/TLDs always get a turn.
-          const allUnsignedPending = (
-            await db
-              .prepare(
-                `SELECT c.request_id, c.namespace_id
-                 FROM pirate_v4_claims c
-                 JOIN pirate_v4_active_slots s
-                   ON s.namespace_id = c.namespace_id
-                  AND s.label = c.label
-                  AND s.request_id = c.request_id
-                 WHERE NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_claim_artifacts a
-                     WHERE a.request_id = c.request_id AND a.kind = 'transaction'
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_claim_observations o
-                     WHERE o.request_id = c.request_id
-                       AND o.state IN ('consumed', 'expired-unconsumed')
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM pirate_v4_slot_releases sr
-                     WHERE sr.request_id = c.request_id
-                   )
-                 ORDER BY c.created_at_ms ASC, c.request_id ASC`,
-              )
-              .all<{ request_id: Hex; namespace_id: Hex }>()
-          ).results;
-
-          // Interleave across namespaces round-robin so one TLD backlog cannot starve another TLD.
-          const byNs = new Map<string, Array<{ request_id: Hex; namespace_id: Hex }>>();
-          for (const r of allUnsignedPending) {
-            const key = r.namespace_id.toLowerCase();
-            const list = byNs.get(key);
-            if (list) list.push(r);
-            else byNs.set(key, [r]);
-          }
-          const fairOrdered: Array<{ request_id: Hex; namespace_id: Hex }> = [];
-          const buckets = Array.from(byNs.values());
-          for (let idx = 0; fairOrdered.length < allUnsignedPending.length; idx++) {
-            for (const bucket of buckets) {
-              const item = bucket[idx];
-              if (item) fairOrdered.push(item);
-            }
-          }
-          const totalUnsigned = fairOrdered.length;
-          const startIdx = totalUnsigned > 0 ? unsignedRotationOffset % totalUnsigned : 0;
-          const batchCount = Math.min(totalUnsigned, maxRecoveryRowsPerPass);
-          const unsignedBatch: Array<{ request_id: Hex; namespace_id: Hex }> = [];
-          for (let i = 0; i < batchCount; i++) {
-            unsignedBatch.push(fairOrdered[(startIdx + i) % totalUnsigned]!);
-          }
-          if (totalUnsigned > 0) {
-            unsignedRotationOffset = (startIdx + batchCount) % totalUnsigned;
-          }
-
-          for (const row of unsignedBatch) {
-            if (shuttingDown) return summary;
-            const entry = entriesByNamespace.get(row.namespace_id.toLowerCase());
-            if (!entry) {
-              summary.skippedCount += 1;
-              continue;
-            }
-            if (!(await isTldOpenForRecoverySend(entry.tld))) {
-              summary.skippedCount += 1;
-              continue;
-            }
-            try {
-              const view = await entry.service.resumePendingUnsignedClaim(row.request_id, {
-                canSend: () => isTldOpenForRecoverySend(entry.tld),
-                receiptWaitTimeoutMs: recoveryReceiptWaitTimeoutMs,
-              });
-              if (view) {
-                summary.resumedCount += 1;
-                if (view.state === "consumed") summary.settledCount += 1;
-              } else {
-                summary.skippedCount += 1;
-              }
-            } catch (err) {
-              if (
-                (err instanceof PirateClaimServiceError || err instanceof V4RegistryError) &&
-                err.code === "indexer_scope_mismatch"
-              ) {
-                throw err;
-              }
-              summary.uncertainCount += 1;
             }
           }
 
@@ -2505,6 +2468,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         pirateNameClaimApi(webRequest, {
           getTlds: () => tldEntries,
           handles: handlesPort,
+          isTldOpenForSend: (tld) => isTldOpenForRecoverySend(tld),
           authenticate,
         }),
       ...(operatorClaimsHandler ? { operatorClaimsEnabled: operatorClaimsHandler } : {}),

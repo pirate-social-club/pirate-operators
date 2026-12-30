@@ -264,6 +264,7 @@ export async function pirateNamesCommunityProxyApi(
     | "quote"
     | "claims"
     | "claim_status"
+    | "claim_resume"
     | "operator_claims_enabled_get"
     | "operator_claims_enabled_post"
     | "operator_tlds"
@@ -548,12 +549,20 @@ export async function pirateNamesCommunityProxyApi(
     method = "POST";
     routeKind = "member_highest_claim_refund";
   } else {
-    const claimMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})$/.exec(path);
-    if (!claimMatch) return reply({ error: "not_found" }, 404);
-    if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
-    method = "GET";
-    routeKind = "claim_status";
-    claimRequestId = claimMatch[1]!;
+    const claimResumeMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})\/resume$/.exec(path);
+    if (claimResumeMatch) {
+      if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+      method = "POST";
+      routeKind = "claim_resume";
+      claimRequestId = claimResumeMatch[1]!;
+    } else {
+      const claimMatch = /^\/api\/pirate-names\/claims\/(0x[0-9a-f]{64})$/.exec(path);
+      if (!claimMatch) return reply({ error: "not_found" }, 404);
+      if (request.method !== "GET") return reply({ error: "method_not_allowed" }, 405, { allow: "GET" });
+      method = "GET";
+      routeKind = "claim_status";
+      claimRequestId = claimMatch[1]!;
+    }
   }
 
   try {
@@ -583,6 +592,11 @@ export async function pirateNamesCommunityProxyApi(
       return reply({ error: "invalid_request" }, 400);
     }
     if (routeKind === "auctions_list" || routeKind === "highest_bid_auctions_list") {
+      for (const key of url.searchParams.keys()) {
+        if (key !== "tld") return reply({ error: "invalid_request" }, 400);
+      }
+    }
+    if (routeKind === "claim_resume") {
       for (const key of url.searchParams.keys()) {
         if (key !== "tld") return reply({ error: "invalid_request" }, 400);
       }
@@ -706,6 +720,10 @@ export async function pirateNamesCommunityProxyApi(
       upstreamPath = `/api/pirate-names/member/highest-bid-auctions/${lotId!}/refund-expired`;
     } else if (routeKind === "member_highest_claim_refund") {
       upstreamPath = "/api/pirate-names/member/highest-bid-auctions/claim-refund";
+    } else if (routeKind === "claim_resume") {
+      upstreamPath = queryTld
+        ? `/api/pirate-names/claims/${claimRequestId!}/resume?tld=${encodeURIComponent(queryTld)}`
+        : `/api/pirate-names/claims/${claimRequestId!}/resume`;
     } else {
       upstreamPath = queryTld
         ? `/api/pirate-names/claims/${claimRequestId!}?tld=${encodeURIComponent(queryTld)}`
