@@ -1139,9 +1139,9 @@ function serializeAuthForStore(auth: ScopeAuthorizationV4, gas?: PirateClaimGasC
   }, (_, value) => typeof value === "bigint" ? value.toString() : value);
 }
 
-function parseStoredAuth(json: string) {
+function parseStoredAuth(json: string): ScopeAuthorizationV4 {
   const raw = JSON.parse(json) as Record<string, unknown>;
-  const authorization: ScopeAuthorizationV4 = {
+  return {
     namespaceId: raw.namespaceId as Hex,
     communityId: raw.communityId as Hex,
     installationId: raw.installationId as Hex,
@@ -1150,13 +1150,15 @@ function parseStoredAuth(json: string) {
     namespaceAuthorizationRevision: BigInt(String(raw.namespaceAuthorizationRevision)),
     evidenceHash: raw.evidenceHash as Hex,
   };
-  if (raw.claimGas === "inherit") return { authorization, gas: undefined };
+}
+
+function storedGas(json: string | null): PirateClaimGasConfig | undefined | null {
   try {
-    return { authorization, gas: parseGas(raw.claimGas, "stored claimGas") };
+    const gas = json && JSON.parse(json).claimGas;
+    return gas === "inherit" ? undefined : parseGas(gas, "stored claimGas");
   } catch {
     // Legacy rows cannot prove whether they inherited the global allowance.
-    // Keep existing requests reachable, but never create a fresh reservation.
-    return { authorization, gas: null };
+    return null;
   }
 }
 
@@ -1463,6 +1465,39 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
 
     const allowance = createClaimAllowanceMonitor(db, servicesMap, logError);
 
+    // The upgrade check and the signed recovery worker must agree on nonce custody.
+    const unresolvedSignedClaims = `
+      FROM pirate_v4_active_nonces n
+      JOIN pirate_v4_claims c ON c.request_id = n.request_id
+      WHERE n.chain_id = ?
+        AND n.sender = ?
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_claim_observations o
+          WHERE o.request_id = n.request_id
+            AND o.state IN ('consumed', 'expired-unconsumed')
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_slot_releases sr
+          WHERE sr.request_id = n.request_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pirate_v4_nonce_releases nr
+          WHERE nr.request_id = n.request_id
+        )`;
+    const legacyPending = new Set<string>();
+    const hasUnresolvedNonce = async (namespaceId: string) => Boolean(await db
+      .prepare(`SELECT 1 ${unresolvedSignedClaims} AND lower(c.namespace_id) = ? LIMIT 1`)
+      .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase(), namespaceId.toLowerCase())
+      .first());
+    const checkLegacyRecovery = async () => {
+      for (const namespaceId of legacyPending) {
+        if (await hasUnresolvedNonce(namespaceId)) {
+          throw new PirateClaimServiceError("service_unavailable", 503, "legacy signed claim awaiting recovery");
+        }
+        legacyPending.delete(namespaceId);
+      }
+    };
+
     type TldOverrides = {
       proofs?: V4ScopeProofPort;
       sourceOptions?: () => Promise<SharedV4SourceOptions>;
@@ -1504,6 +1539,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         timing: config.timing,
         gas: entryCfg.gas ?? config.gas,
         blockNewReservations: overrides?.blockNewReservations,
+        beforeGasReservation: checkLegacyRecovery,
         onGasReserved: allowance.inspect,
         signGrant,
         submitterAddress,
@@ -1585,6 +1621,17 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const storedTlds = await listStoredTlds(db, { includeRetired: false });
     for (const row of storedTlds) {
       const cfgMatch = configByTld.get(row.tld);
+      const gas = storedGas(row.authorizationJson);
+      if (gas === null && await hasUnresolvedNonce(row.namespaceId)) {
+        if (!cfgMatch?.gas) {
+          throw new Error(
+            `invalid_config: pending signed claim for .${row.tld} requires static tlds[].gas with the original caps and bucket`,
+          );
+        }
+        // Even with explicit caps, recovery may be delayed or validation may fail.
+        // Do not debit any TLD on this submitter until the worker resolves custody.
+        legacyPending.add(row.namespaceId);
+      }
       if (cfgMatch) {
         registerTldEntry(
           {
@@ -1594,7 +1641,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           { sortOrder: row.sortOrder },
         );
       } else if (row.authorizationJson) {
-        const { authorization, gas } = parseStoredAuth(row.authorizationJson);
+        const authorization = parseStoredAuth(row.authorizationJson);
         const storedRules = row.specialRulesJson
           ? (JSON.parse(row.specialRulesJson) as SpecialNameRule[])
           : undefined;
@@ -1923,24 +1970,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
               await db
                 .prepare(
                   `SELECT n.chain_id, n.sender, n.nonce, n.request_id, n.transaction_hash, c.namespace_id
-                   FROM pirate_v4_active_nonces n
-                   JOIN pirate_v4_claims c ON c.request_id = n.request_id
-                   WHERE n.chain_id = ?
-                     AND n.sender = ?
+                   ${unresolvedSignedClaims}
                      AND lower(c.namespace_id) IN (${nsPlaceholders})
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_claim_observations o
-                       WHERE o.request_id = n.request_id
-                         AND o.state IN ('consumed', 'expired-unconsumed')
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_slot_releases sr
-                       WHERE sr.request_id = n.request_id
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM pirate_v4_nonce_releases nr
-                       WHERE nr.request_id = n.request_id
-                     )
                      ${cursorClause}
                    ORDER BY CAST(n.nonce AS INTEGER) ASC, n.request_id ASC
                    LIMIT ?`,

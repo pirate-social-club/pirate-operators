@@ -39,5 +39,22 @@ Keep that entry configured if it supersedes a stored override. For a legacy
 or malformed stored gas choice, new reservations return HTTP 503 until the
 operator supplies a trusted static entry with the intended settings.
 
-This procedure covers normal rotation only. It gives no permission to resume
-sponsorship after restoring a backup.
+## Upgrading a legacy TLD
+
+If startup reports a pending signed claim with missing or invalid gas settings,
+add the affected TLD to the static `tlds` list alongside the other configured
+TLDs. Use its trusted authorization and set `tlds[].gas` explicitly with the
+original `gasLimit`, `maxFeePerGas`, `maxPriorityFeePerGas`, `budgetBucket` and
+`budgetLimitWei`. Keep the same submitter. Recover these values from trusted
+operator records. Neither the signed transaction nor the reservation proves
+the original settings. If the records are unavailable, leave sponsorship stopped.
+
+Restart and check the original claim status. The worker validates the stored
+bytes before rebroadcast. While the legacy nonce remains unresolved, new
+reservations on every TLD sharing the submitter return HTTP 503 without a
+debit. If recovery stalls, verify the original caps and chain connectivity.
+Do not raise caps to force a retry or delete the reservation. A confirmed
+claim needs no new reservation. An unsigned request with unknown settings
+stays on hold until configured and can then resume within its original window.
+
+These steps give no permission to resume sponsorship after restoring a backup.

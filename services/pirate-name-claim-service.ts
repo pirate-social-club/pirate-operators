@@ -104,6 +104,7 @@ export interface PirateClaimServiceConfig {
   gas: PirateClaimGasConfig;
   /** Stored enrollment lacks a trusted sponsorship choice. Existing reservations remain readable. */
   blockNewReservations?: boolean;
+  beforeGasReservation?: () => Promise<void>;
   onGasReserved?: (gas: PirateClaimGasConfig, reservedWei: bigint) => void;
   signGrant: (typedData: ReturnType<typeof claimTypedDataV4>) => Promise<Hex>;
   submitterAddress: Address;
@@ -1147,6 +1148,7 @@ export class PirateNameClaimService {
     if (this.config.blockNewReservations) {
       throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
     }
+    await this.config.beforeGasReservation?.();
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
@@ -2184,6 +2186,9 @@ export class PirateNameClaimService {
     if (!originalRowOnly && (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline)) {
       // At or past submitBy or deadline on ordinary retry: do not sign or send late; return honest reconciliation view.
       return this.reconcileClaim(row.request_id, subjectId);
+    }
+    if (this.config.blockNewReservations) {
+      throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
     }
     await assertPreCommitEligible();
 

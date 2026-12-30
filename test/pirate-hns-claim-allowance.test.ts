@@ -97,7 +97,22 @@ async function fixture(t: TestContext) {
     assert.equal(response.status, expected, data.error);
     return data;
   }
-  return { start, reef, dock, fleet, events, faults, sql, budget, claim, stack };
+  async function dropClaim(tld: string, label: string) {
+    await stack.testClient.setAutomine(false);
+    const pending = claim(tld, 0, label);
+    const deadline = Date.now() + 10_000;
+    let hash: Hex | undefined;
+    while (!hash) {
+      assert.ok(Date.now() < deadline, "signed claim must enter the mempool");
+      await sleep(50);
+      const candidate = sql(db => db.prepare("SELECT transaction_hash FROM pirate_v4_active_nonces").get()?.transaction_hash) as Hex;
+      if (candidate && await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [candidate] })) hash = candidate;
+    }
+    await stack.testClient.dropTransaction({ hash });
+    assert.equal((await pending).state, "pending");
+    return hash;
+  }
+  return { start, reef, dock, fleet, events, faults, sql, budget, claim, stack, dropClaim };
 }
 
 test("dynamic overrides survive restart, inheritance follows rotation and missing or corrupt settings cannot spend", async t => {
@@ -132,7 +147,7 @@ test("dynamic overrides survive restart, inheritance follows rotation and missin
 });
 
 test("rotation retains signed and unsigned work, rollback and replay never advance allowance warnings", { timeout: 90_000 }, async t => {
-  const { start, reef, dock, events, sql, budget, claim, stack, faults } = await fixture(t);
+  const { start, reef, dock, events, sql, budget, claim, stack, faults, dropClaim } = await fixture(t);
   const old = gas("two", 2n * cost);
   const next = gas("replacement", 2n * cost + 1n);
   await start(old, [reef, dock]);
@@ -144,18 +159,7 @@ test("rotation retains signed and unsigned work, rollback and replay never advan
   sql(db => db.exec("DROP TRIGGER fail_reservation"));
 
   faults.log = true;
-  await stack.testClient.setAutomine(false);
-  const pending = claim("reef", 0, "harbor100");
-  const deadline = Date.now() + 10_000;
-  let hash: Hex | undefined;
-  while (!hash) {
-    assert.ok(Date.now() < deadline, "signed claim must enter the mempool");
-    await sleep(50);
-    const candidate = sql(db => db.prepare("SELECT transaction_hash FROM pirate_v4_active_nonces").get()?.transaction_hash) as Hex;
-    if (candidate && await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [candidate] })) hash = candidate;
-  }
-  await stack.testClient.dropTransaction({ hash });
-  assert.equal((await pending).state, "pending");
+  const hash = await dropClaim("reef", "harbor100");
   faults.grant = true;
   await claim("dock", 1, "harbor101", 503);
   const unsigned = sql(db => db.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='harbor101'").get()!.request_id) as Hex;
@@ -207,4 +211,63 @@ test("a shared remainder uses each fee cap and warns at exactly one tenth with m
   assert.deepEqual(events.map(e => e.event), [low]);
   await claim("reef", 1, "anchor203", 503);
   assert.deepEqual(events.map(e => e.event), [low, exhausted]);
+});
+
+test("legacy signed claims need trusted gas settings before another TLD can spend", { timeout: 90_000 }, async t => {
+  const { start, reef, dock, sql, budget, claim, stack, dropClaim } = await fixture(t);
+  const global = gas("global", 10n * cost);
+  const local = { ...gas("local", 2n * cost), maxFeePerGas: 4_000_000_000n };
+  const first = await start(global);
+  await first.addTld({ ...dock, gas: local });
+  const hash = await dropClaim("dock", "anchor300");
+  sql(db => db.exec("UPDATE pirate_v4_tlds SET authorization_json=json_remove(authorization_json, '$.claimGas') WHERE tld='dock'"));
+  await stack.testClient.setAutomine(true);
+
+  const guidance = /invalid_config.*\.dock.*tlds\[\]\.gas.*original/i;
+  await assert.rejects(start(global), guidance);
+  await assert.rejects(start(global, [reef, dock]), guidance);
+  await assert.rejects(start(local), guidance);
+  const restarted = await start(global, [reef, { ...dock, gas: { ...local, maxFeePerGas: global.maxFeePerGas } }]);
+  const summary = await restarted.recoverPendingClaims();
+  assert.equal(summary.skippedCount, 1);
+  assert.equal(await stack.publicClient.request({ method: "eth_getTransactionByHash", params: [hash] }), null);
+  assert.equal((await claim("reef", 1, "anchor301", 503)).error, "service_unavailable");
+  assert.equal(budget(global.budgetBucket), undefined);
+
+  const corrected = await start(global, [reef, { ...dock, gas: local }]);
+  await claim("reef", 1, "anchor301", 503);
+  assert.equal(budget(global.budgetBucket), undefined);
+  assert.equal((await corrected.recoverPendingClaims()).rebroadcastCount, 1);
+  const recovered = await claim("dock", 0, "anchor300");
+  assert.equal(recovered.transactionHash, hash);
+  assert.equal(recovered.state, "consumed");
+  assert.equal((await claim("reef", 1, "anchor301")).state, "consumed");
+  await start(global);
+  assert.equal((await claim("dock", 0, "anchor300")).state, "consumed");
+  assert.equal((await claim("dock", 1, "anchor302", 503)).error, "service_unavailable");
+  assert.equal((await claim("reef", 1, "anchor301")).state, "consumed");
+  assert.equal(budget(global.budgetBucket)?.revision, 1);
+  assert.equal(budget(local.budgetBucket)?.reserved_wei, String(2n * cost));
+  assert.equal(budget(local.budgetBucket)?.revision, 1);
+});
+
+test("an unsigned legacy reservation stays on hold without preventing other TLDs from spending", async t => {
+  const { start, reef, dock, sql, budget, claim, faults } = await fixture(t);
+  const global = gas("global", 10n * cost);
+  const local = gas("local", cost);
+  const first = await start(global);
+  await first.addTld({ ...dock, gas: local });
+  faults.grant = true;
+  await claim("dock", 0, "anchor400", 503);
+  faults.grant = false;
+  const id = sql(db => db.prepare("SELECT request_id FROM pirate_v4_claims WHERE label='anchor400'").get()!.request_id) as Hex;
+  sql(db => db.exec("UPDATE pirate_v4_tlds SET authorization_json=json_remove(authorization_json, '$.claimGas') WHERE tld='dock'"));
+  await start(global);
+  await claim("dock", 0, "anchor400", 503, id);
+  assert.equal(sql(db => db.prepare("SELECT count(*) AS n FROM pirate_v4_claim_artifacts").get()!.n), 0);
+  assert.equal((await claim("reef", 1, "anchor401")).state, "consumed");
+  await start(global, [reef, { ...dock, gas: local }]);
+  assert.equal((await claim("dock", 0, "anchor400", 200, id)).state, "consumed");
+  assert.equal(budget(local.budgetBucket)?.revision, 1);
+  assert.equal(budget(global.budgetBucket)?.revision, 1);
 });
