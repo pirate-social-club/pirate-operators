@@ -377,14 +377,14 @@ test("retiring a hide resumes after losing the archive write reply", async (t) =
     "post_fee_wei",
     "already-spent:fee",
     hashJson("unrelated spend"),
-    "89000000000000",
+    "88000000000000",
   );
   await settleOwnerBudget(
     f.posting.db,
     f.owner.grant,
     "post_fee_wei",
     "already-spent:fee",
-    "89000000000000",
+    "88000000000000",
   );
   const save = f.repository.save.bind(f.repository);
   f.repository.save = async (record, changes) => {
@@ -1108,7 +1108,7 @@ async function withdrawnCreate(t: TestContext, withdraw = true) {
     status: "reverted",
     type: "legacy",
     gasUsed: 42001n,
-    effectiveGasPrice: 1000000n,
+    effectiveGasPrice: tx.gasPrice!,
     logs: [],
   };
   const canonicalBlock = {
@@ -1336,7 +1336,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   const counts = client.getTransactionCount;
   client.getTransactionCount = async () => 4;
   await restarted.recover();
-  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "84002000000" });
   assert.equal(f.sent.length, 2);
   assert.deepEqual(
     (await f.logs()).map((event) => event.args.revision),
@@ -1382,7 +1382,7 @@ test("a reverted hide settles only its proven fee and retries revision two once 
   assert.deepEqual(
     await f.budget(),
     // Both successful publications cost 250000 gas, the revert only 42001.
-    { reserved: "0", spent: String((250000n * 2n + 42001n) * 1000000n) },
+    { reserved: "0", spent: String((250000n * 2n + 42001n) * 2000000n) },
   );
 });
 
@@ -1409,7 +1409,7 @@ test("after a second reverted hide the next ones wait a day, then two, and the m
   assert.equal(parseTransaction(retryRaw).data, parseTransaction(raw).data);
   assert.deepEqual(await f.fee(hide.operation_id), {
     status: "settled",
-    actual: "42001000000",
+    actual: "84002000000",
   });
   assert.deepEqual(await f.fee(retryHide.operation_id), {
     status: "reserved",
@@ -1434,16 +1434,16 @@ test("after a second reverted hide the next ones wait a day, then two, and the m
     );
     assert.deepEqual(await f.fee(hide.operation_id), {
       status: "settled",
-      actual: "42001000000",
+      actual: "84002000000",
     });
     assert.deepEqual(await f.fee(retryHide.operation_id), {
       status: "settled",
-      actual: "53002000000",
+      actual: "106004000000",
     });
     assert.deepEqual(await heldFees(f.posting), []);
     assert.deepEqual(await f.budget(), {
       reserved: "0",
-      spent: String((250000n + 42001n + 53002n) * 1000000n),
+      spent: String((250000n + 42001n + 53002n) * 2000000n),
     });
     assert.deepEqual(
       (await f.logs()).map((e) => [
@@ -1568,7 +1568,7 @@ test("a reverted hide settles in grant one and retries at a fresh nonce under re
   );
   assert.equal(parseTransaction(f.sent[2]!).data, parseTransaction(raw).data);
   assert.deepEqual(await feeRows(f.posting, hide.operation_id + ":fee"), [
-    { period: priorPeriod, status: "settled", actual: "42001000000" },
+    { period: priorPeriod, status: "settled", actual: "84002000000" },
   ]);
   assert.deepEqual(await feeRows(f.posting, retryHide.operation_id + ":fee"), [
     { period: nextPeriod, status: "reserved", actual: null },
@@ -1578,7 +1578,7 @@ test("a reverted hide settles in grant one and retries at a fresh nonce under re
   ]);
   assert.deepEqual(await f.budget(priorPeriod), {
     reserved: "0",
-    spent: String((250000n + 42001n) * 1000000n),
+    spent: String((250000n + 42001n) * 2000000n),
   });
 
   f.mineSucceeded();
@@ -1606,23 +1606,23 @@ test("a reverted hide settles in grant one and retries at a fresh nonce under re
     ],
   );
   assert.deepEqual(await feeRows(f.posting, hide.operation_id + ":fee"), [
-    { period: priorPeriod, status: "settled", actual: "42001000000" },
+    { period: priorPeriod, status: "settled", actual: "84002000000" },
   ]);
   assert.deepEqual(await feeRows(f.posting, retryHide.operation_id + ":fee"), [
     {
       period: nextPeriod,
       status: "settled",
-      actual: String(250000n * 1000000n),
+      actual: String(250000n * 2000000n),
     },
   ]);
   assert.deepEqual(await heldFees(f.posting), []);
   assert.deepEqual(await f.budget(priorPeriod), {
     reserved: "0",
-    spent: String((250000n + 42001n) * 1000000n),
+    spent: String((250000n + 42001n) * 2000000n),
   });
   assert.deepEqual(await f.budget(nextPeriod), {
     reserved: "0",
-    spent: String(250000n * 1000000n),
+    spent: String(250000n * 2000000n),
   });
   await f.queue("quota_released_after_grant_two");
 });
@@ -1648,7 +1648,7 @@ test("a confirmed reverted create spends its exact fee once and releases only me
   assert.ok(!row.videoPost.hide && !row.videoPost.transactionHash);
   assert.equal(row.videoPost.operation?.prepared_json, f.create.prepared_json);
   assert.equal(f.pins.size, 0);
-  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "84002000000" });
 
   f.posts.client.getTransactionReceipt = async () => {
     throw Error("offline after confirmation");
@@ -1661,7 +1661,7 @@ test("a confirmed reverted create spends its exact fee once and releases only me
         "SELECT reserved,spent FROM spending_budgets WHERE asset='post_fee_wei'",
       )
       .first(),
-    { reserved: "0", spent: "42001000000" },
+    { reserved: "0", spent: "84002000000" },
   );
   f.posts.client.getTransactionCount = async () => 3;
   await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
@@ -1674,19 +1674,19 @@ test("historical signed fee bounds keep a reverted publication held until compat
   const original = f.posting.bounds;
   for (const reduced of [
     { maximumGas: "359999" },
-    { maximumGasPrice: "999999" },
-    { maximumTotalFee: "359999999999" },
+    { maximumGasPrice: "1999999" },
+    { maximumTotalFee: "719999999999" },
   ]) {
     f.posting.bounds = { ...original, ...reduced };
     await f.pendingErasure("narrowed " + Object.keys(reduced)[0]);
   }
   f.posting.bounds = original;
-  f.rpc.receipt.effectiveGasPrice = 999999n;
+  f.rpc.receipt.effectiveGasPrice = 1999999n;
   await f.pendingErasure("effective price below legacy signed price");
-  f.rpc.receipt.effectiveGasPrice = 1000000n;
+  f.rpc.receipt.effectiveGasPrice = 2000000n;
   await f.restarted.recover();
   assert.equal((await f.repository.get(f.id)).erasePending, false);
-  assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+  assert.deepEqual(await f.fee(), { status: "settled", actual: "84002000000" });
   assert.equal(f.posts.broadcasts(), 1);
 });
 
@@ -1705,7 +1705,7 @@ test("withdrawal retains the fee and quota on inconsistent revert evidence", asy
     { logs: [{}] },
     { gasUsed: 0n },
     { gasUsed: 360001n },
-    { effectiveGasPrice: 999999n },
+    { effectiveGasPrice: 1999999n },
     { gasUsed: "42001" },
   ]) {
     rpc.receipt = { ...original.receipt, ...patch } as typeof rpc.receipt;
@@ -2247,7 +2247,7 @@ test("nine competing Songs cannot exhaust hide history during a funding hold", a
   );
   assert.deepEqual(await heldFees(f.posting), ["other-outstanding:fee"]);
   assert.deepEqual(await feeRows(f.posting, row.videoPost!.hide!.operation_id + ":fee"), [
-    { period: next.validFrom + "-" + next.expiresAt, status: "settled", actual: "250000000000" },
+    { period: next.validFrom + "-" + next.expiresAt, status: "settled", actual: "500000000000" },
   ]);
 });
 
@@ -2648,7 +2648,7 @@ for (const gone of [false, true])
     if (gone) withdrawSong(f);
     await f.restarted.process(f.id);
     assert.deepEqual(await failures(f), [[f.id, "publication_reverted"]]);
-    assert.deepEqual(await f.fee(), { status: "settled", actual: "42001000000" });
+    assert.deepEqual(await f.fee(), { status: "settled", actual: "84002000000" });
     assert.equal((await f.service.status(f.id, actor)).canRetry, false);
     assert.equal(f.posts.broadcasts(), 1);
     await f.service.withdraw(f.id, actor);

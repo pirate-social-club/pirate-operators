@@ -11,7 +11,8 @@ import {
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
 import { Effect } from "effect";
-import { keccak256 } from "viem";
+import { keccak256, parseTransaction } from "viem";
+import { freshSignedGasPrice } from "../packages/community/post-limits.ts";
 import { CommunityError, hashJson } from "../packages/community/common.ts";
 import { reserveBudget } from "../packages/community/budgets.ts";
 import { publicationStep } from "../packages/community/publication.ts";
@@ -417,9 +418,14 @@ test("a low publisher balance waits unsigned, a cap breach takes precedence, and
     await refused("publication_fee_exceeds_cap");
     client.getGasPrice = getGasPrice;
 
-    // One wei short still waits. The exact maximum fee is enough.
-    const maximumFee =
-      ((estimate * 120n + 99n) / 100n) * (await getGasPrice());
+    // One wei short still waits. The exact maximum fee (with the fresh-signing reserve) is enough.
+    const quotedGasPrice = await getGasPrice(),
+      gasLimit = (estimate * 120n + 99n) / 100n,
+      maxGasPrice = BigInt(posting.bounds.maximumGasPrice),
+      maxTotalFee = BigInt(posting.bounds.maximumTotalFee),
+      effectiveCap = maxTotalFee / gasLimit < maxGasPrice ? maxTotalFee / gasLimit : maxGasPrice,
+      signedGasPrice = freshSignedGasPrice(quotedGasPrice, effectiveCap),
+      maximumFee = gasLimit * signedGasPrice;
     balance = maximumFee - 1n;
     await refused("publication_publisher_balance_low");
     balance = maximumFee;
@@ -428,6 +434,10 @@ test("a low publisher balance waits unsigned, a cap breach takes precedence, and
     const rows = await operations();
     assert.equal(rows.length, 1);
     assert.equal(rows[0]!.status, "confirmed");
+    assert.equal(
+      parseTransaction(JSON.parse(rows[0]!.prepared_json!).replay.signedTransaction).gasPrice,
+      signedGasPrice,
+    );
     assert.equal(rows[0]!.operation_id, original.operation_id);
     assert.equal(rows[0]!.request_hash, original.request_hash);
     assert.equal(signatures, 1);

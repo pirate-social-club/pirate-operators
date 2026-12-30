@@ -41,11 +41,13 @@ import {
 import {
   closeUnsentVideoCreate,
   executePosting,
-  preparePosting,
   reconcilePosting,
-  requirePayable,
   type PostingPorts,
 } from "../packages/community/publication-posting.ts";
+import {
+  preparePostingWithReserve,
+  requirePayableWithReserve,
+} from "./posting-gas-reserve.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
 import {
   VIDEO_CONSENT,
@@ -266,7 +268,7 @@ async function prepare(
     job_id,
     request_json,
     request_hash,
-    prepared_json: canonical(await preparePosting(operation, ports)),
+    prepared_json: canonical(await preparePostingWithReserve(operation, ports)),
     retryAt: null,
   };
 }
@@ -769,7 +771,7 @@ async function publishInTurn(
     const manifest = await preparePin(content, "application/json");
     // The community pays to store a video. With too little in the wallet for its
     // post nothing is stored, and the sweep asks again until it is refilled.
-    await requirePayable(planned(record, identity, manifest, posting), posting);
+    await requirePayableWithReserve(planned(record, identity, manifest, posting), posting);
     if (!journal || turn) {
       journal ??= { ...identity, manifest };
       record = await repository.save(

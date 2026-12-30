@@ -4615,15 +4615,18 @@ async function maintainWeb2Community(
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
               ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
               : undefined;
+          let feeBlocked = false;
+          const onFeeBlocked = () => { feeBlocked = true; };
           const errors: unknown[] = [];
           for (const work of [
-            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport, onFeeBlocked }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
-            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier, onFeeBlocked }),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
+          if (feeBlocked) throw new CommunityError("publication_nonce_fee_too_low", 503);
         })
       : [];
   // Start media only after checking fresh community authority and reconciling

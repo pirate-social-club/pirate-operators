@@ -51,6 +51,13 @@ const items = (withAddress = true) => [
     job: "drawing",
     reason: "drawing_fee_ceiling",
   },
+  {
+    kind: "site_job_failing",
+    id: "lost_posts:4:publication_nonce_fee_too_low",
+    at: Date.now() - 170_000,
+    job: "lost_posts",
+    reason: "publication_nonce_fee_too_low",
+  },
   { kind: "storage_plan_full", id: "3", at: Date.now() - 180_000 },
   { kind: "storage_waiting", id: "5", at: Date.now() - 210_000 },
   { kind: "song_check_waiting", id: "4", at: Date.now() - 240_000 },
@@ -118,7 +125,7 @@ test("first-week owner bell notices render clearly in English with rewards link,
   vi.stubGlobal("fetch", async () => Response.json({ communityId, viewerAuthorId: authorId, items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(8));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(9));
 
   const rows = Array.from(host.querySelectorAll("li"));
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
@@ -127,6 +134,7 @@ test("first-week owner bell notices render clearly in English with rewards link,
     `The drawing account is low on ETH. Add ETH to ${drawingAddress}. If you add it in time, the drawing goes on by itself; if the deadline passes, that round pays nobody. 2m`,
     "The chain already has a seal for this prize drawing, so the round is waiting and was not ended. New drawings wait until your server operator resolves it. 2m",
     "Network fees are above 0.3 gwei, so the prize drawing is waiting to finish its on-chain step (opening, seal, or missed-round record). If a seal misses its deadline, that round pays nobody and the prize stays with the community. 2m",
+    "A signed post is waiting because network fees rose above its fee, and newer posts and Dance results wait behind it. Nothing is lost, nothing is published twice, and it goes on by itself once fees fall. 2m",
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
     "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator. 3m",
     "A song has waited over an hour for its check; ask your server operator to look into it. 4m",
@@ -139,7 +147,7 @@ test("first-week owner bell notices render clearly in English with rewards link,
   await vi.waitFor(() => expect(copyButton.textContent?.trim()).toBe("Copied"));
   expect(writeText).toHaveBeenCalledWith(drawingAddress);
   for (const text of texts) {
-    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
+    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|publication_nonce_fee_too_low|Reason:|Settings|pirate/i);
   }
 });
 
@@ -148,16 +156,17 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(8));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(9));
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(labels.length).toBe(8);
+  expect(labels.length).toBe(9);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
     "رصيد ETH في حساب السحب منخفض. أضف ETH إليه. إذا أضفته في الوقت المناسب، يُستكمل السحب تلقائيًا؛ وإذا فات الموعد، لا تدفع تلك الجولة لأحد. 2m",
     "تحمل السلسلة ختماً لهذا السحب بالفعل، لذا تنتظر الجولة ولم تُنهَ. تنتظر السحوبات الجديدة حتى يعالج مشغّل الخادم الأمر. 2m",
     "رسوم الشبكة أعلى من 0.3 gwei، لذا ينتظر سحب الجوائز إتمام خطوته على السلسلة (الفتح أو الختم أو تسجيل الجولة الفائتة). إذا فات موعد الختم لا تدفع الجولة لأحد وتبقى الجائزة لدى المجتمع. 2m",
+    "منشور موقّع ينتظر لأن رسوم الشبكة ارتفعت فوق رسومه، وتنتظر خلفه المنشورات الأحدث ونتائج الرقص. لم يُفقد شيء، ولن يُنشر شيء مرتين، وسيُستكمل تلقائيًا فور انخفاض الرسوم. 2m",
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
     "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك. 3m",
     "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك. 4m",
@@ -165,7 +174,7 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   ]);
   expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
   for (const text of texts) {
-    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|Reason:|Settings|pirate/i);
+    expect(text).not.toMatch(/drawing_balance_low|drawing_fee_ceiling|reward_seal_found_on_chain|publication_nonce_fee_too_low|Reason:|Settings|pirate/i);
   }
 });
 

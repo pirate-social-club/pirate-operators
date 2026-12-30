@@ -34,9 +34,9 @@ import {
 } from "../packages/community/accounts.ts";
 import { publicId } from "../packages/community/common.ts";
 import {
-  effectivePostGasPrice,
+  freshSignedGasPrice,
   MAXIMUM_POST_GAS_PRICE,
-  MINIMUM_POST_GAS_PRICE,
+  MINIMUM_FRESH_GAS_PRICE,
 } from "../packages/community/post-limits.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { readMediaDisk, type ProgramRestartNotice } from "../packages/community-media/room.ts";
@@ -83,12 +83,12 @@ async function signIn(
   return verified.cookie.split(";")[0]!;
 }
 
-test("effectivePostGasPrice enforces min(cap, max(2 * gasPrice, 0.002 gwei))", () => {
-  assert.equal(effectivePostGasPrice(0n), MINIMUM_POST_GAS_PRICE);
-  assert.equal(effectivePostGasPrice(500_000n), MINIMUM_POST_GAS_PRICE);
-  assert.equal(effectivePostGasPrice(5_000_000n), 10_000_000n);
-  assert.equal(effectivePostGasPrice(20_000_000n), MAXIMUM_POST_GAS_PRICE);
-  assert.equal(effectivePostGasPrice(10_000_000n, 15_000_000n), 15_000_000n);
+test("freshSignedGasPrice enforces min(cap, max(2 * gasPrice, 0.002 gwei))", () => {
+  assert.equal(freshSignedGasPrice(0n, MAXIMUM_POST_GAS_PRICE), MINIMUM_FRESH_GAS_PRICE);
+  assert.equal(freshSignedGasPrice(500_000n, MAXIMUM_POST_GAS_PRICE), MINIMUM_FRESH_GAS_PRICE);
+  assert.equal(freshSignedGasPrice(5_000_000n, MAXIMUM_POST_GAS_PRICE), 10_000_000n);
+  assert.equal(freshSignedGasPrice(20_000_000n, MAXIMUM_POST_GAS_PRICE), MAXIMUM_POST_GAS_PRICE);
+  assert.equal(freshSignedGasPrice(10_000_000n, 15_000_000n), 15_000_000n);
 });
 
 test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and drawings with floor, hysteresis, and silent chain failures", async () => {
@@ -97,7 +97,7 @@ test("checkOwnerFeeBalances counts 7-day songs, videos, hides, Dance txs, and dr
     const db = runtime.db;
     let now = Date.UTC(2026, 11, 30, 10, 0, 0);
     const gasPrice = 5_000_000n; // effective = 10_000_000n
-    const unitCost = TYPICAL_POST_GAS * effectivePostGasPrice(gasPrice);
+    const unitCost = TYPICAL_POST_GAS * freshSignedGasPrice(gasPrice, MAXIMUM_POST_GAS_PRICE);
 
     // 1. Chain failure produces no warning.
     const failed = await checkOwnerFeeBalances({
@@ -450,7 +450,7 @@ test("communityNotificationsApi exposes fee_balance_low and program_restarting o
       now: () => now - HOUR,
       posting: {
         account: publisherAccount.address,
-        readBalanceAndGasPrice: async () => ({ balance: TYPICAL_POST_GAS * MINIMUM_POST_GAS_PRICE * 2n, gasPrice: 500_000n }),
+        readBalanceAndGasPrice: async () => ({ balance: TYPICAL_POST_GAS * MINIMUM_FRESH_GAS_PRICE * 2n, gasPrice: 500_000n }),
       },
       drawing: {
         programId: PROGRAM_ID,

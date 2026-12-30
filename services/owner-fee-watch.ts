@@ -1,4 +1,4 @@
-import { effectivePostGasPrice, MAXIMUM_POST_GAS_PRICE } from "../packages/community/post-limits.ts";
+import { freshSignedGasPrice, MAXIMUM_POST_GAS_PRICE } from "../packages/community/post-limits.ts";
 
 /** Ask fee account balances about once an hour in the server's scheduled round. */
 export const FEE_CHECK_INTERVAL_MS = 60 * 60_000;
@@ -247,7 +247,7 @@ export async function checkOwnerFeeBalances(ports: {
       ]);
       const unitCost =
         TYPICAL_POST_GAS *
-        effectivePostGasPrice(gasPrice, ports.posting.gasCap ?? MAXIMUM_POST_GAS_PRICE);
+        freshSignedGasPrice(gasPrice, ports.posting.gasCap ?? MAXIMUM_POST_GAS_PRICE);
       const next = evaluateFeeAccount({
         previous: previous.posting,
         balance,

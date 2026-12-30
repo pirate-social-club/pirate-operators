@@ -489,6 +489,9 @@ export async function resendStored(
   /** They own the nonce, so they may have been included and paid for already.
    * A settled fee is not held twice. */
   owned = false,
+  /** Called only when the chain proves this unused nonce is blocked by a base
+   * fee above its signed gas price. Never called when a chain read fails. */
+  onFeeBlocked?: () => void,
 ) {
   const { client, db } = ports;
   const address = ports.config.publisher;
@@ -501,7 +504,7 @@ export async function resendStored(
     tx.from !== address ||
     confirmed !== tx.nonce ||
     latest !== tx.nonce ||
-    pending !== tx.nonce
+    pending < tx.nonce
   )
     return;
   const owner = await publisherNonce(
@@ -518,11 +521,14 @@ export async function resendStored(
     if (fee?.status !== "reserved" && !(owned && fee?.status === "settled")) return;
   }
   if (await receiptOf(ports, tx.hash)) return;
-  try {
-    await client.getTransaction({ hash: tx.hash });
-    return; // The node still has it.
-  } catch (error) {
-    if (!(error instanceof TransactionNotFoundError)) throw error;
+  let inPool = pending > tx.nonce;
+  if (!inPool) {
+    try {
+      await client.getTransaction({ hash: tx.hash });
+      inPool = true;
+    } catch (error) {
+      if (!(error instanceof TransactionNotFoundError)) throw error;
+    }
   }
   const line = {
     reason,
@@ -532,7 +538,7 @@ export async function resendStored(
     nonce: tx.nonce,
   };
   const { baseFeePerGas } = await client.getBlock({ blockTag: "latest" });
-  if (baseFeePerGas && baseFeePerGas > tx.gasPrice) {
+  if (typeof baseFeePerGas === "bigint" && baseFeePerGas > tx.gasPrice) {
     // A dearer transaction would need a second owner for this nonce.
     console.warn(JSON.stringify({
       event: "publication_nonce_blocked",
@@ -541,8 +547,10 @@ export async function resendStored(
       gasPrice: tx.gasPrice.toString(),
       baseFee: baseFeePerGas.toString(),
     }));
+    onFeeBlocked?.();
     return;
   }
+  if (inPool) return;
   // A claim can precede the first actual send. This also covers bytes that
   // would be refused under newer settings. Receipt reads and hides stay open.
   let dance: MediaReservationFence | undefined;
@@ -671,11 +679,13 @@ export async function freeOutdatedNonce(
     clock = Date.now,
     history = async () => [],
     danceVerifier,
+    onFeeBlocked,
   }: {
     clock?: () => number;
     history?: () => Promise<readonly CommunityConfig[]>;
     /** The Dance contract this installation is pinned to. */
     danceVerifier?: Address;
+    onFeeBlocked?: () => void;
   } = {},
 ) {
   const { client, config } = ports;
@@ -714,7 +724,7 @@ export async function freeOutdatedNonce(
         const decision = await decide(tx, present);
         if (decision.kind === "send")
           await resendStored(post, tx, ports, head, clock(), decision.reason, async () =>
-            decide(tx, (await read()).present));
+            decide(tx, (await read()).present), false, onFeeBlocked);
       } catch (error) {
         errors.push(error);
       }
