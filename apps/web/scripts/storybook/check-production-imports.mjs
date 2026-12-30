@@ -57,6 +57,7 @@ const supportPaths = [
   // Management is drawn but not mounted, apart from its review queue and winners.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",
+  "src/shell/names/names-story-people.ts",
   "src/shell/management/community-management.tsx",
   "src/shell/management/community-settings.ts",
   "src/shell/management/copy-value.tsx",
@@ -65,6 +66,13 @@ const supportPaths = [
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/rewards-pages.tsx",
   "src/shell/management/settings-pages.tsx",
+  // Usernames on more than one TLD, for after v1. Drawings with made-up answers.
+  "src/shell/names/names-model.ts",
+  "src/shell/names/names-parts.tsx",
+  "src/shell/names/manage-names.tsx",
+  "src/shell/names/claim-names.tsx",
+  "src/shell/names/name-site.tsx",
+  "src/shell/names/name-store.tsx",
 ];
 
 export function runtimeSpecifiers(text, fileName = "input.tsx") {
