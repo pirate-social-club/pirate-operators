@@ -75,6 +75,7 @@ const supportPaths = [
   "src/shell/management/settings-pages.tsx",
   // Usernames on more than one TLD, for after v1. Drawings with made-up answers.
   "src/shell/names/names-model.ts",
+  "src/shell/names/names-locale.ts",
   "src/shell/names/names-parts.tsx",
   "src/shell/names/manage-names.tsx",
   "src/shell/names/claim-names.tsx",
