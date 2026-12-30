@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import * as Bloom from "ox/Bloom";
-import { decodeEventLog, getAddress, keccak256, numberToHex, toEventSelector, type Block, type Hex, type RpcLog,
-  type TransactionReceipt } from "viem";
-import { canonicalReceiptTransaction } from "../community/canonical-transaction.ts";
+import { decodeEventLog, formatTransactionReceipt, getAddress, keccak256, numberToHex, toEventSelector,
+  type Block, type Hex, type RpcLog, type Transaction, type TransactionReceipt } from "viem";
+import { canonicalReceiptTransaction, type CanonicalReceiptReference } from "../community/canonical-transaction.ts";
 import type { Verified } from "./operator-policy-read.ts";
 import { check, evidence, WriteIssue } from "./operator-write-intent.ts";
 import { unsignedCall, type Step } from "./operator-write-plan.ts";
@@ -185,17 +185,122 @@ function verifyLogs(v: Verified, plan: StoredPlan, step: Step, receipt: Transact
   evidence(!events.length, "unexpected_logs");
 }
 
+// These observations only add detail to a wait or an existing mismatch.
+// The caller must finish the pinned read and check the plan version first.
+export class SettingsObservation extends WriteIssue {
+  readonly state: "unknown" | "absent" | "unmined" | "included" | "reverted";
+  readonly nonce?: bigint;
+  readonly nonceSpent?: boolean;
+
+  constructor(state: SettingsObservation["state"], nonce?: bigint, nonceSpent?: boolean) {
+    super(state === "reverted" ? 409 : 202, state === "reverted" ? "transaction_mismatch" : "receipt_unconfirmed");
+    this.state = state;
+    this.nonce = nonce;
+    this.nonceSpent = nonceSpent;
+  }
+}
+
+function observed(condition: unknown): asserts condition {
+  if (!condition) throw new SettingsObservation("unknown");
+}
+
+function quantity(value: unknown) {
+  observed(typeof value === "string" && /^0x(?:0|[1-9a-f][0-9a-f]{0,15})$/i.test(value));
+  return BigInt(value);
+}
+
+function afterReview(plan: StoredPlan, number: bigint, index: number) {
+  const last = plan.confirmed.at(-1);
+  return number > plan.pin.number && (!last || number > last.number ||
+    (number === last.number && index > last.transactionIndex));
+}
+
+function matchesCall(call: ReturnType<typeof unsignedCall>, tx: Transaction) {
+  return tx.chainId === call.chainId && tx.to && getAddress(tx.from) === call.from &&
+    getAddress(tx.to) === call.to && tx.value === 0n && tx.input === call.data;
+}
+
+// The latest head can support an inclusion observation only. Confirmation
+// and revert detection below still require the pinned safe head.
+async function included(v: Verified, plan: StoredPlan, step: Step, receipt: CanonicalReceiptReference,
+                        expectedNonce?: bigint): Promise<never> {
+  const { client } = v.reader;
+  observed(plan.pending);
+  const latest = await client.getBlock({ blockTag: "latest" });
+  const { transaction: tx } = await canonicalReceiptTransaction(client, {
+    hash: plan.pending, receipt, head: latest.number,
+  });
+  observed(afterReview(plan, receipt.blockNumber, receipt.transactionIndex) &&
+    matchesCall(unsignedCall(plan.scope, step), tx) && Number.isSafeInteger(tx.nonce) && tx.nonce >= 0);
+  const nonce = BigInt(tx.nonce);
+  observed((expectedNonce === undefined || expectedNonce === nonce) &&
+    (plan.pendingNonce === undefined || plan.pendingNonce === nonce));
+  throw new SettingsObservation("included", nonce);
+}
+
+async function settingsReceipt(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {
+  const { client, block: safe } = v.reader;
+  const raw = await client.request({ method: "eth_getTransactionReceipt", params: [hash] });
+  if (raw !== null) {
+    observed(raw.status === "0x0" || raw.status === "0x1");
+    quantity(raw.blockNumber);
+    quantity(raw.transactionIndex);
+    const receipt = formatTransactionReceipt(raw);
+    if (receipt.blockNumber > safe.number) {
+      observed(receipt.to && getAddress(receipt.to) === plan.scope.registry && getAddress(receipt.from) === plan.scope.operator);
+      return included(v, plan, step, receipt);
+    }
+    return receipt;
+  }
+
+  // Only two explicit nulls mean absence at this node. Even a consumed
+  // nonce cannot tell us what a replacement did.
+  const tx = await client.request({ method: "eth_getTransactionByHash", params: [hash] });
+  if (tx === null) {
+    const nonce = plan.pendingNonce;
+    let spent: boolean | undefined;
+    if (nonce !== undefined) {
+      try {
+        const count = await client.request({ method: "eth_getTransactionCount",
+          params: [plan.scope.operator, numberToHex(safe.number)] });
+        spent = quantity(count) > nonce;
+      } catch { /* The nonce read is independent of the two explicit nulls. */ }
+    }
+    throw new SettingsObservation("absent", nonce, spent);
+  }
+
+  const call = unsignedCall(plan.scope, step);
+  const nonce = quantity(tx.nonce);
+  observed(tx.hash === hash && quantity(tx.chainId) === BigInt(call.chainId) && tx.to &&
+    getAddress(tx.from) === call.from && getAddress(tx.to) === call.to && tx.value === "0x0" &&
+    tx.input === call.data && (plan.pendingNonce === undefined || plan.pendingNonce === nonce));
+  if (tx.blockHash === null && tx.blockNumber === null && tx.transactionIndex === null) {
+    throw new SettingsObservation("unmined", nonce);
+  }
+  const number = quantity(tx.blockNumber);
+  const index = Number(quantity(tx.transactionIndex));
+  observed(tx.blockHash);
+  return included(v, plan, step, {
+    transactionHash: hash, blockHash: tx.blockHash, blockNumber: number, transactionIndex: index,
+  }, nonce);
+}
+
 export async function confirm(v: Verified, plan: StoredPlan, step: Step, hash: Hex) {
   const { client, block: head } = v.reader;
-  const receipt = await client.getTransactionReceipt({ hash });
+  const receipt = plan.intent.gift ? await client.getTransactionReceipt({ hash }) :
+    await settingsReceipt(v, plan, step, hash);
   const { block, transaction: tx } = await canonicalReceiptTransaction(client, { hash, receipt, head: head.number });
-  const last = plan.confirmed.at(-1);
   const call = unsignedCall(plan.scope, step);
-  check(receipt.status === "success" && receipt.blockNumber > plan.pin.number &&
-    (!last || receipt.blockNumber > last.number ||
-      (receipt.blockNumber === last.number && receipt.transactionIndex > last.transactionIndex)) &&
-    tx.chainId === call.chainId && tx.to && getAddress(tx.from) === call.from && getAddress(tx.to) === call.to &&
-    tx.value === 0n && tx.input === call.data, "transaction_mismatch");
+  if (!plan.intent.gift && receipt.status === "reverted") {
+    check(afterReview(plan, receipt.blockNumber, receipt.transactionIndex) && matchesCall(call, tx), "transaction_mismatch");
+    observed(Number.isSafeInteger(tx.nonce) && tx.nonce >= 0 &&
+      (plan.pendingNonce === undefined || plan.pendingNonce === BigInt(tx.nonce)) &&
+      receipt.to && getAddress(receipt.to) === call.to && getAddress(receipt.from) === call.from &&
+      receipt.logs.length === 0 && typeof receipt.logsBloom === "string" && /^0x0{512}$/.test(receipt.logsBloom));
+    throw new SettingsObservation("reverted", BigInt(tx.nonce));
+  }
+  check(receipt.status === "success" && afterReview(plan, receipt.blockNumber, receipt.transactionIndex) &&
+    matchesCall(call, tx), "transaction_mismatch");
   let year = 0n;
   if (step.method === "gift") {
     const { tokenId, annualRenewalPrice, royaltyBps } = step.effect.after as {

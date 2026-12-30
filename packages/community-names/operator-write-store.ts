@@ -12,6 +12,8 @@ export type WritePlan = {
 };
 export type Progress = {
   pending: Hex | null;
+  // Only valid for pending at confirmed.length. Cleared with that step.
+  pendingNonce?: bigint;
   confirmed: (Pin & { hashTx: Hex; transactionIndex: number })[];
   conflict?: string;
   missingHash?: boolean;
@@ -64,8 +66,8 @@ export function sqliteWritePlans(path: string): WritePlans {
         .run(plan.planId, encode(plan), encode({ pending: null, confirmed: [] }));
       return find(db, plan.planId)!;
     }),
-    advance: (current, { pending, confirmed, conflict, missingHash }) => use(db =>
+    advance: (current, { pending, pendingNonce, confirmed, conflict, missingHash }) => use(db =>
       db.prepare("UPDATE operator_write_plan SET progress=?, version=version+1 WHERE id=? AND version=?")
-        .run(encode({ pending, confirmed, conflict, missingHash }), current.planId, current.version).changes === 1),
+        .run(encode({ pending, pendingNonce, confirmed, conflict, missingHash }), current.planId, current.version).changes === 1),
   };
 }
