@@ -36,7 +36,9 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
 
   // Only the driver sends to Anvil. The read relay can delay or obscure one answer.
   let lag: Hex | undefined;
-  let fault: "receipt" | "lookup" | "orphan" | "status" | "missing" | "absent" | "count" | undefined;
+  let checkpoint: { number: Hex; missing: "block" | "transaction" } | undefined;
+  let stale: { number: Hex; block: unknown } | undefined;
+  let fault: "safe" | "receipt" | "lookup" | "orphan" | "status" | "missing" | "absent" | "count" | undefined;
   let alter: Record<string, unknown> | undefined;
   let fork: { hash: Hex; number: Hex; numbered?: boolean } | undefined;
   let omit: { hash: Hex; field: string } | undefined;
@@ -49,6 +51,7 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const rpc = JSON.parse(Buffer.concat(chunks).toString());
     const { method, params } = rpc;
     assert.match(method, /^eth_(chainId|get[A-Za-z]+|call)$/);
+    const numbered = method === "eth_getBlockByNumber" && params[0].startsWith("0x") && !params[1];
     if (method === "eth_getBlockByNumber" && params[0] === "safe" && lag) params[0] = lag;
     const receipt = method === "eth_getTransactionReceipt" && params[0] !== stack.source.deployment.transactionHash;
     const lookup = method === "eth_getTransactionByHash";
@@ -60,6 +63,12 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
+    if (method === "eth_getBlockByNumber" && params[0] === "safe" && fault === "safe") reply.result = null;
+    // Only the first numbered read is stale. Safe and the final check agree.
+    if (numbered && stale && params[0] === stale.number) {
+      reply.result = stale.block;
+      stale = undefined;
+    }
     if (method === "eth_getBlockReceipts" && history?.fallback && BigInt(params[0]) === history.fallback) {
       reply.result = null;
     }
@@ -78,6 +87,10 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
         if (history.ms) await delay(history.ms);
         if (height === history?.pauseAt && pause) await pause();
       }
+    }
+    if (method === "eth_getBlockByNumber" && checkpoint && params[0] === checkpoint.number) {
+      if (checkpoint.missing === "block") reply.result = null;
+      else reply.result.transactions = [];
     }
     if (method === "eth_getBlockByNumber" && fork?.numbered && params[0] === fork.number && !params[1]) {
       reply.result.hash = communityId;
@@ -367,6 +380,93 @@ test("settings evidence on the existing write routes", { timeout: 120_000 }, asy
     assert.equal(plans().get(planId)?.pending, hash);
     fork = undefined;
     assert.equal((await resume(planId)).status, "complete");
+  });
+
+  await t.test("a lost final reply cannot settle an orphaned royalty change", async context => {
+    context.after(() => {
+      fault = undefined;
+      lag = undefined;
+      stale = undefined;
+      db.exec("UPDATE pirate_v4_tlds SET claims_enabled=1");
+    });
+    const body = { review: await review(), changes: { royaltyBps: 401 } };
+    const { planId, call } = await post("preview", body);
+    const id = await testClient.snapshot();
+    const hash = await send(call.data);
+    await stack.settle();
+    await resume(planId, hash); // The caller never received the final reply.
+    const saved = plans().get(planId)!;
+    const last = saved.confirmed[0];
+    assert.equal(last.hashTx, hash);
+    const number = numberToHex(last.number);
+    const block = await publicClient.request({ method: "eth_getBlockByNumber", params: [number, false] });
+    assert.ok(block);
+    assert.equal(block.hash, last.hash);
+    assert.equal(block.transactions[last.transactionIndex], hash);
+    await testClient.revert({ id });
+    await stack.settle();
+    assert.equal((await publicClient.getBlock({ blockNumber: saved.pin.number })).hash, saved.pin.hash);
+    assert.notEqual((await publicClient.getBlock({ blockNumber: last.number })).hash, last.hash);
+    for (const result of [await resume(planId, hash), await resume(planId), await post("preview", body)]) {
+      assert.deepEqual([result.status, result.reason], ["waiting", "checkpoint_orphaned"]);
+      assert.equal(result.planId, planId);
+    }
+    await context.test("an outage after the orphan check cannot restore completion", async () => {
+      fault = "safe";
+      const result = await resume(planId, hash, 503);
+      fault = undefined;
+      assert.equal(result.status, "waiting");
+      assert.equal(result.planId, planId);
+      assert.equal(result.confirmed[0].hashTx, hash);
+    });
+
+    db.exec("UPDATE pirate_v4_tlds SET claims_enabled=0");
+    for (const height of [last.number, last.number + 1n]) {
+      const equal = height === last.number;
+      await context.test(`a stale numbered block cannot override the safe ${equal ? "hash" : "parent"}`, async () => {
+        const safe = await publicClient.getBlock({ blockNumber: height });
+        assert.notEqual(equal ? safe.hash : safe.parentHash, last.hash);
+        lag = numberToHex(height);
+        stale = { number, block };
+        const result = await resume(planId, hash);
+        assert.deepEqual([result.status, result.reason], ["waiting", "checkpoint_orphaned"]);
+        assert.equal(result.planId, planId);
+      });
+    }
+    assert.deepEqual(plans().get(planId), saved);
+  });
+
+  await t.test("a completed save waits for its checkpoint and still reports later policy drift", async context => {
+    context.after(() => { lag = undefined; checkpoint = undefined; db.exec("UPDATE pirate_v4_tlds SET claims_enabled=1"); });
+    const { planId, call } = await preview({ royaltyBps: 402 });
+    const hash = await send(call.data);
+    await stack.settle();
+    await stack.settle();
+    await review();
+    await resume(planId, hash);
+    const saved = plans().get(planId)!;
+    assert.equal(saved.confirmed[0].hashTx, hash);
+    lag = numberToHex(saved.pin.number);
+    const behind = await resume(planId);
+    lag = undefined;
+    const number = numberToHex(saved.confirmed[0].number);
+    checkpoint = { number, missing: "block" };
+    const missing = await resume(planId, hash);
+    checkpoint = { number, missing: "transaction" };
+    const empty = await resume(planId);
+    db.exec("UPDATE pirate_v4_tlds SET claims_enabled=0");
+    const changed = await resume(planId);
+    checkpoint = undefined;
+    for (const result of [behind, missing, empty, changed]) {
+      assert.equal(result.status, "waiting");
+      assert.equal(result.planId, planId);
+    }
+    assert.deepEqual(plans().get(planId), saved);
+    const drift = await resume(planId);
+    assert.deepEqual([drift.status, drift.drift, drift.confirmed[0].hashTx], ["complete", true, hash]);
+    db.exec("UPDATE pirate_v4_tlds SET claims_enabled=1");
+    const recovered = await resume(planId, hash);
+    assert.deepEqual([recovered.status, recovered.drift, recovered.confirmed[0].hashTx], ["complete", false, hash]);
   });
 
   await t.test("a long first step stays held until the intervening event scan succeeds", async context => {

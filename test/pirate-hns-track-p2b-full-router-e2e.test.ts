@@ -894,7 +894,10 @@ test(
           },
         );
         assert.equal(afterOutageRes.status, 503, JSON.stringify(afterOutageRes.data));
-        assert.equal(afterOutageRes.data.status, "complete");
+        assert.equal(afterOutageRes.data.status, "waiting");
+        assert.equal(afterOutageRes.data.planId, previewRes.data.planId);
+        assert.equal(afterOutageRes.data.call, undefined);
+        assert.deepEqual(afterOutageRes.data.confirmed, resumeRes.data.confirmed);
         assert.equal(afterOutageRes.data.paymentTokenDecimals, 18);
         assert.ok(Array.isArray(afterOutageRes.data.effects));
       } finally {
@@ -1029,7 +1032,10 @@ test(
           { planId: legacyPlanId, transactionHash: legacyTx },
         );
         assert.equal(legacyOutageRes.status, 503, JSON.stringify(legacyOutageRes.data));
-        assert.equal(legacyOutageRes.data.status, "complete");
+        assert.equal(legacyOutageRes.data.status, "waiting");
+        assert.equal(legacyOutageRes.data.planId, legacyPlanId);
+        assert.equal(legacyOutageRes.data.call, undefined);
+        assert.deepEqual(legacyOutageRes.data.confirmed, legacyCompleteRes.data.confirmed);
         assert.equal(legacyOutageRes.data.paymentTokenDecimals, undefined);
         assert.equal(legacyOutageRes.data.effects, undefined);
       } finally {
