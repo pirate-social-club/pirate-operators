@@ -368,5 +368,6 @@ export async function practice(page: Page, host: string, origin: string, canonic
     }
   } finally {
     console.log("packed practice", activity, counts, (await page.locator("body").innerText({ timeout: 1000 }).catch(() => "closed")).slice(-450));
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   }
 }
