@@ -21,6 +21,7 @@ import {
   CommunitySongController,
   type CommunitySongDraft,
   type SongReleaseInput,
+  type UploadLeaseWait,
 } from "../src/media/community-song-controller.ts";
 import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
 import { createScopedBrowserStorage } from "../src/media/community-browser-storage.ts";
@@ -449,7 +450,7 @@ async function savedSong() {
     saved = memory(),
     api = server();
   let fail: Answer;
-  const open = () =>
+  const open = (uploadWait?: UploadLeaseWait) =>
     new CommunitySongController({
       owner,
       store: saved.store,
@@ -457,6 +458,7 @@ async function savedSong() {
         const reply = fail?.(String(url));
         return reply ?? api.transport(url, init);
       }),
+      uploadWait,
     });
   await open().prepare(input());
   return {
@@ -555,7 +557,10 @@ test("a song sent for publishing is never forgotten", { timeout: 4000 }, async (
 test("an upload that is just being cleared away is tried again later, then replaced", { timeout: 4000 }, async () => {
   const f = await savedSong();
   f.api.clear();
-  await assert.rejects(f.open().publish(), /upload_in_progress/);
+  await assert.rejects(
+    f.open({ budgetMs: 40, initialMs: 10, maxStepMs: 20 }).publish(),
+    /upload_in_progress/,
+  );
   assert.equal(f.saved.value()!.submissionId, submissionId);
   assert.equal(f.sent("/seal").length, 0);
   f.api.expire();

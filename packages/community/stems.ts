@@ -3,6 +3,7 @@
 import { sha256 as digest, hexToBytes } from "viem";
 import {
   bytes32,
+  CommunityError,
   exact,
   insist,
   integer,
@@ -155,7 +156,10 @@ export async function uploadStem(
       await finish(db, row, probe.etag, probe.duration, time);
       return { sealed: true };
     }
-    insist(row.lease_until <= time, "stem_upload_in_progress", 409);
+    if (row.lease_until > time)
+      throw new CommunityError("stem_upload_in_progress", 409, {
+        retryAfterMs: row.lease_until - time,
+      });
   }
   insist(await hasMediaRoom(room, row.byte_length), "media_capacity_full", 429);
   const lease = token(),
@@ -166,7 +170,15 @@ export async function uploadStem(
     )
     .bind(lease, time + 180000, key, id, slot, time)
     .first<SealedStem>();
-  insist(claimed, "stem_upload_in_progress", 409);
+  if (!claimed) {
+    const current = (await submissionStems(db, id)).find((r) => r.slot === slot);
+    const remaining = current ? current.lease_until - time : 0;
+    throw new CommunityError(
+      "stem_upload_in_progress",
+      409,
+      remaining > 0 ? { retryAfterMs: remaining } : undefined,
+    );
+  }
   row = claimed;
   const bytes = await boundedAudio(request, row.byte_length);
   insist(digest(bytes) === row.sha256, "stem_digest_mismatch", 409);

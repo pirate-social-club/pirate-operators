@@ -322,6 +322,9 @@ export class CommunitySpeechAdmission {
         "CREATE INDEX IF NOT EXISTS speech_reservations_day ON speech_reservations(day,state,channel)",
       );
       storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS speech_reservations_state_expires ON speech_reservations(state,expires_at)",
+      );
+      storage.sql.exec(
         "CREATE TABLE IF NOT EXISTS speech_member_day_exhausted (day INTEGER NOT NULL, member_digest TEXT NOT NULL, PRIMARY KEY (day, member_digest))",
       );
       // One row from the first request for a proven member on, for good.
