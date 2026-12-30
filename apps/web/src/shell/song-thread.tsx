@@ -16,7 +16,7 @@ function Votes(props: {
   return (
     <div role="group" aria-label={`Votes on ${props.label}`} class="flex [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-ring">
       <VotePill allowClear score={props.row.score} viewerVote={props.row.viewerVote}
-        busy={props.discussion.locked()} onVote={vote => props.discussion.vote(props.id, vote)} />
+        busy={props.discussion.locked()} onVote={vote => { void props.discussion.vote(props.id, vote); }} />
     </div>
   );
 }

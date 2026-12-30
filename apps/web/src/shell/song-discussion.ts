@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { pendingCommentSlot, type PendingComment } from "./pending-comment.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
+import { namedChatLease, publicService } from "../live/member-service.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import {
   CommentWait, DiscussionSessionExpired, ScanEnded, isCommentVote, isReceiptCommand, isRemoval, isReplyCommand, readReceipt, readReplyReceipt,
@@ -24,7 +25,23 @@ interface Drafts {
 }
 // Survives route changes only in this tab. No session credentials go into drafts.
 const drafts = new Map<string, Drafts>();
+const namedLeases = new WeakMap<AbortSignal, number>();
+let nextNamedLease = 0;
+function raceAbort(promise: Promise<void>, signal: AbortSignal, limitMs: number) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, limitMs);
+    signal.addEventListener("abort", done, { once: true });
+    void promise.finally(done);
+  });
+}
 const actionLimit = 120_000;
+const recheckLimit = 10_000;
 /** The server gives a scan five minutes. The rest is for opening it and a last answer. */
 const scanLimit = 330_000;
 type Intent = { kind: "compose"; parentId: string | null } | Omit<Extract<Action, { kind: "vote" }>, "version">;
@@ -43,10 +60,43 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   const setNotice = (message: string, offPageId = "") => setFeedback({ message, offPageId });
   const [draft, setDraft] = createSignal<Drafts>({ target: null, text: new Map() });
   let input: HTMLInputElement | undefined;
+  type ScanEnd = (outcome: "done" | "ended" | "deadline" | "session" | "aborted", endedNotice?: string) => void;
+  type Scope = {
+    key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
+    attempting?: boolean; scanEnd?: ScanEnd; hidden?: boolean; restoreScanRead?: boolean;
+    approved?: { command: Command; until: number };
+  };
+  let current: Scope | undefined;
+  // On .eth, bind scan and discussion identity to the login lease signal, never to rotated markers.
+  const markerLeases = new Map<string, AbortSignal>();
+  const sessionIdentity = (csrf?: string) => {
+    if (!csrf) return csrf;
+    let signal = namedChatLease(csrf)?.signal;
+    if (signal) markerLeases.set(csrf, signal);
+    else {
+      const prior = markerLeases.get(csrf);
+      if (prior && !prior.aborted) signal = prior;
+      else if (prior) markerLeases.delete(csrf);
+    }
+    if (!signal) return csrf;
+    let id = namedLeases.get(signal);
+    if (id === undefined) namedLeases.set(signal, id = ++nextNamedLease);
+    return `named:${id}`;
+  };
+  const ensureNamedMarker = async (signal: AbortSignal) => {
+    const csrf = props.session?.csrf;
+    if (!csrf) return false;
+    if (!publicService || !globalThis.window?.pirateAddressGuard) return true;
+    if (namedChatLease(csrf)) return true;
+    await raceAbort(recheckSessionOn401(), signal, recheckLimit);
+    return !signal.aborted && !!props.session?.csrf && !!namedChatLease(props.session.csrf);
+  };
   const song = () => JSON.stringify([props.communityId, post()]);
-  const identity = createMemo(() => JSON.stringify([song(), props.session?.authorId, props.session?.csrf,
+  const identity = createMemo(() => JSON.stringify([
+    song(), props.session?.authorId, sessionIdentity(props.session?.csrf),
     props.session?.communityId, props.session?.blocked, props.settling, props.sessionPending,
-    !!props.integrations?.verifySongEngagement]));
+    !!props.integrations?.verifySongEngagement,
+  ]));
   const draftKey = () => JSON.stringify([song(), props.session?.authorId]);
   const songVote = (): Thread | SongVote | undefined => {
     const response = data();
@@ -116,11 +166,6 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     requestAnimationFrame(() => { if (scope && active(scope)) input?.focus(); });
   };
 
-  type Scope = {
-    key: string; stop: AbortController; readStop?: AbortController; pages: number; pending?: boolean;
-    attempting?: boolean; approved?: { command: Command; until: number };
-  };
-  let current: Scope | undefined;
   type Join = { song: string; author?: string; csrf?: string; intent: Intent; pages: number; until: number; interrupted?: boolean };
   let joining: Join | undefined;
   const [confirmed, setConfirmed] = createSignal<string>();
@@ -136,21 +181,33 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // A tap owns its waits, never the song or the shared address check.
   // Release busy even when an import, digest or session recheck cannot abort.
   function begin(scope: Scope, until: number, guest?: Join) {
+    // Any earlier post-scan or idle refresh must never overwrite a new attempt or scan.
+    scope.readStop?.abort();
+    scope.readStop = undefined;
     scope.attempting = true;
     setBusy(scope, true);
     const stop = new AbortController();
     const { signal } = stop;
     const verify = props.integrations?.verifySongEngagement;
-    const finish = () => {
+    const finish = (reason?: unknown) => {
       if (signal.aborted) return;
       clearTimeout(timer);
-      scope.stop.signal.removeEventListener("abort", finish);
-      stop.abort();
+      scope.stop.signal.removeEventListener("abort", onScopeAbort);
+      stop.abort(reason);
       scope.attempting = false;
       setBusy(scope, false);
     };
+    const onScopeAbort = () => {
+      if (scope.scanEnd) scope.scanEnd("aborted");
+      else finish("aborted");
+    };
     const expire = () => {
       if (signal.aborted) return;
+      if (scope.scanEnd) {
+        scope.scanEnd("deadline", active(scope) && !draft().uncertain?.length && !feedback().offPageId
+          ? "This action expired. Please try again." : undefined);
+        return;
+      }
       if (active(scope)) {
         scope.approved = undefined;
         // A vote expires outright. Keep a composer scoped to this sign-in
@@ -163,13 +220,21 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         else if (!draft().uncertain?.length && !feedback().offPageId)
           setNotice("This action expired. Please try again.");
       }
-      finish();
+      finish("deadline");
     };
     // A held refresh drops the thread before the vote-only read. Back
     // may restore this exact view without a session change or another GET.
     const cancel = () => {
+      if (scope.scanEnd) {
+        scope.scanEnd("aborted");
+        return;
+      }
       if (guest || !songVote() || draft().readback) expire();
-      else finish();
+      else finish("aborted");
+    };
+    const hideAttempt = () => {
+      // Switching to the verifier app can fire pagehide on mobile browsers; keep an active scan alive.
+      if (!scope.scanEnd) cancel();
     };
     const current = () => {
       if (signal.aborted || !active(scope)) return false;
@@ -185,10 +250,10 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       clearTimeout(timer);
       timer = setTimeout(expire, ms);
     };
-    scope.stop.signal.addEventListener("abort", finish, { once: true });
+    scope.stop.signal.addEventListener("abort", onScopeAbort, { once: true });
     window.addEventListener("pageshow", current, { signal });
     document.addEventListener("visibilitychange", current, { signal });
-    window.addEventListener("pagehide", cancel, { signal });
+    window.addEventListener("pagehide", hideAttempt, { signal });
     window.addEventListener("pirate-address-lost", cancel, { signal });
     return { scope, current, signal, finish, allow };
   }
@@ -248,9 +313,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type ReadMode = LoadMode | "initial" | "refresh" | ReceiptCommand | { recheck: string };
   const read = async (
     scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt,
+    options?: { boundMs?: number; endedNotice?: string; snapshotLoaded?: Thread },
   ): Promise<Thread | SongVote | undefined> => {
     let idleStop: AbortController | undefined;
     let abortIdle: (() => void) | undefined;
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
     if (!attempt) {
       idleStop = new AbortController();
       abortIdle = () => idleStop!.abort();
@@ -258,10 +325,18 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       else scope.stop.signal.addEventListener("abort", abortIdle, { once: true });
       scope.readStop?.abort();
       scope.readStop = idleStop;
+      if (options?.boundMs !== undefined) {
+        idleTimer = setTimeout(() => {
+          if (scope.readStop !== idleStop) return;
+          idleStop!.abort();
+          if (active(scope) && !songVote() && !votesHeld()) setNotice(readFailure());
+        }, options.boundMs);
+      }
     }
     const request = attempt ?? idleStop!;
-    const valid = attempt?.current ?? (() => active(scope) && !idleStop!.signal.aborted);
+    const valid = attempt?.current ?? (() => active(scope) && !idleStop!.signal.aborted && !scope.attempting && !scope.scanEnd);
     if (!valid()) {
+      clearTimeout(idleTimer);
       if (idleStop) {
         scope.stop.signal.removeEventListener("abort", abortIdle!);
         if (scope.readStop === idleStop) scope.readStop = undefined;
@@ -338,7 +413,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const recheck = typeof mode === "object" && "recheck" in mode ? mode.recheck : undefined;
       const recovery = !!removal || !!voteCheck || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
         wanted.some(id => id && stored?.removed?.has(id)));
-      const loaded = verified() && (recovery || more) ? thread() : undefined;
+      const loaded = options?.snapshotLoaded ?? (verified() && (recovery || more) ? thread() : undefined);
       const selected = loaded?.comments.find(row => row.id === (recheck ?? (removal ?? voteCheck)?.commentId));
       const position = selected && positions.get(selected);
       // Never skip an earlier unresolved gap to check a row in the old suffix.
@@ -470,7 +545,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       if (receipt === "refused") setNotice(refused + warning);
       else if (receipt && (offPageId || voteOnly || cleanupFailed)) setNotice(confirmed + warning, offPageId);
       else if (!keepReceipt && superseded.size) setNotice("Your vote has changed since this request.");
-      else if (!keepReceipt) setNotice(resolved && !uncertain?.length ? savedNotice : "");
+      else if (!keepReceipt) setNotice(resolved && !uncertain?.length ? savedNotice : (options?.endedNotice ?? ""));
       return voteOnly ?? result;
     } catch (error) {
       if (!valid()) return;
@@ -483,11 +558,16 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         setNotice(more ? unavailable : readFailure());
       }
     } finally {
+      clearTimeout(idleTimer);
       if (idleStop) {
         scope.stop.signal.removeEventListener("abort", abortIdle!);
         if (scope.readStop === idleStop) scope.readStop = undefined;
       }
     }
+  };
+  const startBoundedRefresh = (scope: Scope, endedNotice?: string) => {
+    if (!active(scope)) return;
+    void read(scope, "refresh", false, undefined, { boundMs: actionLimit, endedNotice });
   };
 
   createEffect(identity, key => {
@@ -515,6 +595,8 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       let restoreRead = false;
       const hide = () => {
         if (!active(scope)) return;
+        scope.hidden = true;
+        if (scope.scanEnd) return;
         const hadView = !!songVote() || votesHeld();
         const idle = !scope.attempting;
         scope.approved = undefined;
@@ -529,15 +611,31 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         }
       };
       const show = (event: PageTransitionEvent) => {
-        if (!event.persisted || !restoreRead || !active(scope) || scope.attempting || busy()) return;
-        restoreRead = false;
-        setBusy(scope, true);
-        void read(scope, "initial").finally(() => {
-          if (!scope.readStop && !scope.attempting) setBusy(scope, false);
-        });
+        scope.hidden = false;
+        if (!event.persisted || !active(scope) || scope.attempting || scope.scanEnd || busy()) return;
+        if (restoreRead) {
+          restoreRead = false;
+          scope.restoreScanRead = false;
+          setBusy(scope, true);
+          void read(scope, "initial").finally(() => {
+            if (!scope.readStop && !scope.attempting) setBusy(scope, false);
+          });
+        } else if (scope.restoreScanRead) {
+          scope.restoreScanRead = false;
+          startBoundedRefresh(scope);
+        }
+      };
+      const reveal = () => {
+        if (document.visibilityState === "hidden") return;
+        scope.hidden = false;
+        if (scope.restoreScanRead && active(scope) && !scope.attempting && !scope.scanEnd && !busy() && !songVote() && !votesHeld()) {
+          scope.restoreScanRead = false;
+          startBoundedRefresh(scope);
+        }
       };
       window.addEventListener("pagehide", hide, { signal: scope.stop.signal });
       window.addEventListener("pageshow", show, { signal: scope.stop.signal });
+      document.addEventListener("visibilitychange", reveal, { signal: scope.stop.signal });
       // Sign-in spent part of the tap budget. Include every private page
       // and the held-thread fallback, even if confirmation is still pending.
       if (author && joining) {
@@ -583,11 +681,13 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // A verification refresh can end before a displaced row even when the
   // draft parent is present. Check that tap from the earliest gap, once.
   const notVerified = () => songPageText(access() === "blocked" ? "palmTaken" : "notVerified");
-  async function refreshAction(attempt: Attempt, command: Command, ended?: string) {
+  async function refreshAction(
+    attempt: Attempt, command: Command, ended?: string, snapshotRow?: Row, snapshotLoaded?: Thread,
+  ) {
     const { scope, current } = attempt;
-    const before = actionRow(command);
+    const before = snapshotRow ?? actionRow(command);
     if (!before || !positions.get(before)?.snapshot) return !!await read(scope, "refresh", false, attempt);
-    const fresh = await read(scope, { recheck: before.id }, false, attempt);
+    const fresh = await read(scope, { recheck: before.id }, false, attempt, { snapshotLoaded });
     if (!fresh || !current() || !("comments" in fresh)) return false;
     if (!verified()) {
       setNotice(ended ?? notVerified());
@@ -608,8 +708,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
 
   async function send(attempt: Attempt, command: Command, slot?: PendingComment) {
     const { scope, current } = attempt;
-    const session = props.session;
-    if (!current() || !session?.csrf || session.authorId !== command.authorId ||
+    if (!current() || !props.session?.csrf || props.session.authorId !== command.authorId ||
         props.communityId !== command.communityId || !verified()) return;
     // Without a verification hook an explicit tap can still refer to a cached row.
     const row = actionRow(command);
@@ -617,6 +716,12 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         (!await refreshAction(attempt, command) || !current() || !verified())) return;
     if (!permitted(command)) return;
     if (command.kind === "comment" && (command.parentId !== draft().target || command.body !== body())) return;
+    if (!await ensureNamedMarker(attempt.signal) || !current()) {
+      if (current()) setNotice("Couldn’t send this change. Please try again.");
+      return;
+    }
+    const csrf = props.session?.csrf;
+    if (!csrf || props.session?.authorId !== command.authorId || !verified()) return;
     // Only the final transport can turn a new draft into a possible delivery.
     // A retry already has an identity, even if this attempt never gets that far.
     const pending = draft().uncertain?.includes(command);
@@ -624,7 +729,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     let dispatched = false, storageFailed = false;
     let accepted: Acknowledgement | CommentWait | false;
     try {
-      accepted = await sendCommand(post()!, session.csrf, command, attempt, (input, options) => {
+      accepted = await sendCommand(post()!, csrf, command, attempt, (input, options) => {
         if (command.kind === "comment" && !slot?.reserve(command.requestId)) {
           storageFailed = true;
           throw new Error(storageFailure);
@@ -707,39 +812,99 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   };
 
   async function authorize(attempt: Attempt, next: Command) {
-    const { current, signal } = attempt;
+    const { scope, current, signal } = attempt;
     const verify = props.integrations?.verifySongEngagement;
     if (!verify) return verified();
     const session = props.session;
     if (!current() || !eligible() || !session?.csrf || session.authorId !== next.authorId ||
         next.communityId !== props.communityId) return false;
-    let ended: string | undefined;
+    const leaseSignal = namedChatLease(session.csrf)?.signal ?? markerLeases.get(session.csrf);
+    if (leaseSignal?.aborted) return false;
+
+    let scanDone = false;
+    let snapshotRow: Row | undefined;
+    let snapshotLoaded: Thread | undefined;
+    const onLeaseAbort = () => endScan("aborted");
+    // The one end for every scan outcome, whether or not the page was ever left:
+    // drop cached scores/choices, free the action at once, and start one bounded read.
+    const endScan: ScanEnd = (outcome, endedNotice) => {
+      if (scanDone) return;
+      scanDone = true;
+      if (scope.scanEnd === endScan) scope.scanEnd = undefined;
+      leaseSignal?.removeEventListener("abort", onLeaseAbort);
+      if (outcome === "done" && verified()) {
+        const row = actionRow(next);
+        if (row && positions.get(row)?.snapshot) {
+          snapshotRow = row;
+          snapshotLoaded = thread();
+        }
+      }
+      scope.approved = undefined;
+      setData(undefined);
+      setVotesUnavailable(false);
+      if (outcome === "done") {
+        attempt.allow(actionLimit);
+        return;
+      }
+      if (endedNotice && active(scope)) setNotice(endedNotice);
+      attempt.finish(outcome);
+      if (outcome !== "session" && active(scope)) {
+        if (scope.hidden || document.visibilityState === "hidden") scope.restoreScanRead = true;
+        startBoundedRefresh(scope, endedNotice);
+      }
+    };
+
+    scope.scanEnd = endScan;
+    attempt.allow(scanLimit);
+    if (leaseSignal) leaseSignal.addEventListener("abort", onLeaseAbort, { once: true, signal });
     try {
-      attempt.allow(scanLimit);
+      if (publicService && globalThis.window?.pirateAddressGuard && !namedChatLease(props.session?.csrf ?? "")) {
+        const synced = await ensureNamedMarker(signal);
+        if (!synced || !current()) {
+          endScan("ended", current() ? notVerified() : undefined);
+          return false;
+        }
+      }
       const checked = await verify(Object.freeze({
-        communityId: next.communityId, postId: post()!, authorId: next.authorId, csrf: session.csrf,
+        communityId: next.communityId, postId: post()!, authorId: next.authorId,
+        get csrf() { return props.session?.csrf ?? session.csrf; },
         signal, current, command: next,
-      })).finally(() => attempt.allow(actionLimit));
-      if (!checked || !current()) return false;
-      const fresh = await refreshAction(attempt, next);
+      }));
+      if (!current()) {
+        endScan("aborted");
+        return false;
+      }
+      if (!checked) {
+        endScan("ended");
+        return false;
+      }
+      endScan("done");
+      const fresh = await refreshAction(attempt, next, undefined, snapshotRow, snapshotLoaded);
       if (!fresh || !current()) return false;
       if (verified()) return true;
     } catch (error) {
-      if (!current()) return false;
+      if (!current()) {
+        endScan("aborted");
+        return false;
+      }
       if (error instanceof DiscussionSessionExpired) {
+        endScan("session");
         await suspend();
         return false;
       }
       // Refused before the scan. Nothing was sent, so an unconfirmed request stays as it was.
       if (error instanceof CommentWait && next.kind === "comment") {
         save({ ...draft(), tooFast: { command: next, until: error.until } });
+        endScan("ended");
         return false;
       }
       // A refusal may reflect a revoked membership or a removed post.
-      if (error instanceof ScanEnded) ended = songPageText(error.refused ? "scanRefused" : "scanOver");
-      if (!await refreshAction(attempt, next, ended)) return false;
+      const ended = error instanceof ScanEnded
+        ? songPageText(error.refused ? "scanRefused" : "scanOver") : notVerified();
+      endScan("ended", ended);
+      return false;
     }
-    if (current()) setNotice(ended ?? notVerified());
+    if (current()) setNotice(notVerified());
     return false;
   }
 
@@ -799,7 +964,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         const pending = pendingComment();
         if (pending && await authorize(attempt, pending) && attempt.current() &&
             pendingComment() === pending && permitted(pending))
-          scope.approved = { command: pending, until };
+          scope.approved = { command: pending, until: Date.now() + actionLimit };
         return;
       }
       const id = intent.kind === "vote" ? intent.commentId : intent.parentId;
