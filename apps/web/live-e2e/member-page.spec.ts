@@ -1824,11 +1824,15 @@ test("public 429 and 503 skip forced proof while named calls verify address even
   await expect(page.getByText(failure, { exact: true })).toBeVisible();
 });
 
-for (const outcome of ["same-login", "signed-out"] as const) {
-  test(`packed .eth palm check across pagehide and persisted pageshow: ${outcome}`, async ({ page }) => {
+for (const [outcome, hops] of [
+  ["done", 0], ["done", 1], ["done", 2],
+  ["given-up-then-second-scan", 2],
+  ["signed-out", 1], ["other-account", 1],
+] as const) {
+  test(`packed .eth palm check across pagehide and persisted pageshow: ${outcome} (${hops} hops)`, async ({ page }) => {
     const authority = "0x" + "8".repeat(64);
-    const token = "a".repeat(64);
-    const authorId = "0x" + "3".repeat(64);
+    const token = "a".repeat(64), otherToken = "b".repeat(64);
+    const authorId = "0x" + "3".repeat(64), otherAuthorId = "0x" + "4".repeat(64);
     const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
     await page.addInitScript(({ scope, value }) => {
       Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => "Mozilla/5.0 (Linux; Android 14)" });
@@ -1838,32 +1842,30 @@ for (const outcome of ["same-login", "signed-out"] as const) {
     await practicePhone(page);
     const key = "A".repeat(43) + "=";
     const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "eth1", key, action: "verify" });
-    let sessionReads = 0, verified = false, readyToComplete = false, voted = false;
+    let sessionReads = 0, verified = false, readyToComplete = false, voted = false, score = 8;
     const steps: string[] = [];
     await page.route(origin + "/api/named/session", route => {
       sessionReads++;
-      if (route.request().headers().authorization !== "Bearer " + token)
-        return route.fulfill({ status: 401, headers: cors, json: {} });
-      return route.fulfill({
-        headers: cors,
-        json: {
-          authenticated: true, communityId, generation: 2, authorId,
-          wallet: "0x" + "1".repeat(40), expiresInMs: 600_000,
-        },
-      });
+      const auth = route.request().headers().authorization;
+      if (auth === "Bearer " + token)
+        return route.fulfill({ headers: cors, json: { authenticated: true, communityId, generation: 2, authorId, wallet: "0x" + "1".repeat(40), expiresInMs: 600_000 } });
+      if (auth === "Bearer " + otherToken)
+        return route.fulfill({ headers: cors, json: { authenticated: true, communityId, generation: 2, authorId: otherAuthorId, wallet: "0x" + "2".repeat(40), expiresInMs: 600_000 } });
+      return route.fulfill({ status: 401, headers: cors, json: {} });
     });
     await page.route(origin + "/api/named/actions/posts/" + catalogPostId + "/engagement", route => {
       const request = route.request();
-      if (request.headers().authorization !== "Bearer " + token)
-        return route.fulfill({ status: 401, headers: cors, json: {} });
+      const auth = request.headers().authorization;
+      const who = auth === "Bearer " + token ? authorId : auth === "Bearer " + otherToken ? otherAuthorId : "";
+      if (!who) return route.fulfill({ status: 401, headers: cors, json: {} });
       if (request.method() === "GET") {
         return route.fulfill({
           headers: cors,
           json: {
-            communityId, postId: catalogPostId, score: voted ? 9 : 8,
+            communityId, postId: catalogPostId, score: voted ? score + 1 : score,
             viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
             commentCount: 0, comments: [], nextCursor: null,
-            viewer: { authorId, access: verified ? "verified" : "verify" },
+            viewer: { authorId: who, access: verified && who === authorId ? "verified" : "verify" },
           },
         });
       }
@@ -1878,49 +1880,74 @@ for (const outcome of ["same-login", "signed-out"] as const) {
         }
         return route.fulfill({ headers: cors, json: { state: "cancelled" } });
       }
-      steps.push("vote");
+      steps.push("vote:" + who);
       voted = true;
       return route.fulfill({ headers: cors, json: { requestId: body.requestId, targetId: catalogPostId } });
     });
 
+    const bounce = async (mutate?: "clear" | "other") => {
+      const before = sessionReads;
+      await page.evaluate(({ mutate, otherToken }) => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+        window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+        if (mutate === "clear") sessionStorage.removeItem("pirate.named-member.token");
+        if (mutate === "other") sessionStorage.setItem("pirate.named-member.token", otherToken);
+      }, { mutate, otherToken });
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      if (mutate !== "clear") await expect.poll(() => sessionReads).toBeGreaterThan(before);
+    };
+
     await page.goto(host + "/#song-" + catalogPostId);
-    const up = page.getByRole("group", { name: "Votes on Opening song", exact: true }).getByRole("button", { name: "Upvote" });
+    const votesGroup = page.getByRole("group", { name: "Votes on Opening song", exact: true });
+    const up = votesGroup.getByRole("button", { name: "Upvote" });
     await expect(up).toBeEnabled();
     await up.click();
-    const sheet = page.getByRole("dialog", { name: "Scan your palm" });
-    await expect(sheet).toBeVisible();
-    await sheet.getByRole("button", { name: "Open Very.org app" }).click();
+    await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+    await page.getByRole("button", { name: "Open Very.org app" }).click();
     await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
 
-    const beforeResume = sessionReads;
-    await page.evaluate((clear) => {
-      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
-      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
-      document.dispatchEvent(new Event("visibilitychange"));
-      if (clear) sessionStorage.removeItem("pirate.named-member.token");
-    }, outcome === "signed-out");
-
-    if (outcome === "same-login") {
-      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+    score = 42;
+    if (outcome === "done") {
+      for (let i = 0; i < hops; i++) {
+        await bounce();
+        await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      }
       readyToComplete = true;
-      await page.evaluate(() => {
-        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
-        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
-      await expect.poll(() => sessionReads).toBeGreaterThan(beforeResume);
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("43");
       expect(steps).not.toContain("cancel");
-      expect(steps).toContain("vote");
-    } else {
-      await page.evaluate(() => {
-        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
-        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
+      expect(steps).toContain("vote:" + authorId);
+    } else if (outcome === "given-up-then-second-scan") {
+      await bounce();
+      await page.getByRole("button", { name: "Cancel" }).click();
       await expect(page.getByRole("dialog")).toHaveCount(0);
-      expect(steps).not.toContain("vote");
+      await expect(up).toBeEnabled();
+      await expect(votesGroup).toContainText("42");
+
+      // Second scan after Cancel must still survive further persisted pageshow marker rotations.
+      score = 60;
+      await up.click();
+      await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
+      await page.getByRole("button", { name: "Open Very.org app" }).click();
+      for (let i = 0; i < hops; i++) {
+        await bounce();
+        await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      }
+      readyToComplete = true;
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      await expect(votesGroup).toContainText("61");
+      expect(steps).toContain("vote:" + authorId);
+    } else {
+      await bounce(outcome === "signed-out" ? "clear" : "other");
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(steps.some(s => s.startsWith("vote:"))).toBe(false);
     }
   });
 }

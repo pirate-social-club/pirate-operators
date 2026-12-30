@@ -5,6 +5,7 @@ import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { CommunitySessionView, PublicSongView } from "../src/api-contract.ts";
 import { setSessionRecheck } from "../src/live/session-recheck.ts";
+import { ScanEnded } from "../src/shell/song-discussion-client.ts";
 import { createSongVerification } from "../src/shell/song-verification.tsx";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 
@@ -871,4 +872,127 @@ test("backing out of a palm scan after pagehide reads the thread afresh", async 
   release(false);
   await vi.waitFor(() => expect(reads).toBe(2));
   await vi.waitFor(() => expect(host.textContent).toContain("99"));
+});
+
+const scanProofEnds = [
+  "done", "provider-over", "provider-refused", "given-up",
+  "signed-out", "blocked", "other-account", "song-left", "deadline",
+] as const;
+const scanProofTable = scanProofEnds.flatMap(end => ([0, 1, 2] as const).map(hops => [end, hops] as const));
+
+test.each(scanProofTable)("scan lifecycle rule table: %s after %d pagehide/pageshow hops", async (end, hops) => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const otherAuthor = "0x" + "9".repeat(64);
+    const otherPost = "0x" + "8".repeat(64);
+    const [viewer, setViewer] = createSignal<CommunitySessionView | null>(
+      { authorId, csrf: "csrf-1" } as CommunitySessionView,
+    );
+    const [selected, select] = createSignal(postId);
+    let resolveVerify!: (value: boolean) => void;
+    let rejectVerify!: (error: unknown) => void;
+    const signals: AbortSignal[] = [];
+    const verify = vi.fn((scope: { signal: AbortSignal }) => {
+      signals.push(scope.signal);
+      return new Promise<boolean>((resolve, reject) => {
+        resolveVerify = resolve;
+        rejectVerify = reject;
+      });
+    });
+    let access = "verify", score = 4, voted = false;
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+      if (options.method === "POST") {
+        const command = JSON.parse(String(options.body));
+        writes.push(command);
+        voted = true;
+        return Response.json({ requestId: command.requestId, targetId: selected() });
+      }
+      const who = viewer();
+      return Response.json({
+        communityId, postId: selected(),
+        viewer: who ? { authorId: who.authorId, access: who.authorId === authorId ? access : "verify" } : null,
+        score: voted ? score + 1 : score,
+        viewerVote: voted ? "up" : null,
+        voteVersion: voted ? 1 : 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const host = document.createElement("div");
+    document.body.append(host);
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + selected()} name="Community" communityId={communityId}
+        feed={{ posts: [song, { ...song, manifest: { ...song.manifest, postId: otherPost, title: "Other song" } }] } as never}
+        settling={false} busy={false} error={false} study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={viewer()} integrations={{ version: 1, verifySongEngagement: verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+
+    score = 70 + hops;
+    for (let i = 0; i < hops; i++) {
+      window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      flush();
+      expect(signals[0]!.aborted).toBe(false);
+    }
+
+    if (end === "done") {
+      access = "verified";
+      resolveVerify(true);
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toMatchObject({ kind: "vote", vote: "up", authorId });
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score + 1));
+    } else if (end === "provider-over" || end === "provider-refused") {
+      rejectVerify(new ScanEnded(end === "provider-refused"));
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(writes).toEqual([]);
+    } else if (end === "given-up") {
+      resolveVerify(false);
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      if (hops > 0) await vi.waitFor(() => expect(host.textContent).toContain(String(score)));
+      expect(writes).toEqual([]);
+    } else if (end === "deadline") {
+      await vi.advanceTimersByTimeAsync(330_000);
+      expect(signals[0]!.aborted).toBe(true);
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      if (hops > 0) await vi.waitFor(() => expect(host.textContent).toContain(String(score)));
+      expect(writes).toEqual([]);
+    } else {
+      if (end === "signed-out") setViewer(null);
+      else if (end === "blocked") setViewer({ authorId, csrf: "csrf-1", blocked: true } as CommunitySessionView);
+      else if (end === "other-account") setViewer({ authorId: otherAuthor, csrf: "csrf-2" } as CommunitySessionView);
+      else if (end === "song-left") select(otherPost);
+      flush();
+      expect(signals[0]!.aborted).toBe(true);
+      if (end === "other-account" || end === "song-left") {
+        await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+        await vi.waitFor(() => expect(host.textContent).toContain(String(score)));
+      }
+      expect(writes).toEqual([]);
+    }
+
+    // Second scan after a non-terminal first scan still survives hops and still has a live deadline.
+    if (["provider-over", "provider-refused", "given-up", "deadline"].includes(end)) {
+      up()!.click();
+      await vi.waitFor(() => expect(signals).toHaveLength(2));
+      for (let i = 0; i < hops; i++) {
+        window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+        window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+        flush();
+        expect(signals[1]!.aborted).toBe(false);
+      }
+      await vi.advanceTimersByTimeAsync(330_000);
+      expect(signals[1]!.aborted).toBe(true);
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    }
+  } finally {
+    vi.useRealTimers();
+  }
 });
