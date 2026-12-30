@@ -228,7 +228,7 @@ export function HandlesPage(props: HandlesPageProps) {
               if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
-          const pending = pendingForSession(claimSession, mine, untrack(claimOpen));
+          const pending = pendingForSession(claimSession, mine, untrack(claimOpen), tldsView.tlds);
           if (pending) claimSession.resumePending(pending, tldsView.tlds);
         }
       } catch (error: unknown) {

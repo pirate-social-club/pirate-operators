@@ -21,7 +21,8 @@ export function ChooseHandleOnTld(props: {
   open: boolean;
   label: string;
   tld: string;
-  /** With one, the sheet is the approved one. With more, each TLD has its own line. */
+  /** Keep a single remaining choice explicit when the previous one disappears. */
+  retiredTld?: string;
   tlds: readonly string[];
   answer: (tld: string) => NameAnswer;
   /** What every year after the first costs on a TLD. */
@@ -41,13 +42,16 @@ export function ChooseHandleOnTld(props: {
 }) {
   const id = createUniqueId();
   const group = createUniqueId();
-  const several = () => props.tlds.length > 1;
+  const showChoices = () => props.tlds.length > 1 || !!props.retiredTld;
   const can = (tld: string) => ["available", "priced"].includes(props.answer(tld).kind);
+  const canClaim = () => !props.retiredTld && can(props.tld);
   const chosen = () => props.answer(props.tld);
   const anywhere = () => props.tlds.some(can);
   /** The name itself can't be used, or nobody can still get it. */
   const wrong = () => !["empty", "checking", "unchecked", "paused"].includes(chosen().kind) && !anywhere();
-  const unchecked = () => chosen().kind === "unchecked";
+  const unchecked = () => props.retiredTld
+    ? props.tlds.some((tld) => props.answer(tld).kind === "unchecked")
+    : chosen().kind === "unchecked";
   const message = () => {
     const line = `${props.label}.${props.tld}`;
     switch (props.phase) {
@@ -59,6 +63,7 @@ export function ChooseHandleOnTld(props: {
     }
   };
   const line = () => {
+    if (props.retiredTld) return nameText("retired", { tld: `.${props.retiredTld}` });
     const answer = chosen();
     switch (answer.kind) {
       case "available": return yearly("0", props.renewal(props.tld));
@@ -97,11 +102,11 @@ export function ChooseHandleOnTld(props: {
         class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto outline-none px-5 py-[31px] max-md:max-w-none"
       >
         <Show when={message()} fallback={
-        <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); if (unchecked()) props.onCheck?.(); else if (can(props.tld)) props.onSubmit(); }}>
+        <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); if (unchecked()) props.onCheck?.(); else if (canClaim()) props.onSubmit(); }}>
           <ModalTitle class="mb-5 text-start text-xl font-semibold leading-7">{nameText("choose")}</ModalTitle>
-          <NameField label={nameText("handle")} value={props.label} placeholder={several() ? "nightowl" : undefined}
-            tld={several() ? undefined : props.tld} invalid={wrong()} describedBy={id} onInput={(label) => props.onLabel(label)} />
-          <Show when={several()}>
+          <NameField label={nameText("handle")} value={props.label} placeholder={showChoices() ? "nightowl" : undefined}
+            tld={showChoices() ? undefined : props.tld} invalid={wrong()} describedBy={id} onInput={(label) => props.onLabel(label)} />
+          <Show when={showChoices() && props.tlds.length > 0}>
             <div class="mt-3">
               <Rows framed label={nameText("where")}>
                 <For each={props.tlds}>
@@ -110,7 +115,7 @@ export function ChooseHandleOnTld(props: {
                       compact
                       group={group}
                       label={`${["emoji", "invalid", "hyphens"].includes(props.answer(tld).kind) ? "" : props.label}.${tld}`}
-                      checked={tld === props.tld && can(tld)}
+                      checked={tld === props.tld && canClaim()}
                       disabled={!can(tld)}
                       right={<span class={can(tld) ? "shrink-0" : "shrink-0 text-muted-foreground"}>{mark(tld)}</span>}
                       onChoose={() => props.onTld(tld)}
@@ -123,7 +128,7 @@ export function ChooseHandleOnTld(props: {
           <p id={id} role="status" class={`mt-2 text-start leading-6 ${wrong() || unchecked() ? "text-destructive-text" : "text-muted-foreground"}`}>
             {line()}
           </p>
-          <Button class="mt-4 w-full" size="lg" type="submit" disabled={!can(props.tld) && !unchecked()}>
+          <Button class="mt-4 w-full" size="lg" type="submit" disabled={!canClaim() && !unchecked()}>
             {nameText(unchecked() ? "tryAgain" : chosen().kind === "priced" ? "next" : "claim")}
           </Button>
         </form>

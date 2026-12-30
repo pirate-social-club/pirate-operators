@@ -1381,6 +1381,100 @@ describe("ClaimHandleFlow", () => {
 });
 
 describe("HandlesPage", () => {
+  test.each(["late", "selected", "empty", "pending", "sent"] as const)(
+    "an open handle survives TLD retirement during catch-up (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const harbor = { tld: "harbor", claimsEnabled: true, order: 0 };
+      const lights = { tld: "lights", claimsEnabled: true, order: 1 };
+      let retired = false;
+      let release!: () => void;
+      const { fetchMock, requests } = createTransport((req) => {
+        const url = new URL(req.url, "https://community.example");
+        const tlds = retired ? (scenario === "empty" ? [] : [lights])
+          : scenario === "selected" ? [lights, harbor] : [harbor, lights];
+        if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
+        if (url.pathname.endsWith("/mine")) {
+          const claim = retired && scenario === "pending" ? makeClaim({ tld: "lights", label: "wavecrest", transactionHash: null }) : null;
+          return jsonResponse({
+            schema: "pirate.v4-name-mine/1", tld: tlds[0]?.tld ?? "", claim,
+            tlds: tlds.map((entry) => ({ ...entry, claim })),
+          });
+        }
+        if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: false }));
+        if (url.pathname.endsWith("/quote")) {
+          const tld = url.searchParams.get("tld")!;
+          const quote = makeQuote({ tld, royaltyBps: retired ? 600 : 500 });
+          if (scenario === "late" && tld === "lights" && !retired) {
+            return new Promise<Response>((resolve) => { release = () => resolve(jsonResponse(quote)); });
+          }
+          return jsonResponse(quote);
+        }
+        if (url.pathname.endsWith("/claims")) return jsonResponse(makeClaim({ tld: (req.body as { tld: string }).tld }));
+        if (url.pathname.endsWith(REQUEST_ID)) return jsonResponse(makeClaim());
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} quoteDebounceMs={0} />,
+        host,
+      ));
+      const advance = async (ms = 10) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        flush();
+      };
+      const radios = () => document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+      const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
+      const posts = () => requests.filter((req) => req.method === "POST");
+      await advance();
+      buttonByText(host, nameText("add", {}, "en"))!.click();
+      await advance();
+      setInputValue(input()!, "nightowl");
+      await advance();
+      if (scenario === "selected") {
+        radios()[1].click();
+        flush();
+      }
+      expect(radios()[scenario === "selected" ? 1 : 0].checked).toBe(true);
+      expect(submit()?.disabled).toBe(false);
+      if (scenario === "sent") submit()!.click();
+      retired = true;
+      await advance(2100);
+      if (scenario === "sent") {
+        expect(document.body.textContent).toContain("nightowl.harbor");
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(true);
+        expect(posts()).toHaveLength(1);
+        return;
+      }
+      expect(input()?.value).toBe("nightowl");
+      expect(document.body.querySelector("form [role='status']")?.textContent).toContain(".harbor is no longer available");
+      expect(submit()?.disabled).toBe(true);
+      expect(posts()).toHaveLength(0);
+      expect(radios()).toHaveLength(scenario === "empty" ? 0 : 1);
+      if (scenario === "empty") return;
+      expect(radios()[0].checked).toBe(false);
+      if (scenario === "pending") {
+        expect(radios()[0].disabled).toBe(true);
+        expect(requests.some((req) => req.url.includes(REQUEST_ID))).toBe(false);
+        return;
+      }
+      if (scenario === "late") release();
+      await advance();
+      expect(submit()?.disabled).toBe(true);
+      radios()[0].click();
+      await advance();
+      expect(posts()).toHaveLength(0);
+      expect(submit()?.disabled).toBe(false);
+      submit()!.click();
+      await advance();
+      expect(posts()).toHaveLength(1);
+      expect(posts()[0].body).toMatchObject({ tld: "lights", label: "nightowl", maxRoyaltyBps: 600 });
+    },
+  );
+
   test("handles loading, failure/reload, primary switch, 409 conflict with notKept, grace rows, omitted Renew, and hidden onAdd", async () => {
     let failInitial = true;
     let conflictPrimary = false;

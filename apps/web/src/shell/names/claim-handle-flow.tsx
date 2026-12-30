@@ -39,6 +39,8 @@ export interface MemberClaimSession {
   readonly isActive: () => boolean;
   /** The member's choice lasts until the sheet closes, including failure and retry. */
   explicitTld?: string;
+  /** Include the default shown in the form before the member clicks a row. */
+  draftTld?: MemberNameTld;
   readonly isObservedExpired: (tld: string, requestId: string) => boolean;
   readonly isSupersededPending: (claim: MemberNameClaimView) => boolean;
   readonly needsRecheck: (tld: string) => boolean;
@@ -49,14 +51,22 @@ export interface MemberClaimSession {
   dispose(): void;
 }
 
+// The page applies /mine before the sheet reacts to the new list. Keep a
+// disappearing default pinned too, so unrelated pending work cannot take over.
+function retainedTld(session: MemberClaimSession, tlds: readonly MemberNameTld[]) {
+  const draft = session.draftTld;
+  return session.explicitTld ?? (draft && !tlds.some((entry) => entry.tld === draft.tld) ? draft.tld : undefined);
+}
+
 /** The page and sheet must agree on which pending request can take over the form. */
 export function pendingForSession(
   session: MemberClaimSession,
   mine: MemberNameMineView | null | undefined,
   sheetOpen: boolean,
+  tlds: readonly MemberNameTld[],
 ) {
   const displayed = session.isActive() || sheetOpen ? untrack(session.activeDisplay) : null;
-  const tld = displayed?.tld ?? session.explicitTld;
+  const tld = displayed?.tld ?? (sheetOpen ? retainedTld(session, tlds) : undefined);
   const claim = tld ? claimForTld(mine, tld) : pendingClaimFromMine(mine);
   if (claim?.state !== "pending" || session.isObservedExpired(claim.tld, claim.requestId)) return null;
   return session.isSupersededPending(claim) ? null : claim;
@@ -1122,7 +1132,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const session = props.session ?? ownedSession!;
 
   const [label, setLabel] = createSignal("");
-  const [selectedTld, setSelectedTld] = createSignal("");
+  const [selectedTld, setWireTld] = createSignal("");
+  const [retiredTld, setRetiredTld] = createSignal("");
+  const setSelectedTld = (tld: string) => {
+    session.draftTld = props.tlds.find((entry) => entry.tld === tld);
+    setWireTld(tld);
+  };
   const [mineView, setMineView] = createSignal<MemberNameMineView | null>(untrack(() => props.mine ?? null));
   const [mineOpenState, setMineOpenState] = createSignal<"loading" | "ready" | "failed">("loading");
   const [quoteStates, setQuoteStates] = createSignal<Record<string, TldQuoteState>>({});
@@ -1203,7 +1218,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   };
 
   const maybeAutoSelectAvailableTld = (nextStates: Record<string, TldQuoteState>) => {
-    if (session.explicitTld) return;
+    if (retainedTld(session, props.tlds)) return;
     const currentTld = untrack(selectedTld);
     // Stay until this TLD has answered: the fastest answer must not move the choice.
     const current = nextStates[currentTld]?.answer.kind;
@@ -1211,6 +1226,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     const availableTld = wireTldNames().find((wireTld) => nextStates[wireTld]?.answer.kind === "available");
     if (availableTld) setSelectedTld(availableTld);
   };
+
+  const quoteTargets = (freshMine?: MemberNameMineView) =>
+    wireTldNames().filter((tld) => !isTldPaused(tld) && !isTldUsed(tld, freshMine));
 
   const runQuotesForLabel = (targetLabel: string, immediate: boolean, freshMine?: MemberNameMineView) => {
     abortAllQuotes();
@@ -1224,7 +1242,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       return;
     }
 
-    const queryableTlds = wireTldNames().filter((wireTld) => !isTldPaused(wireTld) && !isTldUsed(wireTld, freshMine));
+    const queryableTlds = quoteTargets(freshMine);
     if (queryableTlds.length === 0) {
       setQuoteStates({});
       return;
@@ -1312,13 +1330,13 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         setMineView(fetched);
         props.onMineUpdated?.(fetched);
         setMineOpenState("ready");
-        const resumed = pendingForSession(session, fetched, props.open);
+        const resumed = pendingForSession(session, fetched, props.open, props.tlds);
         if (resumed) {
           abortAllQuotes();
           session.resumePending(resumed, props.tlds);
           return;
         }
-        let choice = session.explicitTld;
+        let choice = retainedTld(session, props.tlds);
         if (!choice) {
           const candidates = currentTypedLabel ? [] : wireTldNames().filter(
             (tld) => !isTldPaused(tld) && claimForTld(fetched, tld)?.state === "superseded",
@@ -1353,6 +1371,9 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         mineController = undefined;
         setMineOpenState("loading");
         session.explicitTld = undefined;
+        session.draftTld = undefined;
+        setWireTld("");
+        setRetiredTld("");
         if (!session.isActive()) {
           session.resetTerminal();
           currentTypedLabel = "";
@@ -1379,7 +1400,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
 
       // An unsigned page snapshot can predate a supersession already seen
       // on /mine while holdings is outstanding. Revalidate before resuming.
-      const knownPending = pendingForSession(session, props.mine ?? untrack(mineView), open);
+      const knownPending = pendingForSession(session, props.mine ?? untrack(mineView), open, props.tlds);
       if (knownPending && hasTransactionHash(knownPending)) {
         setMineOpenState("ready");
         session.resumePending(knownPending, props.tlds);
@@ -1396,6 +1417,24 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     },
   );
 
+  createEffect(
+    () => [props.tlds, selectedTld(), session.phase(), props.open] as const,
+    ([tlds, selected, phase, open]) => {
+      if (!open || phase || !selected) return;
+      if (retiredTld()) {
+        // Refresh changed alternatives without restarting quotes on every holdings poll.
+        const targets = quoteTargets();
+        const states = quoteStates();
+        if (targets.length === Object.keys(states).length && targets.every((tld) => states[tld])) return;
+      } else {
+        if (tlds.some((entry) => entry.tld === selected)) return;
+        session.explicitTld = selected;
+        setRetiredTld(session.draftTld?.shownTld ?? selected);
+      }
+      runQuotesForLabel(mineOpenState() === "ready" ? currentTypedLabel : "", true);
+    },
+  );
+
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();
     currentTypedLabel = next;
@@ -1408,10 +1447,12 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const handleTldSelect = (displayTld: string) => {
     session.explicitTld = wireTldOf(props.tlds, displayTld);
     setSelectedTld(session.explicitTld);
+    setRetiredTld("");
   };
 
   const handleRetryCheck = () => {
-    if (mineOpenState() !== "ready" || session.needsRecheck(selectedTld())) {
+    const recheck = retiredTld() ? wireTldNames().some(session.needsRecheck) : session.needsRecheck(selectedTld());
+    if (mineOpenState() !== "ready" || recheck) {
       refreshMineForOpen();
       return;
     }
@@ -1421,8 +1462,8 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
   const handleSubmit = () => {
     if (session.isActive() || session.phase() !== undefined) return;
     if (mineOpenState() !== "ready") return;
-    const wireTld = selectedTld() || wireTldNames()[0] || "";
-    if (isTldUsed(wireTld)) return;
+    const wireTld = selectedTld();
+    if (retiredTld() || !wireTldNames().includes(wireTld) || isTldPaused(wireTld) || isTldUsed(wireTld)) return;
     const state = quoteStates()[wireTld];
     if (!state || state.answer.kind !== "available" || !state.quote) return;
     if (state.quote.tld !== wireTld || state.forLabel !== currentTypedLabel) return;
@@ -1478,6 +1519,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       label={shownLabel()}
       tld={shownActiveTld()}
       tlds={shownTldNames()}
+      retiredTld={retiredTld()}
       answer={answerForDisplayTld}
       renewal={renewalForDisplayTld}
       forceMobile={props.forceMobile}
