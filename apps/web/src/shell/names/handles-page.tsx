@@ -26,7 +26,8 @@ import type { OwnedName } from "./names-model.ts";
 import { NamesPage } from "./names-parts.tsx";
 
 const DAY_MS = 86_400_000;
-const MAX_LOST_PUT_RECHECKS = 2;
+/** Default growing pauses (~15 s total) when rechecking a lost PUT /primary answer. */
+const DEFAULT_LOST_PUT_BACKOFF_MS: readonly number[] = [1000, 2000, 4000, 8000];
 
 export interface HandlesPageProps {
   readonly client: MemberNamesClient;
@@ -35,6 +36,7 @@ export interface HandlesPageProps {
   readonly quoteDebounceMs?: number;
   readonly pollIntervalMs?: number;
   readonly slowAfterMs?: number;
+  readonly lostPutBackoffMs?: readonly number[];
   readonly forceMobile?: boolean;
 }
 
@@ -88,6 +90,7 @@ export function HandlesPage(props: HandlesPageProps) {
   let disposed = false;
   let switching = false;
   let optimisticShown: string | null = null;
+  let lastNotKeptTarget: string | null = null;
   let inFlightRun: { invalidated: boolean; promise: Promise<MemberNamesSnapshot> } | null = null;
   let queuedFollowUp: Deferred<MemberNamesSnapshot> | null = null;
   let refreshController: AbortController | undefined;
@@ -162,7 +165,12 @@ export function HandlesPage(props: HandlesPageProps) {
           setMineView(mine);
           setHoldingsView(holdings);
           if (optimisticShown === null) {
-            setShown(chosenNameOf(holdings));
+            const serverChosen = chosenNameOf(holdings);
+            setShown(serverChosen);
+            if (lastNotKeptTarget !== null && serverChosen === lastNotKeptTarget) {
+              lastNotKeptTarget = null;
+              setNotKept(false);
+            }
           }
           const pending = pendingClaimFromMine(mine);
           if (pending && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
@@ -253,6 +261,7 @@ export function HandlesPage(props: HandlesPageProps) {
   const claimSession = createMemberClaimSession({
     client: props.client,
     refresh,
+    onTransferredAway: () => setClaimOpen(false),
     pollIntervalMs: props.pollIntervalMs,
     slowAfterMs: props.slowAfterMs,
   });
@@ -317,6 +326,7 @@ export function HandlesPage(props: HandlesPageProps) {
     const prePutRevision = current.selectionRevision;
     switching = true;
     optimisticShown = targetShownName;
+    lastNotKeptTarget = null;
     setNotKept(false);
     setShown(targetShownName);
 
@@ -352,22 +362,24 @@ export function HandlesPage(props: HandlesPageProps) {
 
         const isClear409 = error instanceof MemberNamesError && error.status === 409;
         const isLostAnswer = !(error instanceof MemberNamesError && error.status >= 400 && error.status < 500);
-        const recheckDelay = Math.min(props.pollIntervalMs ?? 1500, 250);
-        const maxAttempts = isLostAnswer ? 1 + MAX_LOST_PUT_RECHECKS : 1;
+        const backoff = isLostAnswer ? (props.lostPutBackoffMs ?? DEFAULT_LOST_PUT_BACKOFF_MS) : [];
+        const totalAttempts = 1 + backoff.length;
 
-        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
           if (attempt > 0) {
-            await waitDelay(recheckDelay);
+            await waitDelay(backoff[attempt - 1]!);
             if (disposed || switchController !== controller) return;
           }
           try {
             const snap = await refresh({ invalidate: true });
             if (disposed || switchController !== controller) return;
             if (chosenNameOf(snap.holdings) === targetShownName) {
+              lastNotKeptTarget = null;
               setNotKept(false);
               return;
             }
             if (isClear409 || (snap.holdings.indexUpToDate && snap.holdings.selectionRevision > prePutRevision)) {
+              lastNotKeptTarget = targetShownName;
               setNotKept(true);
               return;
             }
@@ -377,6 +389,7 @@ export function HandlesPage(props: HandlesPageProps) {
         }
 
         if (!disposed && switchController === controller) {
+          lastNotKeptTarget = targetShownName;
           setShown(chosenNameOf(holdingsView()));
           setNotKept(true);
         }

@@ -2145,7 +2145,15 @@ describe("HandlesPage", () => {
     document.body.append(host);
     disposers.push(
       render(
-        () => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} pollIntervalMs={15} />,
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            pollIntervalMs={15}
+            lostPutBackoffMs={[10, 20]}
+          />
+        ),
         host,
       ),
     );
@@ -2256,5 +2264,130 @@ describe("HandlesPage", () => {
     // Automatically catches up and shows nightowl.harbor without reloading
     await vi.waitFor(() => expect(host.textContent).toContain("nightowl.harbor"));
     expect(holdingsReads).toBe(2);
+  });
+
+  test("claimed handle transferred away before indexing closes the sheet cleanly without ready or failure text", async () => {
+    const onClose = vi.fn();
+    let holdingsReads = 0;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "consumed" }), 200);
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        holdingsReads += 1;
+        // Caught up to receipt block 1001, but token is no longer in member's holdings (transferred away)
+        return jsonResponse(makeHoldings([], { indexUpToDate: true, indexedBlockNumber: "1001" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-xfer-sheet", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={onClose}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
+    expect(document.body.textContent).not.toContain(nameText("claimFailed", {}, "en"));
+    expect(holdingsReads).toBe(1);
+  });
+
+  test("PUT /primary 200 followed by another choice on refresh updates mark with zero failure alert", async () => {
+    let putDone = false;
+    const h1 = makeHolding({ tld: "harbor", label: "firstone", shownName: "firstone.harbor", tokenId: "1", isChosen: true });
+    const h2 = makeHolding({ tld: "lights", label: "secondone", shownName: "secondone.lights", tokenId: "2", isChosen: false });
+    const h3 = makeHolding({ tld: "tide", label: "thirdone", shownName: "thirdone.tide", tokenId: "3", isChosen: false });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        // After PUT 200 for h2, another device chose h3 at rev 5
+        return jsonResponse(
+          makeHoldings(
+            putDone
+              ? [{ ...h1, isChosen: false }, { ...h2, isChosen: false }, { ...h3, isChosen: true }]
+              : [h1, h2, h3],
+            { selectionRevision: putDone ? 5 : 3 },
+          ),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [{ tld: "harbor", claimsEnabled: true, order: 0 }],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/primary" && req.method === "PUT") {
+        putDone = true;
+        return jsonResponse({
+          schema: "pirate.v5-primary-handle/1",
+          selectionRevision: 4,
+          primary: {
+            tld: "lights",
+            label: "secondone",
+            name: "secondone.lights",
+            shownName: "secondone.lights",
+            tokenId: "2",
+            generation: "1",
+            expectedRecordVersion: "1",
+            chosenWallet: RECIPIENT,
+            selectionRevision: 4,
+            chosenAtMs: NOW_MS,
+          },
+        });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-200-other", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(() => <HandlesPage client={client} market="https://opensea.io" onBack={() => {}} />, host),
+    );
+
+    await vi.waitFor(() => expect(host.textContent).toContain("thirdone.tide"));
+    const radios = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+    radios[1]!.click();
+
+    await vi.waitFor(() => {
+      const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+      expect(updated[2]!.checked).toBe(true);
+    });
+    expect(host.querySelector("[role='alert']")).toBeNull();
   });
 });

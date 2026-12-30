@@ -49,6 +49,7 @@ export interface MemberClaimSessionOptions {
   /** Single serialized page refresh() when mounted inside HandlesPage. */
   readonly refresh?: RefreshMemberNames;
   readonly onClaimed?: (holdings: MemberHoldingsViewV5) => void;
+  readonly onTransferredAway?: () => void;
   readonly onMineObserved?: (mine: MemberNameMineView) => void;
   readonly onClaimExpired?: (claim: MemberNameClaimView) => void;
   readonly pollIntervalMs?: number;
@@ -139,7 +140,7 @@ export function needsIndexCatchUp(
   return indexedBlock === null || indexedBlock < receiptBlock;
 }
 
-/** True when holdings is up to date AND actively contains the claimed holding. */
+/** True when holdings is up to date AND actively contains the claimed active holding. */
 export function hasClaimedHolding(
   holdings: MemberHoldingsViewV5,
   claim: MemberNameClaimView,
@@ -148,8 +149,9 @@ export function hasClaimedHolding(
   const tokenId = claim.receipt?.tokenId;
   return holdings.holdings.some(
     (item) =>
-      (item.tld === claim.tld && item.label === claim.label) ||
-      (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId),
+      item.status === "active" &&
+      ((item.tld === claim.tld && item.label === claim.label) ||
+        (tokenId !== undefined && item.tld === claim.tld && item.tokenId === tokenId)),
   );
 }
 
@@ -335,11 +337,12 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
             return;
           }
           // Index caught up to >= receipt.blockNumber but token is not in wallet (e.g. transferred away):
-          // stop polling cleanly instead of hanging forever or showing a false "Your handle is ready".
+          // stop polling and close the sheet cleanly without "ready" or a failure text.
           if (!needsIndexCatchUp(holdings, claim)) {
             stopWork();
             setPhase(undefined);
             setActiveDisplay(null);
+            options.onTransferredAway?.();
             return;
           }
           pollTimer = setTimeout(checkHoldings, pollIntervalMs());
@@ -399,14 +402,20 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
     priorExpiredRequestId: string | null,
   ) => {
     if (disposed || !active) return;
-    controller?.abort();
-    const current = new AbortController();
-    controller = current;
+    let current: AbortController | undefined;
+    const readMine = (): Promise<MemberNameMineView> => {
+      if (options.refresh) {
+        return options.refresh({ invalidate: true }).then((snap) => snap.mine);
+      }
+      controller?.abort();
+      current = new AbortController();
+      controller = current;
+      return options.client.mine(current.signal);
+    };
 
-    void options.client
-      .mine(current.signal)
+    void readMine()
       .then((mine) => {
-        if (disposed || !active || controller !== current) return;
+        if (disposed || !active || (current && controller !== current)) return;
         if (!options.refresh) {
           options.onMineObserved?.(mine);
         }
@@ -504,6 +513,7 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
         client: props.client,
         refresh: props.refresh,
         onClaimed: (holdings) => props.onClaimed?.(holdings),
+        onTransferredAway: () => props.onClose(),
         onMineObserved: (mine) => {
           setMineView(mine);
           props.onMineUpdated?.(mine);
