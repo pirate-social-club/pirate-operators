@@ -83,12 +83,17 @@ const TERMINAL_CLAIM_REFUSAL_CODES = new Set([
   "invalid_label",
   "name_taken",
   "name_reserved",
+  "name_unavailable",
   "not_free",
   "claims_closed",
   "budget_exhausted",
   "request_conflict",
   "invalid_renewal_limit",
   "invalid_royalty_limit",
+  "renewal_price_changed",
+  "renewal_terms_changed",
+  "royalty_above_max",
+  "authority_changed",
   "invalid_tld",
   "unknown_tld",
 ]);
@@ -313,9 +318,10 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
   };
 
   const waitForIndexedHoldings = (claim: MemberNameClaimView) => {
+    const runId = sessionRunId;
     let firstCheck = true;
     const checkHoldings = () => {
-      if (disposed || !active) return;
+      if (disposed || !active || runId !== sessionRunId) return;
       const useInvalidate = firstCheck;
       firstCheck = false;
 
@@ -331,7 +337,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
 
       void fetchHoldings()
         .then((holdings) => {
-          if (disposed || !active) return;
+          if (disposed || !active || runId !== sessionRunId) return;
           if (hasClaimedHolding(holdings, claim)) {
             stopWork();
             setPhase("done");
@@ -350,7 +356,7 @@ export function createMemberClaimSession(options: MemberClaimSessionOptions): Me
           pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         })
         .catch((error: unknown) => {
-          if (disposed || !active) return;
+          if (disposed || !active || runId !== sessionRunId) return;
           if (error instanceof MemberNamesError && error.code === "aborted") return;
           pollTimer = setTimeout(checkHoldings, pollIntervalMs());
         });
@@ -760,6 +766,16 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
       if (session.isActive()) {
         setMineOpenState("ready");
         return;
+      }
+
+      // Clear any terminal phase (e.g. background 'done' or 'failed' while sheet was closed)
+      // so reopening Add handle never shows a stale "Your handle is ready".
+      if (untrack(session.phase) !== undefined) {
+        session.resetTerminal();
+        currentTypedLabel = "";
+        setLabel("");
+        setQuoteStates({});
+        userPickedTld = false;
       }
 
       // If a known pending claim is already in props.mine (and not already observed expired), resume immediately.

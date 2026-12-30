@@ -1,7 +1,7 @@
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { ClaimHandleFlow } from "../src/shell/names/claim-handle-flow.tsx";
+import { ClaimHandleFlow, createMemberClaimSession } from "../src/shell/names/claim-handle-flow.tsx";
 import { HandlesPage } from "../src/shell/names/handles-page.tsx";
 import {
   createMemberNamesClient,
@@ -2695,5 +2695,226 @@ describe("HandlesPage", () => {
     const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
     expect(updated[1]!.checked).toBe(true);
     expect(host.querySelector("[role='alert']")).toBeNull();
+  });
+
+  test("stale holdings wait for a completed claim on TLD A cannot stop or mark a different pending claim on TLD B as ready", async () => {
+    let resolveHoldingsA!: (res: Response) => void;
+    const reqA = "0x" + "1c".repeat(32);
+    const reqB = "0x" + "2d".repeat(32);
+    let claimBPolls = 0;
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ requestId: reqA, tld: "harbor", label: "nameone1", state: "consumed" }));
+      }
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return new Promise<Response>((resolve) => {
+          resolveHoldingsA = resolve;
+        });
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(reqB)}`) {
+        claimBPolls += 1;
+        return jsonResponse(makeClaim({ requestId: reqB, tld: "lights", label: "nametwo2", state: "pending" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-gen", nowMs: () => NOW_MS });
+    const session = createMemberClaimSession({ client, pollIntervalMs: 15 });
+    disposers.push(() => session.dispose());
+
+    // Start claim A -> consumed -> waitForIndexedHoldings is in flight for A
+    session.submit(
+      {
+        idempotencyKey: "key-claim-a-00000001",
+        tld: "harbor",
+        label: "nameone1",
+        maxAnnualRenewalPriceAtomic: "0",
+        renewalToken: RENEWAL_TOKEN,
+        maxRoyaltyBps: 500,
+        selectAsPrimary: true,
+      },
+      "nameone1",
+    );
+    await vi.waitFor(() => expect(resolveHoldingsA).toBeTypeOf("function"));
+
+    // Now session switches to pending claim B on TLD lights
+    session.resumePending(
+      makeClaim({ requestId: reqB, tld: "lights", label: "nametwo2", shownName: "nametwo2.lights", state: "pending" }),
+      [
+        { tld: "harbor", claimsEnabled: true, order: 0 },
+        { tld: "lights", claimsEnabled: true, order: 1 },
+      ],
+    );
+
+    // Resolve stale holdings wait for A -> MUST NOT stop B's poll or mark B as done!
+    resolveHoldingsA(
+      jsonResponse(
+        makeHoldings([makeHolding({ tld: "harbor", label: "nameone1", tokenId: "42", isChosen: true })], {
+          indexUpToDate: true,
+          indexedBlockNumber: "1001",
+        }),
+      ),
+    );
+
+    await vi.waitFor(() => expect(claimBPolls).toBeGreaterThanOrEqual(2));
+    expect(session.phase()).toBe("waiting");
+    expect(session.activeDisplay()).toEqual({ label: "nametwo2", tld: "lights" });
+  });
+
+  test("changed-terms 409 (renewal_price_changed) fails cleanly to Try again instead of replaying obsolete bounds", async () => {
+    const { fetchMock, requests } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({ schema: "pirate.v4-name-mine/1", tld: "harbor", claim: null });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        return jsonResponse(makeQuote({ tld: "harbor", label: "nightowl", eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse({ error: "renewal_price_changed" }, 409);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-terms", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <ClaimHandleFlow
+            open
+            client={client}
+            tlds={[{ tld: "harbor", claimsEnabled: true, order: 0 }]}
+            quoteDebounceMs={0}
+            pollIntervalMs={10}
+            onClose={() => {}}
+          />
+        ),
+        host,
+      ),
+    );
+
+    const input = await vi.waitFor(() => {
+      const el = document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    setInputValue(input, "nightowl");
+    await vi.waitFor(() => expect(buttonByText(document.body, nameText("claim", {}, "en"))?.disabled).toBe(false));
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+
+    await vi.waitFor(() => expect(document.body.textContent).toContain(nameText("claimFailed", {}, "en")));
+    expect(requests.filter((r) => r.method === "POST" && r.url === "/api/pirate-names/claims")).toHaveLength(1);
+    buttonByText(document.body, nameText("tryAgain", {}, "en"))!.click();
+    await vi.waitFor(() => expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy());
+  });
+
+  test("reopening Add handle after a background claim completed in slow shows a fresh form instead of stale ready", async () => {
+    vi.useFakeTimers();
+    let settled = false;
+    const claimA = makeClaim({ tld: "harbor", label: "nightowl", shownName: "nightowl.harbor", state: "consumed" });
+
+    const { fetchMock } = createTransport((req) => {
+      const parsed = new URL(req.url, "https://community.example");
+      if (parsed.pathname === "/api/pirate-names/holdings") {
+        return jsonResponse(
+          settled
+            ? makeHoldings([makeHolding({ tld: "harbor", label: "nightowl", isChosen: true })], { indexUpToDate: true })
+            : makeHoldings([], { indexUpToDate: true }),
+        );
+      }
+      if (parsed.pathname === "/api/pirate-names/tlds") {
+        return jsonResponse({
+          schema: "pirate.v4-name-tlds/1",
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, order: 0 },
+            { tld: "lights", claimsEnabled: true, order: 1 },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/mine") {
+        return jsonResponse({
+          schema: "pirate.v4-name-mine/1",
+          tld: "harbor",
+          claim: settled ? claimA : null,
+          tlds: [
+            { tld: "harbor", claimsEnabled: true, claim: settled ? claimA : null },
+            { tld: "lights", claimsEnabled: true, claim: null },
+          ],
+        });
+      }
+      if (parsed.pathname === "/api/pirate-names/quote") {
+        const tld = parsed.searchParams.get("tld") ?? "harbor";
+        const label = parsed.searchParams.get("label") ?? "nightowl";
+        return jsonResponse(makeQuote({ tld, label, eligible: true }));
+      }
+      if (parsed.pathname === "/api/pirate-names/claims" && req.method === "POST") {
+        return jsonResponse(makeClaim({ state: "pending" }), 202);
+      }
+      if (parsed.pathname === `/api/pirate-names/claims/${encodeURIComponent(REQUEST_ID)}`) {
+        return jsonResponse(settled ? claimA : makeClaim({ state: "pending" }));
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+
+    const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf-bg-done", nowMs: () => NOW_MS });
+    const host = document.createElement("div");
+    document.body.append(host);
+    disposers.push(
+      render(
+        () => (
+          <HandlesPage
+            client={client}
+            market="https://opensea.io"
+            onBack={() => {}}
+            quoteDebounceMs={0}
+            pollIntervalMs={5_000}
+            slowAfterMs={20_000}
+          />
+        ),
+        host,
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    const clickAdd = () => {
+      const btn = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+        b.textContent?.includes(nameText("add", {}, "en")),
+      )!;
+      btn.click();
+      flush();
+    };
+
+    // Start claim on harbor, wait until slow, close sheet
+    clickAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    setInputValue(document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']")!, "nightowl");
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(20_000);
+    flush();
+    buttonByText(document.body, nameText("next", {}, "en"))!.click();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+
+    // Let claim settle in background while sheet is closed (sets session phase to 'done')
+    settled = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    flush();
+    expect(host.textContent).toContain("nightowl.harbor");
+
+    // Reopen Add handle for lights -> MUST show fresh form, NOT stale "Your handle is ready"!
+    clickAdd();
+    await vi.advanceTimersByTimeAsync(10);
+    flush();
+    expect(document.body.querySelector("input[aria-label='Handle']")).toBeTruthy();
+    expect(document.body.textContent).not.toContain(nameText("ready", {}, "en"));
   });
 });
