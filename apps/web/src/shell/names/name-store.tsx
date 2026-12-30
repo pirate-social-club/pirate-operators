@@ -46,6 +46,8 @@ function Refund(props: { refund?: WalletRefund; disabled?: boolean; onCollect?: 
 
 export function NamesForSale(props: {
   names: readonly NameForSale[];
+  /** Supply an exact lookup form when rows come from a paginated source. */
+  searchForm?: JSX.Element;
   /** Independent of the listings and their history. */
   refund?: WalletRefund;
   refundDisabled?: boolean;
@@ -57,11 +59,11 @@ export function NamesForSale(props: {
   return (
     <div {...language()} class="contents">
       <Refund refund={props.refund} disabled={props.refundDisabled} onCollect={props.onRefund} />
-      <NameField label={storeText("searchNames")} placeholder={storeText("searchNames")} value={search()} onInput={setSearch} />
+      {props.searchForm ?? <NameField label={storeText("searchNames")} placeholder={storeText("searchNames")} value={search()} onInput={setSearch} />}
       <Group label={storeText("forSale")}>
         <Rows label={storeText("namesForSale")}>
           <For each={found()}>
-            {(item) => <Row label={item.name} detail={item.detail} value={<bdi dir="ltr">{item.price}</bdi>} onOpen={() => props.onOpen(item.name)} />}
+            {(item) => <Row label={item.name} detail={item.detail} value={<bdi dir="ltr" class="max-w-[42vw] [overflow-wrap:anywhere]">{item.price}</bdi>} onOpen={() => props.onOpen(item.name)} />}
           </For>
         </Rows>
       </Group>
