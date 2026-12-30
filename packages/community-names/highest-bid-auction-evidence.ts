@@ -87,7 +87,9 @@ export function computeExpectedHighestBidRuntimeCodeHash(registry: Address, paym
   return keccak256(bytes).toLowerCase() as Hex;
 }
 
-export async function verifyHighestBidAuctionContract(verified: VerifiedV5Source, auctionAddress: Address) {
+export async function verifyHighestBidAuctionContract(
+  verified: { source: VerifiedV5Source["source"]; reader: Pick<PinnedV4Reader, "getCode" | "read"> }, auctionAddress: Address,
+) {
   const auction = requireNonzeroAddress(auctionAddress, "invalid_auction_address"), code = await verified.reader.getCode(auction);
   requireV4(typeof code === "string" && code.length > 2 && code !== "0x", "auction_code_empty", "auction has no bytecode");
   const [boundRegistry, boundToken, minBidIncrement, paymentTokenDecimals] = (await Promise.all([
@@ -121,7 +123,7 @@ export const encodeRefundExpiredCall = (auction: Address, chainId: number, from:
 export const encodeClaimRefundCall = (auction: Address, chainId: number, from: Address, to: Address) =>
   mkCall(chainId, from, auction, sharedHighestBidAuctionV5Abi, "claimRefund", [getAddress(to)]);
 
-export async function readHighestBidLot(reader: PinnedV4Reader, auction: Address, lotId: bigint): Promise<OnChainHighestBidLot> {
+export async function readHighestBidLot(reader: Pick<PinnedV4Reader, "read">, auction: Address, lotId: bigint): Promise<OnChainHighestBidLot> {
   const r = (await reader.read(auction, sharedHighestBidAuctionV5Abi, "getLot", [lotId])) as Record<string, unknown>;
   return {
     lotId, namespaceId: String(r.namespaceId).toLowerCase() as Hex, labelHash: String(r.labelHash).toLowerCase() as Hex, label: String(r.label),
@@ -182,34 +184,20 @@ export async function findMatchingBidTxAtSafe(
   return { ok: true, txHash: null };
 }
 
-export async function listHighestBidLotsAtSafe(reader: PinnedV4Reader, auction: Address, fromBlock: bigint, minBidIncrement: bigint, tldsByNamespace: ReadonlyMap<Hex, string>): Promise<ListedHighestBidLot[]> {
-  if (tldsByNamespace.size === 0) return [];
-  const nextLotId = BigInt((await reader.read(auction, sharedHighestBidAuctionV5Abi, "nextLotId")) as bigint);
-  if (nextLotId === 0n) return [];
-  const rawLots: OnChainHighestBidLot[] = [];
-  for (let id = 1n; id <= nextLotId; id += 1n) {
-    const lot = await readHighestBidLot(reader, auction, id);
-    if (lot.status !== LOT_STATUS.None && tldsByNamespace.has(lot.namespaceId)) rawLots.push(lot);
-  }
-  const settledMap = rawLots.some((l) => l.status === LOT_STATUS.Settled) ? await findHighestBidLotSettledAtSafe(reader, auction, fromBlock) : new Map();
-  const ts = reader.block.timestamp;
-  return rawLots.map((lot) => {
-    const settleDeadline = lot.endTime + SETTLE_WINDOW;
-    const status: HighestBidLotDisplayStatus =
-      lot.status === LOT_STATUS.Settled ? "sold" : lot.status === LOT_STATUS.Cancelled ? "cancelled" : lot.status === LOT_STATUS.Refunded ? "refunded"
-      : ts <= lot.endTime ? "active" : lot.bidCount === 0n ? "not_sold" : ts <= settleDeadline ? "ended_unsettled" : "ended_refundable";
-    const settled = settledMap.get(lot.lotId);
-    return {
-      lotId: lot.lotId, lotHash: lot.lotHash, tld: tldsByNamespace.get(lot.namespaceId)!, namespaceId: lot.namespaceId,
-      label: lot.label, labelHash: lot.labelHash, years: lot.years, status, startPrice: lot.startPrice, minBidIncrement,
-      minNextBid: lot.bidCount === 0n ? lot.startPrice : lot.highestBid + minBidIncrement,
-      highestBid: lot.highestBid, highestBidder: lot.highestBidder, highestRecipient: lot.highestRecipient,
-      bidCount: lot.bidCount, startTime: lot.startTime, originalEndTime: lot.originalEndTime, endTime: lot.endTime,
-      hardEndTime: lot.hardEndTime, settleDeadline, maxRenewalPrice: lot.maxRenewalPrice, maxRoyaltyBps: lot.maxRoyaltyBps,
-      winnerMaxRenewalPrice: lot.winnerMaxRenewalPrice, winnerMaxRoyaltyBps: lot.winnerMaxRoyaltyBps,
-      ...(settled ? { settledPrice: settled.price, settledTokenId: settled.tokenId } : {}),
-    };
-  });
+export function displayHighestBidLot(lot: OnChainHighestBidLot, tld: string, ts: bigint, minBidIncrement: bigint): ListedHighestBidLot {
+  const settleDeadline = lot.endTime + SETTLE_WINDOW;
+  const status: HighestBidLotDisplayStatus =
+    lot.status === LOT_STATUS.Settled ? "sold" : lot.status === LOT_STATUS.Cancelled ? "cancelled" : lot.status === LOT_STATUS.Refunded ? "refunded"
+    : ts <= lot.endTime ? "active" : lot.bidCount === 0n ? "not_sold" : ts <= settleDeadline ? "ended_unsettled" : "ended_refundable";
+  return {
+    lotId: lot.lotId, lotHash: lot.lotHash, tld, namespaceId: lot.namespaceId,
+    label: lot.label, labelHash: lot.labelHash, years: lot.years, status, startPrice: lot.startPrice, minBidIncrement,
+    minNextBid: lot.bidCount === 0n ? lot.startPrice : lot.highestBid + minBidIncrement,
+    highestBid: lot.highestBid, highestBidder: lot.highestBidder, highestRecipient: lot.highestRecipient,
+    bidCount: lot.bidCount, startTime: lot.startTime, originalEndTime: lot.originalEndTime, endTime: lot.endTime,
+    hardEndTime: lot.hardEndTime, settleDeadline, maxRenewalPrice: lot.maxRenewalPrice, maxRoyaltyBps: lot.maxRoyaltyBps,
+    winnerMaxRenewalPrice: lot.winnerMaxRenewalPrice, winnerMaxRoyaltyBps: lot.winnerMaxRoyaltyBps,
+  };
 }
 
 function extractRevertHex(error: unknown): Hex | null {

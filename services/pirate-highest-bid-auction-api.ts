@@ -6,7 +6,7 @@ import { getAddress, keccak256, stringToHex, zeroAddress, type Address, type Hex
 import {
   decodeUint256Result, encodeAllowanceCall, encodeBidCall, encodeCancelLotCall, encodeClaimRefundCall, encodeCreateLotCall,
   encodeRefundExpiredCall, encodeSettleCall, ERC20_MIN_ABI, findHighestBidLotSettledAtSafe, findMatchingBidTxAtSafe,
-  listHighestBidLotsAtSafe, LOT_STATUS, MAX_EXTENSION, MAX_SELL_PRICE, MAX_UINT64, readHighestBidLot, SETTLE_WINDOW,
+  LOT_STATUS, MAX_EXTENSION, MAX_SELL_PRICE, MAX_UINT64, readHighestBidLot, SETTLE_WINDOW,
   sharedHighestBidAuctionV5Abi, simulateHighestBidCall, verifyCanonicalHighestBidTx, verifyHighestBidAuctionContract,
   type OnChainHighestBidLot, type UnsignedAuctionCall,
 } from "../packages/community-names/highest-bid-auction-evidence.ts";
@@ -14,6 +14,7 @@ import {
   MAX_PENDING_TX_HASHES, type ExecutedHighestBidTerms, type HighestBidAuctionStore, type HighestBidIntentPayload,
   type HighestBidIntentScope, type HighestBidStepKind, type StoredHighestBidIntent,
 } from "../packages/community-names/highest-bid-auction-store.ts";
+import { highestBidPage, type AuctionCursor } from "../packages/community-names/highest-bid-auction-reads.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
@@ -211,17 +212,40 @@ export async function highestBidAuctionApi(request: Request, options: HighestBid
       if (auth.role !== "member" && auth.role !== "operator") return json({ error: "forbidden" }, 403);
       const tldParam = url.searchParams.get("tld"), filterTld = tldParam !== null ? parseTldLabel(tldParam) : null;
       if (tldParam !== null && !filterTld) return json({ error: "invalid_tld" }, 400);
-      const tlds = withReadOnlyTlds(options, (rows) => (filterTld ? rows.filter((r) => r.tld === filterTld) : rows));
-      const tldsByNs = new Map<Hex, string>(tlds.map((r) => [r.namespaceId.toLowerCase() as Hex, r.tld]));
+      const limitParam = url.searchParams.get("limit") ?? "20";
+      if (!/^(?:[1-9]|1[0-9]|20)$/.test(limitParam)) return json({ error: "invalid_limit" }, 400);
+      if (["limit", "cursor", "tld"].some((key) => url.searchParams.getAll(key).length > 1)) return json({ error: "duplicate_parameter" }, 400);
+      const wallet = auth.wallet && /^0x[0-9a-fA-F]{40}$/.test(auth.wallet) && getAddress(auth.wallet) !== zeroAddress ? getAddress(auth.wallet) : null;
+      const enrolled = () => withReadOnlyTlds(options, (rows) => filterTld ? rows.filter((r) => r.tld === filterTld) : rows);
+      const tlds = enrolled();
+      const tldsByNs = new Map(tlds.map((r) => [r.namespaceId.toLowerCase() as Hex, r]));
+      // The cursor detects mixed pages. Authorization and enrollment are read afresh on every request.
+      const scope = (rows: StoredTldRecord[]) => stringify([options.communityId, options.sourceOptions.expectedSourceSha256,
+        options.auctionAddress, auth.subject, auth.role, wallet, filterTld, rows.map((r) => [r.namespaceId, r.tld, r.enrollmentEpoch])]);
+      const context = scope(tlds);
+      const encode = ({ nextId, number, hash }: AuctionCursor) => {
+        const position = `${nextId}.${number}.${hash}`;
+        return position + "." + createHash("sha256").update(context).update(position).digest("hex");
+      };
+      const param = url.searchParams.get("cursor");
+      let cursor: AuctionCursor | null = null;
+      if (param !== null) {
+        const parts = /^([1-9][0-9]{0,77})\.(0|[1-9][0-9]{0,19})\.(0x[0-9a-fA-F]{64})\.[0-9a-f]{64}$/.exec(param);
+        if (!parts) return json({ error: "invalid_cursor" }, 400);
+        cursor = { nextId: parseBig(parts[1], "cursor"), number: BigInt(parts[2]), hash: parts[3] as Hex };
+        if (encode(cursor) !== param) return json({ error: "auction_pin_changed" }, 409);
+      }
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken, paymentTokenDecimals, minBidIncrement } = await verifyHighestBidAuctionContract(v, options.auctionAddress);
-      const [lots, pendingRefund] = await Promise.all([
-        listHighestBidLotsAtSafe(v.reader, auction, BigInt(v.source.deployment.blockNumber), minBidIncrement, tldsByNs),
-        auth.wallet && /^0x[0-9a-fA-F]{40}$/.test(auth.wallet) && getAddress(auth.wallet) !== zeroAddress
-          ? (v.reader.read(auction, sharedHighestBidAuctionV5Abi, "pendingRefunds", [getAddress(auth.wallet)]) as Promise<bigint>) : Promise.resolve(0n),
-      ]);
-      await v.finish();
-      return json({ status: "ok", checkedBlock: v.reader.block, auction, registry: v.source.registry, paymentToken, paymentTokenDecimals, minBidIncrement, pendingRefund: BigInt(pendingRefund), lots });
+      try {
+        const { nextId, ...page } = await highestBidPage(v, options.auctionAddress, wallet, tldsByNs,
+          Number(limitParam), cursor, options.sourceOptions.maxAgeSeconds);
+        if (scope(enrolled()) !== context) return json({ error: "auction_pin_changed" }, 409);
+        const nextCursor = nextId ? encode({ nextId, ...page.checkedBlock }) : null;
+        return json({ status: "ok", registry: v.source.registry, ...page, nextCursor });
+      } catch (error) {
+        if (error instanceof V4RegistryError && error.code === "auction_pin_changed") return json({ error: error.code }, 409);
+        throw error;
+      }
     }
 
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
