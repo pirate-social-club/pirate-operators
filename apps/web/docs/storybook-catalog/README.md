@@ -1,47 +1,54 @@
-# App-owned Storybook catalog
+# Storybook catalogs
 
-This app owns its catalog, configuration and audits. Stories import the same production components the app imports; the app never depends on story files. Fixtures supply presentation state and simulated boundary responses without replacing component markup, and screen stories should render the real route with data mocked at the data boundary so the catalog stays representative of production.
+Start in the catalog that owns the screen. With dependencies installed, run `npm run storybook` from the corresponding directory.
 
-## Sidebar: feature-first
+| Directory | Port | Where to look |
+| --- | --- | --- |
+| `apps/web` | 6176 | Open a feature such as Community, then Screens, Flows or Parts. Foundations, Components and Patterns follow the features. |
+| `apps/community-wizard` | 6177 | Open Wizard for setup journeys, individual pages and setup controls. |
 
-The sidebar groups by feature, because that is how a reviewer reaches for it: one place per feature, no duplicates. Under each feature the tiers order themselves:
+The [coverage map](coverage-map.md) lists useful interactions, explains which examples use simulated data and shows how to count stories from both builds. Check the running app before treating a story as launch behavior. A family can include both mounted controls and proposed states.
 
-    Studying / Screens / Route
-    Studying / Parts  / Surface
+The sidebar marks examples within mixed families. For instance, VerifySheet uses the palm scan in the app and labels the proposed ID screens separately. The five-tab navigation belongs to the app. The four-tab version belongs to the kit. Labels change how entries appear in the sidebar. Search, Paper references and bookmarks still use the original titles and IDs.
 
-The design system's shared tiers follow the features, since those are not tied to one feature:
+## Add a web story
 
-    Foundations / Components / Patterns
+1. Find the component the app actually mounts. Add a distinct state to its existing family where possible. Use the same responsive story at narrow and wide widths unless the interaction changes.
+2. Put new `*.stories.tsx` files beside the source under `src/`. Render the production route or component. Supply local data and simulate service or device responses at the boundary. Describe what the fixture replaces. Keep story and test helpers out of production imports.
+3. Give the default export a literal `Feature/Tier/Name` title and exactly one tier tag. Register a new feature or shared group in [the sidebar order](../../.storybook/preview.tsx). Shared web stories such as `Components/Feedback/ActivityProgressHeader` use `part`. The web catalog also imports the vendored kit.
+4. Give each state a stable named export. Keep existing IDs and bookmarks when moving a family. See the pinned `id` in [Community song feed](../../src/shell/community-home.stories.tsx). Update [Paper references](coverage-map.md#maintain-paper-references) and check consumers of the story ID before renaming an export.
 
-## Tiers live in tags, enforced by script
+| Tier | Tag | What to exercise |
+| --- | --- | --- |
+| Screens | `screen` | A route or shell with its own page structure |
+| Flows | `flow` | A multi-step journey through a page. Exercise success and failure with `play`. The checker requires at least one play function per flow file. Review both paths. |
+| Parts | `part` | A fragment that relies on its host page for document structure |
 
-The sidebar position carries no discipline; the metadata does. Every story file declares exactly one tier tag, and `npm run check:ui:stories` fails the build on violations:
+Keep `a11y.test` set to `"error"`. For screens and flows, the preview runs `landmark-one-main`, `page-has-heading-one` and `region` on the document. Only fragments leave those rules to the host.
 
-- `screen`: a route-level view or a shell a router renders. A screen owns the page structure, so it must not disable the three page-level axe rules (`landmark-one-main`, `page-has-heading-one` and `region`); if it needs them off, it is a fragment and belongs to part.
-- `flow`: a multi-step journey through a route-level view. Like a screen it owns the page structure, and the same three axe rules apply to it and may not be disabled. A flow-tagged file carries an interactive play through the happy path plus a failure state. The script can only check that one exported story has a play function; whether both paths are covered is for review.
-- `part`: a feature-scoped component below screen level. Parts are fragments: the host page owns the three page-level axe rules, so the preview turns them off for parts.
+Screens and flows must keep the addon active. Avoid `a11y.disable`, `a11y.test` set to `"off"` and `globals.a11y.manual`. Write `parameters`, `globals` and `a11y` as inline object literals with explicit keys. The checker reads the story file alone and rejects spreads, shorthand, variables and dynamic keys there.
 
-A screen or flow also may not switch the accessibility addon off: no `a11y.disable`, no `a11y.test: "off"` and no `globals.a11y.manual`. Each of these makes the addon skip the story, so every axe rule would go unchecked. Only a part may opt out. In a screen or flow, write `parameters`, `globals` and `a11y` in place as object literals, without spreads, shorthands, variables or computed keys other than strings: the script cannot rule out an opt-out hidden in any other spelling, so it reports one. It reads only the story file, so settings imported from another module are invisible to it.
+## Check layout and language separately
 
-The script also reads each file's title from its default export and holds it to the sidebar order in `.storybook/preview.tsx`. An app story reads Feature/Tier/Name, its tier (Screens, Flows or Parts) agrees with its tag, and its feature is listed in the order. A feature that is not listed sinks below the design system in the sidebar, so add it to the order with its first story. A shared story under Foundations, Components or Patterns sits in one of the groups listed there and is always tagged `part`. A file whose default export carries no string title fails, and so does a preview whose order the script cannot read.
+Start with the product default, dark. Explicit light and system themes, forced LTR and RTL, and document locales including Chinese and pseudo are regression checks. Auto direction follows the document locale. Changing the document language alone gives no evidence that product text changed.
 
-Pick the tier by asking what the story is, then name the feature, then the component: `Parts/Bookings/SlotPicker` becomes `Bookings/Parts/SlotPicker` in the sidebar. Keep `a11y: { test: "error" }`; violations are failures, not opt-outs.
+For a Canvas story without a play function, choose Arabic copy (partial) under App copy. Try Saving Step under `Community/Parts/Pending songs`. The saving message switches to Arabic while the surrounding fixture stays English. This option affects words read at mount. It leaves imports and later requests in the story’s original language. Story copy restores the story’s own language. An explicit language in the URL takes precedence. Docs and stories with play functions keep their own copy so their interaction checks run in the language they expect.
 
-## Review modes
+Search for Arabic in the web sidebar. Try Opening Arabic under `Community/Flows/Sign in` for the dialog and Cancel button, or Visitor Arabic under `Community/Screens/Community song feed` for the post menu. Only some strings have Arabic copy. Leave English play checks on their original language.
 
-The toolbars review everything the lock requires: theme (dark, light, system), direction (auto, LTR, RTL) and document locale (English, Arabic, Chinese, pseudo). Locale is a document-language and direction smoke check, not proof of translated product copy. A component is not locked until every state has a story reviewed in both themes and both directions. The vendored package's Foundations pages document the token sheet: colors, typography, spacing and sizing, radius and elevation, icons and motion.
+To add an Arabic case for a component that reads the app language, follow [OpeningArabic](../../src/live/sign-in-sheet.stories.tsx). Import `inArabic` from [the story language helper](../../test/story-language.ts) and set `beforeEach: inArabic` on that export alone. It sets `lang=ar` on the preview URL and returns a cleanup function that restores the previous URL. If combining hooks, return cleanup for each one. Never persist the language or set it for the whole family.
 
-## Existing tooling
+Assert the translated text or accessible name and the direction of the localized element. Switch back to the English case and check that its URL and copy return. For a component that accepts a locale directly, see [PlaybackFailureArabic](../../src/shell/post-parts.stories.tsx). It checks an Arabic error inside an LTR document.
 
-From `apps/web`:
+## Check a change
+
+Run these from `apps/web`.
 
 ```sh
-npm run storybook                # dev catalog on port 6176
-npm run build-storybook          # static build
-npm run check:storybook:imports  # production reachability audit
-npm run check:ui:tokens          # raw-hex conformance over app source
-npm run check:ui:stories         # tier-tag conformance over app stories
-npm run audit:storybook          # exact-source-bound browser audit
+npm run check:ui:stories
+npm run check:ui:tokens
+npm run check:storybook:imports
+npm run check:storybook:boards
 ```
 
-The import checker traverses imports from actual client/live entrypoints and follows explicitly admitted fixture helpers; it rejects unreachable substitutes. The token checker fails on raw hex outside the named exemptions recorded in its script. Static reachability does not establish a mounted export or rendered parity; the browser audit and the behavior contract suite carry that load.
+These check titles, tags and accessibility settings, raw hex outside the token exemptions, import boundaries and recorded board references. The import check follows the client and live entry points and allows specific fixture helpers. Reaching a production JSX module alone cannot establish which component rendered. See [browser checks](coverage-map.md#browser-checks) for interaction and accessibility evidence.

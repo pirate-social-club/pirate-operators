@@ -2,21 +2,47 @@ import { addons } from "storybook/manager-api";
 import { toId } from "storybook/internal/csf";
 import links from "../scripts/storybook/paper-links.json";
 
-// Qualify the linked family once. Individual story IDs and bookmarks stay stable.
-const labels = new Map<string, string>([["patterns-engagement-verticalfeed", "kit"]]);
+// Only change sidebar text. Paper references and bookmarks use the original titles and IDs.
+const verify = toId("Shell/Parts/VerifySheet (planned)");
+const notifications = toId("Shell/Screens/Notifications (planned)");
+const labels = new Map<string, string>([
+  [toId("Patterns/Engagement/VerticalFeed"), "kit only"],
+  [toId("Patterns/Navigation/MobileFooterNav"), "kit, 4 tabs"],
+  [toId(links.MobileFooterNav[1]), "app, 5 tabs"],
+  [verify, "palm in app"],
+  [notifications, "app + examples"],
+  [toId("Community/Flows/Management"), "planned shell"],
+  [toId("Community/Flows/Check trivia"), "planned"],
+  [toId("Community/Flows/Independent connections"), "planned"],
+  [toId("Dance/Flows/Review queue"), "in app"],
+  [toId("Wallet/Screens/Reward operator"), "in app"],
+]);
 for (const [, title, usage] of Object.values(links)) {
-  if (usage === "kit-only") labels.set(toId(title), "kit");
-  if (usage === "planned") labels.set(toId(title), "kit, planned");
-  if (usage === "inactive") labels.set(toId(title), "kit, inactive tab");
+  if (!title.startsWith("Patterns/") && !title.startsWith("Components/")) continue;
+  const label = usage === "kit-only" ? "kit only"
+    : usage === "inactive" ? "inactive tab"
+    : usage === "planned" ? "planned" : "in app";
+  labels.set(toId(title), label);
 }
+
+// The index has export names before a story loads its args. Arabic shows the choice screen.
+const plannedChecks = new Set([
+  "StartComputer", "StartIPhone", "Arabic",
+  "PassportComputer", "PassportIPhone", "PassportAndroid", "WaitingForZkPassport", "IdLinked",
+]);
+const exampleChecks = new Set(["CouldNotCheck", "Expired", "ExpiredComputer", "PalmLinked"]);
+const exampleRows = new Set(["NewMember", "WithResults", "FromTheIcon", "Computer"]);
 
 addons.setConfig({
   sidebar: {
     renderLabel(item) {
-      if (item.id === "patterns-navigation-mobilefooternav") return "MobileFooterNav (kit, 4 tabs)";
-      if (item.id === "shell-parts-navigation") return "Navigation (app, 5 tabs)";
+      if (item.type === "story") {
+        if (item.parent === verify && plannedChecks.has(item.exportName)) return item.name + " (planned)";
+        if (item.parent === verify && exampleChecks.has(item.exportName)) return item.name + " (example)";
+        if (item.parent === notifications && exampleRows.has(item.exportName)) return item.name + " (planned rows)";
+      }
       const label = labels.get(item.id);
-      return label ? item.name + " (" + label + ")" : item.name;
+      return label ? item.name.replace(/ \(planned\)$/, "") + " (" + label + ")" : item.name;
     },
   },
 });
