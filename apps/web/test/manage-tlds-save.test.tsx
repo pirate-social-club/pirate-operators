@@ -3560,6 +3560,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse(makeReady({ planId: secondPlanId }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { planId?: string };
+        if (body.planId === PLAN_ID) {
+          return jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "missing_transaction_hash" }, 200);
+        }
         return jsonResponse({
           status: "complete",
           planId: secondPlanId,
@@ -3586,7 +3590,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
               safeBlockHash: BLOCK_HASH,
             },
             changes: {
-              premiums: [{ label: "gold", price: { primaryPrice: E18("50"), annualRenewalPrice: E18("50") } }],
+              premiums: [{ label: "gold", price: { primary: E18("50"), renewal: E18("50") } }],
             },
           },
         }),

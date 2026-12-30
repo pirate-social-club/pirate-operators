@@ -1180,7 +1180,7 @@ export class OperatorWriteController {
   }
 
   private async drainDeliveries(tld: string): Promise<void> {
-    if (this.disposed || this.forbidden || this.drainingTlds.has(tld)) return;
+    if (this.disposed || this.forbidden || this.drainingTlds.has(tld) || this.deliveryTimers.has(tld)) return;
     const pending = this.readDeliveries(tld).filter((d) => !d.conflict);
     if (pending.length === 0) return;
     this.drainingTlds.add(tld);
