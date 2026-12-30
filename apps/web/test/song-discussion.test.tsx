@@ -1043,83 +1043,89 @@ test("post-end fresh read drops old score immediately, never holds the action, a
 
 test.each(["stale-data", "late-error"] as const)(
   "late post-end fresh read cannot overwrite a new scan begun at the same moment (%s)", async mode => {
-    let reads = 0;
-    let releaseLateRead!: () => void;
-    const lateRead = new Promise<void>(resolve => { releaseLateRead = resolve; });
-    let pollComplete = false;
-    let access: "verify" | "verified" = "verify";
-    let voted = false;
-    const writes: Record<string, unknown>[] = [];
-    const transport: typeof fetch = async (_path, options) => {
-      if (options?.method === "POST") {
-        const body = JSON.parse(String(options.body));
-        if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
-        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
-        if (body.verification === "poll")
-          return Response.json(pollComplete ? { state: "complete" } : { state: "pending" });
-        writes.push(body);
-        voted = true;
-        return Response.json({ requestId: body.requestId, targetId: postId });
-      }
-      reads++;
-      if (reads === 2) {
-        // Deliberately ignore options.signal to prove late settlement cannot overwrite scan 2.
-        await lateRead;
-        if (mode === "late-error") return Response.json({ error: "fail" }, { status: 500 });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      let reads = 0;
+      let releaseLateRead!: () => void;
+      const lateRead = new Promise<void>(resolve => { releaseLateRead = resolve; });
+      let pollComplete = false;
+      let access: "verify" | "verified" = "verify";
+      let voted = false;
+      const writes: Record<string, unknown>[] = [];
+      const transport: typeof fetch = async (_path, options) => {
+        if (options?.method === "POST") {
+          const body = JSON.parse(String(options.body));
+          if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+          if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+          if (body.verification === "poll")
+            return Response.json(pollComplete ? { state: "complete" } : { state: "pending" });
+          writes.push(body);
+          voted = true;
+          return Response.json({ requestId: body.requestId, targetId: postId });
+        }
+        reads++;
+        if (reads === 2) {
+          // Deliberately ignore options.signal to prove late settlement cannot overwrite scan 2.
+          await lateRead;
+          if (mode === "late-error") return Response.json({ error: "fail" }, { status: 500 });
+          return Response.json({
+            communityId, postId, viewer: { authorId, access: "verify" },
+            score: 11, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+          });
+        }
         return Response.json({
-          communityId, postId, viewer: { authorId, access: "verify" },
-          score: 11, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+          communityId, postId, viewer: { authorId, access },
+          score: voted ? 51 : 50, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+          comments: [], commentCount: 0, nextCursor: null,
         });
-      }
-      return Response.json({
-        communityId, postId, viewer: { authorId, access },
-        score: voted ? 51 : 50, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
-        comments: [], commentCount: 0, nextCursor: null,
-      });
-    };
-    vi.stubGlobal("fetch", transport);
-    const host = document.body.appendChild(document.createElement("div"));
-    dispose = render(() => {
-      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
-      return <>
-        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
-          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
-          study karaoke publisher={false} canSignIn rewards={false} offers={null}
-          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
-          integrations={{ version: 1, verifySongEngagement: verification.verify }}
-          context={() => { throw new Error("unexpected feature"); }}
-          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
-        <verification.Sheet />
-      </>;
-    }, host);
-    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
-    const retry = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Retry comments");
-    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
-    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-    // Scan 1 cancelled -> starts post-end read #2 (held).
-    up()!.click();
-    await vi.waitFor(() => expect(dialog()).not.toBeNull());
-    [...dialog()!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Back")!.click();
-    await vi.waitFor(() => expect(reads).toBe(2));
-    // User retries immediately -> read #3 loads fresh score 50 -> starts scan 2 while read #2 is still unresolved.
-    retry()!.click();
-    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-    up()!.click();
-    await vi.waitFor(() => expect(dialog()).not.toBeNull());
-    // Now late read #2 resolves with stale data or 500 error during scan 2.
-    releaseLateRead();
-    await new Promise(resolve => setTimeout(resolve, 10));
-    flush();
-    expect(dialog()).not.toBeNull();
-    expect(host.textContent).not.toContain("11");
-    expect(host.textContent).not.toContain("Couldn’t load comments.");
-    // Scan 2 completes cleanly.
-    access = "verified";
-    pollComplete = true;
-    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
-    await vi.waitFor(() => expect(writes).toHaveLength(1));
-    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
-    expect(host.textContent).toContain("51");
+      };
+      vi.stubGlobal("fetch", transport);
+      const host = document.body.appendChild(document.createElement("div"));
+      dispose = render(() => {
+        const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+        return <>
+          <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+            feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+            study karaoke publisher={false} canSignIn rewards={false} offers={null}
+            session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+            integrations={{ version: 1, verifySongEngagement: verification.verify }}
+            context={() => { throw new Error("unexpected feature"); }}
+            onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+          <verification.Sheet />
+        </>;
+      }, host);
+      const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+      const retry = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Retry comments");
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      // Scan 1 hits deadline -> sets notice and starts post-end read #2 (held).
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      await vi.advanceTimersByTimeAsync(330_000);
+      await vi.waitFor(() => expect(reads).toBe(2));
+      await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+      // User retries immediately -> read #3 loads fresh score 50 -> starts scan 2 while read #2 is still unresolved.
+      retry()!.click();
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      // Now late read #2 resolves with stale data or 500 error during scan 2.
+      releaseLateRead();
+      await vi.advanceTimersByTimeAsync(50);
+      flush();
+      expect(dialog()).not.toBeNull();
+      expect(host.textContent).not.toContain("11");
+      expect(host.textContent).not.toContain("Couldn’t load comments.");
+      // Scan 2 completes cleanly.
+      access = "verified";
+      pollComplete = true;
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain("51");
+    } finally {
+      vi.useRealTimers();
+    }
   },
 );
 
@@ -1144,7 +1150,7 @@ test(".eth failed refreshSession after persisted pageshow recovers via bounded r
     const { CommunityPages: NamedPages } = await import("../src/shell/community-pages.tsx");
     const { createSongVerification: createNamedVerify } = await import("../src/shell/song-verification.tsx");
     const boot = {
-      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api",
+      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api" as const,
       protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
       memberAccess: { authority: communityId, generation: 2, origins: [page] },
     };
@@ -1318,6 +1324,7 @@ test("Verify approval for a pending comment counts 120s from scan end, not scan 
         writes.push(body);
         if (failFirstSend) {
           failFirstSend = false;
+          access = "verify";
           throw new Error("lost answer");
         }
         return Response.json({ requestId: body.requestId, targetId: "c".repeat(64) });
@@ -1347,7 +1354,6 @@ test("Verify approval for a pending comment counts 120s from scan end, not scan 
     // Initial send loses its response -> comment is pending, then viewer needs Verify.
     button("Send comment")!.click();
     await vi.waitFor(() => expect(verifyCalls).toBe(1));
-    access = "verify";
     releaseScan(true);
     await vi.waitFor(() => expect(writes).toHaveLength(1));
     await vi.waitFor(() => expect(button("Verify")?.disabled).toBe(false));
@@ -1433,7 +1439,7 @@ test("second scan started while .eth marker is rotated still attaches retained l
     const sessionRecheck = await import("../src/live/session-recheck.ts");
     const { CommunityPages: NamedPages } = await import("../src/shell/community-pages.tsx");
     const boot = {
-      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api",
+      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api" as const,
       protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
       memberAccess: { authority: communityId, generation: 2, origins: [page] },
     };

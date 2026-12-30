@@ -1836,7 +1836,7 @@ const packedScanCases = [
 
 for (const [outcome, hops] of packedScanCases) {
   test(`packed .eth palm scan table: ${outcome} (${hops} hops)`, async ({ page }) => {
-    const usesClock = outcome === "deadline" || outcome === "return-after-deadline" || outcome === "opening-hangs";
+    const usesClock = outcome === "deadline" || outcome === "return-after-deadline" || outcome === "opening-hangs" || outcome === "late-post-end-read";
     if (usesClock) await page.clock.install();
     const authority = "0x" + "8".repeat(64);
     const token = "a".repeat(64), otherToken = "b".repeat(64);
@@ -2034,7 +2034,7 @@ for (const [outcome, hops] of packedScanCases) {
       await expect(votesGroup).toContainText("43");
       expect(steps).toContain("vote:" + authorId);
     } else if (outcome === "late-post-end-read") {
-      await page.getByRole("button", { name: "Cancel" }).click();
+      await page.clock.fastForward(331_000);
       await expect.poll(() => getCount).toBe(2);
       await page.getByRole("button", { name: "Retry comments" }).click();
       await expect(up).toBeEnabled();
@@ -2045,6 +2045,7 @@ for (const [outcome, hops] of packedScanCases) {
       await pause(150);
       await expect(page.getByRole("dialog", { name: "Scan your palm" })).toBeVisible();
       pollMode = "complete";
+      await page.clock.fastForward(2000);
       await expect(page.getByRole("dialog")).toHaveCount(0);
       await expect(votesGroup).toContainText("43");
     } else if (outcome === "song-left") {
