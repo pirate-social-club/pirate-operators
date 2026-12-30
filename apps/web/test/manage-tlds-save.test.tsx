@@ -6502,6 +6502,82 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       }
     });
 
+    test.each(["declined", "fallback", "missing", "missing fallback"])(
+      "a stale replacement preview respects the original wallet outcome (%s)", async (outcome) => {
+        vi.useFakeTimers();
+        const { state, mount, writeStorage, writeLock, previews } = editor();
+        let rejectOriginal!: (reason: unknown) => void;
+        let answerPreview!: (response: Response) => void;
+        const transactions: unknown[] = [];
+        const wallet = createEip1193OperatorWallet({
+          request: async ({ method, params }) => {
+            if (method === "eth_accounts") return [OPERATOR_ADDR];
+            if (method === "eth_chainId") return "0x18c7";
+            if (method === "eth_sendTransaction") {
+              transactions.push(params?.[0]);
+              if (transactions.length === 1) return new Promise<string>((_, reject) => { rejectOriginal = reject; });
+              return TX_HASH_2;
+            }
+            throw new Error(method);
+          },
+        });
+        const again = () => findButtonByText(document.body, /^Save again$/u);
+        const fallback = outcome.endsWith("fallback");
+        if (fallback) {
+          const original = makeStoredAttempt();
+          writeStorage.setItem(key, JSON.stringify({
+            ...original, planId: TX_HASH_1,
+            request: { ...original.request, review: { ...original.request.review, safeBlockNumber: "99" } },
+          }));
+          const host = await mount({ wallet });
+          findButtonByText(host, /Saving…/u).click();
+          await settle();
+          again().click();
+          await settle(60);
+        } else {
+          await saveRoyalty(await mount({ wallet }, "prices"));
+        }
+        state.policy = makePolicy(newer);
+        state.preview = () => new Promise((resolve) => { answerPreview = resolve; });
+        await vi.advanceTimersByTimeAsync(120_000);
+        await settle();
+        again().click();
+        await settle(60);
+        expect(previews.map((p) => p.review.safeBlockNumber)).toEqual(["100", "101"]);
+        expect(transactions).toHaveLength(1);
+        if (outcome === "missing") writeStorage.removeItem(key);
+        rejectOriginal({ code: 4001 });
+        await settle(60);
+        if (fallback) expect(readSave(writeStorage).active?.planId).toBe(TX_HASH_1);
+        else expect(writeStorage.getItem(key)).toBeNull();
+        const latest = { safeBlockNumber: "102", safeBlockHash: TX_HASH_2 };
+        state.policy = makePolicy(latest);
+        state.preview = () => jsonResponse(makeReady({ planId: thirdPlan, call: makeCall({ data: "0x22222222" }) }));
+        state.resume = async (body) => jsonResponse({ status: "waiting", planId: body.planId, reason: "receipt_unconfirmed" });
+        answerPreview(jsonResponse({ status: "conflict", error: "snapshot_changed" }, 409));
+        await settle(80);
+        expect(await writeLock.isHeld(key)).toBe(true);
+        expect(previews).toHaveLength(2);
+        expect(transactions).toHaveLength(1);
+        expect(again().disabled).toBe(false);
+        if (outcome === "missing fallback") writeStorage.removeItem(key);
+        again().click();
+        await settle(80);
+        if (outcome.startsWith("missing")) {
+          expect(previews).toHaveLength(2);
+          expect(transactions).toHaveLength(1);
+          return;
+        }
+        expect(previews.map((p) => p.review.safeBlockNumber)).toEqual(["100", "101", "102"]);
+        expect(previews[2]).toEqual({ review: { ...makeStoredAttempt().request.review, ...latest }, changes: { royaltyBps: 500 } });
+        expect(transactions).toEqual([
+          expect.objectContaining({ data: "0x12345678" }), expect.objectContaining({ data: "0x22222222" }),
+        ]);
+        expect(readSave(writeStorage).active).toMatchObject({ planId: thirdPlan, state: "confirming", transactionHash: TX_HASH_2 });
+        expect(await writeLock.isHeld(key)).toBe(true);
+      },
+    );
+
     test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
