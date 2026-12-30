@@ -32,8 +32,8 @@ export function ChooseHandleOnTld(props: {
   onLabel: (label: string) => void;
   onTld: (tld: string) => void;
   onSubmit: () => void;
-  /** Checks the name again, after `unchecked`. */
-  onCheck?: () => void;
+  /** Recheck the displayed TLDs that made Try again available. */
+  onCheck?: (tlds: readonly string[]) => void;
   /** From the press on, one centred message. `slow` is waiting that takes long. */
   phase?: "waiting" | "slow" | "done" | "failed";
   /** Back to the choice after a failure. */
@@ -50,9 +50,9 @@ export function ChooseHandleOnTld(props: {
   const anywhere = () => props.tlds.some(can);
   /** The name itself can't be used, or nobody can still get it. */
   const wrong = () => !["empty", "checking", "unchecked", "paused"].includes(chosen().kind) && !anywhere();
-  const unchecked = () => needsChoice() || !anywhere()
-    ? props.tlds.some((tld) => props.answer(tld).kind === "unchecked")
-    : chosen().kind === "unchecked";
+  const uncheckedTlds = () => (needsChoice() || !anywhere() ? props.tlds : [props.tld])
+    .filter((tld) => props.answer(tld).kind === "unchecked");
+  const unchecked = () => uncheckedTlds().length > 0;
   const message = () => {
     const line = `${props.label}.${props.tld}`;
     switch (props.phase) {
@@ -107,7 +107,12 @@ export function ChooseHandleOnTld(props: {
         class="flex max-h-[90dvh] min-h-[252px] w-full max-w-[440px] flex-col justify-center gap-0 overflow-y-auto outline-none px-5 py-[31px] max-md:max-w-none"
       >
         <Show when={message()} fallback={
-        <form class="flex flex-col" onSubmit={(event) => { event.preventDefault(); if (unchecked()) props.onCheck?.(); else if (canClaim()) props.onSubmit(); }}>
+        <form class="flex flex-col" onSubmit={(event) => {
+          event.preventDefault();
+          const retry = uncheckedTlds();
+          if (retry.length) props.onCheck?.(retry);
+          else if (canClaim()) props.onSubmit();
+        }}>
           <ModalTitle class="mb-5 text-start text-xl font-semibold leading-7">{nameText("choose")}</ModalTitle>
           <NameField label={nameText("handle")} value={props.label} placeholder={showChoices() ? "nightowl" : undefined}
             tld={showChoices() ? undefined : props.tld} invalid={wrong()} describedBy={id} onInput={(label) => props.onLabel(label)} />

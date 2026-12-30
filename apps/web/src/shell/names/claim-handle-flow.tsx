@@ -30,6 +30,8 @@ export interface MemberNamesSnapshot {
 
 export type RefreshMemberNames = (options?: {
   readonly invalidate?: boolean;
+  /** Start a fresh read for an explicit retry without scheduling write retries. */
+  readonly fresh?: boolean;
   readonly idleOnly?: boolean;
 }) => Promise<MemberNamesSnapshot>;
 
@@ -1318,14 +1320,14 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     },
   );
 
-  const refreshMineForOpen = () => {
+  const refreshMineForOpen = (options: Parameters<RefreshMemberNames>[0] = { invalidate: true }) => {
     setMineOpenState("loading");
     const seq = ++openRefreshSeq;
     mineController?.abort();
 
     const loadMine = (): Promise<MemberNameMineView> => {
       if (props.refresh) {
-        return props.refresh({ invalidate: true }).then((snap) => snap.mine);
+        return props.refresh(options).then((snap) => snap.mine);
       }
       const controller = new AbortController();
       mineController = controller;
@@ -1475,12 +1477,10 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     setRetiredTld("");
   };
 
-  const handleRetryCheck = () => {
-    const recheck = retiredTld() || !selectedTld()
-      ? wireTldNames().some(session.needsRecheck)
-      : session.needsRecheck(selectedTld());
+  const handleRetryCheck = (uncheckedTlds: readonly string[]) => {
+    const recheck = uncheckedTlds.some((tld) => session.needsRecheck(wireTldOf(props.tlds, tld)));
     if (mineOpenState() !== "ready" || recheck) {
-      refreshMineForOpen();
+      refreshMineForOpen({ fresh: true });
       return;
     }
     if (currentTypedLabel) runQuotesForLabel(currentTypedLabel, true);

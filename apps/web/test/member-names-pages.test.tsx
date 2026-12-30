@@ -1640,6 +1640,7 @@ describe("HandlesPage", () => {
 
   test.each([
     "subset", "opening", "one", "resume", "signed", "gone", "edit", "explicit", "retry-quote", "working-quote",
+    "retry-proof", "retry-proof-failure",
   ] as const)(
     "an open handle survives TLD changes across completed refreshes (%s)",
     async (scenario) => {
@@ -1650,6 +1651,8 @@ describe("HandlesPage", () => {
       let settled = false;
       let royaltyBps = 500;
       let consumed: MemberNameClaimView | null = null;
+      const needsProof = scenario === "retry-proof" || scenario === "retry-proof-failure";
+      let proofReads = 0;
       let pending = false;
       let hold = false;
       let release!: () => void;
@@ -1659,7 +1662,15 @@ describe("HandlesPage", () => {
         const tlds = rows.map((tld, order) => ({ tld, order, claimsEnabled: tld !== "harbor" || !paused }));
         if (url.pathname.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
         if (url.pathname.endsWith("/mine")) {
-          const claim = !pending ? null : scenario === "signed" ? signed : { ...signed, transactionHash: null };
+          let claim = !pending ? null : scenario === "signed" ? signed : { ...signed, transactionHash: null };
+          if (needsProof && consumed) {
+            proofReads += 1;
+            if (proofReads === 4 && scenario === "retry-proof-failure") return jsonResponse({ error: "unavailable" }, 503);
+            const predecessor = { tld: "lights", requestId: "0x" + "89".repeat(32) };
+            claim = proofReads === 2
+              ? makeClaim({ ...predecessor, state: "pending", transactionHash: null })
+              : makeClaim({ ...predecessor, state: "superseded" });
+          }
           const result = jsonResponse({
             schema: "pirate.v4-name-mine/1", tld: rows[0] ?? "", claim: rows[0] === "lights" ? claim : consumed,
             tlds: tlds.map((entry) => ({ ...entry, claim: entry.tld === "lights" ? claim : consumed })),
@@ -1667,10 +1678,13 @@ describe("HandlesPage", () => {
           if (hold) return new Promise<Response>((resolve) => { release = () => resolve(result); });
           return result;
         }
-        if (url.pathname.endsWith("/holdings")) return jsonResponse(makeHoldings([], { indexUpToDate: settled }));
+        if (url.pathname.endsWith("/holdings")) {
+          if (proofReads >= 3) return jsonResponse(makeHoldings([makeHolding({ label: "wavecrest", tokenId: "42" })]));
+          return jsonResponse(makeHoldings([], { indexUpToDate: settled }));
+        }
         if (url.pathname.endsWith("/quote")) {
           const tld = url.searchParams.get("tld")!;
-          if (tld === "lights" && ((scenario === "retry-quote" && quotes(tld).length === 2) ||
+          if (tld === "lights" && (((scenario === "retry-quote" || needsProof) && quotes(tld).length === 2) ||
             (scenario === "working-quote" && quotes(tld).length === 1))) {
             return jsonResponse({ error: "unavailable" }, 503);
           }
@@ -1692,7 +1706,7 @@ describe("HandlesPage", () => {
         flush();
       };
       const input = () => document.body.querySelector<HTMLInputElement>("input[aria-label='Handle']");
-      const radios = () => document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+      const radios = () => document.body.querySelectorAll<HTMLInputElement>("form input[type='radio']");
       const submit = () => buttonByText(document.body, nameText("claim", {}, "en"));
       const posts = () => requests.filter((req) => req.method === "POST");
       const reads = () => requests.filter((req) => req.url.endsWith("/mine")).length;
@@ -1701,7 +1715,7 @@ describe("HandlesPage", () => {
       if (opening) rows = [];
       buttonByText(host, nameText("add", {}, "en"))!.click();
       await advance();
-      if (scenario === "retry-quote" || scenario === "working-quote") {
+      if (scenario === "retry-quote" || scenario === "working-quote" || needsProof) {
         setInputValue(input()!, "nightowl");
         await advance();
         expect(radios()[0].checked).toBe(true);
@@ -1719,14 +1733,24 @@ describe("HandlesPage", () => {
         expect(radios()[1].disabled).toBe(true);
         const retry = buttonByText(document.body, nameText("tryAgain", {}, "en"));
         expect(retry?.disabled).toBe(false);
+        if (needsProof) expect(proofReads).toBe(3);
         const before = reads();
         retry!.click();
         await advance();
-        expect(reads()).toBe(before);
+        expect(reads()).toBe(before + (needsProof ? 1 : 0));
         expect(input()?.value).toBe("nightowl");
+        if (scenario === "retry-proof-failure") {
+          await advance(4100);
+          expect(proofReads).toBe(4);
+          expect(quotes("lights")).toHaveLength(2);
+          expect(buttonByText(document.body, nameText("tryAgain", {}, "en"))?.disabled).toBe(false);
+          expect(posts()).toHaveLength(0);
+          return;
+        }
         expect(radios()[1].disabled).toBe(false);
         expect(submit()?.disabled).toBe(false);
         await advance(2100);
+        if (needsProof) expect(proofReads).toBe(4);
         expect(quotes("harbor")).toHaveLength(1);
         expect(quotes("lights")).toHaveLength(3);
         expect(posts()).toHaveLength(0);

@@ -301,7 +301,7 @@ export function HandlesPage(props: HandlesPageProps) {
     return run.promise;
   };
 
-  /** Single serialized reader: read-only callers join; state-change callers invalidate and queue one follow-up. */
+  /** Ordinary reads join. Explicit rechecks and writes request a fresh snapshot. */
   const refresh: RefreshMemberNames = (options) => {
     if (disposed) return Promise.reject(new MemberNamesError("aborted", 0));
     const invalidate = options?.invalidate ?? false;
@@ -309,7 +309,7 @@ export function HandlesPage(props: HandlesPageProps) {
       readOwed = true;
     }
     if (inFlightRun) {
-      if (!invalidate) {
+      if (!invalidate && !options?.fresh) {
         return queuedFollowUp ? queuedFollowUp.promise : inFlightRun.promise;
       }
       inFlightRun.invalidated = true;
