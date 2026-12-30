@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -240,7 +241,15 @@ def bounded(argv, limit, input=None, timeout=None, **options):
             try:
                 program.communicate(input, timeout)
             except BaseException:
-                program.kill()
+                if options.get("start_new_session"):
+                    try:
+                        os.killpg(program.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                try:
+                    program.kill()
+                except ProcessLookupError:
+                    pass
                 program.wait()
                 raise
             code = program.returncode

@@ -299,10 +299,13 @@ def workers(prior, release):
                 "sourceHead and run the command there. FOLDER is the folder of the first installation."}}
 
 
-def after_switch_silent(site, finished=True):
+def after_switch_silent(site, finished=True, timed_out=None):
     """Plain-words guidance once the switch crossed the point of no automatic return."""
-    lead = ("The new version is installed, but the site does not answer." if finished else
-            "The new version is installed, but its service did not finish starting.")
+    if timed_out == "private-playback":
+        lead = "The new version is installed, but the check of private Live playback timed out."
+    else:
+        lead = ("The new version is installed, but the site does not answer." if finished else
+                "The new version is installed, but its service did not finish starting.")
     logs = (f"journalctl -n 100 -u pirate-web2-{site}.service" if finished else
             f"journalctl -n 100 -u pirate-web2-{site}.service -u pirate-web2-agent-{site}.service")
     return (f"{lead} No data is lost. Read: {logs}. "
@@ -437,7 +440,8 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         elif stop.facts.get("stage") == "forward":
-            stop.facts.setdefault("next", after_switch_silent(site, finished=False))
+            timed_out = stop.facts.get("action") if stop.reason == "command_timed_out" else None
+            stop.facts.setdefault("next", after_switch_silent(site, finished=False, timed_out=timed_out))
         if stop.reason in ("upgrade_superseded", "upgrade_generation_outdated"):
             print(json.dumps({"error": stop.reason, **stop.facts}), file=sys.stderr, flush=True)
             return 1

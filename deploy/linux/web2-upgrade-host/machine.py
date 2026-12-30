@@ -19,6 +19,14 @@ from updates import Updates
 
 
 LOGS = 3  # Of each action.
+# Time limits against hanging forever: 3600s for DB-copying helpers, 900s for
+# private-playback (verifies an entire release tree), 300s for the rest.
+HELPER_DEFAULT_WAIT = 300
+HELPER_WAIT = {
+    "live-work": 3600,
+    "reward-payments": 3600,
+    "private-playback": 900,
+}
 
 
 class Machine:
@@ -363,17 +371,33 @@ class Machine:
         return self.run([*node, file, *args], user=True, **options)
 
     def helper(self, action, **request):
+        seconds = HELPER_WAIT.get(action, HELPER_DEFAULT_WAIT)
         try:
-            out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode())
+            out = self.release_tool("web2-upgrade-host-facts.ts", action, feed=json.dumps(request).encode(), seconds=seconds)
         except KeyboardInterrupt:
             self.clear_copies()  # The program was killed, perhaps while it copied the database.
+            raise
+        except Stop as error:
+            if error.reason == "command_timed_out":
+                error.facts.setdefault("action", action)
+                try:
+                    self.clear_copies()
+                except Stop as cleanup:
+                    say(warning="clear_copies_failed", reason=cleanup.reason)
             raise
         return json.loads(out.stdout)
 
     def clear_copies(self):
         """What a killed look at the database left. It would take the space that the
         next one needs. An earlier release or web2-host-inspect.ts leaves it in /tmp."""
-        self.as_service(["clear_copies", "/tmp", *([self.facts["maintenanceDirectory"]] if self.facts else [])])
+        out = self.as_service(["clear_copies", "/tmp", *([self.facts["maintenanceDirectory"]] if self.facts else [])])
+        try:
+            row = json.loads(out) if out else {}
+        except ValueError:
+            row = {}
+        count = row.get("count", 0) if isinstance(row, dict) else 0
+        if count:
+            say(warning="clear_copies_failed", count=count, paths=row.get("paths", []))
 
     def docker(self, *args, **options):
         return self.run([DOCKER, "--host", "unix://" + DOCKER_SOCKET, *args], **options)
