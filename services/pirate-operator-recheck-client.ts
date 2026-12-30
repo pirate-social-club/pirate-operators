@@ -237,7 +237,7 @@ export function createLoopbackOperatorRecheck(
 ): (actor: VerifiedOperatorActor, request: Request) => Promise<OperatorRecheckResult> {
   requireNonzeroBytes32(expectedCommunityId, "invalid_recheck_config");
   const config: ParsedOperatorRecheckClientConfig =
-    "caPem" in rawConfig ? rawConfig : parseOperatorRecheckClientConfig(rawConfig);
+    "url" in rawConfig ? rawConfig : parseOperatorRecheckClientConfig(rawConfig);
   const communityId = expectedCommunityId.toLowerCase() as Hex;
 
   return async (actor: VerifiedOperatorActor, request: Request): Promise<OperatorRecheckResult> => {
