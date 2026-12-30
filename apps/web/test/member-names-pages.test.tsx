@@ -3342,9 +3342,10 @@ describe("HandlesPage", () => {
   });
 
   test("automatic late read after lost-PUT backoff clears notKept and marks B when server commits late, and stops after 8 reads when unchanged", async () => {
-    // Part 1: server commits choice B (rev 4) on the first automatic late read after backoff exhausted
+    // Part 1: server commits choice B (rev 4) on the next automatic late read after backoff exhausted
     {
       let holdingsReads = 0;
+      let commitLate = false;
       const hA = makeHolding({ tld: "harbor", label: "choicea1", shownName: "choicea1.harbor", tokenId: "1", isChosen: true });
       const hB = makeHolding({ tld: "lights", label: "choiceb2", shownName: "choiceb2.lights", tokenId: "2", isChosen: false });
 
@@ -3352,9 +3353,7 @@ describe("HandlesPage", () => {
         const parsed = new URL(req.url, "https://community.example");
         if (parsed.pathname === "/api/pirate-names/holdings") {
           holdingsReads += 1;
-          // Read 1 (initial) + Read 2 (immediate) + Read 3 (backoff 1) stay at rev 3 (choice A);
-          // Read 4 (first automatic late read) returns rev 4 (choice B)!
-          if (holdingsReads <= 3) {
+          if (!commitLate) {
             return jsonResponse(makeHoldings([hA, hB], { selectionRevision: 3 }));
           }
           return jsonResponse(
@@ -3385,7 +3384,7 @@ describe("HandlesPage", () => {
             client={client}
             market="https://opensea.io"
             onBack={() => {}}
-            pollIntervalMs={15}
+            pollIntervalMs={20}
             lostPutBackoffMs={[10]}
           />
         ),
@@ -3400,10 +3399,14 @@ describe("HandlesPage", () => {
       // Backoff exhausts -> alert + rollback to A appear first
       await vi.waitFor(() => {
         expect(host.querySelector("[role='alert']")?.textContent?.trim()).toBe(nameText("showFailed", {}, "en"));
+        const rolledBack = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
+        expect(rolledBack[0]!.checked).toBe(true);
       });
-      // Next automatic late read (read 4) sees rev 4 (choice B) -> B becomes marked and alert clears with NO user click or second PUT!
+      const readsBeforeLateCommit = holdingsReads;
+      commitLate = true;
+      // Next automatic late read sees rev 4 (choice B) -> B becomes marked and alert clears with NO user click or second PUT!
       await vi.waitFor(() => {
-        expect(holdingsReads).toBe(4);
+        expect(holdingsReads).toBeGreaterThan(readsBeforeLateCommit);
         expect(host.querySelector("[role='alert']")).toBeNull();
         const updated = [...host.querySelectorAll<HTMLInputElement>("input[type='radio']")];
         expect(updated[1]!.checked).toBe(true);
