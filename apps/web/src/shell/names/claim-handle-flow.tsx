@@ -351,61 +351,69 @@ export function ClaimHandleFlow(props: ClaimHandleFlowProps) {
     beginPollingClaim(pending);
   };
 
-  createEffect(() => {
-    if (props.mine !== undefined) {
-      setMineView(props.mine);
-    }
-  });
-
-  createEffect(() => {
-    if (!props.open) {
-      stopEverything();
-      setPhase(undefined);
-      setLabel("");
-      setQuoteStates({});
-      userPickedTld = false;
-      return;
-    }
-
-    const currentMine = props.mine ?? mineView();
-    const pending = pendingClaimFromMine(currentMine);
-    if (pending) {
-      if (activeClaimRequestId !== pending.requestId) {
-        resumePendingClaim(pending);
+  createEffect(
+    () => props.mine,
+    (nextMine) => {
+      if (nextMine !== undefined) {
+        setMineView(nextMine);
       }
-      return;
-    }
+    },
+  );
 
-    if (!selectedTld() || !tldNames().includes(selectedTld())) {
-      setSelectedTld(pickDefaultTld());
-    }
+  createEffect(
+    () => [props.open, props.mine] as const,
+    ([open, propMine]) => {
+      if (!open) {
+        stopEverything();
+        setPhase(undefined);
+        setLabel("");
+        setQuoteStates({});
+        userPickedTld = false;
+        return;
+      }
 
-    if (props.mine === undefined) {
-      mineController?.abort();
-      const controller = new AbortController();
-      mineController = controller;
-      void props.client
-        .mine(controller.signal)
-        .then((fetched) => {
-          if (disposed || !props.open) return;
-          setMineView(fetched);
-          const resumed = pendingClaimFromMine(fetched);
-          if (resumed) {
-            resumePendingClaim(resumed);
-            return;
-          }
-          if (!userPickedTld) {
-            setSelectedTld(pickDefaultTld());
-          }
-          if (label()) {
-            runQuotesForLabel(label(), true);
-          }
-        })
-        .catch(() => {
-          // Keep current state; quote checks will still run or report unchecked.
-        });
-    }
-  });
+      const currentMine = propMine ?? untrack(mineView);
+      const pending = pendingClaimFromMine(currentMine);
+      if (pending) {
+        if (activeClaimRequestId !== pending.requestId) {
+          resumePendingClaim(pending);
+        }
+        return;
+      }
+
+      const currentSelected = untrack(selectedTld);
+      if (!currentSelected || !tldNames().includes(currentSelected)) {
+        setSelectedTld(pickDefaultTld());
+      }
+
+      if (propMine === undefined) {
+        mineController?.abort();
+        const controller = new AbortController();
+        mineController = controller;
+        void props.client
+          .mine(controller.signal)
+          .then((fetched) => {
+            if (disposed || !props.open) return;
+            setMineView(fetched);
+            const resumed = pendingClaimFromMine(fetched);
+            if (resumed) {
+              resumePendingClaim(resumed);
+              return;
+            }
+            if (!userPickedTld) {
+              setSelectedTld(pickDefaultTld());
+            }
+            const typed = untrack(label);
+            if (typed) {
+              runQuotesForLabel(typed, true);
+            }
+          })
+          .catch(() => {
+            // Keep current state; quote checks will still run or report unchecked.
+          });
+      }
+    },
+  );
 
   const handleLabelInput = (raw: string) => {
     const next = raw.toLowerCase();

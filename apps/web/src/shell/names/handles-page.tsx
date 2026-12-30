@@ -1,5 +1,5 @@
 // Production Handles page backed by /api/pirate-names/* (English and Arabic).
-import { createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { HandlesList } from "./claim-names.tsx";
 import { ClaimHandleFlow } from "./claim-handle-flow.tsx";
@@ -102,7 +102,12 @@ export function HandlesPage(props: HandlesPageProps) {
       });
   };
 
-  onMount(loadAll);
+  createEffect(
+    () => true,
+    () => {
+      loadAll();
+    },
+  );
 
   const ownedNames = createMemo<readonly OwnedName[]>(() => {
     const view = holdingsView();
