@@ -640,8 +640,7 @@ function validateReplacementSnapshot(
   return { status: "eligible", review: freshReview, remainingChanges };
 }
 
-/** Clarification B: Every run owns its own object. An older run can ONLY put a returned hash
- * onto the delivery list — it can never touch phase, timer, lock, or the current record. */
+/** Only the current run can prompt. A wallet answer still settles its exact stored attempt. */
 interface SaveRun {
   prior: ActiveSave | null;
   readonly id: number;
@@ -987,7 +986,6 @@ export class OperatorWriteController {
     this.callbacks.onStateChange();
 
     void (async () => {
-      let newlyAcquiredLock = false;
       if (!s.releaseLock) {
         const release = await this.tryAcquireSaveLock(tld);
         if (!this.isActiveRun(s, run)) {
@@ -999,7 +997,6 @@ export class OperatorWriteController {
           return;
         }
         s.releaseLock = release;
-        newlyAcquiredLock = true;
       }
 
       // Confirm and Save again apply only to the exact attempt shown before the lock.
@@ -1018,7 +1015,7 @@ export class OperatorWriteController {
           this.adoptCurrentAttempt(stored, { openSheet: true, keepReleaseLock: s.releaseLock });
           return;
         }
-      } else if (expectedAttemptId && newlyAcquiredLock && (action.kind === "again" || action.kind === "confirm")) {
+      } else if (expectedAttemptId && (action.kind === "again" || action.kind === "confirm")) {
         this.endSession(s);
         this.callbacks.onStateChange();
         this.callbacks.onSaveConflict(tld);
@@ -2046,7 +2043,9 @@ export class OperatorWriteController {
     },
   ): Promise<void> {
     if (!this.isActiveRun(s, run)) return;
-    const isPromptAllowed = () => !run.promptCancelled && this.isActiveRun(s, run) && this.canPromptNow(s);
+    const lock = s.releaseLock;
+    const isPromptAllowed = () => lock !== null && s.releaseLock === lock &&
+      !run.promptCancelled && this.isActiveRun(s, run) && this.canPromptNow(s);
     if (!isPromptAllowed()) {
       if (ready.completed > 0) s.phase = "next";
       else this.endSession(s);
@@ -2264,7 +2263,9 @@ export class OperatorWriteController {
         canStillPrompt: () => {
           if (!isPromptAllowed()) return false;
           const reserved = this.store.inspect(s.tld).active;
-          if (!reserved || reserved.attemptId !== attemptId || !sameAttempt(reserved.fallback, run.prior)) return false;
+          if (!reserved || reserved.attemptId !== attemptId || reserved.planId !== ready.planId ||
+              reserved.stepIndex !== ready.completed || reserved.state !== "pending_send" ||
+              reserved.transactionHash !== null || !sameAttempt(reserved.fallback, run.prior)) return false;
           if (s.phase === "unsure") return false;
           if (s.walletDeadlineMonoMs !== null && this.monotonicNowMs() >= s.walletDeadlineMonoMs) {
             return false;
@@ -2319,12 +2320,23 @@ export class OperatorWriteController {
 
     const declined = sendResult.status === "rejected" || sendResult.status === "wrong-wallet" ||
       sendResult.status === "failed" || sendResult.status === "cancelled";
-    if (declined) this.store.apply(s.tld, { kind: "decline", id: attemptId, expected: attemptBase });
+    const removed = declined && this.store.apply(s.tld, { kind: "decline", id: attemptId, expected: attemptBase });
 
     if (!isStillActiveRun) {
+      const owner = this.sessions.get(s.tld);
+      const prior = owner?.run.prior;
+      // Save again may be awaiting preview or the adapter's final account read.
+      // Only an observed, persisted decline can advance its expected predecessor.
+      if (removed && owner?.releaseLock && !owner.run.promptCancelled &&
+          prior?.state === "pending_send" && prior.attemptId === attemptId &&
+          prior.planId === ready.planId && prior.stepIndex === ready.completed &&
+          ((owner.phase === "preparing" && owner.activeAttemptId === attemptId) ||
+           (owner.phase === "wallet" && owner.run.unissuedReservationId !== null &&
+            owner.run.unissuedReservationId === owner.activeAttemptId))) {
+        owner.run.prior = prior.fallback ?? null;
+      }
       // A newer prompt can decline first, leaving this attempt adopted by a
       // different run. Only that exact owner may dismiss its now-empty recovery.
-      const owner = this.sessions.get(s.tld);
       if (declined && owner?.phase === "unsure" && owner.activeAttemptId === attemptId &&
           owner.planId === ready.planId && !this.store.inspect(s.tld).active) {
         this.endSession(owner);
