@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:f
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -936,6 +937,104 @@ test(
       assert.equal(blockedGiftRes.data.error, "blocked_name");
       assert.equal(blockedGiftRes.data.paymentTokenDecimals, 18);
       assert.ok(blockedGiftRes.data.blockedPrice, "blocked-gift response must include blockedPrice");
+
+      // Legacy upgrade-compat: strip paymentTokenDecimals from a saved SQLite plan baseline and verify:
+      // (1) remaining step resumes cleanly without 409,
+      // (2) completed legacy row with unchanged state returns drift: false with live decimals,
+      // (3) completed legacy row during RPC outage withholds both paymentTokenDecimals and effects.
+      const legacyPreviewRes = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/pirate/write-preview",
+        {
+          review: {
+            operator: policyAfter.data.operator,
+            enrollmentEpoch: policyAfter.data.enrollmentEpoch,
+            safeBlockNumber: policyAfter.data.safeBlockNumber,
+            safeBlockHash: policyAfter.data.safeBlockHash,
+          },
+          changes: {
+            premiums: [
+              {
+                label: "compass",
+                price: {
+                  primary: (30n * USDM_UNIT).toString(),
+                  renewal: (1n * USDM_UNIT).toString(),
+                },
+              },
+            ],
+          },
+        },
+      );
+      assert.equal(legacyPreviewRes.status, 200, JSON.stringify(legacyPreviewRes.data));
+      const legacyPlanId = String(legacyPreviewRes.data.planId);
+      const plansDb = new DatabaseSync(plansDbPath);
+      try {
+        const row = plansDb.prepare("SELECT immutable FROM operator_write_plan WHERE id = ?").get(legacyPlanId) as {
+          immutable: string;
+        };
+        const parsedPlan = JSON.parse(row.immutable) as { baseline: Record<string, unknown> };
+        delete parsedPlan.baseline.paymentTokenDecimals;
+        plansDb
+          .prepare("UPDATE operator_write_plan SET immutable = ? WHERE id = ?")
+          .run(JSON.stringify(parsedPlan), legacyPlanId);
+      } finally {
+        plansDb.close();
+      }
+
+      // (1) Remaining step resumes cleanly without 409.
+      const legacyRemainingRes = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/pirate/write-resume",
+        { planId: legacyPlanId },
+      );
+      assert.equal(legacyRemainingRes.status, 200, JSON.stringify(legacyRemainingRes.data));
+      assert.equal(legacyRemainingRes.data.status, "ready");
+      assert.equal(legacyRemainingRes.data.drift, false);
+      assert.equal(legacyRemainingRes.data.paymentTokenDecimals, 18);
+
+      const legacyTx = await sendPrepared(adminWallet, legacyRemainingRes.data.call as { to: Address; data: Hex });
+      await settle();
+      await syncOperatorPolicyIndex(
+        {
+          claimsDbPath,
+          policyDbPath,
+          communityId: COMMUNITY_ID,
+          sourceOptions: await makeSourceOptions(),
+          entranceLabel: () => "club",
+        },
+        tld,
+      );
+
+      // (2) Completed legacy row with unchanged state returns drift: false with live decimals.
+      const legacyCompleteRes = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/pirate/write-resume",
+        { planId: legacyPlanId, transactionHash: legacyTx },
+      );
+      assert.equal(legacyCompleteRes.status, 200, JSON.stringify(legacyCompleteRes.data));
+      assert.equal(legacyCompleteRes.data.status, "complete");
+      assert.equal(legacyCompleteRes.data.drift, false);
+      assert.equal(legacyCompleteRes.data.paymentTokenDecimals, 18);
+
+      // (3) Completed legacy row during RPC outage withholds both paymentTokenDecimals and effects.
+      failSourceForC2Test = true;
+      try {
+        const legacyOutageRes = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/write-resume",
+          { planId: legacyPlanId, transactionHash: legacyTx },
+        );
+        assert.equal(legacyOutageRes.status, 503, JSON.stringify(legacyOutageRes.data));
+        assert.equal(legacyOutageRes.data.status, "complete");
+        assert.equal(legacyOutageRes.data.paymentTokenDecimals, undefined);
+        assert.equal(legacyOutageRes.data.effects, undefined);
+      } finally {
+        failSourceForC2Test = false;
+      }
     });
 
     // Subtest 5: Small C3 (memberPaymentApi) 18-dec paid Buy with FULL SERVER RESTART mid-payment.

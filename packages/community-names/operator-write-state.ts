@@ -89,14 +89,22 @@ async function readState(v: Verified, row: StoredTldRecord, binding: Binding, in
 // Member claims consume quota without revising the operator's policy. Only
 // gift previews depend on that remaining capacity.
 type ChainState = Awaited<ReturnType<typeof readState>>["state"];
-export function matchesState(expected: ChainState, actual: ChainState, intent: Intent) {
-  if (intent.gift) return isDeepStrictEqual(expected, actual);
-  if (actual.policy.totalClaims < expected.policy.totalClaims ||
-      actual.scope.totalClaims < expected.scope.totalClaims) return false;
-  return isDeepStrictEqual(expected, {
+type ComparableState = ChainState & { paymentToken?: Address; paymentTokenDecimals?: number };
+export function matchesState(expected: ComparableState, actual: ComparableState, intent: Intent) {
+  const normalizedExpected =
+    expected.paymentTokenDecimals === undefined &&
+    actual.paymentTokenDecimals !== undefined &&
+    expected.paymentToken !== undefined &&
+    expected.paymentToken === actual.paymentToken
+      ? { ...expected, paymentTokenDecimals: actual.paymentTokenDecimals }
+      : expected;
+  if (intent.gift) return isDeepStrictEqual(normalizedExpected, actual);
+  if (actual.policy.totalClaims < normalizedExpected.policy.totalClaims ||
+      actual.scope.totalClaims < normalizedExpected.scope.totalClaims) return false;
+  return isDeepStrictEqual(normalizedExpected, {
     ...actual,
-    policy: { ...actual.policy, totalClaims: expected.policy.totalClaims },
-    scope: { ...actual.scope, totalClaims: expected.scope.totalClaims },
+    policy: { ...actual.policy, totalClaims: normalizedExpected.policy.totalClaims },
+    scope: { ...actual.scope, totalClaims: normalizedExpected.scope.totalClaims },
   });
 }
 
