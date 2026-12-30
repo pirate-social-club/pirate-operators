@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { communityScheduled } from "../services/community-application.ts";
+import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
+import { checkFirstSongPublic } from "../services/community-public.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 test("withdrawing a song unpins its files once via the pin queue, retries failure, and keeps shared CIDs", { timeout: 240_000 }, async (t) => {
@@ -81,6 +84,55 @@ test("withdrawing a song unpins its files once via the pin queue, retries failur
   await communityScheduled(envWithFlakyPin).catch(() => {});
   assert.equal(removeCalls.length, callsBeforeIdle, "completed unpin must not be repeated");
 
+  // With a warm index but cold media, the remaining song still plays and proves readiness.
+  const { db, env, deployment, configuration } = f.application;
+  const { contents, documentReads } = f.chain;
+  const firstLyrics = firstPins.find(pin => pin.type === "application/json")!.uri.slice(7);
+  assert.equal(contents.has(firstLyrics), false);
+  const cached = await env.MEDIA.list({ prefix: "public-ipfs/v1/" });
+  for (const { key } of cached.objects) await env.MEDIA.delete(key);
+  const work: Promise<unknown>[] = [];
+  env.LIVE_WAIT_UNTIL = task => { work.push(task); };
+  const beforeHealth = documentReads.length;
+  const health = await f.application.fetch("/health?firstSong=wait");
+  delete env.LIVE_WAIT_UNTIL;
+  await Promise.all(work);
+  assert.equal(health.status, 200, await health.clone().text());
+  const healthReads = documentReads.slice(beforeHealth);
+  const result = await health.json() as { firstSong: string; firstSongCheck: string };
+  assert.equal((await f.assertPublicSong(second)).post.manifest.postId, secondPostId);
+
+  // Rebuild the index from the chain without the withdrawn manifest.
+  const resetIndex = () => db.batch([
+    db.prepare("DELETE FROM chain_scan_state WHERE contract_address=?").bind(deployment.posts.address),
+    db.prepare("DELETE FROM public_post_revisions"),
+  ]);
+  const check = () => checkFirstSongPublic(db, configuration(), {
+    client: f.chain.client,
+    profile: publicPostsProfile(deployment),
+    transport: communityIpfsTransport(deployment),
+  });
+  await resetIndex();
+  const beforeScan = documentReads.length;
+  assert.equal((await f.assertPublicSong(second)).post.manifest.postId, secondPostId);
+  assert.ok(documentReads.slice(beforeScan).includes("/ipfs/" + firstManifestUri.slice(7)));
+  assert.equal(await check(), "ready");
+  assert.deepEqual(
+    { check: result.firstSongCheck, readWithdrawnLyrics: healthReads.includes("/ipfs/" + firstLyrics) },
+    { check: "ready", readWithdrawnLyrics: false },
+  );
+  assert.equal(result.firstSong, "ready");
+
+  // A missing active manifest still makes the check unavailable, even alongside a withdrawal.
+  const activeCid = secondManifestUri.slice(7);
+  const manifest = contents.get(activeCid)!;
+  contents.delete(activeCid);
+  await resetIndex();
+  assert.equal(await check(), "unavailable");
+  contents.set(activeCid, manifest);
+  await resetIndex();
+  assert.equal(await check(), "ready");
+
   // Withdraw the second song; now the shared audio CID and second manifest are unpinned too.
   const withdrawSecond = await controller.write(`/api/operator/songs/${secondPostId}/withdraw`, "POST", "{}", {
     "content-type": "application/json",
@@ -90,6 +142,9 @@ test("withdrawing a song unpins its files once via the pin queue, retries failur
   await communityScheduled(envWithFlakyPin).catch(() => {});
   assert.equal(f.chain.contents.has(secondManifestUri.slice(7)), false, "second song manifest must be unpinned");
   assert.equal(f.chain.contents.has(audioUri.slice(7)), false, "shared audio CID must be unpinned once no post uses it");
+  assert.equal(await check(), "empty");
+  await resetIndex();
+  assert.equal(await check(), "empty", "withdrawn manifests are not pending public songs");
 });
 
 test("withdrawal hides a posted song immediately but keeps its files through catalog confirmation and retry", { timeout: 240_000 }, async (t) => {
