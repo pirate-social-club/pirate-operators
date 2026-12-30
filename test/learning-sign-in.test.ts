@@ -485,7 +485,7 @@ test("a withdrawn account is given only the plain SIWE login and gets no authori
 test("after a withdrawal and turn-on, only a sign-in issued after the last withdrawal counts", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     // The challenge the application gives: plain SIWE while withdrawn.
     const signInAt = async (time: number) => {
       const c = await loginChallenge(f.db, context, learner.address, time, v4);
@@ -739,7 +739,7 @@ const stateOf = async (db: D1Database, id: string) =>
 test("a pending sign-in is never relayed while public results are off, even one issued after the recorded withdrawal time", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     const c = await v4Challenge(f.db, t0);
     const signedIn = await loginVerify(
       f.db,
@@ -803,7 +803,7 @@ test("a pending sign-in is never relayed while public results are off, even one 
 test("a sign-in recorded before the last withdrawal is never chosen for new work, even once public results are on", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     const c = await v4Challenge(f.db, t0);
     const old = (
       await loginVerify(
@@ -851,7 +851,7 @@ test("a sign-in recorded before the last withdrawal is never chosen for new work
 test("signing in stores one pending sign-in per account; only a requested relay is retried on schedule", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     const signInAt = async (time: number) => {
       const c = await v4Challenge(f.db, time);
       return (
@@ -915,7 +915,7 @@ test("an older challenge completed after a withdrawal is never stored and never 
   for (const withNewer of [true, false]) {
     const f = await database();
     try {
-      const t0 = 1_800_000_000_000;
+      const t0 = Math.floor(Date.now() / 1000) * 1000;
       const verify = async (c: SignInChallenge, time: number) =>
         loginVerify(f.db, context, c.id, await signChallenge(c), verifyLoginOffline, time);
       // The first sign-in creates the account.
@@ -987,7 +987,7 @@ test("an older challenge completed after a withdrawal is never stored and never 
 test("without any withdrawal, an older challenge completed late never replaces a newer pending sign-in", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     const verify = async (c: SignInChallenge, time: number) =>
       loginVerify(f.db, context, c.id, await signChallenge(c), verifyLoginOffline, time);
     await verify(await v4Challenge(f.db, t0), t0);
@@ -1014,7 +1014,7 @@ test("without any withdrawal, an older challenge completed late never replaces a
 test("the scheduled relay takes turns: rows that stay retryable never starve a newer requested one", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0 = Math.floor(Date.now() / 1000) * 1000;
     // Public local fixture keys. Never fund them.
     const learners = Array.from({ length: 11 }, (_, i) =>
       privateKeyToAccount(`0x${(0x31 + i).toString(16).repeat(32)}` as Hex),
@@ -1090,11 +1090,13 @@ test("the scheduled relay takes turns: rows that stay retryable never starve a n
 test("the V4 challenge is backdated a minute for wallet clocks, never to or before the last withdrawal, and its session ends with the relay window", async () => {
   const f = await database();
   try {
-    const t0 = 1_800_000_000_000;
+    const t0Sec = Math.floor(Date.now() / 1000);
+    const t0 = t0Sec * 1000;
+    const t0Big = BigInt(t0Sec);
     const issuedAtOf = async (time: number) =>
       signInOf(await v4Challenge(f.db, time)).issuedAt;
     // No account yet: a full minute back.
-    assert.equal(await issuedAtOf(t0 + 500), 1_800_000_000n - 60n);
+    assert.equal(await issuedAtOf(t0 + 500), t0Big - 60n);
     const first = await v4Challenge(f.db, t0);
     await loginVerify(f.db, context, first.id, await signChallenge(first), verifyLoginOffline, t0);
     // The session ends when the sign-in's thirty-day relay window does, not
@@ -1102,7 +1104,7 @@ test("the V4 challenge is backdated a minute for wallet clocks, never to or befo
     assert.equal(
       (await f.db.prepare("SELECT expires_at FROM community_sessions").first<{ expires_at: number }>())!
         .expires_at,
-      (1_800_000_000 - 60 + 30 * 86400) * 1000,
+      (t0Sec - 60 + 30 * 86400) * 1000,
     );
     const { account_id } = (await f.db
       .prepare("SELECT account_id FROM credential_bindings")
@@ -1115,18 +1117,18 @@ test("the V4 challenge is backdated a minute for wallet clocks, never to or befo
       )
       .bind(account_id, t0 - 10_500)
       .run();
-    assert.equal(await issuedAtOf(t0), 1_800_000_000n);
+    assert.equal(await issuedAtOf(t0), t0Big);
     // Withdrawn 90 s ago: backdated only to the end of that minute.
     await f.db.prepare("UPDATE learning_settings SET last_withdrawn_at=?").bind(t0 - 90_000).run();
-    assert.equal(await issuedAtOf(t0), 1_800_000_000n - 90n + 61n);
+    assert.equal(await issuedAtOf(t0), t0Big - 90n + 61n);
     // Withdrawn more than two minutes ago: the full minute again.
     await f.db.prepare("UPDATE learning_settings SET last_withdrawn_at=?").bind(t0 - 200_000).run();
-    assert.equal(await issuedAtOf(t0), 1_800_000_000n - 60n);
+    assert.equal(await issuedAtOf(t0), t0Big - 60n);
     // Withdrawn within the current second: never after now, so it is that
     // second, which the store and the contract both refuse.
     await f.db.prepare("UPDATE learning_settings SET last_withdrawn_at=?").bind(t0 + 400).run();
     const same = await v4Challenge(f.db, t0 + 900);
-    assert.equal(signInOf(same).issuedAt, 1_800_000_000n);
+    assert.equal(signInOf(same).issuedAt, t0Big);
     const verified = await loginVerify(f.db, context, same.id, await signChallenge(same), verifyLoginOffline, t0 + 900);
     assert.equal(verified.authorizationId, undefined);
   } finally {
