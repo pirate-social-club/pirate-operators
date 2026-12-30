@@ -157,6 +157,25 @@ test("a phone offers a QR code for a second phone and returns without cancelling
   expect(page.cancels).toEqual([]);
 });
 
+test("after 930 seconds the expired sheet stays open until the member retries or closes", async () => {
+  const page = await scan();
+  await vi.advanceTimersByTimeAsync(930_000);
+  await vi.waitFor(() => expect(dialog()?.textContent).toContain("Scan timed out"));
+  expect(page.result).not.toHaveBeenCalled();
+  const polled = page.questions.length;
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(dialog()?.textContent).toContain("Scan timed out");
+  expect(page.result).not.toHaveBeenCalled();
+  expect(page.questions).toHaveLength(polled);
+
+  action("Try again")!.click();
+  await vi.waitFor(() => expect(page.opens).toHaveLength(2));
+  page.answers(() => Response.json({ state: "complete" }));
+  await vi.advanceTimersByTimeAsync(1500);
+  await vi.waitFor(() => expect(page.result).toHaveBeenCalledExactlyOnceWith(true));
+  expect(dialog()).toBeNull();
+});
+
 test("a phone without the app is led to its store, and the same scan stays open", async () => {
   const page = await scan();
   expect(action("Download app")!.getAttribute("href")).toContain("play.google.com");

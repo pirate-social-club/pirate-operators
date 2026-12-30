@@ -1875,3 +1875,104 @@ test("packed named site serves Terms, Privacy, web manifest and home-screen icon
     await expect(page).toHaveTitle(name);
   }
 });
+
+for (const outcome of ["same-login", "signed-out"] as const) {
+  test(`packed .eth palm check across pagehide and persisted pageshow: ${outcome}`, async ({ page }) => {
+    const authority = "0x" + "8".repeat(64);
+    const token = "a".repeat(64);
+    const authorId = "0x" + "3".repeat(64);
+    const cors = { "access-control-allow-origin": host, "cache-control": "no-store" };
+    await page.addInitScript(({ scope, value }) => {
+      Object.defineProperty(navigator, "userAgent", { configurable: true, get: () => "Mozilla/5.0 (Linux; Android 14)" });
+      sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({ scope, until: Date.now() + 600_000 }));
+      sessionStorage.setItem("pirate.named-member.token", value);
+    }, { scope: JSON.stringify([host, communityId, canonicalOrigin, 2, authority]), value: token });
+    await practicePhone(page);
+    const key = "A".repeat(43) + "=";
+    const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "eth1", key, action: "verify" });
+    let sessionReads = 0, verified = false, readyToComplete = false, voted = false;
+    const steps: string[] = [];
+    await page.route(origin + "/api/named/session", route => {
+      sessionReads++;
+      if (route.request().headers().authorization !== "Bearer " + token)
+        return route.fulfill({ status: 401, headers: cors, json: {} });
+      return route.fulfill({
+        headers: cors,
+        json: {
+          authenticated: true, communityId, generation: 2, authorId,
+          wallet: "0x" + "1".repeat(40), expiresInMs: 600_000,
+        },
+      });
+    });
+    await page.route(origin + "/api/named/actions/posts/" + catalogPostId + "/engagement", route => {
+      const request = route.request();
+      if (request.headers().authorization !== "Bearer " + token)
+        return route.fulfill({ status: 401, headers: cors, json: {} });
+      if (request.method() === "GET") {
+        return route.fulfill({
+          headers: cors,
+          json: {
+            communityId, postId: catalogPostId, score: voted ? 9 : 8,
+            viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+            commentCount: 0, comments: [], nextCursor: null,
+            viewer: { authorId, access: verified ? "verified" : "verify" },
+          },
+        });
+      }
+      const body = request.postDataJSON();
+      if (body.verification) {
+        steps.push(body.verification);
+        if (body.verification === "open") return route.fulfill({ headers: cors, json: { state: "pending", launchUrl } });
+        if (body.verification === "poll") {
+          if (!readyToComplete) return route.fulfill({ headers: cors, json: { state: "pending" } });
+          verified = true;
+          return route.fulfill({ headers: cors, json: { state: "complete" } });
+        }
+        return route.fulfill({ headers: cors, json: { state: "cancelled" } });
+      }
+      steps.push("vote");
+      voted = true;
+      return route.fulfill({ headers: cors, json: { requestId: body.requestId, targetId: catalogPostId } });
+    });
+
+    await page.goto(host + "/#song-" + catalogPostId);
+    const up = page.getByRole("group", { name: "Votes on Opening song", exact: true }).getByRole("button", { name: "Upvote" });
+    await expect(up).toBeEnabled();
+    await up.click();
+    const sheet = page.getByRole("dialog", { name: "Scan your palm" });
+    await expect(sheet).toBeVisible();
+    await sheet.getByRole("button", { name: "Open Very.org app" }).click();
+    await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+
+    const beforeResume = sessionReads;
+    await page.evaluate((clear) => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+      window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+      document.dispatchEvent(new Event("visibilitychange"));
+      if (clear) sessionStorage.removeItem("pirate.named-member.token");
+    }, outcome === "signed-out");
+
+    if (outcome === "same-login") {
+      await expect(page.getByRole("dialog", { name: "Waiting for Very.org" })).toBeVisible();
+      readyToComplete = true;
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect.poll(() => sessionReads).toBeGreaterThan(beforeResume);
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      await expect(up).toHaveAttribute("aria-pressed", "true");
+      expect(steps).not.toContain("cancel");
+      expect(steps).toContain("vote");
+    } else {
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      expect(steps).not.toContain("vote");
+    }
+  });
+}

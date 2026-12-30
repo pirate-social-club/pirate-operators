@@ -216,6 +216,21 @@ test("a refusal by the provider ends the scan", async () => {
   }
 });
 
+test("provider session expiry (404, 410, or expired status) ends the scan immediately as verification_changed", async () => {
+  for (const gone of ["404", "410", "expired"] as const) {
+    const { env, admission, state, answer } = fixture();
+    const check = songEngagementVerifier(env, admission)!;
+    answer((await check.interact!(command, "open", signal, confirm)).launchUrl!);
+    if (gone === "expired") state.status = "expired";
+    else state.fault = route => route === poll ? new Response("", { status: Number(gone) }) : undefined;
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), (error: unknown) =>
+      error instanceof CommunityError && error.code === "verification_changed" && error.status === 409);
+    state.fault = undefined;
+    state.status = "completed";
+    await assert.rejects(check.interact!(command, "poll", signal, confirm), /verification_changed/);
+  }
+});
+
 test("a member holds one open scan, whatever the song or the session", async () => {
   const { env, admission, state } = fixture();
   const check = songEngagementVerifier(env, admission)!;

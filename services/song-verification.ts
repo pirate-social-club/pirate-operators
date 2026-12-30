@@ -126,6 +126,8 @@ export function songVerification(
           if (subject !== null) op.proved = subject;
         }
       } catch (error) {
+        if (!opening && error instanceof Error && error.message === "bridge_expired")
+          throw new CommunityError("verification_changed", 409);
         if (opening || (error instanceof Error && error.message === "provider_unavailable_or_invalid"))
           throw new CommunityError("verification_unavailable", 503);
         throw new CommunityError("verification_refused", 403);

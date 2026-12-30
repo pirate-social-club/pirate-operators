@@ -19,6 +19,8 @@ export interface SongVerificationFixture {
 const askEvery = 1500, askAtMost = 12_000;
 /** Longer than the server gives the provider and its verifier together. */
 const answerLimit = 35_000;
+/** The server gives a scan fifteen minutes. The rest is for opening it and a last answer. */
+const scanLimit = 930_000;
 /** An app that opens covers the page well before this, as for a prize. */
 const appOpenLimit = 2500;
 
@@ -67,6 +69,8 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     const controller = new AbortController();
     let round: AbortController | undefined;
     let poll: ReturnType<typeof setTimeout> | undefined;
+    let roundTimer: ReturnType<typeof setTimeout> | undefined;
+    let roundUntil = Infinity;
     // The question under way. A newer one takes its place, and its late answer counts for nothing.
     let asking: AbortController | undefined;
     let missed = 0;
@@ -80,6 +84,9 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
 
     const stopRound = () => {
       clearTimeout(poll);
+      clearTimeout(roundTimer);
+      roundTimer = undefined;
+      roundUntil = Infinity;
       asking?.abort();
       asking = undefined;
       round?.abort();
@@ -209,9 +216,22 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
           retry, cancel, dismiss, signal: controller.signal, current: scope.current,
         });
       }
+      // Keep the expired sheet open until the member tries again, closes it, or leaves the song.
+      roundUntil = Date.now() + scanLimit;
+      const expireRound = () => {
+        if (currentRound.signal.aborted || controller.signal.aborted || !scope.current()) return;
+        stopRound();
+        setShowingCode(false);
+        setStep("expired");
+      };
+      roundTimer = setTimeout(expireRound, scanLimit);
       // A phone that comes back from Very.org, or online again, asks at once.
       const again = () => {
         if (document.visibilityState === "hidden" || currentRound.signal.aborted) return;
+        if (Date.now() >= roundUntil) {
+          expireRound();
+          return;
+        }
         missed = 0;
         void ask(currentRound);
       };
