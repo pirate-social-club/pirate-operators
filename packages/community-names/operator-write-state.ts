@@ -10,7 +10,7 @@ import { check, evidence, WriteIssue, type Intent, type Pair } from "./operator-
 import type { StoredTldRecord } from "./tld-store.ts";
 import type { ScopeStateV4 } from "./v4-claims.ts";
 import { sharedNameKeyFor, sharedTokenIdFor } from "./v4-codec.ts";
-import { PinnedV4Reader } from "./v4-source.ts";
+import { PinnedV4Reader, readVerifiedPaymentTokenDecimals } from "./v4-source.ts";
 
 export function localBinding(options: PolicyOptions, row: StoredTldRecord, intent: Intent) {
   const recipient = intent.gift?.recipient;
@@ -111,17 +111,18 @@ export async function observe(options: PolicyOptions, v: Verified, row: StoredTl
   const safe = v.reader.block;
   evidence(latest.block.number >= safe.number && latest.block.timestamp >= safe.timestamp &&
     (latest.block.number !== safe.number || latest.block.hash === safe.hash), "heads_unsettled");
-  const [a, b, recipient] = await Promise.all([
+  const [a, b, recipient, paymentTokenDecimals] = await Promise.all([
     readState(v, row, binding, intent, index.sellers),
     readState({ ...v, reader: latest }, row, binding, intent, index.sellers),
     recipientState(options, binding, intent),
+    readVerifiedPaymentTokenDecimals(v.reader, v.source.constructor.paymentToken),
   ]);
   if (!isDeepStrictEqual(a.state.sellers, index.sellers.sort())) throw new WriteIssue(503, "seller_index_mismatch");
   evidence(matchesState(a.state, b.state, intent), "heads_unsettled");
   await checkLatestHistory({ ...v, reader: latest }, row.namespaceId, safe);
   const validUntil = a.validUntil < b.validUntil ? a.validUntil : b.validUntil;
   return { latest, validUntil, state: { ...a.state, recipient, overrideEpoch: index.overrideEpoch,
-    paymentToken: v.source.constructor.paymentToken } };
+    paymentToken: v.source.constructor.paymentToken, paymentTokenDecimals } };
 }
 
 export type State = Awaited<ReturnType<typeof observe>>["state"];

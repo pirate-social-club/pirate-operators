@@ -49,10 +49,15 @@ function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: numbe
   }
   const reason = error instanceof WriteIssue ? error.message : "source_unavailable";
   const code = error instanceof WriteIssue ? error.status : 503;
+  const resolvedDecimals = paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals;
   if (plan && code !== 403 && completed(plan)) {
     return json({ status: "complete", planId: plan.planId, scope: plan.scope,
-      ...(paymentTokenDecimals !== undefined ? { paymentTokenDecimals } : {}),
-      effects: planSteps(plan.scope, plan.baseline, plan.intent).map(step => step.effect),
+      ...(resolvedDecimals !== undefined
+        ? {
+            paymentTokenDecimals: resolvedDecimals,
+            effects: planSteps(plan.scope, plan.baseline, plan.intent).map(step => step.effect),
+          }
+        : {}),
       completed: plan.confirmed.length, confirmed: plan.confirmed, drift: code === 409 ? true : null,
       reason }, code === 503 ? 503 : 200);
   }
@@ -61,8 +66,8 @@ function problem(error: unknown, plan?: StoredPlan, paymentTokenDecimals?: numbe
       code === 202 ? 200 : code);
   }
   return json({ status: code === 409 ? "conflict" : "error", error: reason, planId: plan?.planId,
-    ...(error instanceof WriteIssue && error.blockedPrice !== undefined && paymentTokenDecimals !== undefined
-      ? { blockedPrice: error.blockedPrice, paymentTokenDecimals }
+    ...(error instanceof WriteIssue && error.blockedPrice !== undefined && resolvedDecimals !== undefined
+      ? { blockedPrice: error.blockedPrice, paymentTokenDecimals: resolvedDecimals }
       : {}) }, code);
 }
 
@@ -235,6 +240,6 @@ export async function operatorWriteApi(request: Request, options: OperatorWriteO
         return json({ error: "plan_store_unavailable" }, 503);
       }
     }
-    return problem(error, plan, paymentTokenDecimals);
+    return problem(error, plan, paymentTokenDecimals ?? plan?.baseline.paymentTokenDecimals);
   }
 }

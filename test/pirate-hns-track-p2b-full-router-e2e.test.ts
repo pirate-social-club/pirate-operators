@@ -478,10 +478,12 @@ test(
     const unfundedSession = await signIn(unfundedAcct);
 
     let currentController: Address = adminAcct.address;
+    let delegatedTldsByWallet = new Map<string, readonly string[]>();
     const policyPorts: CommunityOperatorPolicyPorts = {
       db: runtime.db,
       context: communityContext,
       getCurrentController: () => currentController,
+      getDelegatedTlds: ({ wallet }) => delegatedTldsByWallet.get(wallet.toLowerCase()) ?? [],
     };
     const resolveOperatorRole = createCommunityOperatorRoleResolver(policyPorts);
 
@@ -542,6 +544,7 @@ test(
     const publicKeyPem = verifyKeyObj.export({ type: "spki", format: "pem" }).toString();
 
     let overrideChainIdFor4326Test = false;
+    let failSourceForC2Test = false;
     const currentNow = async () => (await pub.getBlock()).timestamp;
     const makeSourceOptions = async (): Promise<SharedV4SourceOptions> => {
       const now = await currentNow();
@@ -549,7 +552,8 @@ test(
       return {
         source: effectiveSource,
         expectedSourceSha256: sharedSourceSha256V4(effectiveSource),
-        rpcUrl: anvil.rpcUrl,
+        rpcUrl: failSourceForC2Test ? "http://127.0.0.1:1" : anvil.rpcUrl,
+        ...(failSourceForC2Test ? { rpcRetry: { attempts: 1, baseDelayMs: 1 } } : {}),
         maxAgeSeconds: 3600,
         cacheVerifiedDeployment: false,
         now: () => now,
@@ -718,10 +722,10 @@ test(
         ["POST", "/api/pirate-names/operator/tlds/pirate/write-preview", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/auctions/create", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/auctions/1/cancel", {}],
-        ["POST", "/api/pirate-names/operator/auctions/resume", {}],
+        ["POST", "/api/pirate-names/operator/tlds/pirate/auctions/resume", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/create", {}],
         ["POST", "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/1/cancel", {}],
-        ["POST", "/api/pirate-names/operator/highest-bid-auctions/resume", {}],
+        ["POST", "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/resume", {}],
       ];
       for (const [m, p, b] of forbiddenProxyCalls) {
         const res = await callProxy(member1Session, m, p, b);
@@ -855,6 +859,46 @@ test(
       assert.equal(resumeRes.status, 200, JSON.stringify(resumeRes.data));
       assert.equal(resumeRes.data.status, "complete");
       assert.equal(resumeRes.data.paymentTokenDecimals, 18);
+
+      // Completed pricing plan resumed after local claimsEnabled drift still emits persisted paymentTokenDecimals === 18.
+      await claimServer.setClaimsEnabled(tld, false);
+      try {
+        const afterDriftRes = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/write-resume",
+          {
+            planId: previewRes.data.planId,
+            transactionHash: txHash,
+          },
+        );
+        assert.equal(afterDriftRes.status, 200, JSON.stringify(afterDriftRes.data));
+        assert.equal(afterDriftRes.data.status, "complete");
+        assert.equal(afterDriftRes.data.paymentTokenDecimals, 18);
+        assert.ok(Array.isArray(afterDriftRes.data.effects));
+      } finally {
+        await claimServer.setClaimsEnabled(tld, true);
+      }
+
+      // Completed pricing plan resumed during RPC source failure still emits persisted paymentTokenDecimals === 18.
+      failSourceForC2Test = true;
+      try {
+        const afterOutageRes = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/write-resume",
+          {
+            planId: previewRes.data.planId,
+            transactionHash: txHash,
+          },
+        );
+        assert.equal(afterOutageRes.status, 503, JSON.stringify(afterOutageRes.data));
+        assert.equal(afterOutageRes.data.status, "complete");
+        assert.equal(afterOutageRes.data.paymentTokenDecimals, 18);
+        assert.ok(Array.isArray(afterOutageRes.data.effects));
+      } finally {
+        failSourceForC2Test = false;
+      }
 
       // Blocked-gift renewal error includes verified paymentTokenDecimals === 18 alongside blockedPrice.
       await syncOperatorPolicyIndex(
@@ -1008,10 +1052,21 @@ test(
       });
       assert.equal(memberResumeAttempt.status, 403, JSON.stringify(memberResumeAttempt.data));
 
-      // Revoking operator role (while member session stays active) MUST fail closed with 403 on operator resume
-      // both through the proxy edge AND directly on the claim server with an already-minted operator token!
+      // Admin passing a `pirate` intentId on a wrong TLD path (`/tlds/other/auctions/resume`) MUST be refused with 403!
+      const wrongTldAdminResume = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/other/auctions/resume",
+        {
+          intentId: createRes.data.intentId,
+          transactionHash: createTx,
+        },
+      );
+      assert.equal(wrongTldAdminResume.status, 403, JSON.stringify(wrongTldAdminResume.data));
+
+      // Delegate tests (valid delegate -> 200, wrong TLD -> 403, revoked delegate -> 403 via proxy + direct server)!
       const nowOpSec = Math.floor(Date.now() / 1000);
-      const mintedFallingOpResumeToken = await signEd25519OperatorAuthToken(
+      const mintedFallingDelegateToken = await signEd25519OperatorAuthToken(
         signingKeyPem,
         {
           iss: "community-p2b",
@@ -1020,9 +1075,10 @@ test(
           actorId: adminSession.accountId,
           sessionHash: adminSession.sessionHash,
           bindingId: adminSession.bindingId,
-          role: "community_admin",
+          role: "tld_delegate",
+          delegatedTlds: ["pirate"],
           method: "POST",
-          path: "/api/pirate-names/operator/auctions/resume",
+          path: "/api/pirate-names/operator/tlds/pirate/auctions/resume",
           csrfVerified: true,
           iat: nowOpSec,
           exp: nowOpSec + 60,
@@ -1030,36 +1086,67 @@ test(
         "k1",
       );
       currentController = otherControllerAcct.address;
+      delegatedTldsByWallet = new Map([[adminAcct.address.toLowerCase(), ["pirate"]]]);
+      let lotHash: Hex;
       try {
-        const revokedProxyResume = await callProxy(adminSession, "POST", "/api/pirate-names/operator/auctions/resume", {
-          intentId: createRes.data.intentId,
-          transactionHash: createTx,
-        });
+        // Wrong TLD for delegate -> 403
+        const wrongTldDelegateResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/other/auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
+        assert.equal(wrongTldDelegateResume.status, 403, JSON.stringify(wrongTldDelegateResume.data));
+
+        // Valid delegate for `pirate` -> 200 settled!
+        const createResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
+        assert.equal(createResume.status, 200, JSON.stringify(createResume.data));
+        assert.equal(createResume.data.status, "settled");
+        assert.equal(createResume.data.paymentTokenDecimals, 18);
+        lotHash = (createResume.data.executedTerms as { lotHash: Hex }).lotHash;
+
+        // Revoked delegate -> 403 via proxy AND directly on claim server with already-minted delegate token!
+        delegatedTldsByWallet = new Map();
+        const revokedProxyResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
         assert.equal(revokedProxyResume.status, 403, JSON.stringify(revokedProxyResume.data));
 
-        const revokedDirectResume = await fetch(`${claimServer.url}/api/pirate-names/operator/auctions/resume`, {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${mintedFallingOpResumeToken}`,
-            origin: communityOrigin,
-            "sec-fetch-site": "same-origin",
-            "content-type": "application/json",
+        const revokedDirectResume = await fetch(
+          `${claimServer.url}/api/pirate-names/operator/tlds/pirate/auctions/resume`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${mintedFallingDelegateToken}`,
+              origin: communityOrigin,
+              "sec-fetch-site": "same-origin",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ intentId: createRes.data.intentId, transactionHash: createTx }),
           },
-          body: JSON.stringify({ intentId: createRes.data.intentId, transactionHash: createTx }),
-        });
+        );
         assert.equal(revokedDirectResume.status, 403);
       } finally {
         currentController = adminAcct.address;
+        delegatedTldsByWallet = new Map();
       }
-
-      const createResume = await callProxy(adminSession, "POST", "/api/pirate-names/operator/auctions/resume", {
-        intentId: createRes.data.intentId,
-        transactionHash: createTx,
-      });
-      assert.equal(createResume.status, 200, JSON.stringify(createResume.data));
-      assert.equal(createResume.data.status, "settled");
-      assert.equal(createResume.data.paymentTokenDecimals, 18);
-      const lotHash = (createResume.data.executedTerms as { lotHash: Hex }).lotHash;
 
       const listRes = await callProxy(member1Session, "GET", "/api/pirate-names/auctions?tld=pirate");
       assert.equal(listRes.status, 200, JSON.stringify(listRes.data));
@@ -1142,10 +1229,21 @@ test(
       );
       assert.equal(memberHbResumeAttempt.status, 403, JSON.stringify(memberHbResumeAttempt.data));
 
-      // Revoking operator role (while member session stays active) MUST fail closed with 403 on operator resume
-      // both through the proxy edge AND directly on the claim server with an already-minted operator token!
+      // Admin passing a `pirate` intentId on a wrong TLD path (`/tlds/other/highest-bid-auctions/resume`) -> 403!
+      const wrongTldAdminHbResume = await callProxy(
+        adminSession,
+        "POST",
+        "/api/pirate-names/operator/tlds/other/highest-bid-auctions/resume",
+        {
+          intentId: createRes.data.intentId,
+          transactionHash: createTx,
+        },
+      );
+      assert.equal(wrongTldAdminHbResume.status, 403, JSON.stringify(wrongTldAdminHbResume.data));
+
+      // Delegate tests (valid delegate -> 200, wrong TLD -> 403, revoked delegate -> 403 via proxy + direct server)!
       const nowHbOpSec = Math.floor(Date.now() / 1000);
-      const mintedHbOpResumeToken = await signEd25519OperatorAuthToken(
+      const mintedHbDelegateToken = await signEd25519OperatorAuthToken(
         signingKeyPem,
         {
           iss: "community-p2b",
@@ -1154,9 +1252,10 @@ test(
           actorId: adminSession.accountId,
           sessionHash: adminSession.sessionHash,
           bindingId: adminSession.bindingId,
-          role: "community_admin",
+          role: "tld_delegate",
+          delegatedTlds: ["pirate"],
           method: "POST",
-          path: "/api/pirate-names/operator/highest-bid-auctions/resume",
+          path: "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/resume",
           csrfVerified: true,
           iat: nowHbOpSec,
           exp: nowHbOpSec + 60,
@@ -1164,11 +1263,42 @@ test(
         "k1",
       );
       currentController = otherControllerAcct.address;
+      delegatedTldsByWallet = new Map([[adminAcct.address.toLowerCase(), ["pirate"]]]);
+      let lotHash: Hex;
       try {
+        // Wrong TLD for delegate -> 403
+        const wrongTldDelegateHbResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/other/highest-bid-auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
+        assert.equal(wrongTldDelegateHbResume.status, 403, JSON.stringify(wrongTldDelegateHbResume.data));
+
+        // Valid delegate for `pirate` -> 200 settled!
+        const createResume = await callProxy(
+          adminSession,
+          "POST",
+          "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/resume",
+          {
+            intentId: createRes.data.intentId,
+            transactionHash: createTx,
+          },
+        );
+        assert.equal(createResume.status, 200, JSON.stringify(createResume.data));
+        assert.equal(createResume.data.status, "settled");
+        assert.equal(createResume.data.paymentTokenDecimals, 18);
+        lotHash = (createResume.data.executedTerms as { lotHash: Hex }).lotHash;
+
+        // Revoked delegate -> 403 via proxy AND directly on claim server with already-minted delegate token!
+        delegatedTldsByWallet = new Map();
         const revokedHbProxyResume = await callProxy(
           adminSession,
           "POST",
-          "/api/pirate-names/operator/highest-bid-auctions/resume",
+          "/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/resume",
           {
             intentId: createRes.data.intentId,
             transactionHash: createTx,
@@ -1177,11 +1307,11 @@ test(
         assert.equal(revokedHbProxyResume.status, 403, JSON.stringify(revokedHbProxyResume.data));
 
         const revokedHbDirectResume = await fetch(
-          `${claimServer.url}/api/pirate-names/operator/highest-bid-auctions/resume`,
+          `${claimServer.url}/api/pirate-names/operator/tlds/pirate/highest-bid-auctions/resume`,
           {
             method: "POST",
             headers: {
-              authorization: `Bearer ${mintedHbOpResumeToken}`,
+              authorization: `Bearer ${mintedHbDelegateToken}`,
               origin: communityOrigin,
               "sec-fetch-site": "same-origin",
               "content-type": "application/json",
@@ -1192,21 +1322,8 @@ test(
         assert.equal(revokedHbDirectResume.status, 403);
       } finally {
         currentController = adminAcct.address;
+        delegatedTldsByWallet = new Map();
       }
-
-      const createResume = await callProxy(
-        adminSession,
-        "POST",
-        "/api/pirate-names/operator/highest-bid-auctions/resume",
-        {
-          intentId: createRes.data.intentId,
-          transactionHash: createTx,
-        },
-      );
-      assert.equal(createResume.status, 200, JSON.stringify(createResume.data));
-      assert.equal(createResume.data.status, "settled");
-      assert.equal(createResume.data.paymentTokenDecimals, 18);
-      const lotHash = (createResume.data.executedTerms as { lotHash: Hex }).lotHash;
 
       const listRes = await callProxy(member1Session, "GET", "/api/pirate-names/highest-bid-auctions?tld=pirate");
       assert.equal(listRes.status, 200, JSON.stringify(listRes.data));

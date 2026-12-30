@@ -319,9 +319,11 @@ export async function pirateNamesCommunityProxyApi(
   const operatorWriteResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/write-resume$/.exec(path);
   const operatorFallingCreateMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/create$/.exec(path);
   const operatorFallingCancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
+  const operatorFallingResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/resume$/.exec(path);
   const memberFallingBuyMatch = /^\/api\/pirate-names\/member\/auctions\/([1-9][0-9]*)\/buy$/.exec(path);
   const operatorHighestCreateMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/create$/.exec(path);
   const operatorHighestCancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
+  const operatorHighestResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/highest-bid-auctions\/resume$/.exec(path);
   const memberHighestBidMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/bid$/.exec(path);
   const memberHighestSettleMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/settle$/.exec(path);
   const memberHighestRefundExpiredMatch = /^\/api\/pirate-names\/member\/highest-bid-auctions\/([1-9][0-9]*)\/refund-expired$/.exec(path);
@@ -457,9 +459,12 @@ export async function pirateNamesCommunityProxyApi(
     if (url.search) return reply({ error: "invalid_request" }, 400);
     method = "POST";
     routeKind = "auctions_resume";
-  } else if (path === "/api/pirate-names/operator/auctions/resume") {
+  } else if (operatorFallingResumeMatch) {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorFallingResumeMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
     if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
     method = "POST";
     routeKind = "operator_falling_resume";
   } else if (operatorFallingCreateMatch) {
@@ -494,9 +499,12 @@ export async function pirateNamesCommunityProxyApi(
     if (url.search) return reply({ error: "invalid_request" }, 400);
     method = "POST";
     routeKind = "highest_bid_auctions_resume";
-  } else if (path === "/api/pirate-names/operator/highest-bid-auctions/resume") {
+  } else if (operatorHighestResumeMatch) {
     if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405, { allow: "POST" });
+    const normalizedOperatorTld = decodePathTld(operatorHighestResumeMatch[1]!);
+    if (!normalizedOperatorTld) return reply({ error: "invalid_tld" }, 400);
     if (url.search) return reply({ error: "invalid_request" }, 400);
+    operatorTld = normalizedOperatorTld;
     method = "POST";
     routeKind = "operator_highest_resume";
   } else if (operatorHighestCreateMatch) {
@@ -671,7 +679,7 @@ export async function pirateNamesCommunityProxyApi(
     } else if (routeKind === "auctions_resume") {
       upstreamPath = "/api/pirate-names/auctions/resume";
     } else if (routeKind === "operator_falling_resume") {
-      upstreamPath = "/api/pirate-names/operator/auctions/resume";
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/resume`;
     } else if (routeKind === "operator_falling_create") {
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/auctions/create`;
     } else if (routeKind === "operator_falling_cancel") {
@@ -685,7 +693,7 @@ export async function pirateNamesCommunityProxyApi(
     } else if (routeKind === "highest_bid_auctions_resume") {
       upstreamPath = "/api/pirate-names/highest-bid-auctions/resume";
     } else if (routeKind === "operator_highest_resume") {
-      upstreamPath = "/api/pirate-names/operator/highest-bid-auctions/resume";
+      upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/resume`;
     } else if (routeKind === "operator_highest_create") {
       upstreamPath = `/api/pirate-names/operator/tlds/${operatorTld!}/highest-bid-auctions/create`;
     } else if (routeKind === "operator_highest_cancel") {

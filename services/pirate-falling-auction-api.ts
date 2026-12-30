@@ -225,7 +225,8 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
   const path = url.pathname;
   const isList = path === "/api/pirate-names/auctions";
   const isMemberResume = path === "/api/pirate-names/auctions/resume";
-  const isOperatorResume = path === "/api/pirate-names/operator/auctions/resume";
+  const operatorResumeMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/resume$/.exec(path);
+  const isOperatorResume = Boolean(operatorResumeMatch);
   const isResume = isMemberResume || isOperatorResume;
   const createMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/create$/.exec(path);
   const cancelMatch = /^\/api\/pirate-names\/operator\/tlds\/([^/]+)\/auctions\/([1-9][0-9]*)\/cancel$/.exec(path);
@@ -388,8 +389,15 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       });
     }
 
-    // POST /api/pirate-names/auctions/resume or /api/pirate-names/operator/auctions/resume
-    if (isOperatorResume && auth.role !== "operator") throw new ApiError(403, "forbidden");
+    // POST /api/pirate-names/auctions/resume or /api/pirate-names/operator/tlds/:tld/auctions/resume
+    let operatorResumeTld: string | null = null;
+    if (operatorResumeMatch) {
+      if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      let decodedTld: string;
+      try { decodedTld = decodeURIComponent(operatorResumeMatch[1]!); } catch { throw new ApiError(400, "invalid_tld"); }
+      operatorResumeTld = !decodedTld.includes("/") ? parseTldLabel(decodedTld) : null;
+      if (!operatorResumeTld) throw new ApiError(400, "invalid_tld");
+    }
     if (!isHex32(body.intentId)) throw new ApiError(400, "invalid_intent_id");
     const txHash = body.transactionHash === undefined || body.transactionHash === null ? null : body.transactionHash;
     if (txHash !== null && !isHex32(txHash)) throw new ApiError(400, "invalid_transaction_hash");
@@ -399,6 +407,7 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
     const isOperatorIntent = intent.payload.kind === "create" || intent.payload.kind === "cancel";
     if (isOperatorIntent) {
       if (auth.role !== "operator") throw new ApiError(403, "forbidden");
+      if (operatorResumeTld !== null && intent.scope.tld !== operatorResumeTld) throw new ApiError(403, "forbidden");
       if (auth.delegatedTlds !== undefined && (!intent.scope.tld || !auth.delegatedTlds.includes(intent.scope.tld))) {
         throw new ApiError(403, "forbidden");
       }

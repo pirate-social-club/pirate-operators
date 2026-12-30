@@ -34,9 +34,11 @@ const OPERATOR_WRITE_PREVIEW_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/
 const OPERATOR_WRITE_RESUME_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/write-resume$/;
 const OPERATOR_FALLING_CREATE_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/auctions\/create$/;
 const OPERATOR_FALLING_CANCEL_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/auctions\/[1-9][0-9]*\/cancel$/;
+const OPERATOR_FALLING_RESUME_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/auctions\/resume$/;
 const MEMBER_FALLING_BUY_RE = /^\/api\/pirate-names\/member\/auctions\/[1-9][0-9]*\/buy$/;
 const OPERATOR_HIGHEST_CREATE_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/highest-bid-auctions\/create$/;
 const OPERATOR_HIGHEST_CANCEL_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/highest-bid-auctions\/[1-9][0-9]*\/cancel$/;
+const OPERATOR_HIGHEST_RESUME_RE = /^\/api\/pirate-names\/operator\/tlds\/[^/]+\/highest-bid-auctions\/resume$/;
 const MEMBER_HIGHEST_BID_RE = /^\/api\/pirate-names\/member\/highest-bid-auctions\/[1-9][0-9]*\/bid$/;
 const MEMBER_HIGHEST_SETTLE_RE = /^\/api\/pirate-names\/member\/highest-bid-auctions\/[1-9][0-9]*\/settle$/;
 const MEMBER_HIGHEST_REFUND_EXPIRED_RE = /^\/api\/pirate-names\/member\/highest-bid-auctions\/[1-9][0-9]*\/refund-expired$/;
@@ -95,20 +97,16 @@ export function normalizePirateNamesRoute(pathname: string): string {
   ) {
     return pathname;
   }
-  if (
-    pathname === "/api/pirate-names/auctions" ||
-    pathname === "/api/pirate-names/auctions/resume" ||
-    pathname === "/api/pirate-names/operator/auctions/resume"
-  ) {
+  if (pathname === "/api/pirate-names/auctions" || pathname === "/api/pirate-names/auctions/resume") {
     return pathname;
   }
   if (OPERATOR_FALLING_CREATE_RE.test(pathname)) return "/api/pirate-names/operator/tlds/:tld/auctions/create";
   if (OPERATOR_FALLING_CANCEL_RE.test(pathname)) return "/api/pirate-names/operator/tlds/:tld/auctions/:lotId/cancel";
+  if (OPERATOR_FALLING_RESUME_RE.test(pathname)) return "/api/pirate-names/operator/tlds/:tld/auctions/resume";
   if (MEMBER_FALLING_BUY_RE.test(pathname)) return "/api/pirate-names/member/auctions/:lotId/buy";
   if (
     pathname === "/api/pirate-names/highest-bid-auctions" ||
     pathname === "/api/pirate-names/highest-bid-auctions/resume" ||
-    pathname === "/api/pirate-names/operator/highest-bid-auctions/resume" ||
     pathname === "/api/pirate-names/member/highest-bid-auctions/claim-refund"
   ) {
     return pathname;
@@ -118,6 +116,9 @@ export function normalizePirateNamesRoute(pathname: string): string {
   }
   if (OPERATOR_HIGHEST_CANCEL_RE.test(pathname)) {
     return "/api/pirate-names/operator/tlds/:tld/highest-bid-auctions/:lotId/cancel";
+  }
+  if (OPERATOR_HIGHEST_RESUME_RE.test(pathname)) {
+    return "/api/pirate-names/operator/tlds/:tld/highest-bid-auctions/resume";
   }
   if (MEMBER_HIGHEST_BID_RE.test(pathname)) return "/api/pirate-names/member/highest-bid-auctions/:lotId/bid";
   if (MEMBER_HIGHEST_SETTLE_RE.test(pathname)) return "/api/pirate-names/member/highest-bid-auctions/:lotId/settle";
@@ -189,7 +190,7 @@ export function createPirateNamesUnifiedRouter(
     {
       match: (p) =>
         p === "/api/pirate-names/auctions/resume" ||
-        p === "/api/pirate-names/operator/auctions/resume" ||
+        OPERATOR_FALLING_RESUME_RE.test(p) ||
         OPERATOR_FALLING_CREATE_RE.test(p) ||
         OPERATOR_FALLING_CANCEL_RE.test(p) ||
         MEMBER_FALLING_BUY_RE.test(p),
@@ -205,7 +206,7 @@ export function createPirateNamesUnifiedRouter(
     {
       match: (p) =>
         p === "/api/pirate-names/highest-bid-auctions/resume" ||
-        p === "/api/pirate-names/operator/highest-bid-auctions/resume" ||
+        OPERATOR_HIGHEST_RESUME_RE.test(p) ||
         p === "/api/pirate-names/member/highest-bid-auctions/claim-refund" ||
         OPERATOR_HIGHEST_CREATE_RE.test(p) ||
         OPERATOR_HIGHEST_CANCEL_RE.test(p) ||
