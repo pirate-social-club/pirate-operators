@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -110,6 +111,121 @@ test("submitted allowances survive a lost reply, restart, competing resume, expi
   assert.equal(payments().get(buy.quoteId)!.progress.claimedPaymentTxHash, null);
 
   const renew = () => post("quote", { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberB.address });
+  const sign = (call: { to: Address; data: Hex }, nonce: number, gasPrice = 3_000_000_000n) =>
+    memberB.signTransaction({ type: "legacy", chainId: testClient.chain.id, nonce, gasPrice, gas: 1_500_000n, to: call.to, data: call.data });
+  const submit = (serializedTransaction: Hex) => wallet(memberB).sendRawTransaction({ serializedTransaction }).then(mined);
+  const nonce = () => publicClient.getTransactionCount({ address: memberB.address });
+
+  await t.test("a second exact reset with missing or contradictory logs cannot release an approval", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const quote = await renew();
+    assert.equal(quote.call.kind, "reset");
+    const n = await nonce();
+    const first = await sign(quote.call, n);
+    const second = await sign(quote.call, n + 1);
+    const hash = keccak256(second);
+    waiting(await resume(quote.quoteId, keccak256(first)), keccak256(first));
+    assert.equal((await resume(quote.quoteId, hash)).status, "waiting");
+    await submit(first);
+    await submit(second);
+    await stack.settle();
+
+    // Forward the disposable chain unchanged except for the second event.
+    let omit = true;
+    let altered = 0;
+    const proxy = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks).toString();
+      const rpc = JSON.parse(body);
+      const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body });
+      const reply = JSON.parse(await upstream.text());
+      if (rpc.method === "eth_getTransactionReceipt" && rpc.params[0] === hash && reply.result?.logs?.length) {
+        altered++;
+        if (omit) reply.result.logs = [];
+        else reply.result.logs[0].data = "0x" + "1".padStart(64, "0");
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
+    });
+    await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+    t.after(() => { proxy.close(); });
+    const rpcUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+    const options = { sourceOptions: { ...await stack.sourceOptions(), rpcUrl } };
+    const missing = await resume(quote.quoteId, undefined, options);
+    omit = false;
+    const contradictory = await resume(quote.quoteId, undefined, options);
+    const complete = await resume(quote.quoteId);
+    assert.ok(altered >= 2);
+    assert.deepEqual([missing, contradictory, complete].map(r => [r.status, r.call?.kind]), [
+      ["waiting", undefined], ["waiting", undefined], ["conflict", undefined],
+    ]);
+  });
+
+  await t.test("a replacement debit remains discoverable after rollback while approval was outstanding", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    async function allowance(amount: bigint) {
+      await mined(await wallet(memberB).writeContract({
+        address: paymentToken, abi: parseAbi(["function approve(address,uint256) returns (bool)"]), functionName: "approve", args: [registry, amount],
+      }));
+      await stack.settle();
+    }
+    await allowance(100_000n);
+    const quote = await renew();
+    assert.equal(quote.call.kind, "renew");
+    await allowance(0n);
+    const approval = await resume(quote.quoteId);
+    assert.equal(approval.call.kind, "approve");
+    await mined(await send(memberB, approval.call));
+    await stack.settle();
+    const n = await nonce();
+    const first = await sign(quote.call, n);
+    const second = await sign(quote.call, n, 4_000_000_000n);
+    const a = keccak256(first), b = keccak256(second);
+    for (const hash of [a, b]) {
+      const pending = await resume(quote.quoteId, hash);
+      assert.equal(pending.status, "waiting");
+      assert.deepEqual(pending.pendingTxHashes, []);
+    }
+    const fork = await testClient.snapshot();
+    await submit(first);
+    await stack.settle();
+    assert.equal((await resume(quote.quoteId)).claimedPaymentTxHash, a);
+    await testClient.revert({ id: fork });
+    await submit(second);
+    await stack.settle();
+    const recovered = await resume(quote.quoteId);
+    const explicit = await resume(quote.quoteId, b);
+    assert.deepEqual([recovered, explicit].map(r => [r.status, r.claimedPaymentTxHash]), [["settled", b], ["settled", b]]);
+    const audit = new DatabaseSync(paymentPath, { readOnly: true });
+    try {
+      const claims = audit.prepare("SELECT tx_hash FROM member_payment_settlement_claim WHERE quote_id = ?").all(quote.quoteId);
+      assert.deepEqual(claims.map(row => row.tx_hash).sort(), [a, b].sort());
+    } finally { audit.close(); }
+  });
+
+  await t.test("a delayed reset hash leaves the lost approval instruction available", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const quote = await renew();
+    assert.equal(quote.call.kind, "reset");
+    const reset = await mined(await send(memberB, quote.call));
+    await stack.settle();
+    const lost = await resume(quote.quoteId);
+    assert.equal(lost.call.kind, "approve");
+    await resume(quote.quoteId, reset);
+    const recovered = await resume(quote.quoteId);
+    assert.deepEqual(recovered.call, lost.call);
+    assert.deepEqual(recovered.pendingTxHashes, []);
+    const approval = await sign(recovered.call, await nonce());
+    waiting(await resume(quote.quoteId, keccak256(approval)), keccak256(approval));
+    waiting(await resume(quote.quoteId, reset), keccak256(approval));
+    await submit(approval);
+    await stack.settle();
+    assert.equal((await resume(quote.quoteId)).call.kind, "renew");
+  });
+
   const renewal = await renew();
   const other = await renew();
   assert.equal(renewal.call.kind, "reset");
