@@ -86,7 +86,12 @@ async function receiptLogs(v: Verified, block: Block<bigint, false, "safe">, ns:
     let receiptBloom = 0n;
     for (const log of receipt.logs) {
       evidence(!log.removed && log.blockHash === block.hash && log.blockNumber === number &&
-        log.transactionHash === hash && log.transactionIndex === index && log.logIndex === numberToHex(position++));
+        log.transactionHash === hash && log.transactionIndex === index);
+      // A repeated log can be omitted without changing the earlier bloom.
+      // A contradictory position requires re-reading this block from slot zero.
+      const inOrder = log.logIndex === numberToHex(position++);
+      if (!inOrder && history) delete history.partial;
+      evidence(inOrder);
       receiptBloom |= bloomBits(log.address);
       for (const topic of log.topics) receiptBloom |= bloomBits(topic);
       if (getAddress(log.address) === v.source.registry && log.topics[1] === ns && topics.includes(log.topics[0]!)) {
