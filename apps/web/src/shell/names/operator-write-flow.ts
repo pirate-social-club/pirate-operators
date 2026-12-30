@@ -487,6 +487,8 @@ export class OperatorWriteController {
   private readonly deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly deliveryAttempts = new Map<string, number>();
   private readonly drainingTlds = new Set<string>();
+  private readonly drainAgainTlds = new Set<string>();
+  private readonly inFlightDeliveries = new Set<string>();
   private nextRunId = 0;
   private nextAttemptSeq = 0;
   private disposed = false;
@@ -575,6 +577,12 @@ export class OperatorWriteController {
     s.run.promptCancelled = true;
     if (this.hasPostSendActivity(s)) return;
     if (s.phase === "preparing" || s.phase === "wallet") {
+      // R7: Cancel any unsent pre-send reservation by exact ID BEFORE releasing its lock!
+      const unsentAttemptId = !s.hasInvokedSendTransaction ? s.activeAttemptId : null;
+      if (unsentAttemptId !== null) {
+        this.removeCurrentAttempt(s.tld, unsentAttemptId);
+        s.activeAttemptId = null;
+      }
       this.clearTimers(s);
       s.walletDeadlineMonoMs = null;
       if (s.saved > 0) {
@@ -590,47 +598,45 @@ export class OperatorWriteController {
   restorePendingForTld(tld: string): void {
     if (this.disposed || this.forbidden) return;
     const deliveries = this.readDeliveries(tld);
+    const existing = this.sessions.get(tld);
+    const canRestoreSession =
+      !existing ||
+      (!existing.sheetOpen &&
+        existing.phase !== "saving" &&
+        existing.phase !== "unsure" &&
+        existing.phase !== "wallet" &&
+        existing.phase !== "preparing" &&
+        existing.phase !== "next");
+
+    if (canRestoreSession) {
+      const current = this.readCurrentAttempt(tld);
+      if (current) {
+        const matchingDelivery = deliveries.find((d) => d.attemptId === current.attemptId);
+        if (matchingDelivery?.conflict) {
+          this.removeCurrentAttempt(tld, current.attemptId);
+          this.adoptConflictDelivery(matchingDelivery, { openSheet: false });
+        } else if (current.transactionHash !== null) {
+          this.adoptCurrentAttempt(current, { openSheet: false, phase: "saving" });
+        } else if (matchingDelivery && !matchingDelivery.conflict) {
+          this.reconcileCurrentAttemptHash(tld, current.attemptId, matchingDelivery.transactionHash);
+          this.adoptCurrentAttempt(
+            { ...current, transactionHash: matchingDelivery.transactionHash },
+            { openSheet: false, phase: "saving" },
+          );
+        } else {
+          void this.restoreNullHashAttempt(tld, current);
+        }
+      } else {
+        const conflictDelivery = deliveries.find((d) => d.conflict);
+        if (conflictDelivery) {
+          this.adoptConflictDelivery(conflictDelivery, { openSheet: false });
+        }
+      }
+    }
+
+    // Drain any remaining unacked delivery-only hashes NOT already owned by the active saving session.
     if (deliveries.some((d) => !d.conflict)) {
       void this.drainDeliveries(tld);
-    }
-    const existing = this.sessions.get(tld);
-    if (
-      existing &&
-      (existing.sheetOpen ||
-        existing.phase === "saving" ||
-        existing.phase === "unsure" ||
-        existing.phase === "wallet" ||
-        existing.phase === "preparing" ||
-        existing.phase === "next")
-    ) {
-      return;
-    }
-    const current = this.readCurrentAttempt(tld);
-    if (current) {
-      const matchingDelivery = deliveries.find((d) => d.attemptId === current.attemptId);
-      if (matchingDelivery?.conflict) {
-        this.removeCurrentAttempt(tld, current.attemptId);
-        this.adoptConflictDelivery(matchingDelivery, { openSheet: false });
-        return;
-      }
-      if (current.transactionHash !== null) {
-        this.adoptCurrentAttempt(current, { openSheet: false, phase: "saving" });
-        return;
-      }
-      if (matchingDelivery && !matchingDelivery.conflict) {
-        this.reconcileCurrentAttemptHash(tld, current.attemptId, matchingDelivery.transactionHash);
-        this.adoptCurrentAttempt(
-          { ...current, transactionHash: matchingDelivery.transactionHash },
-          { openSheet: false, phase: "saving" },
-        );
-        return;
-      }
-      void this.restoreNullHashAttempt(tld, current);
-      return;
-    }
-    const conflictDelivery = deliveries.find((d) => d.conflict);
-    if (conflictDelivery) {
-      this.adoptConflictDelivery(conflictDelivery, { openSheet: false });
     }
   }
 
@@ -1067,6 +1073,11 @@ export class OperatorWriteController {
     if (!ok) this.memoryDeliveries.set(entry.attemptId, entry);
     else this.memoryDeliveries.delete(entry.attemptId);
     if (!entry.conflict && options.drain !== false) {
+      const prevTimer = this.deliveryTimers.get(entry.tld);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+        this.deliveryTimers.delete(entry.tld);
+      }
       void this.drainDeliveries(entry.tld);
     }
   }
@@ -1078,13 +1089,20 @@ export class OperatorWriteController {
     if (next.length !== list.length) this.saveDeliveries(tld, next);
   }
 
-  /** Single reconciliation path across mounted, late, and restored delivery responses (Review 6 Rule 2). */
+  /** Single reconciliation path across mounted, late, and restored delivery responses (Review 6/7).
+   * Rechecks permanent conflict AFTER awaits so a delayed 200 can NEVER erase a marked conflict. */
   private reconcileDeliveryOutcome(
     item: OperatorPendingHashDelivery,
     outcome: "complete" | "noop" | "receipt_unconfirmed" | "step_advanced" | "conflict",
   ): void {
     if (outcome === "conflict") {
       this.enqueueDelivery({ ...item, conflict: true }, { drain: false });
+      this.removeCurrentAttempt(item.tld, item.attemptId);
+      return;
+    }
+    // Never let a late non-conflict response erase an already-marked permanent conflict!
+    const existing = this.readDeliveries(item.tld).find((d) => d.attemptId === item.attemptId);
+    if (existing?.conflict) {
       this.removeCurrentAttempt(item.tld, item.attemptId);
       return;
     }
@@ -1104,14 +1122,15 @@ export class OperatorWriteController {
     this.removeDelivery(item.tld, item.attemptId);
   }
 
-  /** Shared delivery response handler decoupled from page lifecycle. */
+  /** Shared delivery response handler serialized by attemptId and decoupled from page lifecycle. */
   private async deliverOneEntry(item: OperatorPendingHashDelivery): Promise<"done" | "conflict" | "retry"> {
-    if (this.forbidden) return "done";
+    if (this.forbidden || this.inFlightDeliveries.has(item.attemptId)) return "done";
     const stillPending = this.readDeliveries(item.tld).find(
       (d) => d.attemptId === item.attemptId && !d.conflict,
     );
     if (!stillPending) return "done";
 
+    this.inFlightDeliveries.add(item.attemptId);
     try {
       const res = await this.client.writeResume(item.tld, {
         planId: stillPending.planId,
@@ -1166,6 +1185,8 @@ export class OperatorWriteController {
         return "conflict";
       }
       return "retry";
+    } finally {
+      this.inFlightDeliveries.delete(item.attemptId);
     }
   }
 
@@ -1180,9 +1201,23 @@ export class OperatorWriteController {
   }
 
   private async drainDeliveries(tld: string): Promise<void> {
-    if (this.disposed || this.forbidden || this.drainingTlds.has(tld) || this.deliveryTimers.has(tld)) return;
-    const pending = this.readDeliveries(tld).filter((d) => !d.conflict);
+    if (this.disposed || this.forbidden) return;
+    if (this.drainingTlds.has(tld)) {
+      // R7: Service any newly queued hash as soon as the current drain finishes!
+      this.drainAgainTlds.add(tld);
+      return;
+    }
+    if (this.deliveryTimers.has(tld)) return;
+    const active = this.sessions.get(tld);
+    const activeOwnedAttemptId =
+      active && active.pendingHash !== null && active.activeAttemptId !== null
+        ? active.activeAttemptId
+        : null;
+    const pending = this.readDeliveries(tld).filter(
+      (d) => !d.conflict && d.attemptId !== activeOwnedAttemptId,
+    );
     if (pending.length === 0) return;
+
     this.drainingTlds.add(tld);
     let needsRetry = false;
     try {
@@ -1193,6 +1228,11 @@ export class OperatorWriteController {
       }
     } finally {
       this.drainingTlds.delete(tld);
+    }
+
+    if (this.drainAgainTlds.delete(tld) && !this.disposed && !this.forbidden) {
+      void this.drainDeliveries(tld);
+      return;
     }
 
     if (needsRetry && !this.disposed && !this.forbidden) {

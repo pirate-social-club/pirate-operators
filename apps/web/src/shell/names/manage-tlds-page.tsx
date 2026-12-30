@@ -507,11 +507,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       appliedPolicy = { tld: wireTld, data: response };
       setPolicySignal(appliedPolicy);
       setPolicyPhase("ready");
+      const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
       if (
         prevPolicy?.tld !== wireTld ||
-        prevPolicy.data.safeBlockHash !== response.safeBlockHash ||
-        prevPolicy.data.royaltyBps !== response.royaltyBps ||
-        prevPolicy.data.salesEnabled !== response.salesEnabled
+        (!hasActiveSaveBanner &&
+          (prevPolicy.data.safeBlockHash !== response.safeBlockHash ||
+            prevPolicy.data.royaltyBps !== response.royaltyBps ||
+            prevPolicy.data.salesEnabled !== response.salesEnabled))
       ) {
         setPolicyRevisionTick((n) => n + 1);
       }
@@ -610,11 +612,13 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
       appliedOverrides = { tld: wireTld, data: response };
       setOverridesSignal(appliedOverrides);
       setOverridesPhase("ready");
+      const hasActiveSaveBanner = writeController?.getViewState(wireTld)?.banner !== undefined;
       if (
         prevOverrides?.tld !== wireTld ||
-        prevOverrides.data.safeBlockHash !== response.safeBlockHash ||
-        prevOverrides.data.overrideEpoch !== response.overrideEpoch ||
-        prevOverrides.data.overrides.length !== response.overrides.length
+        (!hasActiveSaveBanner &&
+          (prevOverrides.data.safeBlockHash !== response.safeBlockHash ||
+            prevOverrides.data.overrideEpoch !== response.overrideEpoch ||
+            prevOverrides.data.overrides.length !== response.overrides.length))
       ) {
         setOverridesRevisionTick((n) => n + 1);
       }

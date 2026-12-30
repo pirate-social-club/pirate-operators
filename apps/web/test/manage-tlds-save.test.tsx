@@ -3228,6 +3228,58 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(await lock.isHeld(writeStorageKey("harbor"))).toBe(true);
     expect(storage.getItem(writeStorageKey("harbor"))).not.toBeNull();
+
+    // R7 #3: Partial read (policy=unknown, overrides=101) + independent policy retry at 101 MUST keep the "5" royalty draft!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    let policyMode25: "initial" | "unknown" | "block101" = "initial";
+    let overridesBlock25 = "100";
+    const fetchPartial25 = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        if (policyMode25 === "unknown") {
+          return jsonResponse(makePolicy({ authorityStatus: "unknown", lengthPrices: null, safeBlockNumber: null, safeBlockHash: null }));
+        }
+        if (policyMode25 === "block101") {
+          return jsonResponse(makePolicy({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1, royaltyBps: 250 }));
+        }
+        return jsonResponse(makePolicy({ safeBlockNumber: "100", safeBlockHash: BLOCK_HASH, royaltyBps: 250 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: overridesBlock25, safeBlockHash: overridesBlock25 === "101" ? TX_HASH_1 : BLOCK_HASH }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostPartial = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchPartial25 }),
+      wallet: makeWallet({ sendCall: () => new Promise<OperatorWalletSendResult>(() => {}) }).wallet,
+      writeStorage: createMemoryWriteStorage(),
+      writePollBaseMs: 2_000,
+      retryBaseMs: 500,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostPartial.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostPartial, /^Save$/u).click();
+    await settle();
+    // 2m passes -> unsure. Policy returns unknown while overrides succeeds at 101 -> triggers independent policy retry!
+    policyMode25 = "unknown";
+    overridesBlock25 = "101";
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle(40);
+    // Independent policy retry fires at 500ms and gets valid block 101 with server royalty 2.5% -> MUST NOT wipe "5" draft!
+    policyMode25 = "block101";
+    await vi.advanceTimersByTimeAsync(600);
+    await settle(40);
+    const closePartialBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    if (closePartialBtn) closePartialBtn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(hostPartial.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!.value).toBe("5");
     vi.useRealTimers();
   });
 
@@ -4035,6 +4087,75 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(sendTxCountC).toBe(0);
     expect(await lockC.isHeld(writeStorageKey("harbor"))).toBe(false);
+
+    // D. R7 #2: Closing sheet during real adapter's held inner eth_accounts read removes the unsent reservation and lets next edit preview cleanly!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageD = createMemoryWriteStorage();
+    const lockD = createMemoryWriteLock();
+    let innerCallsD = 0;
+    let resolveHeldReadD!: (accounts: string[]) => void;
+    let sendTxD = 0;
+    const previewBodiesD: OperatorWritePreviewRequest[] = [];
+    const fetchD = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewBodiesD.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const adapterD = createEip1193OperatorWallet({
+      request: async ({ method }) => {
+        if (method === "eth_accounts") {
+          innerCallsD += 1;
+          if (innerCallsD === 2) {
+            return new Promise<string[]>((resolve) => { resolveHeldReadD = resolve; });
+          }
+          return [OPERATOR_ADDR];
+        }
+        if (method === "eth_chainId") return "0x18c7";
+        if (method === "eth_sendTransaction") {
+          sendTxD += 1;
+          return TX_HASH_1;
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+    const hostD = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchD }),
+      wallet: adapterD,
+      writeStorage: storageD,
+      writeLock: lockD,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostD.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostD, /^Save$/u).click();
+    await settle();
+    // Close sheet BEFORE 2m while adapter's inner eth_accounts read is held -> unsent reservation MUST be deleted & lock released!
+    const closeHeldBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
+    if (closeHeldBtn) closeHeldBtn.click();
+    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle();
+    expect(storageD.getItem(writeStorageKey("harbor"))).toBeNull();
+    expect(await lockD.isHeld(writeStorageKey("harbor"))).toBe(false);
+    // Held read finishes -> cancels, zero send!
+    resolveHeldReadD([OPERATOR_ADDR]);
+    await settle();
+    expect(sendTxD).toBe(0);
+    // Save a NEW edit (royalty 7%) -> previews 700 bps (NOT the cancelled 500 bps)!
+    setInputValue(hostD.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "7");
+    await settle();
+    findButtonByText(hostD, /^Save$/u).click();
+    await settle(40);
+    expect(previewBodiesD).toHaveLength(2);
+    expect(previewBodiesD[1]?.changes.royaltyBps).toBe(700);
     vi.useRealTimers();
   });
 
@@ -4180,7 +4301,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(resumeCountC).toBe(1);
 
-    // Remount BEFORE the 500ms timer fires -> new worker delivers and gets 409 (marks conflict: true & clears current record)!
+    // Remount BEFORE the 500ms timer fires -> single unified delivery gets 409 (EXACT count 2, no duplicate!), marks conflict: true & clears current record!
     await mountPage({
       client: createOperatorNamesClient({ fetch: fetchTimer }),
       wallet: makeWallet().wallet,
@@ -4189,14 +4310,68 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       initialView: { page: "tld", tld: "harbor" },
     });
     await settle(40);
+    expect(resumeCountC).toBe(2);
     expect(storageTimer.getItem(writeStorageKey("harbor"))).toBeNull();
     expect(storageTimer.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
-    const callsAfterConflict = resumeCountC;
 
-    // Old post-unmount 500ms timer fires -> re-checks pending list -> ZERO extra replay!
+    // Old post-unmount 500ms timer fires -> re-checks pending list -> ZERO third request!
     await vi.advanceTimersByTimeAsync(1_000);
     await settle(40);
-    expect(resumeCountC).toBe(callsAfterConflict);
+    expect(resumeCountC).toBe(2);
+
+    // D. R7 #1: Delayed 200 receipt_unconfirmed returning AFTER a 409 conflict MUST NEVER erase the marked conflict!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageRace = createMemoryWriteStorage();
+    storageRace.setItem(
+      writeDeliveryQueueKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-race-conflict",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          transactionHash: TX_HASH_1,
+          conflict: false,
+        },
+      ] satisfies OperatorPendingHashDelivery[]),
+    );
+    let resolveDelayed200!: (res: Response) => void;
+    const fetchRace = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") return jsonResponse(makePolicy());
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) return jsonResponse(makeOverrides());
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        return new Promise<Response>((resolve) => { resolveDelayed200 = resolve; });
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchRace }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageRace,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    // While the worker's request is in flight, another path marks the same attemptId as conflict: true!
+    storageRace.setItem(
+      writeDeliveryQueueKey("harbor"),
+      JSON.stringify([
+        {
+          attemptId: "att-race-conflict",
+          tld: "harbor",
+          planId: PLAN_ID,
+          stepIndex: 0,
+          transactionHash: TX_HASH_1,
+          conflict: true,
+        },
+      ] satisfies OperatorPendingHashDelivery[]),
+    );
+    resolveDelayed200(jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200));
+    await settle(40);
+    expect(storageRace.getItem(writeDeliveryQueueKey("harbor"))).toContain('"conflict":true');
     vi.useRealTimers();
   });
 
@@ -4344,6 +4519,92 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle(40);
     expect(delCalls).toBe(4);
     expect(storageDel.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
+
+    // D. R7 #4: Second late hash enqueued while first delivery is in flight is serviced immediately after first finishes (no navigation)!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageTwoLate = createMemoryWriteStorage();
+    const plan2 = "0x2222222222222222222222222222222222222222222222222222222222222222";
+    const plan3 = "0x3333333333333333333333333333333333333333333333333333333333333333";
+    const hash2 = "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let blockTwo = "100";
+    let previewTwo = 0;
+    let resolveFirstDelivery!: (res: Response) => void;
+    const deliveredPlans: Array<{ planId: string; transactionHash?: string }> = [];
+    const fetchTwoLate = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(makePolicy({ safeBlockNumber: blockTwo, safeBlockHash: blockTwo === "100" ? BLOCK_HASH : TX_HASH_1 }));
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: blockTwo, safeBlockHash: blockTwo === "100" ? BLOCK_HASH : TX_HASH_1 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        previewTwo += 1;
+        return jsonResponse(makeReady({ planId: previewTwo === 1 ? PLAN_ID : previewTwo === 2 ? plan2 : plan3 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { planId: string; transactionHash?: string };
+        deliveredPlans.push(body);
+        if (body.planId === PLAN_ID && body.transactionHash === TX_HASH_1) {
+          return new Promise<Response>((resolve) => { resolveFirstDelivery = resolve; });
+        }
+        return jsonResponse({ status: "waiting", planId: body.planId, reason: "receipt_unconfirmed" }, 200);
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    let resolveW1!: (res: OperatorWalletSendResult) => void;
+    let resolveW2!: (res: OperatorWalletSendResult) => void;
+    let wCalls = 0;
+    const wTwo = makeWallet({
+      sendCall: () => {
+        wCalls += 1;
+        if (wCalls === 1) return new Promise<OperatorWalletSendResult>((resolve) => { resolveW1 = resolve; });
+        if (wCalls === 2) return new Promise<OperatorWalletSendResult>((resolve) => { resolveW2 = resolve; });
+        return new Promise<OperatorWalletSendResult>(() => {});
+      },
+    });
+    const hostTwo = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchTwoLate }),
+      wallet: wTwo.wallet,
+      writeStorage: storageTwoLate,
+      writePollBaseMs: 100,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostTwo.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostTwo, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    blockTwo = "101";
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
+    blockTwo = "102";
+    await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle();
+    expect(wCalls).toBe(3);
+
+    // Return hash 1 (delivery held in flight), then return hash 2 while delivery 1 is still in flight!
+    resolveW1({ status: "sent", transactionHash: TX_HASH_1 });
+    await settle();
+    resolveW2({ status: "sent", transactionHash: hash2 });
+    await settle();
+    // Release delivery 1 -> delivery 2 MUST drain immediately right after without navigation!
+    resolveFirstDelivery(jsonResponse({ status: "waiting", planId: PLAN_ID, reason: "receipt_unconfirmed" }, 200));
+    await settle(40);
+    expect(deliveredPlans).toContainEqual({ planId: PLAN_ID, transactionHash: TX_HASH_1 });
+    expect(deliveredPlans).toContainEqual({ planId: plan2, transactionHash: hash2 });
+    expect(storageTwoLate.getItem(writeDeliveryQueueKey("harbor"))).toBeNull();
     vi.useRealTimers();
   });
 });
