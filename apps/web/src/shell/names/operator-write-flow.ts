@@ -836,8 +836,6 @@ export class OperatorWriteController {
 
     if (response.status === "complete" || response.status === "noop") {
       this.clearSessionTimers(session);
-      this.removeRecord(session.tld);
-      this.releaseInMemoryLock(session.tld);
       session.planId = response.planId;
       session.saved = response.completed;
       session.steps = Math.max(response.effects?.length ?? response.completed, 1);
@@ -848,6 +846,8 @@ export class OperatorWriteController {
       session.observedOnlyWalletLock = false;
       session.preSendWaiting = false;
       session.phase = "done";
+      this.removeRecord(session.tld);
+      this.releaseInMemoryLock(session.tld);
       this.callbacks.onStateChange();
       this.callbacks.onSaveCompleted(session.tld);
       return;
@@ -855,26 +855,29 @@ export class OperatorWriteController {
 
     if (response.status === "blocked") {
       this.clearSessionTimers(session);
-      this.removeRecord(session.tld);
-      this.releaseInMemoryLock(session.tld);
       session.planId = response.planId;
       session.saved = response.completed;
       session.steps = Math.max(response.effects?.length ?? 1, 1);
+      session.otherTabActive = false;
+      session.observedOnlyWalletLock = false;
+      session.preSendWaiting = false;
       session.phase = "owner";
+      this.removeRecord(session.tld);
+      this.releaseInMemoryLock(session.tld);
       this.callbacks.onStateChange();
       return;
     }
 
     if (response.status === "conflict") {
       this.clearSessionTimers(session);
-      this.removeRecord(session.tld);
-      this.releaseInMemoryLock(session.tld);
       session.pendingHash = null;
       session.pendingStepIndex = null;
       session.ambiguousStepIndex = null;
       session.otherTabActive = false;
       session.observedOnlyWalletLock = false;
       session.preSendWaiting = false;
+      this.removeRecord(session.tld);
+      this.releaseInMemoryLock(session.tld);
       if (response.blockedPrice) {
         session.sheetOpen = false;
         session.phase = "changed";

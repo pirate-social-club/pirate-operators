@@ -355,11 +355,14 @@ describe("Track Q2c-1 pure BigInt codec, cap, hold isolation, and wallet wrapper
     const policy = makePolicy({ entranceProtectionDrift: true });
     const overrides = makeOverrides();
 
-    // 17 premium changes -> rejected
-    const seventeenPremium = Array.from({ length: 17 }, (_, i) => ({
-      label: `prem${i + 1}`,
-      price: { first: "10" },
-    }));
+    // 17 premium changes (retaining unchanged read-only `vault`) -> rejected
+    const seventeenPremium = [
+      { label: "vault", price: { first: "90", after: "180" } },
+      ...Array.from({ length: 17 }, (_, i) => ({
+        label: `prem${i + 1}`,
+        price: { first: "10" },
+      })),
+    ];
     expect(buildPremiumChanges(seventeenPremium, overrides, policy).error).toBe("too_many_changes");
 
     // 17 reserved changes -> rejected
@@ -1539,7 +1542,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           isCommunityEntrance: false,
         },
         {
-          label: "xn--k38h",
+          label: "xn--qg8h",
           displayLabel: "🌊",
           visibleLength: 1,
           hasPremiumPrice: false,
@@ -1564,10 +1567,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       reservations: [{ label: "ownpaid", claimant: null }],
     });
 
-    // B. Canonical punycode alias `xn--k38h` of emoji hold `🌊` is recognized as protected!
-    expect(canonicalLabelAscii("🌊")).toBe("xn--k38h");
-    expect(canonicalLabelVisualLength("xn--k38h")).toBe(1);
-    expect(buildReservedChanges(["admin", "ownpaid", "xn--k38h"], ownHoldOverrides, policy).error).toBe(
+    // B. Canonical punycode alias `xn--qg8h` of emoji hold `🌊` is recognized as protected!
+    expect(canonicalLabelAscii("🌊")).toBe("xn--qg8h");
+    expect(canonicalLabelVisualLength("xn--qg8h")).toBe(1);
+    expect(buildReservedChanges(["admin", "ownpaid", "xn--qg8h"], ownHoldOverrides, policy).error).toBe(
       "protected_hold",
     );
     expect(
@@ -1576,16 +1579,16 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           { label: "dj", price: { first: "250" } },
           { label: "vault", price: { first: "90", after: "180" } },
           { label: "ownpaid", price: { first: "75" } },
-          { label: "xn--k38h", price: { first: "100" } },
+          { label: "xn--qg8h", price: { first: "100" } },
         ],
         ownHoldOverrides,
         policy,
       ).error,
     ).toBe("protected_hold");
 
-    // C. Punycode emoji entrance repair (`xn--k38h`) uses visual length 1 tier renewal (NOT tier 8 or stale paid override renewal)!
+    // C. Punycode emoji entrance repair (`xn--qg8h`) uses visual length 1 tier renewal (NOT tier 8 or stale paid override renewal)!
     const emojiPolicy = makePolicy({
-      entranceLabel: "xn--k38h",
+      entranceLabel: "xn--qg8h",
       entranceProtectionDrift: true,
       lengthPrices: [
         { length: 1, repeats: false, primaryPrice: E18("500"), annualRenewalPrice: E18("42") },
@@ -1593,10 +1596,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       ],
     });
     const emojiOverrides = makeOverrides({
-      entranceLabel: "xn--k38h",
+      entranceLabel: "xn--qg8h",
       overrides: [
         {
-          label: "xn--k38h",
+          label: "xn--qg8h",
           displayLabel: "🌊",
           visibleLength: 1,
           hasPremiumPrice: true,
@@ -1609,7 +1612,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       ],
     });
     expect(buildEntranceRepairChanges(emojiPolicy, emojiOverrides)).toEqual({
-      premiums: [{ label: "xn--k38h", price: { primary: "not_for_sale", renewal: E18("42") } }],
+      premiums: [{ label: "xn--qg8h", price: { primary: "not_for_sale", renewal: E18("42") } }],
     });
 
     // D. Royalty-only edit on 7-tier repeating schedule sends ONLY royaltyBps (NO extra tiers tx)!
