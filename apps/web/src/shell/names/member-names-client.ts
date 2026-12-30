@@ -59,7 +59,7 @@ export interface MemberNameClaimView {
   readonly shownName: string;
   readonly recipient: string;
   readonly state: MemberNameClaimState;
-  readonly transactionHash?: string;
+  readonly transactionHash?: string | null;
   readonly receipt?: MemberNameClaimReceipt;
   readonly automaticReissueAllowed: false;
 }
@@ -160,6 +160,7 @@ export interface MemberNamesClient {
   quote(tld: string, label: string, signal?: AbortSignal): Promise<MemberNameQuoteView>;
   submitClaim(input: SubmitFreeClaimInput, signal?: AbortSignal): Promise<MemberNameClaimView>;
   claimStatus(requestId: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
+  resumeClaim(requestId: string, tld?: string, signal?: AbortSignal): Promise<MemberNameClaimView>;
   holdings(signal?: AbortSignal): Promise<MemberHoldingsViewV5>;
   setPrimary(input: SetPrimaryNameInput, signal?: AbortSignal): Promise<MemberPrimaryViewV5>;
 }
@@ -352,6 +353,7 @@ export function decodeClaimView(value: unknown): MemberNameClaimView {
     !isNonEmptyString(value.shownName) ||
     !isAddress(value.recipient) ||
     (value.state !== "pending" && value.state !== "consumed" && value.state !== "expired-unconsumed") ||
+    (value.transactionHash !== undefined && value.transactionHash !== null && !isBytes32(value.transactionHash)) ||
     value.automaticReissueAllowed !== false
   ) {
     throw invalidResponse();
@@ -505,7 +507,9 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
       if (method !== "GET") {
         const csrf = options.csrfToken();
         if (!csrf) throw new MemberNamesError("sign_in", 401);
-        headers["Content-Type"] = "application/json";
+        if (body !== undefined) {
+          headers["Content-Type"] = "application/json";
+        }
         headers["X-CSRF-Token"] = csrf;
       }
 
@@ -526,6 +530,8 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
       }
 
       const payload: unknown = await response.json().catch(() => undefined);
+      if (externalSignal?.aborted) throw new MemberNamesError("aborted", 0);
+      if (controller.signal.aborted) throw new MemberNamesError("unavailable", 0);
       if (!response.ok) {
         if (response.status === 401) void recheckSessionOn401();
         const code =
@@ -562,6 +568,16 @@ export function createMemberNamesClient(options: MemberNamesClientOptions): Memb
         undefined,
         signal,
       ),
+    resumeClaim: (requestId, tld, signal) => {
+      const query = tld ? `?tld=${encodeURIComponent(tld)}` : "";
+      return request(
+        "POST",
+        `/api/pirate-names/claims/${encodeURIComponent(requestId)}/resume${query}`,
+        decodeClaimView,
+        undefined,
+        signal,
+      );
+    },
     holdings: (signal) =>
       request("GET", "/api/pirate-names/holdings", decodeHoldingsView, undefined, signal),
     setPrimary: (input, signal) =>
