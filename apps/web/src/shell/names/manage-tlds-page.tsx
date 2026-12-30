@@ -1757,7 +1757,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
           wallet={state().wallet}
           onNext={() => writeController?.confirmNext(state().tld)}
           onCheck={() => writeController?.checkUnsure(state().tld)}
-          onAgain={() => writeController?.startAgainFromUnsure(state().tld)}
+          onAgain={state().canSaveAgain ? () => writeController?.startAgainFromUnsure(state().tld) : undefined}
           onRetry={() => writeController?.retry(state().tld)}
           onClose={() => writeController?.closeSheet(state().tld)}
         />

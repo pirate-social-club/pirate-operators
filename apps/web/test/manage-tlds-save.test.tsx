@@ -1928,9 +1928,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Advance to a strictly newer safe block (101) so Rule 4 Save again proceeds with a distinct planId!
+    // Advance to a strictly newer safe block (101) and let calm unsure polling read it before Save again!
     serverSafeBlock = "101";
     serverSafeHash = TX_HASH_1;
+    await vi.advanceTimersByTimeAsync(60_000);
+    await settle();
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(2);
@@ -1981,6 +1983,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     disposers = [];
     document.body.replaceChildren();
     storagePreserve.removeItem(writeStorageKey("harbor"));
+    storagePreserve.removeItem(writeDeliveryQueueKey("harbor"));
     resumeMode = "404";
     const host404 = await mountPage({
       client: createOperatorNamesClient({ fetch: fetchPreserve }),
@@ -2421,7 +2424,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           planId: "0x9999999999999999999999999999999999999999999999999999999999999999",
           stepIndex: 0,
           transactionHash: TX_HASH_UNRELATED,
-          conflict: true,
+          conflict: false,
         },
       ] satisfies OperatorPendingHashDelivery[]),
     );
@@ -2432,7 +2435,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     let serverBlock2 = "100";
     let serverHash2 = BLOCK_HASH;
     let resumeComplete = false;
-    const fetchSamePlan = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchSamePlan = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
       if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
@@ -2447,6 +2450,10 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse(makeReady({ planId: previewCount2 === 1 ? PLAN_ID : PLAN_ID_2 }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { planId?: string };
+        if (body.planId === "0x9999999999999999999999999999999999999999999999999999999999999999") {
+          return jsonResponse({ error: "source_unavailable" }, 503);
+        }
         if (resumeComplete) {
           return jsonResponse({
             status: "complete",
@@ -2487,16 +2494,19 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Rule 4: Click Save again while still on block 100 -> stays on `unsure`, ZERO new preview yet!
+    // Rule 4 & Clarification A: While still on block 100, Save again is disabled (onAgain=undefined) -> ZERO new preview!
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCount2).toBe(1);
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Safe block advances to 101 -> Save again retries read, gets distinct PLAN_ID_2, opens Attempt 2!
+    // Safe block advances to 101 -> calm unsure poll reads block 101 (still ZERO preview until Save again is clicked!).
     serverBlock2 = "101";
     serverHash2 = TX_HASH_1;
     await vi.advanceTimersByTimeAsync(100);
+    await settle();
+    expect(previewCount2).toBe(1);
+    findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCount2).toBe(2);
     expect(attCalls).toBe(2);
@@ -2803,8 +2813,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       initialView: { page: "tld", tld: "harbor" },
     });
     findButtonByText(hostEpoch, /Saving…/u).click();
-    await settle();
-    findButtonByText(document.body, /^Save again$/u).click();
     await settle(60);
     expect(previewCalls).toBe(0);
     expect(document.body.textContent).toContain("Something changed");
@@ -2971,6 +2979,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       writeLock: sharedLock,
       initialView: { page: "tld", tld: "harbor" },
     });
+    // Both tabs restored the same step-1 hash before step-1 confirmation cleared storage.
+    sharedStorage.setItem(
+      writeStorageKey("harbor"),
+      JSON.stringify(makeStoredAttempt({ totalSteps: 2, transactionHash: TX_HASH_1 })),
+    );
     const hostB = await mountPage({
       client: createOperatorNamesClient({ fetch: makeStep2Fetch() }),
       wallet: walletB.wallet,
@@ -3082,7 +3095,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(sharedStorage.getItem(writeStorageKey("harbor"))).toContain(tabAHash);
   });
 
-  test("25. R4 #3: during Save again wait, old wallet 4001 is a no-op and closing sheet cancels wait so a later block never prompts", async () => {
+  test("25. R4 #3 + Clarification A: Save again is inert until newer block is read, closing sheet stops calm polling, and old 4001 is a no-op after Save again", async () => {
     vi.useFakeTimers();
     const storage = createMemoryWriteStorage();
     const secondPlanId = "0x2222222222222222222222222222222222222222222222222222222222222222";
@@ -3110,8 +3123,15 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     });
 
     let resolveWallet1!: (res: OperatorWalletSendResult) => void;
+    let sendCount = 0;
     const wallet = makeWallet({
-      sendCall: () => new Promise<OperatorWalletSendResult>((resolve) => { resolveWallet1 = resolve; }),
+      sendCall: () => {
+        sendCount += 1;
+        if (sendCount === 1) {
+          return new Promise<OperatorWalletSendResult>((resolve) => { resolveWallet1 = resolve; });
+        }
+        return new Promise<OperatorWalletSendResult>(() => {});
+      },
     });
     const lock = createMemoryWriteLock();
     const host = await mountPage({
@@ -3119,6 +3139,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       wallet: wallet.wallet,
       writeStorage: storage,
       writeLock: lock,
+      writePollBaseMs: 100,
       retryBaseMs: 100,
       maxRetryMs: 400,
       initialView: { page: "prices", tld: "harbor" },
@@ -3130,33 +3151,38 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
 
-    // 2 minutes pass -> unsure.
+    // 2 minutes pass -> unsure at block 100.
     await vi.advanceTimersByTimeAsync(120_000);
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // Click Save again while still at block 100 -> enters waitingForNewerBlock!
+    // Clicking Save again at block 100 is inert (onAgain is undefined) -> ZERO new preview!
     findButtonByText(document.body, /^Save again$/u).click();
     await settle();
     expect(previewCalls).toBe(1);
 
-    // Old wallet returns 4001 DURING the wait -> MUST be a no-op (lock STILL held, record STILL intact)!
-    resolveWallet1({ status: "rejected" });
-    await settle();
-    expect(await lock.isHeld(writeStorageKey("harbor"))).toBe(true);
-    expect(storage.getItem(writeStorageKey("harbor"))).not.toBeNull();
-
-    // Now close the unsure sheet during the wait -> cancels wait & releases lock; later block 101 MUST NOT prompt!
+    // Closing the unsure sheet stops calm polling; advancing to block 101 while closed NEVER auto-prompts!
     const closeUnsureBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
     if (closeUnsureBtn) closeUnsureBtn.click();
     else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await settle();
-    expect(await lock.isHeld(writeStorageKey("harbor"))).toBe(false);
     safeBlock = "101";
     await vi.advanceTimersByTimeAsync(1_000);
     await settle();
     expect(previewCalls).toBe(1);
     expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+
+    // Reopen sheet -> calm poll reads block 101 -> Save again now works -> old wallet 4001 is a complete NO-OP!
+    findButtonByText(host, /^Save$/u).click();
+    await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle(40);
+    expect(previewCalls).toBe(2);
+    expect(wallet.sendSpy).toHaveBeenCalledTimes(2);
+    resolveWallet1({ status: "rejected" });
+    await settle();
+    expect(await lock.isHeld(writeStorageKey("harbor"))).toBe(true);
+    expect(storage.getItem(writeStorageKey("harbor"))).not.toBeNull();
     vi.useRealTimers();
   });
 
@@ -3216,9 +3242,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // User fixes chain manually and clicks Save again on block 101 -> replacement opens wallet!
+    // User fixes chain manually; block advances to 101 -> calm unsure poll enables Save again -> replacement opens wallet!
     currentChain = 6343;
     safeBlock = "101";
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
     findButtonByText(document.body, /^Save again$/u).click();
     await settle(40);
     expect(sendCalls).toBe(1);
@@ -3287,7 +3315,11 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).toContain("Not confirmed yet");
 
-    // A. Start Check again (held), then press Save again before Check again resolves -> Check again result ignored!
+    // A. Advance to block 101 (unmatched royalty) so Save again is enabled; start Check again (held),
+    // then press Save again before Check again resolves -> Check again result MUST be ignored!
+    safeBlock = "101";
+    await vi.advanceTimersByTimeAsync(2_500);
+    await settle();
     holdPolicyOnce = true;
     findButtonByText(document.body, /^Check again$/u).click();
     await settle();
@@ -3297,28 +3329,44 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     await settle();
     expect(document.body.textContent).not.toContain("Saved");
 
-    // B. Now start a fresh Check again that matches on block 101 -> done; Tab B writes its record; old wallet resolves with hash!
+    // B. Fresh mount: Check again confirms Settings match on block 101 -> done; Tab B writes its record;
+    // old wallet resolves with hash -> MUST go only to delivery list, NOT flip Saved -> Saving or overwrite Tab B!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageB = createMemoryWriteStorage();
+    safeBlock = "100";
+    royaltyOnChain = 250;
+    let resolveWalletB!: (res: OperatorWalletSendResult) => void;
+    const walletB = makeWallet({
+      sendCall: () => new Promise<OperatorWalletSendResult>((resolve) => { resolveWalletB = resolve; }),
+    });
+    const hostB = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchR4_5 }),
+      wallet: walletB.wallet,
+      writeStorage: storageB,
+      initialView: { page: "prices", tld: "harbor" },
+    });
+    setInputValue(hostB.querySelector<HTMLInputElement>('input[aria-label="Royalty, percent"]')!, "5");
+    await settle();
+    findButtonByText(hostB, /^Save$/u).click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settle();
     safeBlock = "101";
     royaltyOnChain = 500;
-    // Close wait and reopen unsure to test clean Check again -> done -> late hash.
-    const closeWaitBtn = document.body.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]');
-    if (closeWaitBtn) closeWaitBtn.click();
-    else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    await settle();
-    findButtonByText(host, /^Save$/u).click();
-    await settle();
     findButtonByText(document.body, /^Check again$/u).click();
     await settle(40);
     expect(document.body.textContent).toContain("Saved");
 
     // Another tab stores its own attempt while Done dialog is still open.
-    storage.setItem(writeStorageKey("harbor"), JSON.stringify(tabBAttempt));
+    storageB.setItem(writeStorageKey("harbor"), JSON.stringify(tabBAttempt));
 
     // Old wallet finally returns TX_HASH_1 -> MUST go only to delivery list, NOT flip Saved -> Saving or overwrite Tab B!
-    resolveWallet({ status: "sent", transactionHash: TX_HASH_1 });
+    resolveWalletB({ status: "sent", transactionHash: TX_HASH_1 });
     await settle(40);
     expect(document.body.textContent).toContain("Saved");
-    expect(storage.getItem(writeStorageKey("harbor"))).toContain("att-tabB");
+    expect(storageB.getItem(writeStorageKey("harbor"))).toContain("att-tabB");
     expect(resumeBodies.some((b) => b.transactionHash === TX_HASH_1)).toBe(true);
     vi.useRealTimers();
   });
@@ -3336,7 +3384,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") return jsonResponse(makeReady());
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
         resumeCalls += 1;
-        return jsonResponse({ status: "conflict", planId: PLAN_ID, reason: "hash_mismatch" }, 409);
+        return jsonResponse({ status: "conflict", error: "hash_mismatch", planId: PLAN_ID }, 409);
       }
       return jsonResponse({ error: "not_found" }, 404);
     });
@@ -3434,12 +3482,12 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     vi.useRealTimers();
   });
 
-  test("30. R4 #8: failed fresh policy read during Save again lets Try again retry fresh read without reusing old plan", async () => {
+  test("30. R4 #8 + Clarification A: transient 503 during unsure calm polling keeps Save again disabled until a valid newer block arrives", async () => {
+    vi.useFakeTimers();
     const storage = createMemoryWriteStorage();
     const secondPlanId = "0x2222222222222222222222222222222222222222222222222222222222222222";
-    let failPolicyNext = false;
+    let failPolicyNext = true;
     let previewCalls = 0;
-    let resumeCalls = 0;
 
     const fetchR4_8 = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -3460,7 +3508,6 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         return jsonResponse(makeReady({ planId: secondPlanId }));
       }
       if (url === "/api/pirate-names/operator/tlds/harbor/write-resume") {
-        resumeCalls += 1;
         return jsonResponse({
           status: "complete",
           planId: secondPlanId,
@@ -3481,24 +3528,26 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       client: createOperatorNamesClient({ fetch: fetchR4_8 }),
       wallet: wallet.wallet,
       writeStorage: storage,
+      writePollBaseMs: 100,
       initialView: { page: "tld", tld: "harbor" },
     });
-    findButtonByText(host, /Saving…/u).click();
-    await settle();
 
-    // First Save again hits 503 on fresh policy read -> shows failed + Try again, keeps uncertain record!
-    failPolicyNext = true;
-    findButtonByText(document.body, /^Save again$/u).click();
+    // Open unsure sheet -> first calm policy read hits 503 -> Save again stays disabled (inert), uncertain record intact!
+    findButtonByText(host, /Saving…/u).click();
     await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
+    await settle();
     expect(previewCalls).toBe(0);
-    expect(resumeCalls).toBe(0);
     expect(storage.getItem(writeStorageKey("harbor"))).toContain("att-uncertain");
 
-    // Click Try again -> retries fresh policy read (now succeeds at block 101!), gets new preview (never reuses old plan), and completes!
-    findButtonByText(document.body, /^Try again$/u).click();
+    // Next calm poll succeeds at block 101 -> Save again is now enabled, gets new preview (never reuses old plan), and completes!
+    await vi.advanceTimersByTimeAsync(100);
+    await settle(40);
+    findButtonByText(document.body, /^Save again$/u).click();
     await settle(60);
     expect(previewCalls).toBe(1);
     expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
     expect(document.body.textContent).toContain("Saved");
+    vi.useRealTimers();
   });
 });
