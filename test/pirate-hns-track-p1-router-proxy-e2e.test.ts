@@ -23,6 +23,7 @@ import {
   type PirateOperatorRoleResolution,
 } from "../services/pirate-name-claim-proxy.ts";
 import {
+  openClaimsSqliteD1,
   startPirateNameClaimServer,
   type RunningClaimServer,
 } from "../services/pirate-name-claim-server.ts";
@@ -131,36 +132,38 @@ test(
     ]);
 
     let clockMs = Date.now();
-    let onServerOperatorRecheck:
-      | ((actorId: string, path: string, method: string) => Promise<void> | void)
+    let onAfterServerOperatorRecheck:
+      | ((actorId: string, path: string, method: string, result: OperatorClaimsAuthResult) => Promise<void> | void)
       | undefined;
+
+    const baseServerConfig = () => ({
+      host: "127.0.0.1",
+      port: 0,
+      tld: "fleet",
+      tlds: [
+        { tld: "fleet", claimsEnabled: true, authorization: fleet.scopeAuth },
+        { tld: "reef", claimsEnabled: true, authorization: reef.scopeAuth },
+      ],
+      sqlitePath: claimsDbPath,
+      rpcUrl: stack.rpcUrl,
+      source: stack.source,
+      expectedSourceSha256: stack.expectedSourceSha256,
+      maxSourceAgeSeconds: 900,
+      authorization: fleet.scopeAuth,
+      timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
+      gas,
+      auth: {
+        audience: memberAudience,
+        maxTokenLifetimeSeconds: 300,
+        clockSkewSeconds: 30,
+        issuers: [{ issuer: issuerName, communityId: COMMUNITY_ID, publicKeyPem: issuerPubPem, keyId: "k1" }],
+      },
+      suggestMaxAttempts: 6,
+    });
 
     const startServer = async (): Promise<RunningClaimServer> =>
       startPirateNameClaimServer({
-        config: {
-          host: "127.0.0.1",
-          port: 0,
-          tld: "fleet",
-          tlds: [
-            { tld: "fleet", claimsEnabled: true, authorization: fleet.scopeAuth },
-            { tld: "reef", claimsEnabled: true, authorization: reef.scopeAuth },
-          ],
-          sqlitePath: claimsDbPath,
-          rpcUrl: stack.rpcUrl,
-          source: stack.source,
-          expectedSourceSha256: stack.expectedSourceSha256,
-          maxSourceAgeSeconds: 900,
-          authorization: fleet.scopeAuth,
-          timing: { signingMarginSeconds: 30, inclusionMarginSeconds: 30 },
-          gas,
-          auth: {
-            audience: memberAudience,
-            maxTokenLifetimeSeconds: 300,
-            clockSkewSeconds: 30,
-            issuers: [{ issuer: issuerName, communityId: COMMUNITY_ID, publicKeyPem: issuerPubPem, keyId: "k1" }],
-          },
-          suggestMaxAttempts: 6,
-        },
+        config: baseServerConfig(),
         proofsByTld: {
           fleet: makeProofs(fleet.authHash, fleet.scopeAuth.evidenceHash),
           reef: makeProofs(reef.authHash, reef.scopeAuth.evidenceHash),
@@ -177,24 +180,30 @@ test(
           trustedOrigin: firstSong.origin,
           readPricingState: () => "paid",
           recheckAuthorization: async (actor, request): Promise<OperatorClaimsAuthResult> => {
-            await onServerOperatorRecheck?.(actor.rawActorId, new URL(request.url).pathname, request.method);
             const liveRole = liveOperatorRoles.get(actor.rawActorId);
-            if (!liveRole) return { status: "forbidden" };
-            if (liveRole.role === "community_admin") {
-              return {
-                status: "authenticated",
-                actorId: actor.actorId,
-                role: "community_admin",
-                csrfVerified: actor.csrfVerified,
-              };
-            }
-            return {
-              status: "authenticated",
-              actorId: actor.actorId,
-              role: "tld_delegate",
-              delegatedTlds: liveRole.delegatedTlds,
-              csrfVerified: actor.csrfVerified,
-            };
+            const result: OperatorClaimsAuthResult = !liveRole
+              ? { status: "forbidden" }
+              : liveRole.role === "community_admin"
+                ? {
+                    status: "authenticated",
+                    actorId: actor.actorId,
+                    role: "community_admin",
+                    csrfVerified: actor.csrfVerified,
+                  }
+                : {
+                    status: "authenticated",
+                    actorId: actor.actorId,
+                    role: "tld_delegate",
+                    delegatedTlds: liveRole.delegatedTlds,
+                    csrfVerified: actor.csrfVerified,
+                  };
+            await onAfterServerOperatorRecheck?.(
+              actor.rawActorId,
+              new URL(request.url).pathname,
+              request.method,
+              result,
+            );
+            return result;
           },
         },
         nowMs: () => clockMs,
@@ -581,11 +590,12 @@ test(
 
       const queueHeld = deferred<void>();
       const releaseQueue = deferred<void>();
-      const fleetQueued = deferred<void>();
+      const fleetEnteredQueue = deferred<void>();
       let reefPostRechecks = 0;
       let fleetPostRechecks = 0;
+      const fleetRecheckOutcomes: OperatorClaimsAuthResult["status"][] = [];
 
-      onServerOperatorRecheck = async (_actorId, path, method) => {
+      onAfterServerOperatorRecheck = async (_actorId, path, method, result) => {
         if (method !== "POST") return;
         if (path === "/api/pirate-names/operator/tlds/reef/claims-enabled") {
           reefPostRechecks += 1;
@@ -596,9 +606,12 @@ test(
           }
         } else if (path === "/api/pirate-names/operator/tlds/fleet/claims-enabled") {
           fleetPostRechecks += 1;
-          // 2nd call: pre-queue recheck right before entering the serialized TLD write queue.
+          fleetRecheckOutcomes.push(result.status);
+          // 2nd call: pre-queue recheck already resolved as `authenticated`; wait one turn so Request B
+          // returns from lookup #2, calls `claimWriter.setClaimsEnabled`, and parks in `enqueueTldWrite`.
           if (fleetPostRechecks === 2) {
-            fleetQueued.resolve();
+            assert.equal(result.status, "authenticated");
+            setImmediate(() => fleetEnteredQueue.resolve());
           }
         }
       };
@@ -612,25 +625,28 @@ test(
         });
         await queueHeld.promise;
 
-        // Request B (re-open `fleet`) passes edge auth + initial server auth + pre-queue recheck,
-        // then waits behind Request A in the sole serialized TLD write queue.
+        // Request B (re-open `fleet`) passes edge auth + lookup #1 + lookup #2 (`authenticated`),
+        // then enters `claimWriter.setClaimsEnabled` and waits behind Request A in `enqueueTldWrite`.
         const reqB = callProxy("/api/pirate-names/operator/tlds/fleet/claims-enabled", {
           method: "POST",
           session: admin,
           body: { claimsEnabled: true, reviewedVersion: fleetRowBefore.updatedAtMs },
         });
-        await fleetQueued.promise;
+        await fleetEnteredQueue.promise;
 
-        // Revoke admin permission in the live permission store while Request B is queued!
+        // Revoke admin permission in the live permission store AFTER Request B is queued!
         liveOperatorRoles.delete(admin.accountId);
 
-        // Release Request A so Request B dequeues and enters `beforeCommit` right before `BEGIN IMMEDIATE`.
+        // Release Request A so Request B dequeues and enters `beforeCommit` (lookup #3) right before `BEGIN IMMEDIATE`.
         releaseQueue.resolve();
 
         const [resA, resB] = await Promise.all([reqA, reqB]);
         assert.equal(resA.status, 200, JSON.stringify(resA.data));
         assert.equal(resB.status, 403, JSON.stringify(resB.data));
         assert.equal(resB.data.error, "forbidden");
+        // Verify lookup #1 and #2 passed (`authenticated`), and lookup #3 inside `beforeCommit` caught the revocation!
+        assert.equal(fleetPostRechecks, 3);
+        assert.deepEqual(fleetRecheckOutcomes, ["authenticated", "authenticated", "forbidden"]);
 
         // Verify `fleet` stayed closed in SQLite, has ZERO new audit rows, and live cache is unchanged.
         const fleetRowAfter = readTldRow("fleet");
@@ -644,8 +660,100 @@ test(
         assert.equal(tldsAfter.status, 200);
         assert.equal(tldsAfter.data.tlds.find((x: { tld: string }) => x.tld === "fleet")?.claimsEnabled, false);
       } finally {
-        onServerOperatorRecheck = undefined;
+        onAfterServerOperatorRecheck = undefined;
       }
+    });
+
+    // 5. Startup fail-closed guards, canonical `retireTld`, and `addTld` publish-after-persist.
+    await t.test("startup fail-closed guards, canonical retireTld, and failed addTld does not leak to live cache", async () => {
+      // (a) Startup fails closed if `operatorClaims` omits `recheckAuthorization`.
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            config: baseServerConfig(),
+            proofsByTld: {
+              fleet: makeProofs(fleet.authHash, fleet.scopeAuth.evidenceHash),
+              reef: makeProofs(reef.authHash, reef.scopeAuth.evidenceHash),
+            },
+            signGrant: async (td) => stack.accounts.grantSigner.signTypedData(td as never),
+            submitterAddress: stack.accounts.submitter.address,
+            signSubmitterTx: async (tx) =>
+              (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+            operatorClaims: {
+              trustedOrigin: firstSong.origin,
+            } as never,
+            startIndexerOnLaunch: false,
+          }),
+        /recheckAuthorization is required/,
+      );
+
+      // (a2) Startup fails closed if `operatorClaims` is combined with an injected `options.db`.
+      const injectedMem = openClaimsSqliteD1(":memory:");
+      t.after(() => injectedMem.close());
+      await assert.rejects(
+        () =>
+          startPirateNameClaimServer({
+            config: baseServerConfig(),
+            db: injectedMem.db,
+            proofsByTld: {
+              fleet: makeProofs(fleet.authHash, fleet.scopeAuth.evidenceHash),
+              reef: makeProofs(reef.authHash, reef.scopeAuth.evidenceHash),
+            },
+            signGrant: async (td) => stack.accounts.grantSigner.signTypedData(td as never),
+            submitterAddress: stack.accounts.submitter.address,
+            signSubmitterTx: async (tx) =>
+              (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+            operatorClaims: {
+              trustedOrigin: firstSong.origin,
+              recheckAuthorization: () => ({ status: "forbidden" }),
+            },
+            startIndexerOnLaunch: false,
+          }),
+        /cannot be combined with an injected db/,
+      );
+
+      // (b) `retireTld("reef.")` canonicalizes via `parseTldLabel` and removes `"reef"` from live `listTlds()`.
+      assert.ok(claimServer.listTlds().some((x) => x.tld === "reef"));
+      await claimServer.retireTld("reef.");
+      assert.equal(claimServer.listTlds().some((x) => x.tld === "reef"), false);
+      assert.equal(claimServer.services.has("reef"), false);
+
+      // (c) A failed `addTld` persistence does not leak the new TLD into live `listTlds()` or `services`.
+      const failDb = openClaimsSqliteD1(":memory:");
+      t.after(() => failDb.close());
+      let failTldUpsert = false;
+      const wrappedDb = {
+        prepare(sql: string) {
+          if (failTldUpsert && sql.includes("INSERT INTO pirate_v4_tlds")) {
+            throw new Error("simulated_db_write_failure");
+          }
+          return failDb.db.prepare(sql);
+        },
+        batch: failDb.db.batch.bind(failDb.db),
+        exec: failDb.db.exec.bind(failDb.db),
+      } as typeof failDb.db;
+      const isolatedServer = await startPirateNameClaimServer({
+        config: { ...baseServerConfig(), sqlitePath: undefined, tlds: [{ tld: "fleet", claimsEnabled: true, authorization: fleet.scopeAuth }] },
+        db: wrappedDb,
+        proofsByTld: { fleet: makeProofs(fleet.authHash, fleet.scopeAuth.evidenceHash) },
+        signGrant: async (td) => stack.accounts.grantSigner.signTypedData(td as never),
+        submitterAddress: stack.accounts.submitter.address,
+        signSubmitterTx: async (tx) =>
+          (await stack.accounts.submitter.signTransaction(tx)) as TransactionSerializedEIP1559,
+        startIndexerOnLaunch: false,
+      });
+      t.after(() => isolatedServer.close());
+      failTldUpsert = true;
+      await assert.rejects(
+        () =>
+          isolatedServer.addTld(
+            { tld: "reef", claimsEnabled: true, authorization: reef.scopeAuth },
+            { proofs: makeProofs(reef.authHash, reef.scopeAuth.evidenceHash) },
+          ),
+        /simulated_db_write_failure/,
+      );
+      assert.equal(isolatedServer.listTlds().some((x) => x.tld === "reef"), false);
+      assert.equal(isolatedServer.services.has("reef"), false);
     });
   },
 );

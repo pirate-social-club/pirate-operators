@@ -20,6 +20,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { HsdRpcClient } from "../packages/community-names/hns-regtest-dns.ts";
 import { createHsdIssuanceScopeProofPort } from "../packages/community-names/hns-binding.ts";
+import { parseTldLabel } from "../packages/community-names/name-label.ts";
 import type { ScopeAuthorizationV4, SharedV4Timing, V4ScopeProofPort } from "../packages/community-names/v4-claims.ts";
 import {
   isCanonicalSharedLabel,
@@ -762,8 +763,8 @@ export interface PirateOperatorClaimsServerOptions {
   auth?: OperatorAuthConfig;
   /** Optional custom operator authenticator (defaults to `createEd25519OperatorTokenVerifier`). */
   authenticate?: (request: Request) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
-  /** Live permission recheck callback invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
-  recheckAuthorization?: (
+  /** Required live permission recheck callback invoked before entering the serialized queue AND right before `BEGIN IMMEDIATE` inside `beforeCommit`. */
+  recheckAuthorization: (
     actor: VerifiedOperatorActor,
     request: Request,
   ) => Promise<OperatorClaimsAuthResult> | OperatorClaimsAuthResult;
@@ -876,6 +877,7 @@ export interface RunningClaimServer {
   services: ReadonlyMap<string, PirateNameClaimService>;
   claimWriter: SerializedClaimsWriterPort;
   listTlds: () => PirateTldSummaryView[];
+  /** Internal/test-only compatibility helper that updates `claims_enabled` without an operator audit row; production toggles must go through `operatorClaimsApi` / `claimWriter`. */
   setClaimsEnabled: (tld: string, enabled: boolean) => Promise<void>;
   retireTld: (tld: string) => Promise<void>;
   syncHoldingsIndex: (overrides?: {
@@ -894,6 +896,19 @@ export interface RunningClaimServer {
 
 export async function startPirateNameClaimServer(options: StartClaimServerOptions): Promise<RunningClaimServer> {
   const config = parseClaimServerConfig(options.config);
+  if (options.operatorClaims) {
+    if (options.db) {
+      throw new Error(
+        "invalid_config: operatorClaims cannot be combined with an injected db; use a server-owned file-backed sqlitePath",
+      );
+    }
+    if (!config.sqlitePath || config.sqlitePath === ":memory:") {
+      throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+    }
+    if (typeof options.operatorClaims.recheckAuthorization !== "function") {
+      throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+    }
+  }
   const ownedSqlite = options.db ? null : openClaimsSqliteD1(config.sqlitePath ?? "");
   const db = options.db ?? ownedSqlite!.db;
   try {
@@ -956,12 +971,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     const tldEntries: PirateTldRouteEntry[] = [];
     const servicesMap = new Map<string, PirateNameClaimService>();
 
-    const registerTldEntry = (
+    const buildTldEntry = (
       entryCfg: PirateClaimServerTldConfig,
       overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
-    ): PirateNameClaimService => {
-      const normalizedTld = entryCfg.tld.trim().toLowerCase();
-      if (!isCanonicalTldLabel(normalizedTld)) {
+    ): { entry: PirateTldRouteEntry; service: PirateNameClaimService } => {
+      const normalizedTld = parseTldLabel(entryCfg.tld);
+      if (!normalizedTld) {
         throw new Error(`invalid_config: invalid tld ${entryCfg.tld}`);
       }
       requireNonzeroBytes32(entryCfg.authorization.communityId, "invalid_config");
@@ -971,7 +986,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           `authorization.communityId for .${normalizedTld} does not match this server's communityId`,
         );
       }
-      if (servicesMap.has(normalizedTld)) {
+      if (servicesMap.has(normalizedTld) || tldEntries.some((e) => e.tld === normalizedTld)) {
         throw new Error(`invalid_config: duplicate tld ${normalizedTld}`);
       }
       const hsdForTld = entryCfg.hsd ?? config.hsd;
@@ -1009,16 +1024,28 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         },
       });
       const order = overrides?.sortOrder ?? tldEntries.length;
-      tldEntries.push({
-        tld: normalizedTld,
+      return {
+        entry: {
+          tld: normalizedTld,
+          service: svc,
+          claimsEnabled: entryCfg.claimsEnabled ?? true,
+          order,
+        },
         service: svc,
-        claimsEnabled: entryCfg.claimsEnabled ?? true,
-        order,
-      });
-      tldEntries.sort((a, b) => a.order - b.order || a.tld.localeCompare(b.tld));
-      servicesMap.set(normalizedTld, svc);
-      return svc;
+      };
     };
+
+    const publishTldEntry = (built: { entry: PirateTldRouteEntry; service: PirateNameClaimService }): PirateNameClaimService => {
+      tldEntries.push(built.entry);
+      tldEntries.sort((a, b) => a.order - b.order || a.tld.localeCompare(b.tld));
+      servicesMap.set(built.entry.tld, built.service);
+      return built.service;
+    };
+
+    const registerTldEntry = (
+      entryCfg: PirateClaimServerTldConfig,
+      overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions>; sortOrder?: number },
+    ): PirateNameClaimService => publishTldEntry(buildTldEntry(entryCfg, overrides));
 
     const initialTldConfigs: PirateClaimServerTldConfig[] =
       config.tlds && config.tlds.length > 0
@@ -1401,11 +1428,13 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     };
 
     const fileBackedClaimsDbPath =
-      config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
+      !options.db && config.sqlitePath && config.sqlitePath !== ":memory:" ? config.sqlitePath : null;
     const claimWriter: SerializedClaimsWriterPort = {
       async setClaimsEnabled(input) {
         if (!fileBackedClaimsDbPath) {
-          throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+          throw new Error(
+            "invalid_config: claimWriter requires a server-owned file-backed sqlitePath (cannot be used with injected db)",
+          );
         }
         return enqueueTldWrite(async () => {
           const result = await writeClaimsEnabledWithAudit(
@@ -1425,9 +1454,12 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
     let operatorClaimsHandler: ((request: Request) => Promise<Response | null>) | undefined;
     if (options.operatorClaims) {
       if (!fileBackedClaimsDbPath) {
-        throw new Error("invalid_config: operatorClaims requires a file-backed sqlitePath");
+        throw new Error("invalid_config: operatorClaims requires a server-owned file-backed sqlitePath");
       }
       const opOpts = options.operatorClaims;
+      if (typeof opOpts.recheckAuthorization !== "function") {
+        throw new Error("invalid_config: operatorClaims.recheckAuthorization is required");
+      }
       const resolvedOperatorAuth =
         opOpts.auth ??
         config.operatorAuth ??
@@ -1449,34 +1481,41 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
           throw new Error("invalid_config: operatorAuth.audience must be distinct from auth.audience");
         }
       }
+      const nowSec = () => Math.floor((options.nowMs?.() ?? Date.now()) / 1000);
       const baseOperatorAuth =
         opOpts.authenticate ??
         createEd25519OperatorTokenVerifier(
           resolvedOperatorAuth!,
           config.authorization.communityId,
-          () => Math.floor((options.nowMs?.() ?? Date.now()) / 1000),
+          nowSec,
         );
       const operatorAuthCheck = async (request: Request): Promise<OperatorClaimsAuthResult> => {
         const verified = await baseOperatorAuth(request);
         if (verified.status !== "authenticated") return verified;
-        if (opOpts.recheckAuthorization) {
-          const actor: VerifiedOperatorActor =
-            "rawActorId" in verified
-              ? (verified as VerifiedOperatorActor)
-              : {
-                  status: "authenticated",
-                  actorId: verified.actorId,
-                  rawActorId: verified.actorId,
-                  issuer: "",
-                  role: verified.role,
-                  ...(verified.delegatedTlds ? { delegatedTlds: verified.delegatedTlds } : {}),
-                  csrfVerified: verified.csrfVerified === true,
-                  method: request.method.toUpperCase() as "GET" | "POST" | "PUT" | "DELETE",
-                  path: new URL(request.url).pathname,
-                };
-          return opOpts.recheckAuthorization(actor, request);
+        const actor: VerifiedOperatorActor =
+          "rawActorId" in verified
+            ? (verified as VerifiedOperatorActor)
+            : {
+                status: "authenticated",
+                actorId: verified.actorId,
+                rawActorId: verified.actorId,
+                issuer: "",
+                role: verified.role,
+                ...(verified.delegatedTlds ? { delegatedTlds: verified.delegatedTlds } : {}),
+                csrfVerified: verified.csrfVerified === true,
+                method: request.method.toUpperCase() as "GET" | "POST" | "PUT" | "DELETE",
+                path: new URL(request.url).pathname,
+                iat: nowSec(),
+                exp: nowSec() + 60,
+              };
+        const rechecked = await opOpts.recheckAuthorization(actor, request);
+        if (rechecked.status !== "authenticated") return rechecked;
+        // Re-verify token expiry after the async live permission recheck returns so a token
+        // that expired while queued or during a slow recheck fails closed before BEGIN IMMEDIATE.
+        if ("exp" in verified && typeof verified.exp === "number" && nowSec() >= verified.exp) {
+          return { status: "unauthenticated" };
         }
-        return verified;
+        return rechecked;
       };
       const operatorSourceOptions = opOpts.sourceOptions ?? defaultSourceOptions;
       operatorClaimsHandler = async (request: Request) =>
@@ -1698,7 +1737,8 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       },
       async retireTld(targetTld: string) {
         return enqueueTldWrite(async () => {
-          const normalized = targetTld.trim().toLowerCase();
+          const normalized = parseTldLabel(targetTld);
+          if (!normalized) throw new Error(`invalid_tld: ${targetTld}`);
           await retireStoredTld(db, normalized, options.nowMs?.() ?? Date.now());
           const idx = tldEntries.findIndex((e) => e.tld === normalized);
           if (idx >= 0) tldEntries.splice(idx, 1);
@@ -1719,25 +1759,19 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         overrides?: { proofs?: V4ScopeProofPort; sourceOptions?: () => Promise<SharedV4SourceOptions> },
       ) {
         return enqueueTldWrite(async () => {
-          requireNonzeroBytes32(tldConfig.authorization.communityId, "invalid_config");
-          if (tldConfig.authorization.communityId.toLowerCase() !== config.authorization.communityId.toLowerCase()) {
-            throw new V4RegistryError(
-              "indexer_scope_mismatch",
-              `authorization.communityId for .${tldConfig.tld} does not match this server's communityId`,
-            );
-          }
           const nextOrder = tldEntries.length > 0 ? Math.max(...tldEntries.map((e) => e.order)) + 1 : 0;
-          const svc = registerTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
+          const built = buildTldEntry(tldConfig, { ...overrides, sortOrder: nextOrder });
           await upsertStoredTld(db, {
-            tld: tldConfig.tld,
+            tld: built.entry.tld,
             sortOrder: nextOrder,
-            claimsEnabled: tldConfig.claimsEnabled ?? true,
+            claimsEnabled: built.entry.claimsEnabled,
             retired: false,
             authorizationJson: serializeAuthForStore(tldConfig.authorization),
             specialRulesJson: tldConfig.specialNameRules ? JSON.stringify(tldConfig.specialNameRules) : null,
             nowMs: options.nowMs?.() ?? Date.now(),
           });
-          return svc;
+          publishTldEntry(built);
+          return built.service;
         });
       },
       close,

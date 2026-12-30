@@ -54,6 +54,8 @@ export interface VerifiedOperatorActor {
   csrfVerified: boolean;
   method: OperatorAuthMethod;
   path: string;
+  iat: number;
+  exp: number;
 }
 
 export type VerifiedOperatorAuthResult =
@@ -371,6 +373,8 @@ export function createEd25519OperatorTokenVerifier(
       csrfVerified: parsedPayload.csrfVerified,
       method: parsedPayload.method as OperatorAuthMethod,
       path: parsedPayload.path,
+      iat: parsedPayload.iat,
+      exp: parsedPayload.exp,
     };
   };
 }
