@@ -20,6 +20,13 @@ const offer = {
 };
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
+
+function pendingResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const requests: URL[] = [];
 let dispose: () => void;
 let restore: (() => void) | undefined;
@@ -67,7 +74,7 @@ function search(label: string) {
 }
 
 test("an empty page continues in sequence, keeps other suffixes and distinguishes partial results", async () => {
-  const first = Promise.withResolvers<Response>();
+  const first = pendingResponse();
   mount(url => {
     if (requests.length === 1) return first.promise;
     if (url.searchParams.get("tld") === "reef") return json({ ...page, ...reef, paymentTokenDecimals: 6,
@@ -137,7 +144,7 @@ test.each([false, true])("keyboard form opens read-only exact emoji terms with a
 });
 
 test("a changed list price needs a fresh review, and a failed refresh clears every prior amount", async () => {
-  const retry = Promise.withResolvers<Response>();
+  const retry = pendingResponse();
   mount(url => url.pathname.endsWith("listings") ? json({ ...page, items: [{ ...wave, firstYearPrice: "123" }] })
     : requests.length < 4 ? json(offer) : retry.promise);
   await wait("🌊️.fleet");
@@ -176,8 +183,8 @@ test("a shorter authority deadline removes a visible balance even without anothe
 });
 
 test("member, enrollment and wallet changes dispose outstanding requests and clear current terms", async () => {
-  const late = Promise.withResolvers<Response>();
-  const old = Promise.withResolvers<Response>();
+  const late = pendingResponse();
+  const old = pendingResponse();
   const setScope = mount(url => {
     if (requests.length === 1) return late.promise;
     if (url.pathname.endsWith("listings")) return json(page);
@@ -204,7 +211,7 @@ test("member, enrollment and wallet changes dispose outstanding requests and cle
 });
 
 test("selecting a second suffix and changing years ignores a late one-year read", async () => {
-  const old = Promise.withResolvers<Response>();
+  const old = pendingResponse();
   const quote = { ...offer, ...reef, label: "x", shownName: "x.reef", paymentTokenDecimals: 6,
     firstYearPrice: "3000000", annualRenewalPrice: "250000", balance: "5000000" };
   mount(url => {

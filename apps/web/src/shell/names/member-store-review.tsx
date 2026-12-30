@@ -79,7 +79,7 @@ export function MemberStoreReview(props: { target: Selection; wallet: string; ba
   return (
     <NamesPage title={t("review")} onBack={props.back}>
       <div class="flex flex-col gap-2">
-        <h2 ref={heading} tabIndex={-1} class="break-all text-2xl font-semibold"><bdi dir="ltr">{name()}</bdi></h2>
+        <h2 ref={heading} tabindex={-1} class="break-all text-2xl font-semibold"><bdi dir="ltr">{name()}</bdi></h2>
         <p class="text-sm text-muted-foreground">{t("reviewOnly")}</p>
       </div>
       <label class="flex items-center justify-between gap-3">
