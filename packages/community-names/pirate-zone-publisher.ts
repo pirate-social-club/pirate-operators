@@ -502,24 +502,24 @@ export async function projectV4ClaimsForZone(options: {
     );
   };
 
-  // The full scan establishes custom DNS and orphan coverage. It must not re-enable
-  // profile hosting for a label missing from the restored index. Only a verified
-  // issuance after the cursor can extend that index on the canonical branch.
-  const hostingLabels = options.requireFullZone && options.indexedLabels
-    ? new Set(options.indexedLabels.map((label) => label.toLowerCase()))
-    : undefined;
-  if (
-    hostingLabels && options.indexedDeltaFromBlock !== undefined &&
-    options.indexedDeltaFromBlock <= resolved.block.number &&
-    resolved.activeEntries.some((entry) => !hostingLabels.has(entry.label))
-  ) {
-    const delta = await resolveSharedNamesV4(
-      options.sourceOptions,
-      { tld: options.tld, ...indexed, indexedLabels: [], enumerateFromChain: true, dnsTypes: [] },
-      options.proofs,
-    );
-    requireSameBlock(delta);
-    for (const label of delta.coveredLabels) hostingLabels.add(label);
+  // A cursor ahead of the safe head or on another branch cannot restrict
+  // hosting. Keep the full scan's canonical discovery in those cases.
+  let hostingLabels: Set<string> | undefined;
+  const { indexedLabels, indexedCursorBlock: cursor, indexedCursorBlockHash: hash } = indexed;
+  if (options.requireFullZone && indexedLabels && cursor !== undefined && hash) {
+    if (cursor === resolved.block.number && hash.toLowerCase() === resolved.block.hash.toLowerCase()) {
+      hostingLabels = new Set(indexedLabels.map((label) => label.toLowerCase()));
+    } else if (cursor < resolved.block.number) {
+      // The resolver verifies the historical hash before using the index and
+      // its issuance delta, falling back to canonical discovery on mismatch.
+      const discovery = await resolveSharedNamesV4(
+        options.sourceOptions,
+        { tld: options.tld, ...indexed, indexedDeltaFromBlock: cursor + 1n, enumerateFromChain: true, dnsTypes: [], coinTypes: [] },
+        options.proofs,
+      );
+      requireSameBlock(discovery);
+      hostingLabels = new Set(discovery.coveredLabels);
+    }
   }
 
   const coveredSet = new Set(resolved.coveredLabels);
