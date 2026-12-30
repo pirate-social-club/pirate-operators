@@ -5,13 +5,14 @@ import { createHash } from "node:crypto";
 import { getAddress, keccak256, stringToHex, zeroAddress, type Address, type Hex } from "viem";
 import {
   encodeAllowanceCall, encodeBuyCall, encodeCancelLotCall, encodeCreateLotCall, ERC20_MIN_ABI,
-  findLotSettledBuyerAtSafe, listLotsAtSafe, LOT_STATUS, MAX_SELL_PRICE, readLotOnChain, sharedFallingAuctionV5Abi,
+  findLotSettledBuyerAtSafe, LOT_STATUS, MAX_SELL_PRICE, readLotOnChain, sharedFallingAuctionV5Abi,
   simulateAuctionCall, verifyCanonicalAuctionTx, verifyFallingAuctionContract, type UnsignedAuctionCall,
 } from "../packages/community-names/falling-auction-evidence.ts";
 import {
   MAX_PENDING_TX_HASHES, type AuctionIntentPayload, type AuctionIntentScope, type AuctionPin, type AuctionStepKind,
   type ExecutedAuctionTerms, type FallingAuctionStore, type StoredAuctionIntent,
 } from "../packages/community-names/falling-auction-store.ts";
+import { fallingAuctionPage, type FallingCursor } from "../packages/community-names/falling-auction-reads.ts";
 import { parseNameLabel, parseTldLabel } from "../packages/community-names/name-label.ts";
 import { NOT_FOR_SALE } from "../packages/community-names/tld-admission.ts";
 import { openReadOnlyClaimsDb, type StoredTldRecord } from "../packages/community-names/tld-store.ts";
@@ -247,13 +248,46 @@ export async function fallingAuctionApi(request: Request, options: FallingAuctio
       const tldParam = url.searchParams.get("tld");
       const filterTld = tldParam !== null ? parseTldLabel(tldParam) : null;
       if (tldParam !== null && !filterTld) return json({ error: "invalid_tld" }, 400);
-      const tlds = withReadOnlyTlds(options, (rows) => (filterTld ? rows.filter((r) => r.tld === filterTld) : rows));
-      const tldsByNs = new Map<Hex, string>(tlds.map((r) => [r.namespaceId.toLowerCase() as Hex, r.tld]));
+      for (const key of url.searchParams.keys()) {
+        if (!["tld", "limit", "cursor"].includes(key) || url.searchParams.getAll(key).length !== 1) {
+          return json({ error: "invalid_request" }, 400);
+        }
+      }
+      const limit = url.searchParams.get("limit") ?? "20";
+      if (!/^(?:[1-9]|1[0-9]|20)$/.test(limit)) return json({ error: "invalid_limit" }, 400);
+      const enrolled = () => withReadOnlyTlds(options, rows => filterTld ? rows.filter(r => r.tld === filterTld) : rows);
+      const tlds = enrolled();
+      const byNamespace = new Map(tlds.map(row => [row.namespaceId.toLowerCase() as Hex, row]));
+      // The checksum detects mixed pages. Authentication and enrollment are
+      // checked independently on every request, including continuations.
+      const scope = (rows: StoredTldRecord[]) => stringify([options.communityId, options.sourceOptions.expectedSourceSha256,
+        options.auctionAddress, auth.subject, auth.role, auth.wallet, filterTld, rows.map(r => [r.namespaceId, r.tld, r.enrollmentEpoch])]);
+      const context = scope(tlds);
+      const encode = ({ nextId, number, hash, timestamp }: FallingCursor) => {
+        const position = `${nextId}.${number}.${hash}.${timestamp}`;
+        return position + "." + createHash("sha256").update(context).update(position).digest("hex");
+      };
+      const param = url.searchParams.get("cursor");
+      let cursor: FallingCursor | null = null;
+      if (param !== null) {
+        const parts = /^([1-9][0-9]{0,77})\.(0|[1-9][0-9]{0,19})\.(0x[0-9a-fA-F]{64})\.(0|[1-9][0-9]{0,19})\.[0-9a-f]{64}$/.exec(param);
+        if (!parts) return json({ error: "invalid_cursor" }, 400);
+        cursor = { nextId: BigInt(parts[1]), number: BigInt(parts[2]), hash: parts[3] as Hex, timestamp: BigInt(parts[4]) };
+        if (encode(cursor) !== param) return json({ error: "auction_pin_changed" }, 409);
+      }
       const v = await verifySharedSourceV4(options.sourceOptions);
-      const { auction, paymentToken, paymentTokenDecimals } = await verifyFallingAuctionContract(v, options.auctionAddress);
-      const lots = await listLotsAtSafe(v.reader, auction, BigInt(v.source.deployment.blockNumber), tldsByNs);
-      await v.finish();
-      return json({ status: "ok", checkedBlock: v.reader.block, auction, registry: v.source.registry, paymentToken, paymentTokenDecimals, lots });
+      try {
+        const { nextId, ...page } = await fallingAuctionPage(v, options.auctionAddress, byNamespace,
+          Number(limit), cursor, options.sourceOptions.maxAgeSeconds);
+        if (scope(enrolled()) !== context) return json({ error: "auction_pin_changed" }, 409);
+        const nextCursor = nextId ? encode({ nextId, ...page.checkedBlock }) : null;
+        return json({ status: "ok", registry: v.source.registry, ...page, nextCursor });
+      } catch (error) {
+        if (error instanceof V4RegistryError && ["auction_pin_changed", "source_unconfirmed", "stale_state"].includes(error.code)) {
+          return json({ error: "auction_pin_changed" }, 409);
+        }
+        throw error;
+      }
     }
 
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405, { allow: "POST" });
