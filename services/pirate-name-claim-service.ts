@@ -95,6 +95,8 @@ export interface PirateClaimServiceConfig {
   afterBroadcast?: (txHash: Hex) => Promise<void>;
   /** Invoked when a claim first confirms `consumed` or when a claim-attached primary choice is saved. */
   onClaimConfirmedOrChoiceSaved?: () => void;
+  /** Invoked strictly outside the submitter lock when a claim hits an active pending submitter nonce reservation. */
+  onSubmitterNonceContention?: () => void;
   isWalletLinked?: (subjectId: string, wallet: Address) => Promise<boolean>;
   nowMs?: () => number;
   /** Open-list per-label special rules (e.g. `reserved` or future kinds). Any unknown rule kind fails closed as unavailable. */
@@ -544,6 +546,20 @@ async function withSubmitterLock<T>(
 }
 
 const NONCE_CONTENTION_RETRY_DELAYS_MS = [120, 250, 400, 600, 800, 1000, 1200];
+
+export interface RecoverActiveNonceClaimResult {
+  outcome: "rebroadcast" | "already_present" | "settled" | "expired" | "superseded" | "skipped" | "uncertain";
+  transactionHash?: Hex;
+  pendingNonceAfterSend?: number;
+}
+
+function isSubmitterNonceReservedError(error: unknown): boolean {
+  return (
+    error instanceof PirateClaimServiceError &&
+    error.status === 503 &&
+    error.message.includes("submitter nonce is still reserved")
+  );
+}
 
 function isRetryableNonceContentionError(error: unknown): boolean {
   if (!(error instanceof PirateClaimServiceError) || error.status !== 503) return false;
@@ -1690,11 +1706,38 @@ export class PirateNameClaimService {
 
   async #waitForReceipt(signedTx: StoredSignedTx, opts: SharedV4SourceOptions): Promise<void> {
     const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
-    const receipt = await client.waitForTransactionReceipt({ hash: signedTx.hash, pollingInterval: 500 });
-    if (receipt.status !== "success") {
-      throw new PirateClaimServiceError("service_unavailable", 503, "claimFreeName transaction reverted");
+    const deadlineMs = Date.now() + 60_000;
+    let consecutiveAbsent = 0;
+    while (Date.now() < deadlineMs) {
+      const receipt = await client
+        .request({ method: "eth_getTransactionReceipt", params: [signedTx.hash] })
+        .catch(() => undefined);
+      if (receipt && typeof receipt === "object") {
+        const status = (receipt as { status?: string }).status;
+        if (status !== "0x1") {
+          throw new PirateClaimServiceError("service_unavailable", 503, "claimFreeName transaction reverted");
+        }
+        if (this.config.afterBroadcast) await this.config.afterBroadcast(signedTx.hash);
+        return;
+      }
+      if (receipt === null) {
+        const memTx = await client
+          .request({ method: "eth_getTransactionByHash", params: [signedTx.hash] })
+          .catch(() => undefined);
+        if (memTx === null) {
+          consecutiveAbsent += 1;
+          if (consecutiveAbsent >= 2) {
+            // Transaction disappeared from the mempool unmined; stop blocking the request
+            // so caller gets an honest pending reconciliation and recovery can rebroadcast.
+            return;
+          }
+        } else {
+          consecutiveAbsent = 0;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
-    if (this.config.afterBroadcast) await this.config.afterBroadcast(signedTx.hash);
+    throw new PirateClaimServiceError("service_unavailable", 503, "timed out waiting for claimFreeName receipt");
   }
 
   async #resignForPolicyRevision(
@@ -1821,7 +1864,15 @@ export class PirateNameClaimService {
 
   /** Execute or resume a persisted original claim using ONLY its stored PreparedSharedClaimV4,
    * automatically re-signing a fresh grant if a policy revision bump invalidated an unconsumed pending grant. */
-  async #drivePersistedClaim(row: StoredClaimRow, subjectId: string, resignDepth = 0): Promise<PirateClaimView> {
+  async #drivePersistedClaim(
+    row: StoredClaimRow,
+    subjectId: string,
+    resignDepth = 0,
+    driveOptions?: {
+      triggerContentionRecovery?: boolean;
+      retryDelaysMs?: readonly number[];
+    },
+  ): Promise<PirateClaimView> {
     let activeRow = row;
     for (let hop = 0; hop < 5; hop++) {
       const child = await this.#findPolicySupersededChild(activeRow.request_id, subjectId);
@@ -1874,30 +1925,39 @@ export class PirateNameClaimService {
     }
 
     // Hold the submitter lock ONLY for nonce acquisition + sendRawTransaction so mempool-accepted
-    // transactions release the queue immediately; receipt confirmation runs outside the lock.
+    // transactions release the queue immediately; contention backoff, recovery triggers, and receipt
+    // confirmation run strictly outside the lock.
+    const retryDelays = driveOptions?.retryDelaysMs ?? NONCE_CONTENTION_RETRY_DELAYS_MS;
+    const triggerContentionRecovery = driveOptions?.triggerContentionRecovery ?? true;
+    let contentionRecoveryTriggered = false;
     const broadcastResult = await (async (): Promise<StoredSignedTx | { resigned: PirateClaimView } | null> => {
       try {
-        const acceptedTx = await withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
-          let signedTx: StoredSignedTx | null = null;
-          for (let attempt = 0; ; attempt++) {
-            try {
-              signedTx = await this.#ensureSignedTx(activeRow, prepared, grantSignature, opts);
-              break;
-            } catch (nonceErr) {
-              if (!isRetryableNonceContentionError(nonceErr) || attempt >= NONCE_CONTENTION_RETRY_DELAYS_MS.length) {
-                throw nonceErr;
-              }
-              const checkNow = await this.#currentNowSec(opts);
-              if (checkNow > prepared.submitBy || checkNow > prepared.claim.deadline) {
-                return null;
-              }
-              await new Promise((r) => setTimeout(r, NONCE_CONTENTION_RETRY_DELAYS_MS[attempt]!));
+        let acceptedTx: StoredSignedTx | null = null;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            acceptedTx = await withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
+              const signedTx = await this.#ensureSignedTx(activeRow, prepared, grantSignature, opts);
+              if (!signedTx) return null;
+              const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts);
+              return sent ? signedTx : null;
+            });
+            break;
+          } catch (nonceErr) {
+            if (triggerContentionRecovery && !contentionRecoveryTriggered && isSubmitterNonceReservedError(nonceErr)) {
+              contentionRecoveryTriggered = true;
+              this.config.onSubmitterNonceContention?.();
             }
+            if (!isRetryableNonceContentionError(nonceErr) || attempt >= retryDelays.length) {
+              throw nonceErr;
+            }
+            const checkNow = await this.#currentNowSec(opts);
+            if (checkNow > prepared.submitBy || checkNow > prepared.claim.deadline) {
+              acceptedTx = null;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, retryDelays[attempt]!));
           }
-          if (!signedTx) return null;
-          const sent = await this.#broadcastOnly(activeRow, signedTx, prepared, opts);
-          return sent ? signedTx : null;
-        });
+        }
         if (acceptedTx) {
           await this.#waitForReceipt(acceptedTx, opts);
         }
@@ -1923,6 +1983,273 @@ export class PirateNameClaimService {
       return broadcastResult.resigned;
     }
     return this.reconcileClaim(activeRow.request_id, subjectId);
+  }
+
+  /** Inspect one blocking active-nonce claim owned by THIS TLD service under the submitter lock.
+   * If and only if the active nonce is still owned by this claim, the claim is not superseded or past
+   * submitBy, stored signed bytes & terms & gas bounds validate, and BOTH receipt and mempool tx are
+   * explicitly null on RPC, rebroadcasts the identical stored signed bytes and rereads pending nonce.
+   * Never releases or replaces the nonce on uncertainty, never waits for receipts under the lock, and
+   * never nests the claim driver inside the lock. */
+  async recoverActiveNonceClaim(
+    requestId: Hex,
+    expectedNonce: number,
+    expectedTxHash: Hex,
+  ): Promise<RecoverActiveNonceClaimResult> {
+    const row = await this.#findById(requestId);
+    if (!row || row.namespace_id.toLowerCase() !== this.namespaceId.toLowerCase()) {
+      return { outcome: "skipped" };
+    }
+    let envelope: StoredPreparedEnvelope;
+    try {
+      envelope = this.#decodeEnvelope(row);
+    } catch {
+      return { outcome: "skipped" };
+    }
+    const prepared = envelope.prepared;
+    if (getAddress(prepared.submitter) !== getAddress(this.config.submitterAddress)) {
+      return { outcome: "skipped" };
+    }
+    const normalizedExpectedHash = expectedTxHash.toLowerCase();
+
+    return withSubmitterLock(prepared.source.chainId, this.config.submitterAddress, async () => {
+      const activeNonce = await this.#findActiveNonce(
+        prepared.source.chainId,
+        this.config.submitterAddress,
+        expectedNonce,
+      );
+      if (
+        !activeNonce ||
+        activeNonce.request_id !== row.request_id ||
+        activeNonce.transaction_hash.toLowerCase() !== normalizedExpectedHash
+      ) {
+        return { outcome: "skipped" };
+      }
+
+      const [slotRelease, nonceRelease, activeSlot] = await Promise.all([
+        this.config.db
+          .prepare("SELECT 1 AS found FROM pirate_v4_slot_releases WHERE request_id=? LIMIT 1")
+          .bind(row.request_id)
+          .first<{ found: number }>(),
+        this.config.db
+          .prepare("SELECT 1 AS found FROM pirate_v4_nonce_releases WHERE request_id=? LIMIT 1")
+          .bind(row.request_id)
+          .first<{ found: number }>(),
+        this.#findActiveSlot(row.label),
+      ]);
+      if (slotRelease || nonceRelease || !activeSlot || activeSlot.request_id !== row.request_id) {
+        return { outcome: "superseded", transactionHash: expectedTxHash };
+      }
+
+      let artifacts: Record<string, string>;
+      try {
+        artifacts = await this.#loadArtifacts(row.request_id);
+      } catch {
+        return { outcome: "skipped" };
+      }
+      if (!artifacts.grant || !artifacts.transaction) {
+        return { outcome: "skipped" };
+      }
+
+      let grantSignature: Hex;
+      let savedTx: StoredSignedTx;
+      let validatedTx: StoredSignedTx;
+      try {
+        grantSignature = (JSON.parse(artifacts.grant) as { grantSignature: Hex }).grantSignature;
+        const typedData = claimTypedDataV4(sharedRegistryV4Abi, prepared.source, prepared.claim);
+        const recoveredGrantSigner = await recoverTypedDataAddress({ ...typedData, signature: grantSignature });
+        if (
+          getAddress(recoveredGrantSigner) !== getAddress(prepared.grantSigner) ||
+          getAddress(prepared.grantSigner) === getAddress(this.config.submitterAddress)
+        ) {
+          return { outcome: "skipped" };
+        }
+        savedTx = JSON.parse(artifacts.transaction) as StoredSignedTx;
+        if (
+          savedTx.nonce !== expectedNonce ||
+          savedTx.hash.toLowerCase() !== normalizedExpectedHash ||
+          keccak256(savedTx.raw).toLowerCase() !== normalizedExpectedHash
+        ) {
+          return { outcome: "skipped" };
+        }
+        validatedTx = await this.#validateSignedTxBytes(
+          savedTx.raw,
+          prepared,
+          grantSignature,
+          savedTx.nonce,
+          BigInt(row.max_gas_wei),
+        );
+        if (validatedTx.hash.toLowerCase() !== normalizedExpectedHash) {
+          return { outcome: "skipped" };
+        }
+      } catch {
+        return { outcome: "skipped" };
+      }
+
+      let opts: SharedV4SourceOptions;
+      try {
+        opts = await this.config.sourceOptions();
+      } catch (err) {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+
+      let rec: Awaited<ReturnType<typeof reconcileSharedClaimV4>>;
+      try {
+        rec = await reconcileSharedClaimV4(opts, {
+          selectionSha256: envelope.selectionSha256,
+          prepared,
+          signed: validatedTx,
+        });
+      } catch (err) {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+      if (rec.state === "consumed") {
+        return { outcome: "settled", transactionHash: validatedTx.hash };
+      }
+      if (rec.state === "expired-unconsumed") {
+        return { outcome: "expired", transactionHash: validatedTx.hash };
+      }
+
+      const nowSec = await this.#currentNowSec(opts);
+      if (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline) {
+        return { outcome: "expired", transactionHash: validatedTx.hash };
+      }
+
+      if (this.#checkSpecialNameRule(row.label)) {
+        return { outcome: "skipped", transactionHash: validatedTx.hash };
+      }
+
+      const accepted = envelopeAcceptedTerms(envelope);
+      let quoted: Awaited<ReturnType<typeof quoteScopeClaim>>;
+      try {
+        quoted = await quoteScopeClaim(
+          opts,
+          { tld: this.config.tld, label: row.label, authorization: this.config.authorization },
+          this.config.proofs,
+        );
+      } catch (err) {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+      const q = quoted.snapshot.quote;
+      if (
+        (q.status !== 0 && q.status !== 3) ||
+        q.generation !== prepared.claim.generation ||
+        q.policyRevision !== prepared.claim.policyRevision ||
+        q.authorityRevision !== prepared.claim.authorityRevision ||
+        q.scopeRevision !== prepared.claim.scopeRevision ||
+        q.scopeAuthorizationHash.toLowerCase() !== prepared.claim.scopeAuthorizationHash.toLowerCase() ||
+        !q.issuanceEnabled ||
+        q.initialPrice !== 0n ||
+        (q.reservedFor !== "0x0000000000000000000000000000000000000000" &&
+          getAddress(q.reservedFor) !== getAddress(row.recipient)) ||
+        getAddress(q.renewalToken) !== accepted.acceptedRenewalToken ||
+        q.annualRenewalPrice > accepted.acceptedMaxAnnualRenewalPrice ||
+        Number(q.royaltyBps) > accepted.acceptedMaxRoyaltyBps ||
+        Number(prepared.royaltyBps) > accepted.acceptedMaxRoyaltyBps
+      ) {
+        return { outcome: "skipped", transactionHash: validatedTx.hash };
+      }
+
+      const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
+      let txReceipt: unknown;
+      let txMempool: unknown;
+      try {
+        txReceipt = await client.request({
+          method: "eth_getTransactionReceipt",
+          params: [validatedTx.hash],
+        });
+        txMempool = await client.request({
+          method: "eth_getTransactionByHash",
+          params: [validatedTx.hash],
+        });
+      } catch {
+        // Never release or replace the nonce on RPC or state uncertainty.
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+      if (txReceipt !== null || txMempool !== null) {
+        return { outcome: "already_present", transactionHash: validatedTx.hash };
+      }
+
+      const beforeSendNow = await this.#currentNowSec(opts);
+      if (beforeSendNow >= prepared.submitBy || beforeSendNow >= prepared.claim.deadline) {
+        return { outcome: "expired", transactionHash: validatedTx.hash };
+      }
+
+      let sentHash: Hex;
+      try {
+        sentHash = await client.sendRawTransaction({ serializedTransaction: validatedTx.raw });
+      } catch {
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+      if (sentHash.toLowerCase() !== validatedTx.hash.toLowerCase()) {
+        return { outcome: "uncertain", transactionHash: validatedTx.hash };
+      }
+      const pendingNonceAfterSend = await client
+        .getTransactionCount({ address: this.config.submitterAddress, blockTag: "pending" })
+        .catch(() => undefined);
+      return {
+        outcome: "rebroadcast",
+        transactionHash: validatedTx.hash,
+        ...(pendingNonceAfterSend !== undefined ? { pendingNonceAfterSend } : {}),
+      };
+    });
+  }
+
+  /** Wait for a rebroadcasted transaction's receipt and reconcile strictly OUTSIDE the submitter lock. */
+  async waitAndReconcileRecoveredClaim(
+    requestId: Hex,
+    txHash: Hex,
+    timeoutMs = 10_000,
+  ): Promise<PirateClaimView | null> {
+    const row = await this.#findById(requestId);
+    if (!row || row.namespace_id.toLowerCase() !== this.namespaceId.toLowerCase()) {
+      return null;
+    }
+    const opts = await this.config.sourceOptions();
+    const client = createPublicClient({ transport: http(opts.rpcUrl, { retryCount: 0 }) });
+    try {
+      const receipt = await client.waitForTransactionReceipt({
+        hash: txHash,
+        pollingInterval: 250,
+        timeout: timeoutMs,
+      });
+      if (receipt.status === "success" && this.config.afterBroadcast) {
+        await this.config.afterBroadcast(txHash);
+      }
+    } catch {
+      // Timed out or transiently unreadable: still reconcile honestly below.
+    }
+    return this.reconcileClaim(requestId);
+  }
+
+  /** Resume a waiting unsigned pending claim owned by THIS TLD service strictly OUTSIDE the submitter lock,
+   * reusing its existing request and gas budget without creating duplicate claims or grants. */
+  async resumePendingUnsignedClaim(requestId: Hex): Promise<PirateClaimView | null> {
+    const row = await this.#findById(requestId);
+    if (!row || row.namespace_id.toLowerCase() !== this.namespaceId.toLowerCase()) {
+      return null;
+    }
+    const [slotRelease, activeSlot, artifacts] = await Promise.all([
+      this.config.db
+        .prepare("SELECT 1 AS found FROM pirate_v4_slot_releases WHERE request_id=? LIMIT 1")
+        .bind(row.request_id)
+        .first<{ found: number }>(),
+      this.#findActiveSlot(row.label),
+      this.#loadArtifacts(row.request_id),
+    ]);
+    if (slotRelease || !activeSlot || activeSlot.request_id !== row.request_id) {
+      return null;
+    }
+    if (artifacts.transaction) {
+      return null;
+    }
+    return this.#drivePersistedClaim(row, row.subject_id, 0, {
+      triggerContentionRecovery: false,
+      retryDelaysMs: [150, 300],
+    });
   }
 
   async claimFreeName(

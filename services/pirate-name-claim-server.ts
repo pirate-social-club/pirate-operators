@@ -1144,6 +1144,14 @@ function parseStoredAuth(json: string): ScopeAuthorizationV4 {
   };
 }
 
+export interface PendingClaimRecoverySummary {
+  rebroadcastCount: number;
+  settledCount: number;
+  resumedCount: number;
+  skippedCount: number;
+  uncertainCount: number;
+}
+
 export interface RunningClaimServer {
   server: Server;
   host: string;
@@ -1162,6 +1170,7 @@ export interface RunningClaimServer {
     maxReorgReplayChunks?: number;
   }) => Promise<SyncHoldingsIndexResult>;
   reconcilePendingPrimaryChoices: () => Promise<number>;
+  recoverPendingClaims: () => Promise<PendingClaimRecoverySummary>;
   reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) => Promise<boolean>;
   addTld: (
     tldConfig: PirateClaimServerTldConfig,
@@ -1449,6 +1458,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         ...(options.afterBroadcast ? { afterBroadcast: options.afterBroadcast } : {}),
         onClaimConfirmedOrChoiceSaved: () => {
           triggerHoldingsSync(true);
+        },
+        onSubmitterNonceContention: () => {
+          triggerPendingClaimRecovery();
         },
         ...(options.isWalletLinked ? { isWalletLinked: options.isWalletLinked } : {}),
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
@@ -1743,10 +1755,231 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       });
     };
 
+    // Bounded, non-overlapping recovery pass for dropped/unmined blocking nonces (phase 1,
+    // under the submitter lock via each claim's own TLD service) and waiting unsigned pending
+    // claims across all TLDs (phase 2, strictly outside the submitter lock).
+    let activePendingClaimRecoveryPromise: Promise<PendingClaimRecoverySummary> | null = null;
+    const recoverPendingClaims = (): Promise<PendingClaimRecoverySummary> => {
+      if (activePendingClaimRecoveryPromise) return activePendingClaimRecoveryPromise;
+      activePendingClaimRecoveryPromise = (async () => {
+        const summary: PendingClaimRecoverySummary = {
+          rebroadcastCount: 0,
+          settledCount: 0,
+          resumedCount: 0,
+          skippedCount: 0,
+          uncertainCount: 0,
+        };
+        try {
+          if (shuttingDown) return summary;
+          await ensureClaimsDbScopeBound(
+            db,
+            {
+              communityId: config.authorization.communityId,
+              chainId: config.source.chainId,
+              registry: config.source.registry,
+              deploymentBlock: config.source.deployment.blockNumber,
+            },
+            options.nowMs?.() ?? Date.now(),
+          );
+          if (shuttingDown) return summary;
+
+          const entriesByNamespace = new Map<string, PirateTldRouteEntry>();
+          for (const entry of [...tldEntries]) {
+            entriesByNamespace.set(entry.service.namespaceId.toLowerCase(), entry);
+          }
+
+          const activeNonces = (
+            await db
+              .prepare(
+                `SELECT n.chain_id, n.sender, n.nonce, n.request_id, n.transaction_hash, c.namespace_id
+                 FROM pirate_v4_active_nonces n
+                 JOIN pirate_v4_claims c ON c.request_id = n.request_id
+                 WHERE n.chain_id = ?
+                   AND n.sender = ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_claim_observations o
+                     WHERE o.request_id = n.request_id
+                       AND o.state IN ('consumed', 'expired-unconsumed')
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_slot_releases sr
+                     WHERE sr.request_id = n.request_id
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_nonce_releases nr
+                     WHERE nr.request_id = n.request_id
+                   )
+                 ORDER BY CAST(n.nonce AS INTEGER) ASC`,
+              )
+              .bind(config.source.chainId, getAddress(submitterAddress).toLowerCase())
+              .all<{
+                chain_id: number;
+                sender: string;
+                nonce: string;
+                request_id: Hex;
+                transaction_hash: Hex;
+                namespace_id: Hex;
+              }>()
+          ).results;
+
+          const rebroadcasted: Array<{ entry: PirateTldRouteEntry; requestId: Hex; txHash: Hex }> = [];
+          const toReconcile: Array<{ entry: PirateTldRouteEntry; requestId: Hex }> = [];
+
+          for (const row of activeNonces) {
+            if (shuttingDown) return summary;
+            const entry = entriesByNamespace.get(row.namespace_id.toLowerCase());
+            if (!entry) {
+              summary.skippedCount += 1;
+              continue;
+            }
+            const nonceNum = Number(row.nonce);
+            if (!Number.isSafeInteger(nonceNum) || nonceNum < 0) {
+              summary.skippedCount += 1;
+              continue;
+            }
+            try {
+              const step = await entry.service.recoverActiveNonceClaim(
+                row.request_id,
+                nonceNum,
+                row.transaction_hash,
+              );
+              if (step.outcome === "rebroadcast") {
+                summary.rebroadcastCount += 1;
+                rebroadcasted.push({ entry, requestId: row.request_id, txHash: row.transaction_hash });
+              } else if (step.outcome === "settled" || step.outcome === "expired") {
+                toReconcile.push({ entry, requestId: row.request_id });
+              } else if (step.outcome === "uncertain") {
+                summary.uncertainCount += 1;
+              } else {
+                summary.skippedCount += 1;
+              }
+            } catch (err) {
+              if (
+                (err instanceof PirateClaimServiceError || err instanceof V4RegistryError) &&
+                err.code === "indexer_scope_mismatch"
+              ) {
+                throw err;
+              }
+              summary.uncertainCount += 1;
+            }
+          }
+
+          // Receipt waits & reconciliation run strictly OUTSIDE the submitter lock.
+          for (const item of rebroadcasted) {
+            if (shuttingDown) return summary;
+            try {
+              const view = await item.entry.service.waitAndReconcileRecoveredClaim(item.requestId, item.txHash);
+              if (view?.state === "consumed") summary.settledCount += 1;
+            } catch (err) {
+              if (
+                (err instanceof PirateClaimServiceError || err instanceof V4RegistryError) &&
+                err.code === "indexer_scope_mismatch"
+              ) {
+                throw err;
+              }
+            }
+          }
+          for (const item of toReconcile) {
+            if (shuttingDown) return summary;
+            try {
+              const view = await item.entry.service.reconcileClaim(item.requestId);
+              if (view.state === "consumed") summary.settledCount += 1;
+            } catch (err) {
+              if (
+                (err instanceof PirateClaimServiceError || err instanceof V4RegistryError) &&
+                err.code === "indexer_scope_mismatch"
+              ) {
+                throw err;
+              }
+            }
+          }
+
+          if (shuttingDown) return summary;
+
+          // Phase 2 (strictly outside the submitter lock): resume waiting unsigned pending claims
+          // across all mounted TLDs (including selectAsPrimary: false) using each claim's own TLD service.
+          const unsignedPending = (
+            await db
+              .prepare(
+                `SELECT c.request_id, c.namespace_id
+                 FROM pirate_v4_claims c
+                 JOIN pirate_v4_active_slots s
+                   ON s.namespace_id = c.namespace_id
+                  AND s.label = c.label
+                  AND s.request_id = c.request_id
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_claim_artifacts a
+                     WHERE a.request_id = c.request_id AND a.kind = 'transaction'
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_claim_observations o
+                     WHERE o.request_id = c.request_id
+                       AND o.state IN ('consumed', 'expired-unconsumed')
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM pirate_v4_slot_releases sr
+                     WHERE sr.request_id = c.request_id
+                   )
+                 ORDER BY c.created_at_ms ASC`,
+              )
+              .all<{ request_id: Hex; namespace_id: Hex }>()
+          ).results;
+
+          for (const row of unsignedPending) {
+            if (shuttingDown) return summary;
+            const entry = entriesByNamespace.get(row.namespace_id.toLowerCase());
+            if (!entry) {
+              summary.skippedCount += 1;
+              continue;
+            }
+            try {
+              const view = await entry.service.resumePendingUnsignedClaim(row.request_id);
+              if (view) {
+                summary.resumedCount += 1;
+                if (view.state === "consumed") summary.settledCount += 1;
+              } else {
+                summary.skippedCount += 1;
+              }
+            } catch (err) {
+              if (
+                (err instanceof PirateClaimServiceError || err instanceof V4RegistryError) &&
+                err.code === "indexer_scope_mismatch"
+              ) {
+                throw err;
+              }
+              summary.uncertainCount += 1;
+            }
+          }
+
+          return summary;
+        } finally {
+          activePendingClaimRecoveryPromise = null;
+        }
+      })();
+      return activePendingClaimRecoveryPromise;
+    };
+
+    const triggerPendingClaimRecovery = () => {
+      if (shuttingDown || activePendingClaimRecoveryPromise) return;
+      void recoverPendingClaims().catch((err) => {
+        if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") {
+          logError(JSON.stringify({ event: "claim_server_scope_mismatch", code: err.code }));
+          return;
+        }
+        logError(
+          JSON.stringify({
+            event: "claim_server_pending_recovery_error",
+            code: err instanceof V4RegistryError ? err.code : "recovery_failed",
+          }),
+        );
+      });
+    };
+
     const runWorkerTick = () => {
       if (shuttingDown) return;
       triggerHoldingsSync();
       triggerPendingChoiceReconcile();
+      triggerPendingClaimRecovery();
     };
 
     const handlesPort: PirateHandlesApiPort = {
@@ -2365,6 +2598,9 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
         if (activePendingChoicePromise) {
           await activePendingChoicePromise.catch(() => {});
         }
+        if (activePendingClaimRecoveryPromise) {
+          await activePendingClaimRecoveryPromise.catch(() => {});
+        }
         server.closeIdleConnections();
         const serverClosed = new Promise<void>((resolveClose, rejectClose) => {
           server.close((err) => (err ? rejectClose(err) : resolveClose()));
@@ -2418,6 +2654,7 @@ export async function startPirateNameClaimServer(options: StartClaimServerOption
       },
       syncHoldingsIndex,
       reconcilePendingPrimaryChoices,
+      recoverPendingClaims,
       reconcileWalletUnlink: (subjectId: string, linkedWallets: readonly Address[]) =>
         reconcileMemberUnlinkedWalletsV5(db, {
           communityId: config.authorization.communityId,
