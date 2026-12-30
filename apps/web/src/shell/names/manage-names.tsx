@@ -474,7 +474,7 @@ export function RecordsPage(props: { records: readonly TldRecord[]; onCheck: () 
                 <Show when={record.value ?? record.found} fallback={<span class="text-muted-foreground">Not ready yet</span>}>
                   {(value) => <span dir="ltr" class="break-all font-mono">{shortRecord(value())}</span>}
                 </Show>
-                <Show when={!record.value && record.found}><span class="text-destructive-text">Remove this one</span></Show>
+                <Show when={record.state === "wrong" && !record.value && record.found}><span class="text-destructive-text">Remove this one</span></Show>
                 <Show when={record.state === "missing"}><span class="text-destructive-text">Missing</span></Show>
                 <Show when={record.state === "wrong" && record.value && record.found}>
                   {(found) => <span class="text-destructive-text">Now <span dir="ltr" class="break-all font-mono">{shortRecord(found())}</span></span>}

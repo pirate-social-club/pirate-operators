@@ -214,6 +214,19 @@ export const NothingToCopy: Story = {
     await expect(page.queryByRole("button", { name: "Copy DS" })).toBeNull();
   },
 };
+/** The server can't say what the DS has to be, so nobody is told to remove it. */
+export const DsNotChecked: Story = {
+  name: "A DS that couldn’t be checked",
+  globals: { viewport: { value: "phone", isRotated: false } },
+  render: () => <Manage page="records" tld="lights" records={[
+    { type: "TXT", value: BINDING, state: "ok" }, { type: "GLUE4", value: GLUE, state: "ok" }, { type: "DS", found: DS, state: "unknown" },
+  ]} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("Couldn’t check the records.")).toBeVisible();
+    await expect(page.queryByText("Remove this one")).toBeNull();
+  },
+};
 export const CouldNotCheckTld: Story = {
   name: "Its own page, not checked",
   globals: { viewport: { value: "phone", isRotated: false } },
