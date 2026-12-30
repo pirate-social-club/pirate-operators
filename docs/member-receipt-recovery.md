@@ -1,4 +1,37 @@
-# Member receipts after a backup
+# Member receipt recovery
+
+## Ordinary Buy and Renew resume
+
+When a member submits a hash for an issued reset or approval, resume records
+it on that quote before contacting the chain. Keep the same quote ID after a
+lost response. A resume without a hash rechecks the recorded attempts. While
+an allowance transaction is waiting, `pendingTxHash` identifies it. The
+`pendingTxHashes` list, settlement claims and `confirmedSteps` are reserved
+for registration and renewal.
+
+Each allowance call keeps the hashes submitted for it. Resume checks canonical
+inclusion, the exact call and the token event at the safe head. A mismatched
+submission returns a conflict. The member can supply the correct hash for
+that call. Only one matching success with every other candidate accounted for
+allows another instruction. A missing original still blocks progress after a
+replacement, even if the allowance changed. A rollback can put an earlier
+step back into waiting. A verified revert reports the failure. Only a
+separately verified final receipt can settle a payment.
+
+Expiry stops new instructions. It cannot cancel a token approval. A late
+receipt can therefore leave a residual allowance on an expired quote. A
+retired or superseded enrollment only permits the existing historical lookup
+of a previously claimed final payment.
+
+The two SQLite tables are unchanged. The new progress JSON holds up to eight
+allowance hashes per quote. An additional hash is refused without eviction.
+Older rows start with no recorded submissions and use the original quote
+pins for an outstanding call. Missing pins cannot prove approval progress.
+An older writer can discard this added state. Do not mix writer versions.
+Hashes never submitted to the service, submissions lost before the local
+write and attempts on other quotes are outside this check.
+
+## Offline recovery
 
 A restore must establish which intent a receipt belongs to before assigning it.
 Ordinary resume checks a single intent. Its success cannot establish uniqueness

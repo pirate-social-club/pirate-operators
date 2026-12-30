@@ -305,7 +305,8 @@ export async function verifyCanonicalStepReceipt(
     stepKind: expectedStep.kind, blockNumber: receipt.blockNumber, blockHash: receipt.blockHash,
     transactionIndex: receipt.transactionIndex, txHash,
   };
-  if (receipt.status !== "success") return { state: "reverted", proof: { ...baseProof, reverted: true } };
+  if (receipt.status === "reverted") return { state: "reverted", proof: { ...baseProof, reverted: true } };
+  if (receipt.status !== "success") return { state: "waiting", reason: "receipt_unconfirmed" };
   if (!verifyOrderedLogs(receipt)) return { state: "mismatch", reason: "transaction_mismatch" };
 
   const signer = getAddress(intent.signerWallet);
@@ -318,9 +319,11 @@ export async function verifyCanonicalStepReceipt(
       if (getAddress(log.address) !== asset) continue;
       try {
         const d = decodeEventLog({ abi: ERC20_PAYMENT_ABI, data: log.data, topics: log.topics, strict: true });
-        if (d.eventName === "Approval" && getAddress(d.args.owner) === signer && getAddress(d.args.spender) === registry && d.args.value === want) {
-          sawApproval = true;
+        if (d.eventName !== "Approval" || sawApproval || getAddress(d.args.owner) !== signer ||
+            getAddress(d.args.spender) !== registry || d.args.value !== want) {
+          return { state: "mismatch", reason: "transaction_mismatch" };
         }
+        sawApproval = true;
       } catch { return { state: "mismatch", reason: "transaction_mismatch" }; }
     }
     return sawApproval ? { state: "confirmed", proof: { ...baseProof, reverted: false } } : { state: "mismatch", reason: "transaction_mismatch" };

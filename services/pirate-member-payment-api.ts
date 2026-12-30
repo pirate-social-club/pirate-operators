@@ -3,6 +3,7 @@
 // via SharedNameRegistryV5.renew's `expectedExpiry` (`ExpiryMismatch`).
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import {
   BUY_PUBLICATION_DISCLOSURE, ERC20_PAYMENT_ABI, HOLDER_BINDING_DISCLOSURE, MEMBER_PAYMENT_V5_ABI,
@@ -525,6 +526,31 @@ async function readHistoricalPayment(
   }
 }
 
+function isAllowanceCall(step: UnsignedPaymentStep | null): step is UnsignedPaymentStep & { kind: "reset" | "approve" } {
+  return step?.kind === "reset" || step?.kind === "approve";
+}
+
+// Record untrusted submissions before the first source read. A concurrent
+// resume using the previous version must lose its write before returning a call.
+function rememberApproval(store: MemberPaymentStore, record: StoredMemberPaymentIntent, hash: Hex) {
+  const { intent, progress } = record;
+  const step = progress.handedOutStep;
+  const attempts = progress.approvalAttempts ?? [];
+  if (!isAllowanceCall(step) || progress.claimedPaymentTxHash || attempts.some(a => a.hashes.includes(hash))) return record;
+  if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES) {
+    throw new PaymentApiError(409, "too_many_pending_transactions");
+  }
+  const { pinnedBlockNumber, pinnedBlockHash, latestPin } = intent;
+  // The first call (also on pre-upgrade rows) carries the quote's pins.
+  const current = attempts.at(-1) ?? { step, hashes: [], pins: { pinnedBlockNumber, pinnedBlockHash, latestPin } };
+  if (!isDeepStrictEqual(current.step, step)) throw new PaymentApiError(409, "progress_changed");
+  const saved = store.advance(record, {
+    ...progress, approvalAttempts: [...attempts.slice(0, -1), { ...current, hashes: [...current.hashes, hash] }],
+  });
+  if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
+  return saved.record;
+}
+
 async function handleResume(
   request: Request, url: URL, options: MemberPaymentApiOptions,
   auth: Extract<MemberAuthResult, { status: "authenticated" }>,
@@ -559,6 +585,16 @@ async function handleResume(
   const entrance = normalizedEntranceLabel(options, intent.tld);
   if (entrance !== null && intent.label === entrance) throw new PaymentApiError(403, "entrance_label_forbidden");
 
+  if (submittedTxHash && isAllowanceCall(record.progress.handedOutStep)) {
+    const current = readScopedTld(options, intent.tld);
+    if (current.retired || current.enrollmentEpoch !== intent.enrollmentEpoch) {
+      throw unresolvedPayment(intent, current.retired ? "tld_retired" : "enrollment_changed");
+    }
+    record = rememberApproval(options.store, record, submittedTxHash);
+  }
+  const attempts = record.progress.approvalAttempts ?? [];
+  const submittedFinalHash = submittedTxHash && !attempts.some(a => a.hashes.includes(submittedTxHash)) ? submittedTxHash : null;
+
   return withPinnedHeads(options.sourceOptions, async ({ v, latest, finalize: finish }) => {
     const finalize = async () => {
       await finish();
@@ -575,19 +611,22 @@ async function handleResume(
     const conflictJson = (error: string, allowance: bigint, extra: Record<string, unknown> = {}) =>
       json({ status: "conflict", error, quoteId: intent.quoteId, paymentTokenDecimals, ...approvalExposure(intent, allowance), ...extra }, 409);
 
-    const scanCandidates = async (raw: readonly Hex[], submitted: Hex | null, exclude?: Hex) => {
+    const scanCandidates = async (raw: readonly Hex[], submitted: Hex | null, exclude?: Hex, ambiguous: readonly Hex[] = []) => {
       const seen = new Set<string>(exclude ? [exclude.toLowerCase()] : []);
       const confirmed: Array<{ hash: Hex; proof: ConfirmedPaymentStepProof }> = [];
       const waiting: Hex[] = [];
       let reverted: ConfirmedPaymentStepProof | null = null;
       let submittedMismatch = false;
       let anyMismatch = false;
-      for (const h of [...raw, ...(submitted ? [submitted] : [])]) {
+      for (const h of [...raw, ...(submitted ? [submitted] : []), ...ambiguous]) {
         const hash = h.toLowerCase() as Hex;
         if (seen.has(hash)) continue;
         seen.add(hash);
         const o = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, finalStep, hash);
         if (o.state === "confirmed") confirmed.push({ hash, proof: o.proof });
+        // An allowance submission may actually be the final call. Only
+        // positive final evidence can move it out of the allowance path.
+        else if (ambiguous.includes(hash) && o.state !== "reverted") continue;
         else if (o.state === "waiting") waiting.push(hash);
         else if (o.state === "reverted" && !reverted) reverted = o.proof;
         else if (o.state === "mismatch") {
@@ -608,14 +647,14 @@ async function handleResume(
         await finalize();
         return formatSettledJson(record!, outcomeA.proof, allowance, paymentTokenDecimals, currentState);
       }
-      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedTxHash, claimedA);
+      const repl = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, claimedA);
       if (repl.confirmed.length > 0) {
         const [allowance, currentState] = await readPostCheckState(intent, v);
         await finalize();
         let sawClaimConflict = false;
         for (const entry of repl.confirmed) {
           const advanced = options.store.advance(record!, {
-            handedOutStep: null, claimedPaymentTxHash: entry.hash,
+            ...record!.progress, handedOutStep: null, claimedPaymentTxHash: entry.hash,
             pendingTxHashes: repl.keptWaiting.filter((h) => h !== entry.hash),
             confirmedSteps: [entry.proof], status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
@@ -647,29 +686,49 @@ async function handleResume(
       return conflictJson("transaction_mismatch", allowance);
     }
 
-    // Case 2: Ephemeral read-only check when caller submits a hash while reset/approve is handed out.
-    // On mismatch against the approval step, fall through to Case 3 so a real register/renew receipt still settles!
-    const handedOut = record!.progress.handedOutStep;
-    const isApprovalStep = Boolean(submittedTxHash && handedOut && (handedOut.kind === "reset" || handedOut.kind === "approve"));
-    let submittedFinalHash: Hex | null = submittedTxHash;
-    if (isApprovalStep && submittedTxHash && handedOut) {
-      const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, intent, handedOut, submittedTxHash);
-      if (outcome.state === "waiting") {
-        const allowance = await readAllowance();
-        await finalize();
-        return json(formatQuoteSummary(record!, allowance, paymentTokenDecimals, { status: "waiting", reason: "receipt_unconfirmed", pendingTxHash: submittedTxHash }));
+    // Recheck each handout, even after a successful read. Neither the
+    // allowance nor another receipt explains a still missing transaction.
+    const mismatches: Hex[] = [];
+    let unresolved: Hex | undefined;
+    let rejected = false;
+    let previousProof: ConfirmedPaymentStepProof | undefined;
+    let reverted: ConfirmedPaymentStepProof | undefined;
+    for (const { step, hashes, pins } of attempts) {
+      if (!hashes.length) continue;
+      if (!isAllowanceCall(step) || step.expectedAllowance === undefined ||
+          !isDeepStrictEqual(step, selectNextStep(intent, step.expectedAllowance))) {
+        throw new PaymentApiError(409, "payment_scope_mismatch");
       }
-      if (outcome.state === "reverted") {
-        const [allowance, currentState] = await readPostCheckState(intent, v);
-        await finalize();
-        return formatRevertedJson(intent, outcome.proof, allowance, paymentTokenDecimals, currentState);
+      if (!pins.latestPin || !isBlockHash(pins.latestPin.hash) || !isBlockHash(pins.pinnedBlockHash) ||
+          pins.latestPin.number < pins.pinnedBlockNumber) {
+        unresolved ??= hashes[0];
+        continue;
       }
-      if (outcome.state === "confirmed") submittedFinalHash = null;
+      let matches = 0;
+      const { pinnedBlockNumber, pinnedBlockHash, latestPin } = pins;
+      const issued = { ...intent, pinnedBlockNumber, pinnedBlockHash, latestPin };
+      for (const hash of hashes) {
+        const outcome = await verifyCanonicalStepReceipt(v.reader.client, v.reader.block.number, issued, step, hash);
+        if (outcome.state === "waiting") unresolved ??= hash;
+        else if (outcome.state === "mismatch") mismatches.push(hash);
+        else if (outcome.state === "reverted") reverted = outcome.proof;
+        else {
+          const proof = outcome.proof;
+          if (previousProof && (proof.blockNumber < previousProof.blockNumber ||
+              (proof.blockNumber === previousProof.blockNumber && proof.transactionIndex <= previousProof.transactionIndex))) {
+            rejected = true;
+          }
+          previousProof = proof;
+          matches++;
+        }
+      }
+      if (matches !== 1) rejected = true;
     }
 
-    // Case 3: Check final register/renew candidates BEFORE deadline/expiry drift (historical settlement).
-    if (record!.progress.pendingTxHashes.length > 0 || submittedFinalHash) {
-      const scan = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash);
+    // Check final receipts before expiry, including a real debit submitted
+    // while an allowance call was outstanding.
+    if (record!.progress.pendingTxHashes.length > 0 || submittedFinalHash || mismatches.length) {
+      const scan = await scanCandidates(record!.progress.pendingTxHashes, submittedFinalHash, undefined, mismatches);
       const persistPending = (nextPending: readonly Hex[]) => {
         if (nextPending.length === record!.progress.pendingTxHashes.length && nextPending.every((h, i) => h === record!.progress.pendingTxHashes[i])) return;
         const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: finalStep, pendingTxHashes: nextPending });
@@ -683,7 +742,7 @@ async function handleResume(
         let sawClaimConflict = false;
         for (const entry of scan.confirmed) {
           const advanced = options.store.advance(record!, {
-            handedOutStep: null, claimedPaymentTxHash: entry.hash,
+            ...record!.progress, handedOutStep: null, claimedPaymentTxHash: entry.hash,
             pendingTxHashes: scan.keptWaiting.filter((h) => h !== entry.hash),
             confirmedSteps: recordStepProof(record!.progress.confirmedSteps, entry.proof), status: "settled", conflictReason: null,
           }, { claimTx: { chainId: intent.chainId, txHash: entry.hash, stepKind: finalStep.kind as "register" | "renew" } });
@@ -692,7 +751,7 @@ async function handleResume(
           else throw new PaymentApiError(409, "progress_changed");
         }
         if (sawClaimConflict) { persistPending(scan.keptWaiting); return conflictJson("settlement_tx_already_claimed", allowance); }
-      } else {
+      } else if (scan.waiting.length || scan.reverted || scan.anyMismatch) {
         const needsRenewState = Boolean(scan.reverted && !scan.overflow && !scan.submittedMismatch && scan.keptWaiting.length === 0);
         const [allowance, currentState] = needsRenewState ? await readPostCheckState(intent, v) : [await readAllowance(), null];
         await finalize();
@@ -704,7 +763,7 @@ async function handleResume(
         }
         if (scan.reverted) {
           const saved = options.store.advance(record!, {
-            handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
+            ...record!.progress, handedOutStep: finalStep, claimedPaymentTxHash: null, pendingTxHashes: [],
             confirmedSteps: recordStepProof(record!.progress.confirmedSteps, scan.reverted),
             status: "reverted", conflictReason: "transaction_reverted",
           });
@@ -715,12 +774,27 @@ async function handleResume(
       }
     }
 
+    const submittedMismatch = submittedTxHash && mismatches.includes(submittedTxHash);
+    if (unresolved || rejected || reverted || submittedMismatch) {
+      const [allowance, currentState] = reverted ? await readPostCheckState(intent, v) : [await readAllowance(), null];
+      await finalize();
+      if (submittedMismatch) return conflictJson("transaction_mismatch", allowance);
+      if (unresolved) {
+        return json(formatQuoteSummary(record!, allowance, paymentTokenDecimals, {
+          status: "waiting", reason: "receipt_unconfirmed", pendingTxHash: unresolved,
+        }));
+      }
+      if (reverted) return formatRevertedJson(intent, reverted, allowance, paymentTokenDecimals, currentState);
+      return conflictJson("transaction_mismatch", allowance);
+    }
+
     // Step 4: No final settlement yet. Check deadline, head freshness, drift, and hand out next step.
     if (latest.block.timestamp > intent.deadline) {
       const allowance = await readAllowance();
       await finalize();
       if (record!.progress.status !== "expired") {
-        options.store.advance(record!, { ...record!.progress, handedOutStep: null, pendingTxHashes: [], status: "expired", conflictReason: "deadline_expired" });
+        const expired = options.store.advance(record!, { ...record!.progress, pendingTxHashes: [], status: "expired", conflictReason: "deadline_expired" });
+        if (!expired.ok) throw new PaymentApiError(409, "progress_changed");
       }
       return json({ status: "expired", error: "deadline_expired", quoteId: intent.quoteId, paymentTokenDecimals, deadline: intent.deadline, ...approvalExposure(intent, allowance) }, 409);
     }
@@ -763,7 +837,27 @@ async function handleResume(
     await finalize();
     if (!sim.ok) throw simulationFailureToError(sim.failure, intent, allowance, paymentTokenDecimals);
 
-    const saved = options.store.advance(record!, { ...record!.progress, handedOutStep: nextStep, pendingTxHashes: [], status: "open", conflictReason: null });
+    const approvalAttempts = attempts.filter(a => a.hashes.length);
+    if (isAllowanceCall(nextStep)) {
+      if (attempts.reduce((count, a) => count + a.hashes.length, 0) >= MAX_PENDING_TX_HASHES) {
+        return conflictJson("too_many_pending_transactions", allowance);
+      }
+      const previous = attempts.at(-1);
+      // Replaying an unsubmitted instruction must not move its receipt boundary.
+      if (previous && !previous.hashes.length && isDeepStrictEqual(previous.step, nextStep)) {
+        approvalAttempts.push(previous);
+      } else if (attempts.length || !isDeepStrictEqual(record!.progress.handedOutStep, nextStep)) {
+        approvalAttempts.push({
+          step: nextStep, hashes: [], pins: {
+            pinnedBlockNumber: v.reader.block.number, pinnedBlockHash: v.reader.block.hash,
+            latestPin: { number: latest.block.number, hash: latest.block.hash, parentHash: latest.block.parentHash },
+          },
+        });
+      }
+    }
+    const saved = options.store.advance(record!, {
+      ...record!.progress, handedOutStep: nextStep, approvalAttempts, pendingTxHashes: [], status: "open", conflictReason: null,
+    });
     if (!saved.ok) throw new PaymentApiError(409, "progress_changed");
     return json(formatQuoteSummary(saved.record, allowance, paymentTokenDecimals, {
       status: "ready", call: nextStep,
