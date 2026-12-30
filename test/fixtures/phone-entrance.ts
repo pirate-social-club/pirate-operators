@@ -353,6 +353,7 @@ async function exercise() {
       const preflight = await read(video, { ...headers, "Access-Control-Request-Method": "GET",
         "Access-Control-Request-Headers": "range, if-range" }, "OPTIONS");
       assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers["access-control-max-age"], "600");
       assert.match(preflight.headers["access-control-allow-headers"]!, /Range/i);
       assert.equal((await read(video, { ...headers, "Access-Control-Request-Method": "POST" }, "OPTIONS")).status, 403);
       assert.equal(f.requests(), before);

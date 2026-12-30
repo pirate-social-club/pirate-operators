@@ -2,7 +2,9 @@
 // models two admitted tabs and the host's capture. The named account checks
 // run separately against the application in named-member-access.test.ts.
 import assert from "node:assert/strict";
-import { rm } from "node:fs/promises";
+import { once } from "node:events";
+import { readFile, rm } from "node:fs/promises";
+import { request as httpsRequest } from "node:https";
 import { MEDIA_VERSION } from "../../packages/community-media/contracts.ts";
 import { appendChat, chatWindow, closeLiveChat } from "../../services/community-live-chat.ts";
 import { ingressFixture } from "./linux-web2-installation.ts";
@@ -81,8 +83,10 @@ try {
       const body = Buffer.concat(chunks);
       if (path === "/api/named/actions/profile/owner")
         return send({ communityId, accountId: hosting ? setup.accountId : "member" });
-      if (path === "/api/named/actions/live/broadcast/" + broadcast.id + "/owner")
-        return send({ communityId, accountId: hosting ? setup.accountId : "member", running: hosting && broadcast.state === "live" });
+      if (path === "/api/named/actions/live/broadcast/" + broadcast.id + "/owner") {
+        if (!hosting) return send({ error: "live_broadcast_not_found" }, 404);
+        return send({ communityId, accountId: setup.accountId, running: broadcast.state === "live" });
+      }
       if (path === "/api/named/session") return send({ authenticated: true, csrf: "", communityId, generation: 2,
         expiresAt: Date.now() + 43200000, expiresInMs: 43200000, liveRemainingMs: 2592000000,
         mossAddress: "0x" + (hosting ? "9" : "8").repeat(40), authorId, publisher: false, liveHost: hosting,
@@ -119,6 +123,17 @@ try {
       return send({}, 404);
     });
     const { visitChat } = await import(new URL("../../apps/web/live-e2e/fixtures/member-chat.ts", import.meta.url).href);
+    const nonHostOwner = httpsRequest(f.ingress.upstream, {
+      path: "/api/named/actions/live/broadcast/" + broadcast.id + "/owner",
+      method: "GET",
+      ca: await readFile(f.ingress.upstreamCaFile),
+      servername: f.ingress.upstreamServerName,
+      headers: { Origin: pageOrigin, Authorization: "Bearer " + member },
+    });
+    nonHostOwner.end();
+    const [nonHostReply] = await once(nonHostOwner, "response") as [import("node:http").IncomingMessage];
+    nonHostReply.resume();
+    assert.equal(nonHostReply.statusCode, 404, "non-host /owner must match server 404");
     const restored = await visitChat({ port: site.port, pageOrigin, service, host, member, communityId, canonicalOrigin,
       authority, metadata, shared, action, avatar, room: broadcast.postPath, ready: () => files.has("segment-2.m4s") });
     assert.deepEqual(cursors, new Set([metadata, shared]));

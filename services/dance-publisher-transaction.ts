@@ -18,6 +18,7 @@ import {
   insist,
 } from "../packages/community/common.ts";
 import { publisherNonce } from "../packages/community/publisher-nonce.ts";
+import { freshSignedGasPrice } from "../packages/community/post-limits.ts";
 
 // Per wire command on chain 6343. These bounds also admit the local
 // chain's default fee schedule. Dance does not debit a Song grant.
@@ -161,7 +162,14 @@ export async function sendDanceCommand(
       "dance_publisher_fee_exceeds_cap",
       409,
     );
-    insist(balance >= gas * gasPrice, "dance_publisher_funding_required", 503);
+    const effectiveCap =
+      maximumFee / gas < maximumGasPrice ? maximumFee / gas : maximumGasPrice;
+    const signedGasPrice = freshSignedGasPrice(gasPrice, effectiveCap);
+    insist(
+      balance >= gas * signedGasPrice,
+      "dance_publisher_funding_required",
+      503,
+    );
     raw = await publisher.signTransaction({
       type: "legacy",
       chainId: 6343,
@@ -169,7 +177,7 @@ export async function sendDanceCommand(
       to: verifier,
       data,
       gas,
-      gasPrice,
+      gasPrice: signedGasPrice,
       value: 0n,
     });
     const hash = keccak256(raw);

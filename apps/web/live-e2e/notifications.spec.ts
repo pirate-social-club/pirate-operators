@@ -79,7 +79,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "No backup for two days. Ask your server operator. 2dNew",
       "Couldn’t check the last backup. Ask your server operator. 2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2dNew",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2dNew",
+      "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves. 2dNew",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2dNew",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2dNew",
@@ -108,7 +108,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "No backup for two days. Ask your server operator. 2d",
       "Couldn’t check the last backup. Ask your server operator. 2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server. 2d",
-      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds. 2d",
+      "The posting account is low on ETH. Add ETH to it. Waiting posts go on by themselves. 2d",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing. 2d",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server. 2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying. 2d",
@@ -415,7 +415,7 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
   await page.goto(origin + "/?lang=ar#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد. 1hNew",
+    "رصيد ETH في حساب النشر منخفض. أضف ETH إليه. تُستكمل المنشورات المنتظرة تلقائيًا. 1hNew",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر. 2hNew",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها. 3hNew",
     "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم. 3hNew",

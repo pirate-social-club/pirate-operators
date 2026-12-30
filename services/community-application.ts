@@ -2733,12 +2733,14 @@ async function communityFetchBusiness(
         phoneCertificateLate: pinDisk
           ? async () => (await pinDisk())?.phoneCertificateLateAt ?? null
           : undefined,
+        knownController: () => lastController.get(context.communityId),
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);
           if (controller) return { controller };
           throw error;
         })).controller,
+        publisher: async () => (await configuration()).publisher,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -2886,8 +2888,17 @@ async function communityFetchBusiness(
             env.DB,
             context.communityId,
             () => firstSongRuntime(env, c, freshAuthority(ports, deployment), deployment).release,
+            ports.now?.(),
           );
-        })().catch(() => {}));
+        })().catch((error: unknown) => {
+          const code =
+            error instanceof CommunityError
+              ? error.code
+              : error instanceof Error && error.message
+                ? error.message
+                : "withdrawn_song_pin_removal_failed";
+          console.error(JSON.stringify({ level: "error", event: "withdrawn_song_pin_removal_failed", code }));
+        }));
       }
       return reply(songChanged);
     }
@@ -4595,15 +4606,18 @@ async function maintainWeb2Community(
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
               ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
               : undefined;
+          let feeBlocked = false;
+          const onFeeBlocked = () => { feeBlocked = true; };
           const errors: unknown[] = [];
           for (const work of [
-            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport, onFeeBlocked }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
-            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier, onFeeBlocked }),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
+          if (feeBlocked) throw new CommunityError("publication_nonce_fee_too_low", 503);
         })
       : [];
   // Start media only after checking fresh community authority and reconciling
@@ -4629,7 +4643,7 @@ async function maintainWeb2Community(
             };
             const [files, withdrawnFiles, cancels] = await Promise.allSettled([
               removeEarlyPins(env.DB, release, ports.now?.()),
-              removeWithdrawnSongPins(env.DB, config.communityId, release),
+              removeWithdrawnSongPins(env.DB, config.communityId, release, ports.now?.()),
               cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
             ]);
             if (cancels.status === "rejected") throw cancels.reason;

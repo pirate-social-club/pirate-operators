@@ -40,6 +40,8 @@ export interface ActionTimes {
   liveMs: number;
   totalMs: number;
   controlMs: number;
+  /** How long an owner confirmation holds before the next action rechecks it. */
+  ownerConfirmMs?: number;
 }
 // A phone at 0.3 Mbit/s brings 512 KiB in 14 s, so it may still pause for 76 s.
 export const actionTimes: ActionTimes = {
@@ -104,6 +106,44 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
   const accounts = new Map<string, number>(), clipAccounts = new Map<string, number>(),
     profileAccounts = new Map<string, number>(), profilePeers = new Map<string, number>(),
     transfers = new Map<string, Transfer>();
+  // Hashed (origin, bearer) tokens confirmed by the server as owner-moderation.
+  // Raw bearer tokens are never retained; entries clear on logout, 401/403, or pool abort.
+  const confirmedOwners = new Map<string, number>();
+  const watchedPools = new WeakSet<AbortSignal>();
+  const isOperatorPath = (target: string) =>
+    target.startsWith(actionPrefix + "operator/") || target.startsWith(actionPrefix + "profile/operator/");
+  function ownerTokenKey(origin: string | undefined, authorization: string | undefined) {
+    if (!origin || !p.phone!.origins.includes(origin) ||
+        !authorization || !/^Bearer [a-f0-9]{64}$/.test(authorization)) return;
+    return createHash("sha256").update(JSON.stringify([origin, authorization])).digest("hex");
+  }
+  function isConfirmedOwner(origin: string | undefined, authorization: string | undefined) {
+    const key = ownerTokenKey(origin, authorization);
+    if (!key) return false;
+    const until = confirmedOwners.get(key);
+    if (!until) return false;
+    if (until <= Date.now()) {
+      confirmedOwners.delete(key);
+      return false;
+    }
+    return true;
+  }
+  const ownerConfirmMs = times.ownerConfirmMs ?? 60_000;
+  function noteConfirmedOwner(origin: string, authorization: string | null, ttlMs: number) {
+    const key = ownerTokenKey(origin, authorization ?? undefined);
+    if (!key) return;
+    const capped = Math.max(0, Math.min(ttlMs, ownerConfirmMs));
+    if (!capped) return;
+    confirmedOwners.delete(key);
+    if (confirmedOwners.size >= 64) confirmedOwners.delete(confirmedOwners.keys().next().value!);
+    confirmedOwners.set(key, Date.now() + capped);
+  }
+  function forgetConfirmedOwner(origin: string | null | undefined, authorization: string | null | undefined, all = false) {
+    const key = ownerTokenKey(origin ?? undefined, authorization ?? undefined);
+    if (!key) return;
+    if (all && confirmedOwners.has(key)) confirmedOwners.clear();
+    else confirmedOwners.delete(key);
+  }
   const startedAt = Date.now(), seen = new Set<string>();
   function markSeen(id: string) {
     seen.delete(id);
@@ -199,7 +239,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     }
     if (!route || !origin || !p.phone!.origins.includes(origin) ||
         (headers.has("sec-fetch-mode") && headers.get("sec-fetch-mode") !== "cors") ||
-        (headers.has("sec-fetch-dest") && headers.get("sec-fetch-dest") !== "empty")) return refuse(403);
+        (headers.has("sec-fetch-dest") && headers.get("sec-fetch-dest") !== "empty")) {
+      forgetConfirmedOwner(origin ?? undefined, headers.get("authorization"));
+      return refuse(403);
+    }
     const preflight = method === "OPTIONS", upload = !preflight && route.upload;
     if (upload !== fileSocket) return refuse(403);
     const limit = preflight ? 0 : route.limit;
@@ -220,14 +263,22 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     // Waiting for a phone body (including a receipt replay) may have no
     // upstream request left to abort. End that wait and return its peer slot.
     const { signal } = pool;
+    if (!watchedPools.has(signal)) {
+      watchedPools.add(signal);
+      signal.addEventListener("abort", () => confirmedOwners.clear(), { once: true });
+    }
     const cancel = () => res.destroy();
     signal.addEventListener("abort", cancel, { once: true });
     res.once("close", () => signal.removeEventListener("abort", cancel));
     const hostRoute = path.startsWith(actionPrefix + "live/broadcast/");
+    const confirmedOperator = !upload && !preflight && isOperatorPath(path) &&
+      isConfirmedOwner(origin, headers.get("authorization") ?? undefined);
     const connect = (target: string, verb: string, fields: string[], expected = answer) => {
       pool.signal.throwIfAborted();
       const upstream = request(p.upstream, {
-        path: target, method: verb, agent: hostRoute ? pool.hostAgent : pool.agent, signal: pool.signal,
+        path: target, method: verb,
+        agent: (hostRoute || confirmedOperator) && pool.hostAgent ? pool.hostAgent : pool.agent,
+        signal: pool.signal,
         headers: {
           Host: new URL(p.origin).host, "X-Pirate-Setup-Peer": "external", "Accept-Encoding": "identity",
           Origin: origin, ...Object.fromEntries(fields.map(key => [key, headers.get(key)!])),
@@ -241,6 +292,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       return { upstream, done };
     };
     function send(reply: Reply) {
+      if (reply.status === 401 || reply.status === 403) forgetConfirmedOwner(origin, headers.get("authorization"));
       if (signal.aborted || res.destroyed || res.headersSent) return;
       for (const field of answer.fields) {
         const value = reply.headers[field];
@@ -283,6 +335,33 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // End may wait this long, and only once its whole body is through.
       if (method === "POST" && liveEnd.test(path)) res.setTimeout(75_000);
       const reply = await done;
+      if (!preflight) {
+        const auth = headers.get("authorization");
+        if (reply.status === 401 || reply.status === 403) {
+          forgetConfirmedOwner(origin, auth);
+        } else if (path === "/api/named/session" && method === "POST") {
+          if (reply.status === 200) {
+            try {
+              const body = JSON.parse(reply.bytes.toString()) as {
+                authenticated?: boolean; communityId?: string; sessionActions?: unknown; expiresInMs?: unknown;
+              };
+              if (body?.authenticated === true && body.communityId === communityId &&
+                  Array.isArray(body.sessionActions) && body.sessionActions.includes("owner-moderation")) {
+                const ttl = Number(body.expiresInMs);
+                noteConfirmedOwner(origin, auth, Number.isFinite(ttl) && ttl > 0 ? ttl : ownerConfirmMs);
+              } else {
+                forgetConfirmedOwner(origin, auth);
+              }
+            } catch {
+              forgetConfirmedOwner(origin, auth);
+            }
+          }
+        } else if ((path === "/api/named/logout" || path === "/api/named/logout-all") && method === "POST") {
+          forgetConfirmedOwner(origin, auth, path === "/api/named/logout-all");
+        } else if (isOperatorPath(path) && reply.status === 200) {
+          noteConfirmedOwner(origin, auth, ownerConfirmMs);
+        }
+      }
       if (preflight && reply.status === 204) {
         res.setHeader("Access-Control-Max-Age", "600");
         res.setHeader("Access-Control-Allow-Methods", route.method);
@@ -333,6 +412,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
     const owner = await checkOwner();
     if (signal.aborted) return;
     if (owner.status !== 200) {
+      if (owner.status === 401 || owner.status === 403) forgetConfirmedOwner(origin, headers.get("authorization"));
       if ([401, 403, 409].includes(owner.status)) {
         transfers.get(identity)?.release();
         forget(identity);
@@ -444,6 +524,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       // consuming the whole PUT. Save that answer even between parts.
       const current = flow;
       function finish(reply?: Reply) {
+        if (reply && (reply.status === 401 || reply.status === 403)) forgetConfirmedOwner(origin, headers.get("authorization"));
         if (!part && reply) current.stop = undefined;
         if (part && !closed && current.received) {
           const { lastOffset, received } = current;
@@ -504,6 +585,7 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
       const status = current.status === 200 && ownerInfo(current).accountId !== key ? 409 : current.status;
       if (status === 200) return true;
+      if (status === 401 || status === 403) forgetConfirmedOwner(origin, headers.get("authorization"));
       if ([401, 403, 409].includes(status)) {
         if (live) selected.release();
         else forget(identity);
@@ -614,9 +696,10 @@ export function phoneActions(p: PublicIngress, pools: Awaited<ReturnType<typeof 
       }
     }
   }
-  return { serve, close() {
+  return { serve, isConfirmedOwner, forgetConfirmedOwner, close() {
     for (const flow of transfers.values()) flow.release();
     for (const id of outcomes.keys()) forget(id);
     seen.clear();
+    confirmedOwners.clear();
   } };
 }

@@ -9,7 +9,12 @@ export const matchesNotificationViewer = (list: CommunityNotifications, communit
 export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
 /** One row for several things. Its mark ends in the time of the newest. */
-const GROUPS: readonly CommunityNotification["kind"][] = ["dances_waiting", "comment_reply", "song_comment"];
+const GROUPS: readonly CommunityNotification["kind"][] = [
+  "dances_waiting",
+  "dances_waiting_at_site",
+  "comment_reply",
+  "song_comment",
+];
 const groupOf = (mark: string) => {
   const end = mark.lastIndexOf(":");
   return { group: mark.slice(0, end), newest: Number(mark.slice(end + 1)) };

@@ -2,8 +2,9 @@
 // wrong: a second upload of the same song, a second job, a publish after Stop,
 // or a publish from a form whose saved copy another tab has finished with.
 
+import { flush } from "solid-js";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import type { CommunitySongDraft } from "../src/media/community-song-controller.ts";
+import type { CommunitySongDraft, UploadLeaseWait } from "../src/media/community-song-controller.ts";
 import { browser, hostContext, mp3, service, tab, until } from "./support/song-post.tsx";
 
 /** The saved copy is the open form's own, with nothing sent under it. */
@@ -24,10 +25,10 @@ const onPhone = () =>
     addEventListener() {},
     removeEventListener() {},
   }));
-function setup() {
+function setup(options: { uploadWait?: UploadLeaseWait } = {}) {
   const server = service(), store = browser();
   const open = () => {
-    const next = tab(server, store);
+    const next = tab(server, store, { uploadWait: options.uploadWait });
     tabs.push(next);
     return next;
   };
@@ -1401,10 +1402,18 @@ describe("what the form says and offers", () => {
     ["upload_in_progress", "Still finishing the last upload. Try again in a few minutes."],
   ] as const)
     test(`names the ${code} refusal in plain words`, async () => {
-      const { server, open } = setup();
+      const { server, open } = setup(
+        code === "upload_in_progress"
+          ? { uploadWait: { budgetMs: 30, initialMs: 10, maxStepMs: 15 } }
+          : {},
+      );
       const page = open();
       await page.fill();
-      server.fail(code === "upload_in_progress" ? "audio" : "reserve", { error: code });
+      if (code === "upload_in_progress") {
+        for (let i = 0; i < 10; i++) server.fail("audio", { error: code });
+      } else {
+        server.fail("reserve", { error: code });
+      }
       await page.tap("Post");
       await until(() => page.alert() === "Couldn’t upload your song" + words, "the plain words");
       expect(server.publishes()).toBe(0);
@@ -1698,7 +1707,9 @@ describe("an upload the community has since deleted", () => {
   const BUSY = "Couldn’t upload your songStill finishing the last upload. Try again in a few minutes.";
 
   test("waits out a sweep that has taken an uploaded song, then posts it once", async () => {
-    const { server, store, open } = setup();
+    const { server, store, open } = setup({
+      uploadWait: { budgetMs: 30, initialMs: 10, maxStepMs: 15 },
+    });
     const page = open();
     await page.fill("Swept away");
     // Every file is in; the publish request made no job.
@@ -1729,7 +1740,36 @@ describe("an upload the community has since deleted", () => {
     ["seal", "upload_not_complete"],
   ] as const)
     test(`says the last upload is still finishing, never ${code}`, async () => {
-      const { server, open } = setup();
+      const { server, open } = setup(
+        code === "upload_in_progress"
+          ? { uploadWait: { budgetMs: 30, initialMs: 10, maxStepMs: 15 } }
+          : {},
+      );
+      if (code === "upload_in_progress") {
+        let held = true;
+        const base = server.transport;
+        server.transport = async (input, init) => {
+          if (held && init?.method === "PUT" && String(input).endsWith("/audio")) {
+            server.requests.push(`PUT ${input}`);
+            return Response.json({ error: code }, { status: 409 });
+          }
+          return base(input, init);
+        };
+        const page = open();
+        await page.fill();
+        await page.tap("Post");
+        await until(() => page.alert(), "the refusal");
+        expect(page.alert()).toBe(BUSY);
+        expect(page.text()).not.toContain(code);
+        held = false;
+        const beforeRetry = server.sent("audio");
+        await page.tap("Try again");
+        await until(() => page.posted(), "the posted song");
+        expect(server.publishes()).toBe(1);
+        expect(server.sent("audio")).toBe(beforeRetry + 1);
+        expect(server.jobs()).toBe(1);
+        return;
+      }
       const page = open();
       await page.fill();
       server.fail(step, { error: code });
@@ -1741,7 +1781,7 @@ describe("an upload the community has since deleted", () => {
       await until(() => page.posted(), "the posted song");
       expect(server.publishes()).toBe(step === "seal" ? 2 : 1);
       // A recording the server has is not sent again.
-      expect(server.sent("audio")).toBe(step === "audio" ? 2 : 1);
+      expect(server.sent("audio")).toBe(1);
       expect(server.jobs()).toBe(1);
     });
 });
@@ -2880,8 +2920,12 @@ describe("an accepted song after the community was restored", () => {
 });
 
 describe("saved song choices and seal delivery", () => {
-  async function interrupted(step: "audio" | "vocals" | "seal", failure: "lose" | "drop" | 503) {
-    const made = setup(), { server, open, store } = made;
+  async function interrupted(
+    step: "audio" | "vocals" | "seal",
+    failure: "lose" | "drop" | 503,
+    uploadWait?: UploadLeaseWait,
+  ) {
+    const made = setup(uploadWait ? { uploadWait } : {}), { server, open, store } = made;
     const page = open();
     await page.fill();
     page.type("song-artist", "Fixture band");
@@ -2985,13 +3029,18 @@ describe("saved song choices and seal delivery", () => {
   });
 
   test("Try again recovers a claimed master after lease expiry without another choice", async () => {
-    const { server, page } = await interrupted("audio", "drop");
+    const { server, page } = await interrupted("audio", "drop", {
+      budgetMs: 30,
+      initialMs: 10,
+      maxStepMs: 15,
+    });
     await page.tap("Try again");
     await until(() => page.alert().includes("Still finishing"));
+    const beforeRetry = server.sent("audio");
     server.expireLeases();
     await page.tap("Try again");
     await until(() => page.posted());
-    expect(server.sent("audio")).toBe(3);
+    expect(server.sent("audio")).toBe(beforeRetry + 1);
     expect(server.publishes()).toBe(1);
     expect(server.uploads).toHaveLength(1);
   });
@@ -3030,6 +3079,195 @@ describe("saved song choices and seal delivery", () => {
       expect(server.writes()).toBe(writes);
       expect(store.saved()).toMatchObject({ requestId: saved.requestId, submissionId: saved.submissionId, pending: "seal" });
       expect(next.button("Post another song")).toBeDefined();
+    });
+  }
+});
+
+describe("waiting out an interrupted upload lease", () => {
+  function virtualClock(onSleep?: () => void) {
+    let clock = 0;
+    const sleeps: number[] = [];
+    const sleep = (ms: number, signal: AbortSignal) => {
+      sleeps.push(ms);
+      onSleep?.();
+      if (signal.aborted) return Promise.reject(signal.reason);
+      return new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          clock += ms;
+          resolve();
+        }, 5);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    };
+    return { now: () => clock, sleep, sleeps };
+  }
+
+  for (const [label, withHint] of [
+    ["with server retryAfterMs", true],
+    ["without retryAfterMs from an older server", false],
+  ] as const) {
+    test(`master upload waits on 409 upload_in_progress ${label} and continues on its own`, async () => {
+      let page!: ReturnType<typeof tab>;
+      let sawWaiting = false;
+      const clock = virtualClock(() => {
+        flush();
+        if (page?.text().includes("Waiting to upload…")) sawWaiting = true;
+      });
+      const { server, open } = setup({
+        uploadWait: { now: clock.now, sleep: clock.sleep },
+      });
+      const base = server.transport;
+      let activePuts = 0;
+      let maxConcurrentPuts = 0;
+      let remaining = 2;
+      server.transport = async (input, init) => {
+        const url = String(input);
+        if (init?.method === "PUT" && url.endsWith("/audio")) {
+          activePuts++;
+          maxConcurrentPuts = Math.max(maxConcurrentPuts, activePuts);
+          try {
+            if (remaining > 0) {
+              remaining--;
+              server.requests.push(`PUT ${url}`);
+              const body = withHint
+                ? { error: "upload_in_progress", retryAfterMs: remaining === 1 ? 60_000 : 4_000 }
+                : { error: "upload_in_progress" };
+              return Response.json(body, { status: 409 });
+            }
+            return await base(input, init);
+          } finally {
+            activePuts--;
+          }
+        }
+        return base(input, init);
+      };
+      page = open();
+      await page.fill();
+      await page.tap("Post");
+      await until(() => page.posted(), "the song to post after waiting");
+      expect(sawWaiting).toBe(true);
+      expect(maxConcurrentPuts).toBe(1);
+      expect(server.sent("audio")).toBe(3);
+      expect(server.publishes()).toBe(1);
+      expect(server.jobs()).toBe(1);
+      if (withHint) {
+        expect(clock.sleeps).toEqual([61_000, 5_000]);
+      } else {
+        expect(clock.sleeps).toEqual([2_000, 4_000]);
+      }
+    });
+  }
+
+  test("stem upload waits on 409 stem_upload_in_progress and continues without re-uploading master", async () => {
+    let page!: ReturnType<typeof tab>;
+    let sawWaiting = false;
+    const clock = virtualClock(() => {
+      flush();
+      if (page?.text().includes("Waiting to upload…")) sawWaiting = true;
+    });
+    const { server, open } = setup({
+      uploadWait: { now: clock.now, sleep: clock.sleep },
+    });
+    const base = server.transport;
+    let remaining = 2;
+    server.transport = async (input, init) => {
+      const url = String(input);
+      if (init?.method === "PUT" && url.endsWith("/stems/vocals") && remaining > 0) {
+        remaining--;
+        server.requests.push(`PUT ${url}`);
+        return Response.json(
+          { error: "stem_upload_in_progress", retryAfterMs: 3_500 },
+          { status: 409 },
+        );
+      }
+      return base(input, init);
+    };
+    page = open();
+    await page.fill();
+    await page.tap("Post");
+    await until(() => page.posted(), "the song to post after stem lease wait");
+    expect(sawWaiting).toBe(true);
+    expect(clock.sleeps).toEqual([4_500, 4_500]);
+    expect(server.sent("audio")).toBe(1);
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+  });
+
+  test("Stop ends a lease wait immediately and leaves the song unpublished until Post is pressed again", async () => {
+    let releaseSleep!: () => void;
+    let sleepStarted = false;
+    let aborted = false;
+    const { server, open } = setup({
+      uploadWait: {
+        sleep: (_ms, signal) =>
+          new Promise<void>((resolve, reject) => {
+            sleepStarted = true;
+            releaseSleep = resolve;
+            signal.addEventListener("abort", () => {
+              aborted = true;
+              reject(signal.reason);
+            }, { once: true });
+          }),
+      },
+    });
+    const base = server.transport;
+    let holdLease = true;
+    server.transport = async (input, init) => {
+      const url = String(input);
+      if (holdLease && init?.method === "PUT" && url.endsWith("/audio")) {
+        server.requests.push(`PUT ${url}`);
+        return Response.json({ error: "upload_in_progress", retryAfterMs: 90_000 }, { status: 409 });
+      }
+      return base(input, init);
+    };
+    const page = open();
+    await page.fill();
+    await page.tap("Post");
+    await until(() => sleepStarted && page.text().includes("Waiting to upload…") && page.button("Stop"), "waiting screen with Stop");
+    await page.tap("Stop");
+    await until(() => aborted && page.button("Post"), "return to form after Stop");
+    expect(server.sent("audio")).toBe(1);
+    expect(server.publishes()).toBe(0);
+    holdLease = false;
+    await page.tap("Post");
+    await until(() => page.posted(), "posting after Stop");
+    expect(server.publishes()).toBe(1);
+    expect(server.jobs()).toBe(1);
+    void releaseSleep;
+  });
+
+  for (const [step, pathSuffix, code] of [
+    ["audio", "/audio", "upload_lease_lost"],
+    ["vocals", "/stems/vocals", "stem_digest_mismatch"],
+  ] as const) {
+    test(`does not wait on non-in-progress 409 ${code}`, async () => {
+      const clock = virtualClock();
+      const { server, open } = setup({
+        uploadWait: { now: clock.now, sleep: clock.sleep },
+      });
+      const base = server.transport;
+      let calls = 0;
+      server.transport = async (input, init) => {
+        const url = String(input);
+        if (init?.method === "PUT" && url.endsWith(pathSuffix)) {
+          calls++;
+          server.requests.push(`PUT ${url}`);
+          return Response.json({ error: code }, { status: 409 });
+        }
+        return base(input, init);
+      };
+      const page = open();
+      await page.fill();
+      await page.tap("Post");
+      await until(() => page.alert(), `immediate refusal for ${step} ${code}`);
+      expect(calls).toBe(1);
+      expect(clock.sleeps).toEqual([]);
+      expect(server.publishes()).toBe(0);
     });
   }
 });

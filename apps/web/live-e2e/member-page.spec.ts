@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { packedLive } from "./fixtures/member-live.ts";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { web2Privacy, web2Terms } from "../../../services/web2-policy-pages.ts";
 import { catalogAuthorId, catalogPostId, catalogAudioPath, policy, wav } from "./community-fixture.ts";
 
 const { answer, publicKey } = JSON.parse(readFileSync("../../test/fixtures/phone-address.json", "utf8"));
@@ -118,13 +119,16 @@ async function phone(page: Page, host: string, missing?: RegExp, fallback = fals
     if (request.method() !== "GET" || headers.cookie || headers.authorization) return deny();
     if (request.isNavigationRequest()) {
       if (destination !== host || request.frame() !== page.mainFrame()) return deny();
-      if (path !== "/" && !rules.split("\n").some(line => {
-        const [pattern, to, status] = line.split(" ");
-        return to === "/index.html" && status === "200" && (pattern === path ||
-          (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1))));
-      })) return deny();
-      let body = await readFile(join(site, "index.html"), "utf8");
-      if (trial.withoutHints)
+      let target = path === "/" ? "/index.html" : "";
+      if (!target) {
+        const matched = rules.split("\n").map(line => line.split(" ")).find(([pattern, to, status]) =>
+          to && status === "200" && (pattern === path ||
+            (pattern.endsWith("*") && path.startsWith(pattern.slice(0, -1)))));
+        if (!matched) return deny();
+        target = matched[1]!;
+      }
+      let body = await readFile(join(site, target), "utf8");
+      if (trial.withoutHints && target === "/index.html")
         body = body.replace(/<link rel="(?:modulepreload|preload|preconnect)"[^>]*>/g, "");
       await transfer(body);
       return route.fulfill({ contentType: "text/html", body });
@@ -2081,3 +2085,51 @@ for (const [outcome, hops] of packedScanCases) {
     }
   });
 }
+
+test("packed named site serves Terms, Privacy, web manifest and home-screen icons directly", async ({ page }) => {
+  const host = "https://community.eth.limo";
+  await phone(page, host);
+  await page.goto(host + "/");
+  await expect(page).toHaveTitle(name);
+
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/app/app.webmanifest");
+  await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute("href", "/app/apple-touch-icon.png");
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute("href", "/app/icon-192.png");
+  const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
+  expect(csp).toContain("manifest-src 'self'");
+
+  const manifest = await page.evaluate(async () => {
+    const response = await fetch("/app/app.webmanifest");
+    return { status: response.status, body: await response.json() };
+  });
+  expect(manifest.status).toBe(200);
+  expect(manifest.body).toMatchObject({
+    id: "/",
+    name: "community.hns1",
+    short_name: "community.hns1",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#0a0a0a",
+    theme_color: "#0a0a0a",
+  });
+  expect(manifest.body.icons).toHaveLength(3);
+  for (const iconPath of ["/app/icon-192.png", "/app/icon-512.png", "/app/icon-maskable-512.png", "/app/apple-touch-icon.png"]) {
+    const png = await readFile(join(site, iconPath));
+    expect(png.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")), iconPath).toBe(true);
+  }
+
+  for (const [path, heading, expected] of [
+    ["/terms", "Terms", web2Terms],
+    ["/privacy", "Privacy", web2Privacy],
+  ] as const) {
+    await page.goto(host + path);
+    await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+    await expect(page.locator("article")).toHaveText(expected);
+    const back = page.getByRole("link", { name: "Back", exact: true });
+    await expect(back).toHaveAttribute("href", "/");
+    await back.click();
+    await expect(page).toHaveURL(host + "/");
+    await expect(page).toHaveTitle(name);
+  }
+});

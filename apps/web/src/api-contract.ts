@@ -28,18 +28,26 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "comment_reply" | "song_comment"; count: number; postId: string }>
     /** `reason` is the host's own code, when it gave one. */
     | Readonly<{ kind: "video_failed"; reason?: string; retryUntil?: number; uploadedAt?: number; songTitle?: string }>
-    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
+    | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string; account?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
+    /** Only for the operator: a withdrawn song is gone here, still trying to remove its files from storage. */
+    | Readonly<{ kind: "song_removal_unfinished" }>
+    /** Only for the operator: a withdrawn song's files cannot be removed from storage. */
+    | Readonly<{ kind: "song_removal_impossible" }>
     /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
-     * `id` is a time in ms: only a later one than was shown is new. */
-    | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
+     * `id` is a time in ms: only a later one than was shown is new.
+     * `dances_waiting_at_site` is sent on `.eth` requests so older `.eth` pages
+     * never render a dead `/dance/<id>/queue` link. */
+    | Readonly<{ kind: "dances_waiting" | "dances_waiting_at_site"; count: number; firstEndsAt: number }>
     /** Only for the operator: songs or videos wait because the posting account needs ETH. */
-    | Readonly<{ kind: "posting_funds_low" }>
+    | Readonly<{ kind: "posting_funds_low"; account?: string }>
     /** Only for the operator: the speech service was refused lately. */
     | Readonly<{ kind: "speech_refused" }>
-    /** Only for the rewards operator: a prize was claimed and waits for payment. */
-    | Readonly<{ kind: "prize_claimed"; amountAtomic: string; tokenDecimals: number }>
+    /** Only for the rewards operator: a prize was claimed and waits for payment.
+     * `prize_claimed_at_site` is sent on `.eth` requests so older `.eth` pages
+     * never render a dead `/operator/rewards` link. */
+    | Readonly<{ kind: "prize_claimed" | "prize_claimed_at_site"; amountAtomic: string; tokenDecimals: number }>
     /** Only for the operator: the Filebase storage plan is full (HTTP 402), so posts wait. */
     | Readonly<{ kind: "storage_plan_full" }>
     /** Only for the operator: posts have waited over 30 minutes for Filebase storage. */

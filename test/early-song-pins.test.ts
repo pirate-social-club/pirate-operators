@@ -17,7 +17,7 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
 import { privateKeyToAccount } from "viem/accounts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
-import { removeEarlyPins } from "../services/early-pin-removal.ts";
+import { lateWithdrawnSongPinRemovals, removeEarlyPins, removeWithdrawnSongPins } from "../services/early-pin-removal.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -336,4 +336,118 @@ test("removals that keep failing do not hold up the others", async () => {
   for (let looks = 0; looks < 100 && state() === "confirmed"; looks++) await removeEarlyPins(db, release).catch(() => {});
   assert.equal(state(), "failed");
   assert.equal(sqlite.prepare("SELECT count(*) AS n FROM external_operations WHERE status='confirmed'").get()!.n, 8);
+});
+
+test("permanent early and withdrawn pin removal failures are noted once and reported once, while transient ones back off without hiding other songs", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(`CREATE TABLE publication_jobs(job_id TEXT, submission_id TEXT, phase TEXT, lease_until INTEGER, authority_json TEXT, updated_at INTEGER);
+    CREATE TABLE external_operations(operation_id TEXT, job_id TEXT, step TEXT, status TEXT, prepared_json TEXT, started_at INTEGER,
+      completed_at INTEGER, error_code TEXT);
+    CREATE TABLE media_submissions(submission_id TEXT, post_id TEXT);
+    CREATE TABLE karaoke_state(key TEXT, value TEXT)`);
+  const communityId = `0x${"22".repeat(32)}`;
+  const authority = JSON.stringify({ policy: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH } });
+  for (const id of ["perm", "ok", "flaky", "missing_cred", "plain_409"]) {
+    sqlite.prepare("INSERT INTO publication_jobs VALUES(?,?,'failed',0,?,1)").run(`early_${id}`, `sub_e_${id}`, authority);
+    sqlite.prepare("INSERT INTO external_operations VALUES(?,?,'pin_audio','confirmed',NULL,1,2,NULL)").run(`op_e_${id}`, `early_${id}`);
+  }
+  for (const id of ["perm", "ok", "flaky"]) {
+    sqlite.prepare("INSERT INTO publication_jobs VALUES(?,?,'published',0,?,1)").run(`withdrawn_${id}`, `sub_w_${id}`, authority);
+    sqlite.prepare("INSERT INTO external_operations VALUES(?,?,'pin_audio','confirmed',NULL,1,2,NULL)").run(`op_w_${id}`, `withdrawn_${id}`);
+    sqlite.prepare("INSERT INTO media_submissions VALUES(?,?)").run(`sub_w_${id}`, `post_${id}`);
+    sqlite.prepare("INSERT INTO karaoke_state VALUES(?,?)").run(`publicSong:${communityId}:post_${id}`, JSON.stringify({ withdrawnAt: 100 }));
+  }
+  const statement = (sql: string, values: SQLInputValue[] = []) => ({
+    bind: (...bound: SQLInputValue[]) => statement(sql, bound),
+    all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+    run: async () => sqlite.prepare(sql).run(...values),
+  });
+  const db = { prepare: statement, withSession: () => db } as unknown as D1Database;
+  const publisher = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  const asked: string[] = [];
+  let flakySucceeds = false;
+  const release = () => ({ communityStorage: true, client: { origin: "https://site.example", publisher,
+    configuration: { publisher: publisher.address.toLowerCase(), communityId, configurationRevision: "1",
+      app: { origin: "https://site.example" } },
+    transport: async (request: Request) => {
+      const { body } = JSON.parse(await request.text()) as { body: { jobId: string } };
+      asked.push(body.jobId);
+      if (body.jobId.endsWith("_perm")) return Response.json({ error: "community_pin_generation_unknown" }, { status: 409 });
+      if (body.jobId.endsWith("_missing_cred") && !flakySucceeds) return Response.json({ error: "media_storage_credential_missing" }, { status: 409 });
+      if (body.jobId.endsWith("_plain_409") && !flakySucceeds) return Response.json({ error: "transient_conflict" }, { status: 409 });
+      if (body.jobId.endsWith("_flaky") && !flakySucceeds) return Response.json({ error: "early_pin_removal_pending" }, { status: 503 });
+      return Response.json({ removed: true });
+    } } }) as unknown as ReturnType<Parameters<typeof removeEarlyPins>[1]>;
+
+  // 1. Early pins: only proven-impossible errors are noted once and reported once;
+  //    missing credential and plain 409 remain retryable ("not now"); ok song still succeeds in the same round.
+  const t0 = 1_000_000;
+  await assert.rejects(removeEarlyPins(db, release, t0), /community_pin_generation_unknown|early_pin_removal_pending|media_storage_credential_missing|transient_conflict/);
+  assert.deepEqual(
+    { ...sqlite.prepare("SELECT status, error_code FROM external_operations WHERE operation_id='op_e_perm'").get() },
+    { status: "failed", error_code: "community_pin_generation_unknown" },
+  );
+  assert.deepEqual(
+    { ...sqlite.prepare("SELECT status, error_code FROM external_operations WHERE operation_id='op_e_ok'").get() },
+    { status: "failed", error_code: "early_pin_removed" },
+  );
+  assert.equal(sqlite.prepare("SELECT status FROM external_operations WHERE operation_id='op_e_missing_cred'").get()!.status, "confirmed");
+  assert.equal(sqlite.prepare("SELECT status FROM external_operations WHERE operation_id='op_e_plain_409'").get()!.status, "confirmed");
+  assert.equal(asked.filter((id) => id === "early_perm").length, 1);
+
+  // Two quick retries of transient rows, then exponential backoff (1 min, then 2 min); early_perm is never asked again.
+  await assert.rejects(removeEarlyPins(db, release, t0), /early_pin_removal_pending|media_storage_credential_missing|transient_conflict/);
+  await assert.rejects(removeEarlyPins(db, release, t0), /early_pin_removal_pending|media_storage_credential_missing|transient_conflict/);
+  assert.equal(asked.filter((id) => id === "early_perm").length, 1, "permanent failure must never be retried");
+  assert.equal(asked.filter((id) => id === "early_flaky").length, 3);
+  assert.equal(asked.filter((id) => id === "early_missing_cred").length, 3);
+  assert.equal(asked.filter((id) => id === "early_plain_409").length, 3);
+  await removeEarlyPins(db, release, t0 + 30_000);
+  assert.equal(asked.filter((id) => id === "early_flaky").length, 3, "transient failure must wait 1 min after quick retries");
+  await assert.rejects(removeEarlyPins(db, release, t0 + 60_000), /early_pin_removal_pending|media_storage_credential_missing|transient_conflict/);
+  assert.equal(asked.filter((id) => id === "early_flaky").length, 4);
+  await removeEarlyPins(db, release, t0 + 60_000 + 90_000);
+  assert.equal(asked.filter((id) => id === "early_flaky").length, 4, "next backoff must be 2 min");
+  flakySucceeds = true;
+  await removeEarlyPins(db, release, t0 + 60_000 + 120_000);
+  assert.equal(sqlite.prepare("SELECT status FROM external_operations WHERE operation_id='op_e_flaky'").get()!.status, "failed");
+  assert.equal(sqlite.prepare("SELECT status FROM external_operations WHERE operation_id='op_e_missing_cred'").get()!.status, "failed");
+  assert.equal(sqlite.prepare("SELECT status FROM external_operations WHERE operation_id='op_e_plain_409'").get()!.status, "failed");
+
+  // 2. Withdrawn song pins: permanent and transient failures stay visible on the row via lateWithdrawnSongPinRemovals.
+  flakySucceeds = false;
+  await assert.rejects(removeWithdrawnSongPins(db, communityId, release, t0), /community_pin_generation_unknown|early_pin_removal_pending/);
+  const permState = JSON.parse(sqlite.prepare("SELECT value FROM karaoke_state WHERE key=?").get(`publicSong:${communityId}:post_perm`)!.value as string);
+  const okState = JSON.parse(sqlite.prepare("SELECT value FROM karaoke_state WHERE key=?").get(`publicSong:${communityId}:post_ok`)!.value as string);
+  const flakyStateBefore = JSON.parse(sqlite.prepare("SELECT value FROM karaoke_state WHERE key=?").get(`publicSong:${communityId}:post_flaky`)!.value as string);
+  assert.equal(permState.unpinned_pin_audio, "community_pin_generation_unknown");
+  assert.equal(permState.unpinImpossibleAt, t0);
+  assert.equal(okState.unpinned_pin_audio, "removed");
+  assert.equal(flakyStateBefore.unpinned_pin_audio, undefined);
+  assert.equal(flakyStateBefore.unpinFailedAt, t0);
+  assert.equal(asked.filter((id) => id === "withdrawn_perm").length, 1);
+
+  const noticesWhileFailing = await lateWithdrawnSongPinRemovals(db, communityId, t0 - 600_000, 50);
+  assert.deepEqual(
+    noticesWhileFailing.map((item) => [item.id, item.state]).sort(),
+    [["song-unpin:post_flaky", "retrying"], ["song-unpin:post_perm", "impossible"]],
+    "both failing and impossible withdrawn song removals must stay visible to the owner with distinct states",
+  );
+
+  await assert.rejects(removeWithdrawnSongPins(db, communityId, release, t0), /early_pin_removal_pending/);
+  await assert.rejects(removeWithdrawnSongPins(db, communityId, release, t0), /early_pin_removal_pending/);
+  assert.equal(asked.filter((id) => id === "withdrawn_perm").length, 1, "withdrawn permanent failure must never be retried");
+  assert.equal(asked.filter((id) => id === "withdrawn_flaky").length, 3);
+  await removeWithdrawnSongPins(db, communityId, release, t0 + 30_000);
+  assert.equal(asked.filter((id) => id === "withdrawn_flaky").length, 3);
+  flakySucceeds = true;
+  await removeWithdrawnSongPins(db, communityId, release, t0 + 60_000);
+  const flakyState = JSON.parse(sqlite.prepare("SELECT value FROM karaoke_state WHERE key=?").get(`publicSong:${communityId}:post_flaky`)!.value as string);
+  assert.equal(flakyState.unpinned_pin_audio, "removed");
+  const noticesAfterRecovery = await lateWithdrawnSongPinRemovals(db, communityId, t0 + 60_000, 50);
+  assert.deepEqual(
+    noticesAfterRecovery,
+    [{ id: "song-unpin:post_perm", at: t0, state: "impossible" }],
+    "recovered song clears automatically while impossible removal stays visible at the row",
+  );
 });

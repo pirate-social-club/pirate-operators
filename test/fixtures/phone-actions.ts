@@ -15,7 +15,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   const timing = "2.0,2026-12-27T12:00:00.000Z";
   let recorded = "";
   let uploadSocket: import("node:net").Socket | undefined;
-  let received = 0, uploads = 0, calls = 0, heldFeeds = 0, heldHostChecks = 0;
+  let received = 0, uploads = 0, calls = 0, heldFeeds = 0, heldHostChecks = 0, refuseNextUpload = false;
   let holdFeed: Promise<void> | undefined, holdHostChecks: Promise<void> | undefined;
   f.setApplicationHandler(async (req, res) => {
     calls++;
@@ -53,6 +53,32 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       return;
     }
     if (req.url === "/api/named/challenge") return void res.end('{"id":"1"}');
+    if (req.url === "/api/named/session") {
+      req.resume();
+      const isOwner = req.headers.authorization === auth("a");
+      return void req.on("end", () => res.end(JSON.stringify({
+        authenticated: true, communityId: "0x" + "ab".repeat(32), generation: 2, expiresInMs: 600_000,
+        sessionActions: ["logout-all", ...(isOwner ? ["owner-moderation"] : [])],
+      })));
+    }
+    if (req.url === "/api/named/logout") {
+      req.resume();
+      return void req.on("end", () => res.end('{"signedOut":true}'));
+    }
+    if (req.url === prefix + "profile/operator/blocked" || req.url?.startsWith(prefix + "operator/live/")) {
+      req.resume();
+      if (req.method === "OPTIONS") {
+        res.setHeader("Access-Control-Allow-Methods", String(req.headers["access-control-request-method"] ?? "GET"));
+        res.setHeader("Access-Control-Allow-Headers", String(req.headers["access-control-request-headers"] ?? "authorization"));
+        return void req.on("end", () => res.writeHead(204).end());
+      }
+      const isOwner = req.headers.authorization === auth("a");
+      return void req.on("end", () => res.writeHead(isOwner ? 200 : 403).end(isOwner ? '{"accounts":[]}' : '{"error":"forbidden"}'));
+    }
+    if (req.url?.startsWith(prefix + "study/lessons/") && req.url.endsWith("/audio")) {
+      req.resume();
+      return void req.on("end", () => res.end('{"stored":true}'));
+    }
     if (req.url?.startsWith(prefix + "live/broadcast/" + id + "/file/segment-")) {
       assert.equal(req.headers["content-length"], "2");
       assert.equal(req.headers["x-live-capture"], id);
@@ -64,6 +90,12 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
     assert.equal(req.url, path);
     assert.equal(req.method, "PUT");
     assert.equal(req.headers["content-type"], "audio/mpeg");
+    if (refuseNextUpload) {
+      refuseNextUpload = false;
+      req.resume();
+      req.on("end", () => res.writeHead(403).end('{"error":"forbidden"}'));
+      return;
+    }
     uploadSocket = req.socket;
     uploads++;
     req.on("data", chunk => { received += chunk.length; });
@@ -288,6 +320,7 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
   const viewerReads = Promise.all(Array.from({ length: 50 }, (_, i) =>
     read("/api/feed", { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
       "GET", ip, "", i < 24 ? "127.0.0.1" : i < 37 ? "127.0.0.2" : "127.0.0.3")));
+  let unconfirmedOperator: ReturnType<Read> | undefined;
   try {
     for (let i = 0; heldFeeds < 50 && i < 200; i++) await delay(10);
     assert.equal(heldFeeds, 50);
@@ -302,16 +335,115 @@ export async function phoneActions(f: Awaited<ReturnType<typeof ingressFixture>>
       "Content-Type": "application/json", "X-Pirate-Upload": "b" + id.slice(1) + " 0 2", "Content-Length": 2,
     }, "127.0.0.1");
     profilePut.client.end("{}");
-    const [uploadStatus, beatResult, profileStatus] = await Promise.all([
+    // Unconfirmed caller hitting an operator path must NOT get operator slots.
+    unconfirmedOperator = read(prefix + "profile/operator/blocked", {
+      Origin: page, Authorization: auth("a"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1");
+    const [uploadStatus, beatResult, profileStatus, unconfirmedResult] = await Promise.all([
       inTime(hostUpload.result), inTime(hostBeat), inTime(profilePut.result),
+      Promise.race([unconfirmedOperator, delay(300).then(() => null)]),
     ]);
     assert.deepEqual([uploadStatus, beatResult?.status, profileStatus], [200, 200, 200],
       "host upload, heartbeat, or profile save waited behind viewer reads");
+    assert.equal(unconfirmedResult, null, "unconfirmed caller must not receive operator places before confirmation");
   } finally {
     holdFeed = undefined;
     releaseFeeds.resolve();
   }
   assert((await viewerReads).every(r => r.status === 200));
+  assert.equal((await unconfirmedOperator)?.status, 200);
+  // Clear confirmation via logout before confirming via /api/named/session below.
+  assert.equal((await read("/api/named/logout", {
+    Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
+    "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+  }, "POST", ip, "", "127.0.0.1", JSON.stringify({ communityId: "0x" + "ab".repeat(32), generation: 2 }))).status, 200);
+
+  // Confirm both the owner (token "a") and a non-owner (token "b") via /api/named/session.
+  // While limits.short is full again, only the confirmed owner gets operator places.
+  for (const token of ["a", "b"]) {
+    const sess = await read("/api/named/session", {
+      Origin: page, Authorization: auth(token), "Content-Type": "application/json",
+      "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "POST", ip, "", "127.0.0.1", JSON.stringify({ communityId: "0x" + "ab".repeat(32), generation: 2 }));
+    assert.equal(sess.status, 200);
+  }
+  const releaseFeeds2 = Promise.withResolvers<void>();
+  holdFeed = releaseFeeds2.promise;
+  heldFeeds = 0;
+  const viewerReads2 = Promise.all(Array.from({ length: 50 }, (_, i) =>
+    read("/api/feed", { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+      "GET", ip, "", i < 24 ? "127.0.0.1" : i < 37 ? "127.0.0.2" : "127.0.0.3")));
+  let memberOp: ReturnType<Read> | undefined;
+  try {
+    for (let i = 0; heldFeeds < 50 && i < 200; i++) await delay(10);
+    assert.equal(heldFeeds, 50);
+    const inTime = <T>(work: Promise<T>) => Promise.race([work, delay(1000).then(() => null)]);
+    const ownerProfileOp = read(prefix + "profile/operator/blocked", {
+      Origin: page, Authorization: auth("a"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1");
+    const ownerLiveOp = read(prefix + "operator/live/0x" + "1".repeat(64) + "/hide", {
+      Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
+      "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "POST", ip, "", "127.0.0.1", '{"hidden":true}');
+    memberOp = read(prefix + "profile/operator/blocked", {
+      Origin: page, Authorization: auth("b"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1");
+    const [profileOpResult, liveOpResult, memberOpResult] = await Promise.all([
+      inTime(ownerProfileOp), inTime(ownerLiveOp),
+      Promise.race([memberOp, delay(300).then(() => null)]),
+    ]);
+    assert.deepEqual([profileOpResult?.status, liveOpResult?.status], [200, 200],
+      "confirmed owner operator actions waited behind viewer reads");
+    assert.equal(memberOpResult, null, "non-owner must not receive operator places");
+    // An invalid path under operator/ is refused with 403 before taking a slot
+    // and revokes the owner's confirmation.
+    const badOp = await inTime(read(prefix + "operator/invalid-route", {
+      Origin: page, Authorization: auth("a"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1"));
+    assert.equal(badOp?.status, 403);
+    const revokedOp = read(prefix + "profile/operator/blocked", {
+      Origin: page, Authorization: auth("a"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1");
+    assert.equal(await Promise.race([revokedOp, delay(300).then(() => null)]), null,
+      "invalid path must revoke owner confirmation");
+    holdFeed = undefined;
+    releaseFeeds2.resolve();
+    assert.equal((await revokedOp).status, 200);
+  } finally {
+    holdFeed = undefined;
+    releaseFeeds2.resolve();
+  }
+  assert((await viewerReads2).every(r => r.status === 200));
+  assert.equal((await memberOp)?.status, 403);
+  // A 403 as the final answer of an upload also revokes owner confirmation.
+  refuseNextUpload = true;
+  assert.equal(await send(path), 403);
+  const releaseFeeds3 = Promise.withResolvers<void>();
+  holdFeed = releaseFeeds3.promise;
+  heldFeeds = 0;
+  const viewerReads3 = Promise.all(Array.from({ length: 50 }, (_, i) =>
+    read("/api/feed", { Origin: page, "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty" },
+      "GET", ip, "", i < 24 ? "127.0.0.1" : i < 37 ? "127.0.0.2" : "127.0.0.3")));
+  let afterUpload403: ReturnType<Read> | undefined;
+  try {
+    for (let i = 0; heldFeeds < 50 && i < 200; i++) await delay(10);
+    assert.equal(heldFeeds, 50);
+    afterUpload403 = read(prefix + "profile/operator/blocked", {
+      Origin: page, Authorization: auth("a"), "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+    }, "GET", ip, "", "127.0.0.1");
+    assert.equal(await Promise.race([afterUpload403, delay(300).then(() => null)]), null,
+      "403 upload answer must revoke owner confirmation");
+  } finally {
+    holdFeed = undefined;
+    releaseFeeds3.resolve();
+  }
+  assert((await viewerReads3).every(r => r.status === 200));
+  assert.equal((await afterUpload403)?.status, 200);
+  const out = await read("/api/named/logout", {
+    Origin: page, Authorization: auth("a"), "Content-Type": "application/json",
+    "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty",
+  }, "POST", ip, "", "127.0.0.1", JSON.stringify({ communityId: "0x" + "ab".repeat(32), generation: 2 }));
+  assert.equal(out.status, 200);
 
   // All 6 open host PUTs between parts + 23 admitted host uploads running
   // their 2 parallel pre-checks (46 sockets; 52 total on hostAgent) must still

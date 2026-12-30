@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { addressBinary, addressBytes } from "../../../../packages/community/phone-address.ts";
 import { namedHost } from "../../../../packages/community/named-host.ts";
+import { encodeProfilePng } from "../../../../packages/community-profile/png.ts";
+import { web2Privacy, web2Terms } from "../../../../services/web2-policy-pages.ts";
 import { PROTOCOL_VERSION } from "../../src/model.ts";
 import { MOSS_ORIGIN } from "../../src/live/moss-frame-watch.ts";
 import { PACKING, listFiles, packDirectory } from "./car.ts";
@@ -108,6 +110,86 @@ const waiting = `<style>
 @keyframes member-pulse{50%{opacity:.5}}
 </style>`;
 
+function escapeHtml(text: string) {
+  return text.replace(/[&<>"]/g, (ch) =>
+    ch === "&" ? "&amp;" : ch === "<" ? "&lt;" : ch === ">" ? "&gt;" : "&quot;");
+}
+
+function drawNeutralIcon(size: number, maskable: boolean) {
+  const pixels = Buffer.alloc(size * size * 4, 255);
+  const scale = maskable ? 0.8 : 1;
+  for (let row = 0; row < size; row++)
+    for (let column = 0; column < size; column++) {
+      const x = ((column + 0.5) / size - 0.5) / scale + 0.5;
+      const y = ((row + 0.5) / size - 0.5) / scale + 0.5;
+      const inside = x >= 0 && x <= 1 && y >= 0 && y <= 1;
+      let shade = 10;
+      if (inside) {
+        const distance = Math.hypot(x - 0.5, y - 0.5);
+        const within = (radius: number) => Math.min(1, Math.max(0, (radius - distance) * 180 + 0.5));
+        shade = Math.round(10 + 235 * (within(0.34) - within(0.26) + within(0.13)));
+      }
+      pixels.set([shade, shade, shade], (row * size + column) * 4);
+    }
+  return encodeProfilePng({ width: size, height: size, pixels });
+}
+
+const installIcons = [
+  { path: "/app/icon-192.png", size: 192, purpose: "any" as const },
+  { path: "/app/icon-512.png", size: 512, purpose: "any" as const },
+  { path: "/app/icon-maskable-512.png", size: 512, purpose: "maskable" as const },
+  { path: "/app/apple-touch-icon.png", size: 180 },
+] as const;
+
+function webManifest(host: string) {
+  return JSON.stringify({
+    id: "/",
+    name: host,
+    short_name: host,
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    background_color: "#0a0a0a",
+    theme_color: "#0a0a0a",
+    icons: installIcons.flatMap((icon) =>
+      "purpose" in icon
+        ? [{ src: icon.path, sizes: `${icon.size}x${icon.size}`, type: "image/png", purpose: icon.purpose }]
+        : []),
+  });
+}
+
+function policyHtml(title: "Terms" | "Privacy", text: string, host: string) {
+  const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; style-src 'unsafe-inline'; img-src 'self'";
+  return `<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${policy}">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0a0a">
+<link rel="icon" href="/app/icon-192.png" type="image/png">
+<title>${title} — ${escapeHtml(host)}</title>
+<style>
+body{margin:0;background:#0a0a0a;color:#f5f5f5;font:1rem/1.6 system-ui,sans-serif}
+main{max-width:42rem;margin:0 auto;padding:calc(1.25rem + env(safe-area-inset-top,0px)) 1.25rem calc(2rem + env(safe-area-inset-bottom,0px))}
+nav{margin-bottom:1.25rem}
+a{color:#f5f5f5;text-underline-offset:4px}
+h1{font-size:1.5rem;margin:0 0 1rem}
+article{white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<nav><a href="/">Back</a></nav>
+<h1>${title}</h1>
+<article>${escapeHtml(text)}</article>
+</main>
+</body>
+</html>
+`;
+}
+
 function documentHtml(page: MemberPage, inventory: MemberInventory) {
   const { communityId, canonicalOrigin, service, publicKey, generation } = page;
   const name = new URL(canonicalOrigin);
@@ -118,7 +200,7 @@ function documentHtml(page: MemberPage, inventory: MemberInventory) {
   const policy = [
     "default-src 'none'", "base-uri 'none'", "form-action 'none'", "object-src 'none'",
     "script-src 'self'", "style-src 'self' 'unsafe-inline'", "font-src 'self'", "worker-src 'self' blob:",
-    "img-src 'self' data: blob: " + service, "media-src 'self' blob: " + service,
+    "manifest-src 'self'", "img-src 'self' data: blob: " + service, "media-src 'self' blob: " + service,
     "connect-src 'self' " + service + " " + service.replace("https:", "wss:") + "/attempt", "frame-src " + MOSS_ORIGIN,
   ].join("; ");
   const hints = Object.entries(inventory.hints).map(([key, value]) =>
@@ -132,7 +214,9 @@ function documentHtml(page: MemberPage, inventory: MemberInventory) {
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0a0a0a">
-<link rel="icon" href="data:,">
+<link rel="manifest" href="/app/app.webmanifest">
+<link rel="apple-touch-icon" href="/app/apple-touch-icon.png">
+<link rel="icon" href="/app/icon-192.png" type="image/png">
 <title>${name.host}</title>
 ${waiting}
 <link rel="preconnect" href="${service}" crossorigin="anonymous">
@@ -156,12 +240,22 @@ ${inventory.styles.map(path => `<link rel="preload" href="${path}" as="style">`)
 `;
 }
 
-const redirects = ["/wallet", "/verify/very", "/operator/rewards", "/posts/*", "/dance", "/dance/*"]
-  .map(route => route + " /index.html 200\n").join("");
+const redirects = [
+  "/terms /terms.html 200\n",
+  "/privacy /privacy.html 200\n",
+  ...["/wallet", "/verify/very", "/operator/rewards", "/posts/*", "/dance", "/dance/*"]
+    .map(route => route + " /index.html 200\n"),
+].join("");
 
 export async function packMemberBundle(bundle: string, out: string, pins: BundlePins, page: MemberPage) {
   const { inventory, files, budget } = await readBundle(bundle, pins);
+  const host = new URL(page.canonicalOrigin).host;
   files.set("/index.html", Buffer.from(documentHtml(page, inventory)));
+  files.set("/terms.html", Buffer.from(policyHtml("Terms", web2Terms, host)));
+  files.set("/privacy.html", Buffer.from(policyHtml("Privacy", web2Privacy, host)));
+  files.set("/app/app.webmanifest", Buffer.from(webManifest(host)));
+  for (const icon of installIcons)
+    files.set(icon.path, drawNeutralIcon(icon.size, "purpose" in icon && icon.purpose === "maskable"));
   files.set("/_redirects", Buffer.from(redirects));
   const release = JSON.stringify({
     schema: "pirate.web-release/1", mode: "member", ...page, ...pins, entry: inventory.entry,

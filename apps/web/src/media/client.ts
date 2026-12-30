@@ -68,7 +68,7 @@ const messages = {
   media_private_policy_unconfigured:
     "Not available here.",
   media_video_invalid:
-    "Choose an MP4, MOV or WebM video with a valid picture.",
+    "Choose an MP4 or MOV video with a valid picture.",
   media_recording_mismatch:
     "That file didn’t match. Choose it again.",
   media_song_revision_changed:
