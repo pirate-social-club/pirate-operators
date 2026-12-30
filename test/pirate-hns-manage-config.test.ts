@@ -244,6 +244,19 @@ test("Manage starts from saved configuration and checks live access with DNS off
         { type: "GLUE6", expected: ns + " 2001:db8::1", found: [ns + " 2001:db8::1"], status: "ok" },
       ]);
       assert.equal((await quote()).eligible, true);
+      // A standalone NS can repeat the nameserver implied by GLUE. Each _evm NS counts.
+      targets = [ns, delegation];
+      assert.deepEqual((await get("/fleet/records")).records, result.records);
+      targets = [ns, delegation, delegation];
+      await assert.rejects(quote(), { code: "delegation_ambiguous", status: 503 });
+      const duplicate = await get("/fleet/records");
+      assert.deepEqual(duplicate.records.filter((row: { type: string }) => row.type === "NS"), [
+        { type: "NS", expected: ns, found: [ns], status: "ok" },
+        { type: "NS", expected: delegation, found: [delegation], status: "ok" },
+        { type: "NS", expected: null, found: [delegation], status: "wrong" },
+      ]);
+      assert.equal(duplicate.recordsStatus, "wrong");
+      assert.equal((await get("/fleet")).recordsStatus, "wrong");
       targets = [];
       assert.equal((await get("/fleet/records")).records[2].status, "missing");
       await assert.rejects(quote(), { code: "delegation_missing" });
@@ -260,6 +273,20 @@ test("Manage starts from saved configuration and checks live access with DNS off
         glue: [{ name: ns, type: "AAAA", address: "2001:db8::1" }] }) }), /invalid_config/);
       assert.deepEqual(readFileSync(delegated.sqlitePath), saved);
     }
+
+    targets = [ns];
+    observedIp = "2001:db8::1";
+    server = await start({
+      ...delegated, hsd: { ...delegated.hsd, requireEvmDelegation: false },
+      ...dns({ nameservers: [ns], glue: [{ name: ns, type: "AAAA", address: observedIp }] }),
+    });
+    const optional = await get("/fleet/records");
+    assert.equal(optional.needsSwitch, false);
+    assert.deepEqual(optional.records.filter((row: { type: string }) => row.type === "NS"), [
+      { type: "NS", expected: ns, found: [ns], status: "ok" },
+    ]);
+    assert.equal((await quote()).eligible, true);
+    await server.close();
   });
 
   const mutate = (sql: string) => {
