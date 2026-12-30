@@ -1639,6 +1639,16 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     return writeController?.getViewState(activeTld()) ?? null;
   });
 
+  const hasPendingWriteForActiveTld = createMemo<boolean>(() => {
+    writeTick();
+    const tld = activeTld();
+    if (!tld) return false;
+    return (
+      writeController?.getViewState(tld)?.banner !== undefined ||
+      Boolean(writeController?.hasPersistedPending(tld))
+    );
+  });
+
   const canSavePriceCurrentTld = createMemo<boolean>(() => {
     return canSaveCurrentTld() && isPricePolicyEditable(matchedPolicy());
   });
@@ -1746,7 +1756,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "prices"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
+                  <Show when={saveFormError()?.showPendingAction && hasPendingWriteForActiveTld()}>
                     <Button
                       size="sm"
                       onClick={() => {
@@ -1801,7 +1811,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "premium"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
+                  <Show when={saveFormError()?.showPendingAction && hasPendingWriteForActiveTld()}>
                     <Button
                       size="sm"
                       onClick={() => {
@@ -1856,7 +1866,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "reserved"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
+                  <Show when={saveFormError()?.showPendingAction && hasPendingWriteForActiveTld()}>
                     <Button
                       size="sm"
                       onClick={() => {
@@ -1924,7 +1934,7 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "tld"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
+                  <Show when={saveFormError()?.showPendingAction && hasPendingWriteForActiveTld()}>
                     <Button
                       size="sm"
                       onClick={() => {
