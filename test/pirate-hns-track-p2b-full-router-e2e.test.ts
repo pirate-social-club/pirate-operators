@@ -553,7 +553,7 @@ test(
         source: effectiveSource,
         expectedSourceSha256: sharedSourceSha256V4(effectiveSource),
         rpcUrl: failSourceForC2Test ? "http://127.0.0.1:1" : anvil.rpcUrl,
-        ...(failSourceForC2Test ? { rpcRetry: { attempts: 1, baseDelayMs: 1 } } : {}),
+        ...(failSourceForC2Test ? { rpcRetry: { maxRetries: 0 } } : {}),
         maxAgeSeconds: 3600,
         cacheVerifiedDeployment: false,
         now: () => now,
