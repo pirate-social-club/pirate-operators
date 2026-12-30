@@ -23,6 +23,7 @@ import {
   OperatorSaveStore,
   sameDelivery,
   hasPendingReceipt,
+  hasDetachedEvidence,
   writeStorageKey,
   type ActiveSave,
   type HashDelivery,
@@ -756,6 +757,13 @@ export class OperatorWriteController {
   openSheet(tld: string): void {
     const s = this.sessions.get(tld);
     if (!s) return;
+    if (!s.sheetOpen && s.phase === "unsure" && !s.replacement && s.run.prior?.state === "pending_send") {
+      const active = this.store.conflictBeforeOpen(s.run.prior);
+      if (active) {
+        this.adoptCurrentAttempt(active, { openSheet: true, keepReleaseLock: s.releaseLock });
+        return;
+      }
+    }
     s.sheetOpen = true;
     this.callbacks.onStateChange();
     if (s.phase === "unsure" && s.replacement === null && s.unsureSnapshotTimer === undefined) {
@@ -1001,7 +1009,7 @@ export class OperatorWriteController {
       // Confirm and Save again apply only to the exact attempt shown before the lock.
       const record = this.store.inspect(tld);
       const stored = record.active;
-      if (record.receipts.length) {
+      if (hasDetachedEvidence(record)) {
         this.checkDetachedReceipts(tld, true);
         this.showChanged(s);
         return;
@@ -1480,9 +1488,11 @@ export class OperatorWriteController {
     if (!request) return;
     this.callbacks.onSnapshot?.(s.tld, fresh);
     const check = validateReplacementSnapshot(request, fresh, s.stepCheckedBlock, s.baseline);
-    const { active, receipts } = this.store.inspect(s.tld);
-    if (receipts.length) this.checkDetachedReceipts(s.tld, true);
-    const awaitingReceipt = receipts.length > 0 || (active && hasPendingReceipt(active));
+    const record = this.store.inspect(s.tld);
+    if (record.receipts.length) this.checkDetachedReceipts(s.tld, true);
+    const { active } = record;
+    const awaitingReceipt = hasDetachedEvidence(record) ||
+      (active && active.attemptId === s.activeAttemptId && hasPendingReceipt(active));
     const applied = check.status === "applied" && !awaitingReceipt && (manual || Boolean(s.baseline));
     const eligible = check.status === "eligible" && !awaitingReceipt;
     s.replacement = eligible ? {

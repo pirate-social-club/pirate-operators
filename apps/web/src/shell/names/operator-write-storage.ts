@@ -22,7 +22,7 @@ export interface ActiveSave extends Omit<OperatorCurrentAttemptRecord, "awaiting
 
 interface SaveRecord {
   readonly active: ActiveSave | null;
-  readonly unacked: readonly HashDelivery[];
+  readonly unacked: readonly (HashDelivery & { readonly unrelatedLegacy?: true })[];
   /** Acknowledged hashes no longer represented by the current prompt or its fallback. */
   readonly receipts: readonly HashDelivery[];
 }
@@ -88,7 +88,10 @@ function upgrade(tld: string, value: unknown, queue: unknown): SaveRecord {
       transactionHash: hash,
     };
   }
-  const unacked = entries.filter((item) => !item.conflict).map(delivery);
+  // A standalone legacy queue can predate any settings save. Continue its
+  // read-only delivery without attaching it to a later, independent operation.
+  const unacked = entries.filter((item) => !item.conflict).map((item) =>
+    !active && !item.request ? { ...delivery(item), unrelatedLegacy: true as const } : delivery(item));
   if (active?.state === "delivering" && active.transactionHash && !match) {
     unacked.push(delivery({ ...active, transactionHash: active.transactionHash }));
   }
@@ -150,8 +153,14 @@ function sameAttempt(active: ActiveSave | null | undefined, expected: ActiveSave
     sameAttempt(active.fallback, expected.fallback ?? null);
 }
 
+export function hasDetachedEvidence(record: SaveRecord): boolean {
+  const { active } = record;
+  return record.receipts.length > 0 || record.unacked.some((item) => item.unrelatedLegacy !== true &&
+    !(active?.state === "delivering" && active.transactionHash && sameDelivery({ ...active, transactionHash: active.transactionHash }, item)));
+}
+
 function canPrompt(record: SaveRecord, expected: ActiveSave | null): boolean {
-  return !record.receipts.length && !(record.active && hasPendingReceipt(record.active)) &&
+  return !hasDetachedEvidence(record) && !(record.active && hasPendingReceipt(record.active)) &&
     sameAttempt(record.active, expected);
 }
 
@@ -198,8 +207,9 @@ function reduce(record: SaveRecord, event: Event): SaveRecord | null {
 
 // Proof stays in this storage adapter's lifetime, including controller remounts.
 // Eviction can only force a fresh review, never authorize a wallet call.
-const MAX_RECENT_DECLINES = 64;
-const recentDeclines = new WeakMap<OperatorWriteStorage, Map<string, number>>();
+const MAX_RECENT_ANSWERS = 64;
+type VerifiedAnswer = { createdAtMs: number; conflictHash: string | null };
+const recentAnswers = new WeakMap<OperatorWriteStorage, Map<string, VerifiedAnswer>>();
 
 function attemptKey(item: Pick<HashDelivery, "tld" | "attemptId" | "planId" | "stepIndex">): string {
   return JSON.stringify([item.tld, item.attemptId, item.planId, item.stepIndex]);
@@ -211,12 +221,12 @@ const memory = new WeakMap<OperatorWriteStorage, Map<string, { raw: string | nul
  * If persistence fails after send, share the evidence with remounted controllers. */
 export class OperatorSaveStore {
   private readonly pending;
-  private readonly declines: Map<string, number>;
+  private readonly answers: Map<string, VerifiedAnswer>;
   private readonly storage: OperatorWriteStorage;
   constructor(storage: OperatorWriteStorage) {
     this.storage = storage;
-    this.declines = recentDeclines.get(storage) ?? new Map<string, number>();
-    recentDeclines.set(storage, this.declines);
+    this.answers = recentAnswers.get(storage) ?? new Map<string, VerifiedAnswer>();
+    recentAnswers.set(storage, this.answers);
     this.pending = memory.get(storage) ?? new Map<string, { raw: string | null; record: SaveRecord }>();
     memory.set(storage, this.pending);
   }
@@ -224,8 +234,18 @@ export class OperatorSaveStore {
   afterDeclines(seen: ActiveSave | null): ActiveSave | null {
     if (!seen || seen.state !== "pending_send" || seen.transactionHash !== null) return seen;
     const fallback = this.afterDeclines(seen.fallback ?? null);
-    if (this.declines.get(attemptKey(seen)) === seen.createdAtMs) return fallback;
+    const answer = this.answers.get(attemptKey(seen));
+    if (answer?.createdAtMs === seen.createdAtMs && answer.conflictHash === null) return fallback;
     return fallback === (seen.fallback ?? null) ? seen : { ...seen, fallback: fallback ?? undefined };
+  }
+
+  // Before first display a late hash may already have reached a terminal
+  // conflict. This proof never excuses a hash during a wallet-capable run.
+  conflictBeforeOpen(seen: ActiveSave): ActiveSave | null {
+    const answer = this.answers.get(attemptKey(seen));
+    if (!answer?.conflictHash || answer.createdAtMs !== seen.createdAtMs) return null;
+    const { active } = this.inspect(seen.tld);
+    return sameAttempt(active, { ...seen, state: "conflict", transactionHash: answer.conflictHash }) ? active : null;
   }
 
   canPrompt(record: SaveRecord, seen: ActiveSave | null): boolean {
@@ -300,7 +320,7 @@ export class OperatorSaveStore {
     try {
       const current = this.read(tld);
       raw = current.raw;
-      if (event.kind === "hash") this.declines.delete(attemptKey(event.item));
+      if (event.kind === "hash") this.answers.delete(attemptKey(event.item));
       if (event.kind === "reserve") event = { ...event, expected: this.afterDeclines(event.expected) };
       record = reduce(current.record, event);
       if (!record || record === current.record) return false;
@@ -311,9 +331,15 @@ export class OperatorSaveStore {
           review.prior = record.active;
         }
         if (event.kind === "decline" && event.rejected && event.expected) {
-          this.declines.set(attemptKey(event.expected), event.expected.createdAtMs);
-          if (this.declines.size > MAX_RECENT_DECLINES) this.declines.delete(this.declines.keys().next().value!);
+          this.answers.set(attemptKey(event.expected), { createdAtMs: event.expected.createdAtMs, conflictHash: null });
+        } else if (event.kind === "ack" && event.outcome === "conflict" &&
+            record.active !== current.record.active && record.active?.state === "conflict" &&
+            record.active.attemptId === event.item.attemptId) {
+          this.answers.set(attemptKey(event.item), {
+            createdAtMs: record.active.createdAtMs, conflictHash: event.item.transactionHash,
+          });
         }
+        if (this.answers.size > MAX_RECENT_ANSWERS) this.answers.delete(this.answers.keys().next().value!);
         if (current.legacy) this.storage.removeItem(writeDeliveryQueueKey(tld));
         return true;
       }
