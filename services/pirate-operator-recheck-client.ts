@@ -3,6 +3,7 @@
 // pinned CA cert, pinned TLS SNI (`upstreamServerName`), and separate
 // service-to-service auth header (never browser cookies). Enforces a strict
 // <= 2000ms total call timeout and fails closed on any error or timeout.
+import { X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { getAddress, isAddress, type Address, type Hex } from "viem";
@@ -40,6 +41,7 @@ export interface OperatorRecheckClientConfig {
 
 export interface ParsedOperatorRecheckClientConfig {
   readonly url: URL;
+  readonly host: "127.0.0.1" | "::1";
   readonly caPem: string;
   readonly serverName: string;
   readonly communityHost: string;
@@ -55,9 +57,35 @@ export type OperatorRecheckResult =
       readonly wallet: Address;
     });
 
-function isLoopbackHost(hostname: string): boolean {
+function parseLiteralLoopbackIp(hostname: string): "127.0.0.1" | "::1" | null {
   const bare = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  return bare === "127.0.0.1" || bare === "::1" || bare === "localhost";
+  if (bare === "127.0.0.1" || bare === "::1") return bare;
+  return null;
+}
+
+const PEM_CERT_BLOCK_RE = /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+function validateCaPem(rawPem: string): string {
+  const trimmed = rawPem.trim();
+  if (!trimmed) {
+    throw new Error("invalid_recheck_config: valid PEM upstreamCaFile or upstreamCaPem is required");
+  }
+  const blocks = trimmed.match(PEM_CERT_BLOCK_RE);
+  if (!blocks || blocks.length === 0) {
+    throw new Error("invalid_recheck_config: valid PEM upstreamCaFile or upstreamCaPem is required");
+  }
+  const remainder = trimmed.replace(PEM_CERT_BLOCK_RE, "").trim();
+  if (remainder.length > 0) {
+    throw new Error("invalid_recheck_config: CA PEM contains trailing or truncated certificate data");
+  }
+  for (const block of blocks) {
+    try {
+      new X509Certificate(block);
+    } catch {
+      throw new Error("invalid_recheck_config: CA PEM contains an invalid or truncated X.509 certificate");
+    }
+  }
+  return trimmed;
 }
 
 export function parseOperatorRecheckClientConfig(
@@ -72,9 +100,10 @@ export function parseOperatorRecheckClientConfig(
   } catch {
     throw new Error(`invalid_recheck_config: invalid upstreamUrl ${String(raw.upstreamUrl)}`);
   }
-  if (parsed.protocol !== "https:" || !isLoopbackHost(parsed.hostname) || parsed.username || parsed.password) {
+  const host = parseLiteralLoopbackIp(parsed.hostname);
+  if (parsed.protocol !== "https:" || !host || parsed.username || parsed.password) {
     throw new Error(
-      `invalid_recheck_config: upstreamUrl must be a loopback https:// address (got ${String(raw.upstreamUrl)})`,
+      `invalid_recheck_config: upstreamUrl must use https:// with literal 127.0.0.1 or [::1] loopback IP (got ${String(raw.upstreamUrl)})`,
     );
   }
   const serverName = typeof raw.upstreamServerName === "string" ? raw.upstreamServerName.trim() : "";
@@ -89,7 +118,7 @@ export function parseOperatorRecheckClientConfig(
   if (!serviceAuthToken) {
     throw new Error("invalid_recheck_config: serviceAuthToken is required");
   }
-  const caPem =
+  const rawCaPem =
     typeof raw.upstreamCaPem === "string" && raw.upstreamCaPem.trim().length > 0
       ? raw.upstreamCaPem
       : typeof raw.caPem === "string" && raw.caPem.trim().length > 0
@@ -97,9 +126,7 @@ export function parseOperatorRecheckClientConfig(
         : typeof raw.upstreamCaFile === "string" && raw.upstreamCaFile.trim().length > 0
           ? readFileSync(raw.upstreamCaFile, "utf8")
           : "";
-  if (!caPem.includes("-----BEGIN CERTIFICATE-----")) {
-    throw new Error("invalid_recheck_config: valid PEM upstreamCaFile or upstreamCaPem is required");
-  }
+  const caPem = validateCaPem(rawCaPem);
   const path = typeof raw.path === "string" && raw.path.trim().length > 0 ? raw.path.trim() : OPERATOR_RECHECK_PATH;
   if (!path.startsWith("/") || path.includes("?") || path.includes("#")) {
     throw new Error("invalid_recheck_config: path must be a canonical pathname starting with '/'");
@@ -110,6 +137,7 @@ export function parseOperatorRecheckClientConfig(
   }
   return {
     url: parsed,
+    host,
     caPem,
     serverName,
     communityHost,
@@ -170,7 +198,7 @@ function postLoopbackHttpsJson(
     const bodyBuf = Buffer.from(payloadJson, "utf8");
     req = httpsRequest(
       {
-        hostname: config.url.hostname,
+        host: config.host,
         port,
         path: `${basePath}${config.path}`,
         method: "POST",

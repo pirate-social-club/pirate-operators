@@ -66,6 +66,7 @@ import { firstSong } from "../services/first-song-profile.ts";
 import { pirateNamesCommunityProxyApi } from "../services/pirate-name-claim-proxy.ts";
 import {
   parseClaimServerConfig,
+  parseOperatorRecheckClientConfig,
   startPirateNameClaimServer,
   type RunningClaimServer,
 } from "../services/pirate-name-claim-server.ts";
@@ -74,6 +75,7 @@ import {
   OPERATOR_RECHECK_TOKEN_HEADER,
   createCommunityOperatorRoleResolver,
   operatorRoleRecheckApi,
+  resolveCommunityOperatorRole,
   type CommunityOperatorPolicyPorts,
 } from "../services/pirate-operator-role-resolver.ts";
 import { communityRuntime } from "./community-runtime.ts";
@@ -699,11 +701,21 @@ test(
       assert.equal((tldsRes.data.tlds as Array<{ tld: string; claimsEnabled: boolean }>)[0]!.claimsEnabled, true);
     });
 
-    // 3. 2-second recheck timeout -> aborts cleanly, fails closed, drains shutdown promptly.
-    await t.test("3. 2-second loopback recheck timeout aborts cleanly, fails closed, and drains shutdown", async () => {
+    // 3. 2-second recheck timeout inside beforeCommit while holding the queue -> aborts cleanly,
+    //    fails closed, releases queue for subsequent writes, and drains close() while an upstream hang is still open.
+    await t.test("3. 2-second loopback recheck timeout inside beforeCommit aborts cleanly, releases queue, and drains close()", async () => {
       const initialRow = readFleetRow();
-      const hangForever = deferred<Response>();
-      onLoopbackRecheck = () => hangForever.promise;
+      let recheckCount = 0;
+      const hangBeforeCommit = deferred<Response>();
+      onLoopbackRecheck = async () => {
+        recheckCount += 1;
+        // Let lookup #1 (authenticate) and lookup #2 (pre-queue recheck) succeed;
+        // hang lookup #3 inside beforeCommit while holding the serialized TLD write queue.
+        if (recheckCount === 3) {
+          return hangBeforeCommit.promise;
+        }
+        return null;
+      };
 
       const t0 = Date.now();
       const res = await callProxy(`/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`, {
@@ -713,8 +725,8 @@ test(
       });
       const elapsedMs = Date.now() - t0;
       onLoopbackRecheck = undefined;
-      hangForever.resolve(Response.json({ status: "forbidden" }, { status: 200 }));
 
+      assert.equal(recheckCount, 3, "must have timed out specifically on lookup #3 inside beforeCommit");
       assert.equal(res.status, 403);
       assert.ok(elapsedMs >= 1_800 && elapsedMs < 5_000, `expected ~2s timeout, took ${elapsedMs}ms`);
       assert.equal(readFleetRow().claimsEnabled, true);
@@ -722,14 +734,58 @@ test(
       const tldsRes = await callProxy("/api/pirate-names/tlds", { session: member1 });
       assert.equal((tldsRes.data.tlds as Array<{ tld: string; claimsEnabled: boolean }>)[0]!.claimsEnabled, true);
 
+      // Prove the serialized TLD write queue was released by executing a subsequent authorized toggle.
+      const closeClaimsRes = await callProxy(`/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`, {
+        method: "POST",
+        session: adminS2,
+        body: { claimsEnabled: false, reviewedVersion: readFleetRow().updatedAtMs },
+      });
+      assert.equal(closeClaimsRes.status, 200);
+      assert.equal(closeClaimsRes.data.claimsEnabled, false);
+      assert.equal(readFleetRow().claimsEnabled, false);
+      assert.equal(listOperatorClaimsAudits(claimsDbPath, fleetScopeKey(), 20).length, 1);
+
+      // Re-open claims cleanly so subsequent tests see claimsEnabled=true.
+      const reopenClaimsRes = await callProxy(`/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`, {
+        method: "POST",
+        session: adminS2,
+        body: { claimsEnabled: true, reviewedVersion: readFleetRow().updatedAtMs },
+      });
+      assert.equal(reopenClaimsRes.status, 200);
+      assert.equal(reopenClaimsRes.data.claimsEnabled, true);
+
+      // Release first hang handler now that queue liveness is proven.
+      hangBeforeCommit.resolve(Response.json({ status: "forbidden" }, { status: 200 }));
+
+      // Verify claimServer.close() drains cleanly while a hanging upstream recheck is STILL open.
+      const hangDuringClose = deferred<Response>();
+      const reachedCloseHang = deferred<void>();
+      onLoopbackRecheck = async () => {
+        reachedCloseHang.resolve();
+        return hangDuringClose.promise;
+      };
+      const inFlightDuringClose = callProxy(`/api/pirate-names/operator/tlds/${fleet.tld}/claims-enabled`, {
+        method: "POST",
+        session: adminS2,
+        body: { claimsEnabled: false, reviewedVersion: readFleetRow().updatedAtMs },
+      });
+      await reachedCloseHang.promise;
       const closeT0 = Date.now();
       await claimServer.close();
-      assert.ok(Date.now() - closeT0 < 5_000, "claimServer.close() must drain promptly");
+      const closeElapsedMs = Date.now() - closeT0;
+      const inFlightRes = await inFlightDuringClose;
+      assert.ok(closeElapsedMs < 5_000, `claimServer.close() must drain promptly while upstream hangs (took ${closeElapsedMs}ms)`);
+      assert.equal(inFlightRes.status, 403);
+      assert.equal(readFleetRow().claimsEnabled, true);
+
+      // Only release the hanging upstream handler AFTER close() has already drained.
+      onLoopbackRecheck = undefined;
+      hangDuringClose.resolve(Response.json({ status: "forbidden" }, { status: 200 }));
       claimServer = await startServer();
     });
 
-    // 4. Service-auth guards, non-loopback startup guard, emoji shownTld, and 18-dec quote paymentTokenDecimals.
-    await t.test("4. service-auth & config guards, shownTld with emoji TLD, and 18-dec quote paymentTokenDecimals", async () => {
+    // 4. Service-auth guards, loopback/CA/controller startup guards, emoji shownTld, and 18-dec quote paymentTokenDecimals.
+    await t.test("4. service-auth & config guards, controller-null fail-closed, shownTld with emoji TLD, and 18-dec quote paymentTokenDecimals", async () => {
       // Wrong service auth header -> 401
       const wrongAuthRes = await operatorRoleRecheckApi(
         new Request(`https://${LOOPBACK_SNI}${OPERATOR_RECHECK_PATH}`, {
@@ -772,10 +828,52 @@ test(
       assert.ok(cookieRes);
       assert.equal(cookieRes.status, 403);
 
-      // Non-loopback recheck URL -> rejected at startup config parse
-      const badCfg = baseServerConfig();
-      badCfg.operatorClaims.recheck.upstreamUrl = "https://community.example:29443";
-      assert.throws(() => parseClaimServerConfig(badCfg), /loopback https:\/\//);
+      // Non-loopback and `localhost` recheck URLs -> rejected at startup config parse
+      const badRemoteCfg = baseServerConfig();
+      badRemoteCfg.operatorClaims.recheck.upstreamUrl = "https://community.example:29443";
+      assert.throws(() => parseClaimServerConfig(badRemoteCfg), /literal 127\.0\.0\.1 or \[::1\]/);
+
+      const badLocalhostCfg = baseServerConfig();
+      badLocalhostCfg.operatorClaims.recheck.upstreamUrl = "https://localhost:29443";
+      assert.throws(() => parseClaimServerConfig(badLocalhostCfg), /literal 127\.0\.0\.1 or \[::1\]/);
+
+      // Both literal 127.0.0.1 and [::1] parse cleanly with unbracketed host IP
+      const parsedIpv4 = parseOperatorRecheckClientConfig({
+        ...baseServerConfig().operatorClaims.recheck,
+        upstreamUrl: "https://127.0.0.1:29443",
+      });
+      assert.equal(parsedIpv4.host, "127.0.0.1");
+      const parsedIpv6 = parseOperatorRecheckClientConfig({
+        ...baseServerConfig().operatorClaims.recheck,
+        upstreamUrl: "https://[::1]:29443",
+      });
+      assert.equal(parsedIpv6.host, "::1");
+
+      // Truncated / malformed CA PEM -> rejected immediately at startup before listen
+      const badCaCfg = baseServerConfig();
+      badCaCfg.operatorClaims.recheck.upstreamCaPem = "-----BEGIN CERTIFICATE-----\nMIIBtruncated";
+      assert.throws(() => parseClaimServerConfig(badCaCfg), /valid PEM|invalid or truncated/);
+
+      const trailingGarbageCaCfg = baseServerConfig();
+      trailingGarbageCaCfg.operatorClaims.recheck.upstreamCaPem = `${loopbackCert.certPem}\n-----BEGIN CERTIFICATE-----\ntruncated`;
+      assert.throws(() => parseClaimServerConfig(trailingGarbageCaCfg), /trailing or truncated/);
+
+      // Fail closed when getCurrentController() returns null — must NOT fall through to tld_delegate
+      const nullControllerRes = await resolveCommunityOperatorRole(
+        {
+          sessionHash: member1.sessionHash,
+          bindingId: member1.bindingId,
+          accountId: member1.accountId,
+          tld: fleet.tld,
+        },
+        {
+          db: runtime.db,
+          context: authCtx,
+          getCurrentController: () => null,
+          getDelegatedTlds: () => [fleet.tld],
+        },
+      );
+      assert.equal(nullControllerRes.status, "forbidden");
 
       // GET /api/pirate-names/tlds returns `shownTld` for both ASCII and emoji punycode TLDs
       const tldsRes = await callProxy("/api/pirate-names/tlds", { session: member1 });

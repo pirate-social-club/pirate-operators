@@ -3,7 +3,7 @@
 // Zero Node-only imports (`node:*`, `Buffer`, or `import.meta.url`) so
 // Cloudflare `workerd` bundles run cleanly.
 import type { D1Database } from "@cloudflare/workers-types";
-import { getAddress, isAddress, type Address, type Hex } from "viem";
+import { getAddress, isAddress, zeroAddress, type Address, type Hex } from "viem";
 import type { AccountSession, AuthContext } from "../packages/community/accounts.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import { isCanonicalTldLabel, requireNonzeroBytes32 } from "../packages/community-names/v4-codec.ts";
@@ -162,8 +162,16 @@ export async function resolveCommunityOperatorRole(
   }
   const wallet = getAddress(row.wallet);
 
-  const rawController = await ports.getCurrentController();
-  if (rawController && isAddress(rawController) && getAddress(rawController) === wallet) {
+  let rawController: Address | null;
+  try {
+    rawController = await ports.getCurrentController();
+  } catch {
+    return { status: "forbidden" };
+  }
+  if (!rawController || !isAddress(rawController) || getAddress(rawController) === zeroAddress) {
+    return { status: "forbidden" };
+  }
+  if (getAddress(rawController) === wallet) {
     return {
       status: "authenticated",
       accountId: row.account_id,
