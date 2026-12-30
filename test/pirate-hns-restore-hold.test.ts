@@ -205,6 +205,9 @@ for (const state of ["installing", "held"]) {
     assert.equal((await claim()).status, 200);
     await running.syncHoldingsIndex();
     await running.setClaimsEnabled("dock", false);
+    await running.reconcileWalletUnlink("member", []);
+    sql(db => db.prepare("INSERT INTO pirate_v5_primary_quotes VALUES (?,?,'member',?,0,1)")
+      .run(gas("quote").budgetBucket, scope.communityId, "0x" + "12".repeat(20)));
     const reader = openReadOnlyClaimsDb(config.sqlitePath);
     try {
       sql(db => changeFixture(db, "update", `UPDATE pirate_v5_installation_state SET hold_state='${state}'`));
@@ -245,6 +248,7 @@ for (const state of ["installing", "held"]) {
         "INSERT INTO pirate_v5_selected_handles DEFAULT VALUES",
         "INSERT INTO pirate_v5_published_dns DEFAULT VALUES",
       ]) assert.throws(() => db.exec(statement), /restore_hold/, statement);
+      assertPublicationHeld(db);
       assert.equal(db.prepare("SELECT claims_enabled FROM pirate_v4_tlds WHERE tld='dock'").get()?.claims_enabled, 0);
     });
   });
@@ -379,6 +383,7 @@ test("upgrading a rowid retirement table preserves the generation, closures and 
       DROP TABLE pirate_v5_retired_budgets;
       ${ddl.replace(/,\s*WITHOUT ROWID$/i, "")};
       ${guards.map(g => g.sql).join(";")};
+      ${dropPublication}
       PRAGMA user_version=1;
       COMMIT`);
     for (const row of rows) db.prepare("INSERT INTO pirate_v5_retired_budgets VALUES (?,?)").run(row.bucket, row.generation_id);
@@ -394,4 +399,128 @@ test("upgrading a rowid retirement table preserves the generation, closures and 
   await next.setClaimsEnabled("dock", true);
   await start();
   assert.equal((await claim()).status, 503);
+});
+
+const publication = ["pirate_v5_publication_wallets", "pirate_v5_publication_revisions", "pirate_v5_primary_quotes"];
+const dropPublication = publication.map(table => `DROP TABLE ${table};`).join("\n");
+
+function assertPublicationHeld(db: DatabaseSync) {
+  for (const table of publication) {
+    for (const statement of [
+      `INSERT OR REPLACE INTO ${table} SELECT * FROM ${table}`,
+      `UPDATE ${table} SET subject_id='other'`,
+      `DELETE FROM ${table}`,
+    ]) assert.throws(() => db.exec(statement), /restore_hold/, statement);
+  }
+}
+
+for (const prior of ["legacy", "v2"]) {
+  test(prior + " without publication tables upgrades twice and fences publication on hold", async t => {
+    const { start, stop, sql, config, scope, reef, dock, claim, stack } = await fixture(t);
+    if (prior === "legacy") {
+      const legacy = openClaimsSqliteD1(config.sqlitePath);
+      try {
+        await legacy.bootstrap();
+        await ensureClaimsDbScopeBound(legacy.db, scope);
+      } finally { legacy.close(); }
+    } else {
+      await start([reef, dock]);
+      assert.equal((await claim()).status, 200);
+      await stop();
+    }
+    sql(db => db.exec(dropPublication + (prior === "v2" ? "PRAGMA user_version=2" : "")));
+    const budgets = () => sql(db => db.prepare("SELECT * FROM pirate_v4_claim_budgets").all());
+    const before = budgets();
+    const original = prior === "v2" ? sql(installation) : null;
+    if (original) {
+      sql(db => changeFixture(db, "update", "UPDATE pirate_v5_installation_state SET hold_state='installing'"));
+      await assert.rejects(start(), /restore_hold/);
+      sql(db => {
+        assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 2);
+        assert.throws(() => db.prepare("SELECT * FROM pirate_v5_primary_quotes"), /no such table/);
+        changeFixture(db, "update", "UPDATE pirate_v5_installation_state SET hold_state='active'");
+      });
+    }
+    const server = await start();
+    const generation = sql(installation);
+    if (original) assert.deepEqual(generation, original);
+    const wallet = stack.accounts.memberA.address;
+    sql(db => db.prepare("INSERT INTO pirate_v5_primary_quotes VALUES (?,?,'member',?,1,0)")
+      .run(gas("quote").budgetBucket, scope.communityId, wallet.toLowerCase()));
+    assert.equal(await server.reconcileWalletUnlink("member", []), true);
+    await start();
+    await stop();
+    assert.deepEqual(sql(installation), generation);
+    assert.deepEqual(budgets(), before);
+    sql(db => {
+      assert.equal(db.prepare("SELECT withdrawn FROM pirate_v5_primary_quotes").get()?.withdrawn, 1);
+      changeFixture(db, "update", "UPDATE pirate_v5_installation_state SET hold_state='held'");
+      assertPublicationHeld(db);
+    });
+    await assert.rejects(start(), /restore_hold/);
+  });
+}
+
+test("ordered snapshots initialize once, keeping earlier revisions and withdrawn keys across re-link", async t => {
+  const { start, stop, sql, config, scope, stack } = await fixture(t);
+  const legacy = openClaimsSqliteD1(config.sqlitePath);
+  const wallet = stack.accounts.memberA.address;
+  try {
+    await legacy.bootstrap();
+    await ensureClaimsDbScopeBound(legacy.db, scope);
+    for (const id of ["member", "other"]) {
+      legacy.sqlite.prepare("INSERT INTO pirate_v5_publication_wallets VALUES (?,?,'[]')").run(scope.communityId, id);
+    }
+    legacy.sqlite.prepare("INSERT INTO pirate_v5_publication_revisions VALUES (?,'other',9)").run(scope.communityId);
+    legacy.sqlite.prepare("INSERT INTO pirate_v5_primary_quotes VALUES (?,?,'member',?,0,1)")
+      .run(gas("quote").budgetBucket, scope.communityId, wallet.toLowerCase());
+  } finally { legacy.close(); }
+  const revisions = () => sql(db => db.prepare("SELECT * FROM pirate_v5_publication_revisions ORDER BY subject_id")
+    .all().map(r => r.extra_revision));
+  await start();
+  assert.deepEqual(revisions(), [1, 9]);
+  const server = await start();
+  await server.reconcileWalletUnlink("member", []);
+  assert.deepEqual(revisions(), [1, 9]);
+  await server.reconcileWalletUnlink("member", [wallet]);
+  await start();
+  await stop();
+  assert.deepEqual(revisions(), [2, 9]);
+  sql(db => {
+    assert.equal(db.prepare("SELECT withdrawn FROM pirate_v5_primary_quotes").get()?.withdrawn, 1);
+    assert.equal(db.prepare("SELECT count(*) n FROM pirate_v5_selected_handles").get()?.n, 0);
+    db.exec("DELETE FROM pirate_v5_publication_revisions WHERE subject_id='member'");
+  });
+  await assert.rejects(start(), /installation/);
+});
+
+test("incomplete publication history and ineffective guards refuse startup without repairing evidence", async t => {
+  const { start, stop, config, scope, sql, dir } = await fixture(t);
+  for (const [index, damage] of [
+    "DROP TABLE pirate_v5_primary_quotes",
+    "DROP TABLE pirate_v5_publication_wallets; CREATE TABLE pirate_v5_publication_wallets(subject_id TEXT)",
+    "DROP INDEX pirate_v5_primary_quotes_subject_idx",
+    "INSERT INTO pirate_v5_publication_wallets VALUES ('other','member','[]')",
+    "DROP TRIGGER pirate_hold_pirate_v5_primary_quotes_update",
+    "DROP TABLE pirate_v5_publication_revisions",
+    "PRAGMA user_version=2",
+  ].entries()) {
+    if (index < 4) {
+      const legacy = openClaimsSqliteD1(config.sqlitePath);
+      try {
+        await legacy.bootstrap();
+        await ensureClaimsDbScopeBound(legacy.db, scope);
+      } finally { legacy.close(); }
+    } else {
+      await start();
+      await stop();
+    }
+    sql(db => db.exec(damage));
+    const inventory = () => sql(db => [db.prepare("PRAGMA user_version").get(), db.prepare("SELECT * FROM sqlite_master").all()]);
+    const before = inventory();
+    await assert.rejects(start(), /installation/, damage);
+    await assert.rejects(start(), /installation/, damage);
+    assert.deepEqual(inventory(), before);
+    renameSync(config.sqlitePath, join(dir, index + ".sqlite"));
+  }
 });
