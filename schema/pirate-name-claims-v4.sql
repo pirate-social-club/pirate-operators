@@ -232,6 +232,29 @@ CREATE INDEX IF NOT EXISTS pirate_v5_tokens_ns_label_idx ON pirate_v5_tokens(nam
 -- @statement
 CREATE INDEX IF NOT EXISTS pirate_v5_tokens_updated_block_idx ON pirate_v5_tokens(updated_block);
 -- @statement
+-- Only the ordered account writer supplies this complete set. Absence of a
+-- snapshot imposes no extra restriction. A later complete set can prove relink.
+CREATE TABLE IF NOT EXISTS pirate_v5_publication_wallets (
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  wallets_json TEXT NOT NULL CHECK(json_valid(wallets_json) AND json_type(wallets_json)='array'),
+  PRIMARY KEY(community_id, subject_id)
+);
+-- @statement
+-- A quote is shared by overlapping attempts of the same primary choice.
+-- Withdrawal survives a retry or restart until reservation records the skip.
+CREATE TABLE IF NOT EXISTS pirate_v5_primary_quotes (
+  choice_id TEXT NOT NULL PRIMARY KEY,
+  community_id TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  attempts INTEGER NOT NULL CHECK(attempts>=0),
+  withdrawn INTEGER NOT NULL CHECK(withdrawn IN (0,1))
+);
+-- @statement
+CREATE INDEX IF NOT EXISTS pirate_v5_primary_quotes_subject_idx
+  ON pirate_v5_primary_quotes(community_id, subject_id);
+-- @statement
 -- Table 3 (Delivery 2): each member's explicit chosen primary handle per community.
 -- Intentionally has NO unique key on (namespace_id, label): every member keeps their own wish,
 -- seller rows are never deleted on transfer, eligibility is verified live against safe+latest chain

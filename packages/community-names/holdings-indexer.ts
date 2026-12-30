@@ -18,7 +18,6 @@ import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types"
 import {
   getAddress,
   parseEventLogs,
-  stringToHex,
   type Address,
   type Hex,
   type Log,
@@ -1366,14 +1365,17 @@ async function readSubjectSelectionRow(
   };
 }
 
-/** Hex keeps subject IDs literal in the unlink writer's GLOB prefix. */
-export function primaryQuoteGuardPrefix(communityId: Hex, subjectId: string): string {
-  return `primary-quote:${communityId.toLowerCase()}:${stringToHex(subjectId)}:`;
-}
+// Bind community, subject and lowercase wallet. A request can prove a link
+// only within the last authoritative set, never expand that set.
+export const excludedPublicationWallet = `SELECT 1 FROM pirate_v5_publication_wallets w
+  WHERE w.community_id = ? AND w.subject_id = ?
+    AND ? NOT IN (SELECT value FROM json_each(w.wallets_json))`;
 
 /**
- * Accept only a complete current snapshot from the ordered unlink writer. Request
- * wallets can prove membership, never removal. Return whether anything changed.
+ * Accept only a complete current snapshot from the ordered account writer.
+ * To resume after unlink, deliver a newer complete set including the wallet,
+ * then make a new choice. No relink reopens a withdrawn idempotency key.
+ * Return whether any choice was withdrawn, independent of snapshot updates.
  */
 export async function reconcileMemberUnlinkedWalletsV5(
   db: D1Database,
@@ -1405,12 +1407,16 @@ export async function reconcileMemberUnlinkedWalletsV5(
     const guard = `unlink:${now}:${Math.random().toString(16).slice(2)}`;
     try {
       const results = await db.batch([
-        // Before reservation, the request has only a unique quote guard.
-        // Its final 42 characters are the canonical lowercase recipient.
         db.prepare(
-          `DELETE FROM pirate_v4_transaction_guards
-           WHERE guard_id GLOB ? AND substr(guard_id, -42) NOT IN (SELECT value FROM json_each(?))`,
-        ).bind(primaryQuoteGuardPrefix(input.communityId, input.subjectId) + "*", linked),
+          `INSERT INTO pirate_v5_publication_wallets(community_id, subject_id, wallets_json)
+           VALUES(?, ?, ?) ON CONFLICT(community_id, subject_id)
+           DO UPDATE SET wallets_json = excluded.wallets_json`,
+        ).bind(community, input.subjectId, linked),
+        db.prepare(
+          `UPDATE pirate_v5_primary_quotes SET withdrawn = 1
+           WHERE community_id = ? AND subject_id = ? AND withdrawn = 0
+             AND recipient NOT IN (SELECT value FROM json_each(?))`,
+        ).bind(community, input.subjectId, linked),
         // Test the wallet at write time. A confirmation that won the race is
         // cleared here. A later confirmation loses its immutable decision insert.
         db.prepare(
@@ -1427,7 +1433,7 @@ export async function reconcileMemberUnlinkedWalletsV5(
            SELECT ?, 0 WHERE EXISTS (${outstanding})`,
         ).bind(guard, community, input.subjectId, linked),
       ]);
-      return results.some((result) => (result.meta?.changes ?? 0) > 0);
+      return results.slice(1).some((result) => (result.meta?.changes ?? 0) > 0);
     } catch (err) {
       const missedWish = err instanceof Error && err.message.includes("CHECK constraint failed: valid=1");
       if (!missedWish || attempt >= 2) throw err;
@@ -2045,6 +2051,10 @@ export async function selectPrimaryHandleV5(options: {
   const communityLower = options.communityId.toLowerCase();
   const namespaceLower = tldEntry.namespaceId.toLowerCase();
   const holderLower = live.holder.toLowerCase();
+  const walletScope = [communityLower, options.subjectId, holderLower];
+  if (await options.db.prepare(excludedPublicationWallet).bind(...walletScope).first()) {
+    throw new PrimaryHandleError("wallet_not_linked", 403, "holding wallet is no longer linked to this account");
+  }
   const tokenIdStr = live.tokenId.toString();
   const generationStr = live.generation.toString();
   const recordVerStr = live.recordVersion.toString();
@@ -2141,9 +2151,9 @@ export async function selectPrimaryHandleV5(options: {
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
                SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
-             ) THEN 1 ELSE 0 END`,
+             ) AND NOT EXISTS (${excludedPublicationWallet}) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower, initialTldEpoch),
+          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     } else {
@@ -2177,9 +2187,9 @@ export async function selectPrimaryHandleV5(options: {
             `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
              SELECT ?, CASE WHEN changes()=1 AND EXISTS(
                SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0 AND enrollment_epoch=?
-             ) THEN 1 ELSE 0 END`,
+             ) AND NOT EXISTS (${excludedPublicationWallet}) THEN 1 ELSE 0 END`,
           )
-          .bind(guardId, namespaceLower, initialTldEpoch),
+          .bind(guardId, namespaceLower, initialTldEpoch, ...walletScope),
         options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(guardId),
       ]);
     }
@@ -2349,7 +2359,7 @@ export function skipClaimChoiceStatement(
   requestId: Hex,
   reason: string,
   now: number,
-  unlessGuardExists: string | null = null,
+  unlessActiveQuote: Hex | null = null,
 ): D1PreparedStatement {
   const digest = primaryChoiceDecisionDigest(requestId);
   const payload = JSON.stringify({
@@ -2363,9 +2373,9 @@ export function skipClaimChoiceStatement(
     .prepare(
       `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
        SELECT ?, ?, 'pending', ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM pirate_v4_transaction_guards WHERE guard_id = ?)`,
+       WHERE NOT EXISTS (SELECT 1 FROM pirate_v5_primary_quotes WHERE choice_id = ? AND withdrawn = 0)`,
     )
-    .bind(requestId.toLowerCase(), digest, payload, now, unlessGuardExists);
+    .bind(requestId.toLowerCase(), digest, payload, now, unlessActiveQuote);
 }
 
 async function recordClaimChoiceSkipped(db: D1Database, requestId: Hex, reason: string, now: number): Promise<void> {
@@ -2615,9 +2625,10 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
            SELECT ?, CASE WHEN changes()=1 AND EXISTS(
              SELECT 1 FROM pirate_v4_tlds WHERE lower(namespace_id)=? AND retired=0
                AND (? IS NULL OR enrollment_epoch = ?)
-           ) THEN 1 ELSE 0 END`,
+           ) AND NOT EXISTS (${excludedPublicationWallet}) THEN 1 ELSE 0 END`,
         )
-        .bind(g1, namespaceLower, options.claimTimeTldEpoch ?? null, options.claimTimeTldEpoch ?? null),
+        .bind(g1, namespaceLower, options.claimTimeTldEpoch ?? null, options.claimTimeTldEpoch ?? null,
+          communityLower, options.subjectId, holderLower),
       options.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?").bind(g1),
       options.db
         .prepare(

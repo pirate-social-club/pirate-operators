@@ -28,7 +28,7 @@ import { hashJson, jsonBody } from "../packages/community/common.ts";
 import {
   applyClaimAttachedPrimaryChoiceV5,
   PrimaryHandleError,
-  primaryQuoteGuardPrefix,
+  excludedPublicationWallet,
   skipClaimChoiceStatement,
   readCurrentSelectionRevisionV5,
   type MemberHoldingsViewV5,
@@ -1144,7 +1144,7 @@ export class PirateNameClaimService {
       acceptedMaxRoyaltyBps: number;
       explicitMaxAnnualRenewalPrice?: bigint;
       explicitRenewalToken?: Address;
-      primaryQuoteGuard?: string;
+      primaryChoiceId?: Hex;
       claimTimeSelectionRevision?: number;
       claimTimeTldEpoch?: number;
     },
@@ -1156,7 +1156,7 @@ export class PirateNameClaimService {
     const maxGasWei = this.config.gas.gasLimit * this.config.gas.maxFeePerGas;
     const bucket = this.config.gas.budgetBucket;
     const acceptedMaxRoyaltyBps = acceptedTerms?.acceptedMaxRoyaltyBps ?? 0;
-    const selectAsPrimary = acceptedTerms?.primaryQuoteGuard !== undefined;
+    const selectAsPrimary = acceptedTerms?.primaryChoiceId !== undefined;
     const envelope: StoredPreparedEnvelope = {
       selectionSha256,
       prepared,
@@ -1378,13 +1378,16 @@ export class PirateNameClaimService {
       ),
     );
     const guardIdsToDelete: string[] = [gSlot, gSubject, gRecipient, gBudget, gTld];
-    // Hand off from the in-flight quote to the persisted wish in the same
-    // transaction. A removed guard cancels only publication, never the claim.
-    if (acceptedTerms?.primaryQuoteGuard) {
-      stmts.push(skipClaimChoiceStatement(
-        this.config.db, requestId, "recipient_wallet_unlinked", nowMs, acceptedTerms.primaryQuoteGuard,
-      ));
-      guardIdsToDelete.push(acceptedTerms.primaryQuoteGuard);
+    // Transfer the shared quote's withdrawal into the immutable decision
+    // before removing it. Either the quote or the claim is visible to unlink.
+    if (acceptedTerms?.primaryChoiceId) {
+      stmts.push(
+        skipClaimChoiceStatement(
+          this.config.db, requestId, "recipient_wallet_unlinked", nowMs, acceptedTerms.primaryChoiceId,
+        ),
+        this.config.db.prepare("DELETE FROM pirate_v5_primary_quotes WHERE choice_id = ?")
+          .bind(acceptedTerms.primaryChoiceId),
+      );
     }
     stmts.push(
       this.config.db
@@ -2713,15 +2716,24 @@ export class PirateNameClaimService {
         }
       }
     };
-    // Register before the first awaited read. An unlink can remove this
-    // request's guard even while the quote has no claim or selection row.
-    let primaryQuoteGuard: string | undefined;
+    // Register before the first awaited read. Concurrent attempts share the
+    // same withdrawal, including a retry returning late from authentication.
+    let primaryChoiceId: Hex | undefined;
     try {
       if (requestedSelectAsPrimary) {
-        primaryQuoteGuard = primaryQuoteGuardPrefix(this.config.authorization.communityId, subject.subjectId)
-          + guardId() + ":" + recipient.toLowerCase();
-        await this.config.db.prepare("INSERT INTO pirate_v4_transaction_guards(guard_id, valid) VALUES(?, 1)")
-          .bind(primaryQuoteGuard).run();
+        const community = this.config.authorization.communityId.toLowerCase();
+        const wallet = recipient.toLowerCase();
+        const choiceId = hashJson([community, subject.subjectId, this.namespaceId, input.idempotencyKey, wallet]);
+        const registered = await this.config.db.prepare(
+          `INSERT INTO pirate_v5_primary_quotes(choice_id, community_id, subject_id, recipient, attempts, withdrawn)
+           SELECT ?, ?, ?, ?, 1, EXISTS (${excludedPublicationWallet})
+           WHERE NOT EXISTS (
+             SELECT 1 FROM pirate_v4_claims WHERE namespace_id=? AND subject_id=? AND idempotency_key=?
+           )
+           ON CONFLICT(choice_id) DO UPDATE SET attempts = attempts + 1`,
+        ).bind(choiceId, community, subject.subjectId, wallet, community, subject.subjectId, wallet,
+          this.namespaceId, subject.subjectId, input.idempotencyKey).run();
+        if (registered.meta.changes) primaryChoiceId = choiceId;
       }
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
       if (existing) {
@@ -2891,22 +2903,26 @@ export class PirateNameClaimService {
             ? { explicitRenewalToken: requestedTerms.renewalToken }
             : {}),
           ...(claimTimeTldEpoch !== undefined ? { claimTimeTldEpoch } : {}),
-          primaryQuoteGuard,
+          primaryChoiceId,
           claimTimeSelectionRevision,
         },
       );
-      if (created) primaryQuoteGuard = undefined;
+      if (created) primaryChoiceId = undefined;
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
       return await this.#drivePersistedClaim(row, subject, { canSend: options?.canSend });
     } catch (error) {
       throw mapError(error);
     } finally {
-      // Retries and aborted quotes have no new reservation to consume their
-      // guard. A leftover after a crash cannot authorize another request.
-      if (primaryQuoteGuard) {
-        await this.config.db.prepare("DELETE FROM pirate_v4_transaction_guards WHERE guard_id=?")
-          .bind(primaryQuoteGuard).run().catch(() => {});
+      // A failed attempt cannot discard another attempt's protection. Keep
+      // withdrawn keys even at zero attempts until a reservation consumes them.
+      if (primaryChoiceId) {
+        await this.config.db.batch([
+          this.config.db.prepare("UPDATE pirate_v5_primary_quotes SET attempts=attempts-1 WHERE choice_id=?")
+            .bind(primaryChoiceId),
+          this.config.db.prepare("DELETE FROM pirate_v5_primary_quotes WHERE choice_id=? AND attempts=0 AND withdrawn=0")
+            .bind(primaryChoiceId),
+        ]).catch(() => {});
       }
     }
   }
