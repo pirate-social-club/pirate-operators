@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import {
+  createWalletClient, getAddress, http, numberToHex, parseAbi, toEventSelector,
+  type Abi, type Address, type Hex, type RpcLog,
+} from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import { sharedHighestBidAuctionV5Abi as abi, sharedHighestBidAuctionV5InitCode } from "../packages/community-names/highest-bid-auction-evidence.ts";
+import { sqliteHighestBidAuctionStore } from "../packages/community-names/highest-bid-auction-store.ts";
+import { highestBidAuctionApi } from "../services/pirate-highest-bid-auction-api.ts";
+
+test("highest-bid recovery requires evidence for this listing and the full bid history", { timeout: 120_000 }, async (t) => {
+  const stack = await startLocalV4Stack();
+  t.after(() => stack.dispose());
+  const dir = mkdtempSync(join(tmpdir(), "bid-evidence-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { admin, memberA, memberB } = stack.accounts;
+  const { testClient, publicClient, paymentToken, registry } = stack;
+  const wallet = (account: typeof admin) => createWalletClient({ account, chain: testClient.chain, transport: http(stack.rpcUrl) });
+  const mined = async (hash: Hex) => {
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    return receipt;
+  };
+  const auction = getAddress((await mined(await wallet(admin).deployContract({
+    abi, bytecode: sharedHighestBidAuctionV5InitCode, args: [registry],
+  }))).contractAddress!);
+  const write = async (account: typeof admin, address: Address, contract: Abi, functionName: string, args: unknown[]) =>
+    mined(await wallet(account).writeContract({ address, abi: contract, functionName, args }));
+  const communityId: Hex = `0x${"ab".repeat(32)}`;
+  const { namespaceId } = await stack.admitTld({
+    tld: "fleet", communityId, authTag: "bids", scopeTag: "bids", salesEnabled: true, royaltyBps: 500,
+    premiumLabels: [{ label: "anchor", price: stack.NOT_FOR_SALE, renewalPrice: 100_000n }],
+  });
+  const claimsDbPath = join(dir, "claims.sqlite");
+  const db = new DatabaseSync(claimsDbPath);
+  try {
+    db.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+    db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, 31337, ?, ?, 0)")
+      .run(communityId, registry.toLowerCase(), stack.source.deployment.blockNumber);
+    db.prepare("INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms) VALUES ('fleet', ?, 0, 1, 0, 1, 0)").run(namespaceId);
+  } finally { db.close(); }
+  await stack.writeReg(0, "setSeller", [namespaceId, auction, true]);
+  await stack.writeReg(0, "setReservations", [namespaceId, ["anchor"], [auction]]);
+  const token = parseAbi(["function mint(address,uint256)", "function approve(address,uint256)", "function setBlacklisted(address,bool)"]);
+  const price = 10_000_000n;
+  for (const member of [memberA, memberB]) {
+    await write(admin, paymentToken, token, "mint", [member.address, price * 10n]);
+    await write(member, paymentToken, token, "approve", [auction, price * 10n]);
+  }
+  await stack.settle();
+
+  // Only delay the safe tag or alter log discovery. Receipts and headers come from Anvil.
+  const bidTopic = toEventSelector("BidPlaced(uint256,address,uint256,uint64)");
+  let safe: bigint | undefined, fault = "", queries = 0, widest = 0n;
+  const proxy = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString());
+    if (rpc.method === "eth_getBlockByNumber" && rpc.params[0] === "safe" && safe !== undefined) rpc.params[0] = numberToHex(safe);
+    const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
+    const reply = JSON.parse(await upstream.text());
+    if (rpc.method === "eth_getLogs") {
+      queries++;
+      const width = BigInt(rpc.params[0].toBlock) - BigInt(rpc.params[0].fromBlock) + 1n;
+      if (width > widest) widest = width;
+      const logs: RpcLog[] = reply.result;
+      const i = logs.findIndex((log) => log.topics[0] === bidTopic && BigInt(log.topics[2]!) === BigInt(memberA.address));
+      if (i >= 0 && fault === "omitted") logs.splice(i, 1);
+      if (i >= 0 && fault === "duplicate") logs.splice(i, 1, logs.find((log) => log.topics[0] === bidTopic && log !== logs[i]) ?? logs[i]);
+      if (i >= 0 && fault === "wrong bidder") logs[i].topics[2] = numberToHex(BigInt(admin.address), { size: 32 });
+    }
+    res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(reply));
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => { proxy.close(); });
+  const rpcUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
+  const origin = "https://community.example";
+  const store = sqliteHighestBidAuctionStore(join(dir, "intents.sqlite"));
+  async function api(path: string, body?: unknown, operator = false) {
+    const request = new Request(origin + "/api/pirate-names/" + path, {
+      method: body ? "POST" : "GET", headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin" },
+      body: JSON.stringify(body),
+    });
+    const result = await highestBidAuctionApi(request, {
+      claimsDbPath, communityId, store, auctionAddress: auction, allowedOrigin: origin,
+      sourceOptions: { ...await stack.sourceOptions(), rpcUrl }, entranceLabel: () => null,
+      authenticate: async () => operator ? { subject: "operator", role: "operator", wallet: admin.address, csrfVerified: true }
+        : { subject: "member", role: "member", wallet: memberA.address, csrfVerified: true },
+    });
+    assert.ok(result);
+    return JSON.parse(await result.text());
+  }
+
+  const start = await stack.currentNow() + 120n, end = start + 3600n;
+  const caps = { maxRenewalPrice: "200000", maxRoyaltyBps: 500 };
+  const terms = { ...caps, enrollmentEpoch: 1, label: "anchor", years: 1, startPrice: String(price), startTime: String(start), endTime: String(end) };
+  const create = () => api("operator/tlds/fleet/highest-bid-auctions/create", terms, true);
+  const resume = "highest-bid-auctions/resume";
+  const lot = (id: bigint) => publicClient.readContract({ address: auction, abi, functionName: "getLot", args: [id] }) as Promise<{ lotHash: Hex }>;
+  const old = await create();
+  assert.equal(old.status, "ready");
+  const created = await mined(await wallet(admin).sendTransaction({ to: auction, data: old.call.data }));
+  const cancelled = await write(admin, auction, abi, "cancelLot", [1n, (await lot(1n)).lotHash]);
+  const snapshot = await testClient.snapshot();
+  await stack.settle();
+  safe = cancelled.blockNumber;
+  const fresh = await create();
+  assert.equal(fresh.call.data, old.call.data);
+  assert.equal(fresh.checkedBlock.hash, cancelled.blockHash);
+  safe = created.blockNumber - 1n;
+  const gap = await create();
+  assert.equal(gap.call.data, old.call.data);
+  assert.equal(gap.latestBlock.hash, fresh.latestBlock.hash);
+  safe = undefined;
+  await testClient.revert({ id: snapshot });
+  await testClient.increaseTime({ seconds: 12 });
+  await testClient.mine({ blocks: 5 });
+  assert.equal((await mined(created.transactionHash)).blockHash, created.blockHash);
+  assert.notEqual((await publicClient.getBlock({ blockNumber: BigInt(fresh.latestBlock.number) })).hash, fresh.latestBlock.hash);
+
+  await t.test("replacing only descendants of a cancelled creation cannot settle identical terms", async () => {
+    const result = await api(resume, { intentId: fresh.intentId, transactionHash: created.transactionHash }, true);
+    assert.equal(result.error, "transaction_mismatch", JSON.stringify(result));
+    assert.equal(store.hasTxClaim(31337, created.transactionHash), false);
+  });
+  await t.test("an ambiguous receipt between the two preview blocks stays unassigned", async () => {
+    assert.notEqual(gap.intentId, fresh.intentId);
+    const result = await api(resume, { intentId: gap.intentId, transactionHash: created.transactionHash }, true);
+    assert.equal(result.status, "waiting");
+    assert.equal(result.call, undefined);
+    assert.equal(store.hasTxClaim(31337, created.transactionHash), false);
+  });
+  const newLot = await mined(await wallet(admin).sendTransaction({ to: auction, data: fresh.call.data }));
+  await testClient.setNextBlockTimestamp({ timestamp: start + 1n });
+  await stack.settle();
+  await t.test("the actual relisting can settle", async () => {
+    const result = await api(resume, { intentId: fresh.intentId, transactionHash: newLot.transactionHash }, true);
+    assert.equal(result.executedTerms.lotId, "2");
+  });
+
+  const expectedLotHash = (await lot(2n)).lotHash, deadline = start + 600n;
+  const bid = await api("member/highest-bid-auctions/2/bid", { ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(deadline) });
+  assert.equal(bid.step, "bid", JSON.stringify(bid));
+  const deposit = await mined(await wallet(memberA).sendTransaction({ to: auction, data: bid.call.data }));
+  await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, true]);
+  await write(memberB, auction, abi, "bid", [2n, expectedLotHash, memberB.address, price * 2n, 200_000n, 500, deadline]);
+  await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, false]);
+  await testClient.setNextBlockTimestamp({ timestamp: end + 1n });
+  await stack.settle();
+  for (const issue of ["omitted", "duplicate", "wrong bidder"]) {
+    await t.test(issue + " bid evidence cannot disprove a deposit after closing", async () => {
+      fault = issue;
+      queries = 0;
+      const result = await api(resume, { intentId: bid.intentId });
+      assert.ok(queries <= 2 && widest <= 10_000n);
+      assert.equal(result.paidNothing, undefined, JSON.stringify(result));
+      assert.equal(result.status, "waiting");
+      assert.equal(result.call, undefined);
+      assert.equal(store.hasTxClaim(31337, deposit.transactionHash), false);
+      assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
+    });
+  }
+  fault = "";
+  const recovered = await api(resume, { intentId: bid.intentId });
+  assert.equal(recovered.status, "settled");
+  assert.equal(recovered.confirmedSteps[0].txHash, deposit.transactionHash);
+  assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
+});
