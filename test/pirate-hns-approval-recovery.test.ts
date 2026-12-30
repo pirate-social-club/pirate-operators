@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { createWalletClient, http, keccak256, parseAbi, type Address, type Hex } from "viem";
 import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
 import { sqliteMemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
@@ -116,22 +116,8 @@ test("submitted allowances survive a lost reply, restart, competing resume, expi
   const submit = (serializedTransaction: Hex) => wallet(memberB).sendRawTransaction({ serializedTransaction }).then(mined);
   const nonce = () => publicClient.getTransactionCount({ address: memberB.address });
 
-  await t.test("a second exact reset with missing or contradictory logs cannot release an approval", async t => {
-    const id = await testClient.snapshot();
-    t.after(async () => { await testClient.revert({ id }); });
-    const quote = await renew();
-    assert.equal(quote.call.kind, "reset");
-    const n = await nonce();
-    const first = await sign(quote.call, n);
-    const second = await sign(quote.call, n + 1);
-    const hash = keccak256(second);
-    waiting(await resume(quote.quoteId, keccak256(first)), keccak256(first));
-    assert.equal((await resume(quote.quoteId, hash)).status, "waiting");
-    await submit(first);
-    await submit(second);
-    await stack.settle();
-
-    // Forward the disposable chain unchanged except for the second event.
+  async function partialReceipt(t: TestContext, hash: Hex) {
+    // Forward the disposable chain unchanged except for the selected event.
     let omit = true;
     let altered = 0;
     const proxy = createServer(async (req, res) => {
@@ -152,11 +138,31 @@ test("submitted allowances survive a lost reply, restart, competing resume, expi
     t.after(() => { proxy.close(); });
     const rpcUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
     const options = { sourceOptions: { ...await stack.sourceOptions(), rpcUrl } };
+    return { options, contradict: () => { omit = false; }, get altered() { return altered; } };
+  }
+
+  await t.test("a second exact reset with missing or contradictory logs cannot release an approval", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const quote = await renew();
+    assert.equal(quote.call.kind, "reset");
+    const n = await nonce();
+    const first = await sign(quote.call, n);
+    const second = await sign(quote.call, n + 1);
+    const hash = keccak256(second);
+    waiting(await resume(quote.quoteId, keccak256(first)), keccak256(first));
+    assert.equal((await resume(quote.quoteId, hash)).status, "waiting");
+    await submit(first);
+    await submit(second);
+    await stack.settle();
+
+    const proxy = await partialReceipt(t, hash);
+    const { options } = proxy;
     const missing = await resume(quote.quoteId, undefined, options);
-    omit = false;
+    proxy.contradict();
     const contradictory = await resume(quote.quoteId, undefined, options);
     const complete = await resume(quote.quoteId);
-    assert.ok(altered >= 2);
+    assert.ok(proxy.altered >= 2);
     assert.deepEqual([missing, contradictory, complete].map(r => [r.status, r.call?.kind]), [
       ["waiting", undefined], ["waiting", undefined], ["conflict", undefined],
     ]);
@@ -224,6 +230,106 @@ test("submitted allowances survive a lost reply, restart, competing resume, expi
     await submit(approval);
     await stack.settle();
     assert.equal((await resume(quote.quoteId)).call.kind, "renew");
+  });
+
+  async function readyRenewal(delayReset = false, delayApproval = false) {
+    const quote = await renew();
+    assert.equal(quote.call.kind, "reset");
+    const reset = await mined(await send(memberB, quote.call));
+    await stack.settle();
+    const approval = await resume(quote.quoteId, delayReset ? undefined : reset);
+    assert.equal(approval.call.kind, "approve");
+    if (delayReset) assert.deepEqual((await resume(quote.quoteId, reset)).call, approval.call);
+    const approved = await mined(await send(memberB, approval.call));
+    await stack.settle();
+    const debit = await resume(quote.quoteId, delayApproval ? undefined : approved);
+    assert.equal(debit.call.kind, "renew");
+    return { quoteId: quote.quoteId, resetCall: quote.call, approved, debit: debit.call };
+  }
+
+  for (const interrupt of [false, true]) {
+    await t.test(`late second reset stays unresolved after the renewal handout, interrupted read ${interrupt}`, async t => {
+      const id = await testClient.snapshot();
+      t.after(async () => { await testClient.revert({ id }); });
+      const { quoteId, resetCall } = await readyRenewal();
+      const second = await sign(resetCall, await nonce());
+      const hash = keccak256(second);
+      if (interrupt) {
+        const sourceOptions = { ...await stack.sourceOptions(), get rpcUrl(): string { throw new Error("source interrupted"); } };
+        assert.equal((await resume(quoteId, hash, { sourceOptions })).error, "source_unavailable");
+      } else {
+        assert.equal((await resume(quoteId, hash)).status, "waiting");
+      }
+      const before = await resume(quoteId);
+      await submit(second);
+      await stack.settle();
+      const proxy = await partialReceipt(t, hash);
+      const missing = await resume(quoteId, undefined, proxy.options);
+      const restarted = await resume(quoteId, undefined, proxy.options);
+      const restored = await resume(quoteId);
+      assert.deepEqual([before, missing, restarted, restored].map(r => [r.status, r.call?.kind]), [
+        ["waiting", undefined], ["waiting", undefined], ["waiting", undefined], ["conflict", undefined],
+      ]);
+      assert.ok(proxy.altered >= 2);
+      for (const answer of [before, missing, restarted]) waiting(answer, hash);
+      assert.equal(payments().get(quoteId)!.progress.claimedPaymentTxHash, null);
+    });
+  }
+
+  await t.test("wrong hash and valid approval in either order recover the lost renewal", async t => {
+    for (const wrongFirst of [true, false]) {
+      const id = await testClient.snapshot();
+      try {
+        const { quoteId, approved, debit } = await readyRenewal(false, true);
+        const wrong = await mined(await send(memberA, { to: memberA.address, data: "0x" }));
+        await stack.settle();
+        const order = wrongFirst ? [wrong, approved] : [approved, wrong];
+        const answers = [];
+        for (const candidate of order) answers.push(await resume(quoteId, candidate));
+        const recovered = await resume(quoteId);
+        assert.equal(answers[order.indexOf(wrong)].error, "transaction_mismatch");
+        assert.deepEqual([answers[order.indexOf(approved)].call?.kind, recovered.call?.kind], ["renew", "renew"]);
+        assert.deepEqual(recovered.call, debit);
+        assert.deepEqual(recovered.pendingTxHashes, []);
+        assert.equal(recovered.claimedPaymentTxHash, null);
+      } finally { await testClient.revert({ id }); }
+    }
+  });
+
+  await t.test("seven replacement renewals have independent capacity after a delayed reset", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const { quoteId, debit } = await readyRenewal(true);
+    const n = await nonce();
+    for (let i = 0; i < 6; i++) {
+      const hash = keccak256(await sign(debit, n, BigInt(3 + i) * 1_000_000_000n));
+      assert.equal((await resume(quoteId, hash)).status, "waiting");
+    }
+    assert.equal((await resume(quoteId)).status, "waiting");
+    const paid = await submit(await sign(debit, n, 9_000_000_000n));
+    await stack.settle();
+    const settled = await resume(quoteId, paid);
+    const reopened = await resume(quoteId);
+    assert.deepEqual([settled, reopened].map(r => [r.status, r.error, r.claimedPaymentTxHash]),
+      [["settled", undefined, paid], ["settled", undefined, paid]]);
+    assert.deepEqual(reopened.confirmedSteps.map((proof: { txHash: Hex }) => proof.txHash), [paid]);
+  });
+
+  await t.test("eight unknown candidates survive a duplicate and an overflow without another instruction", async t => {
+    const id = await testClient.snapshot();
+    t.after(async () => { await testClient.revert({ id }); });
+    const { quoteId, debit } = await readyRenewal();
+    const n = await nonce();
+    const candidates = await Promise.all(Array.from({ length: 9 }, (_, i) =>
+      sign(debit, n, BigInt(3 + i) * 1_000_000_000n)));
+    const first = keccak256(candidates[0]!);
+    for (const tx of candidates.slice(0, 8)) assert.equal((await resume(quoteId, keccak256(tx))).status, "waiting");
+    assert.equal((await resume(quoteId, first)).status, "waiting");
+    assert.equal((await resume(quoteId, keccak256(candidates[8]!))).error, "too_many_pending_transactions");
+    assert.equal((await resume(quoteId)).call, undefined);
+    await submit(candidates[0]!);
+    await stack.settle();
+    assert.equal((await resume(quoteId)).claimedPaymentTxHash, first);
   });
 
   const renewal = await renew();
