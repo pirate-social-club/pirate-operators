@@ -238,7 +238,7 @@ import {
 import { authenticatedRegistrationBlock } from "./community-registration-block.ts";
 import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { ChainUnreachable, watchChain } from "./public-chain-watch.ts";
-import { collectorClient, collectorDatabase, collectorFetch, guarded, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
+import { collectorClient, collectorDatabase, collectorFetch, collectorRpcFetch, guarded, type CollectorCheck, type CollectorPorts } from "./collector-operations.ts";
 import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
@@ -1107,7 +1107,7 @@ function dependencies(
     return {
       guard,
       env: { ...env, DB: collectorDatabase(env.DB, guard) },
-      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, send), guard),
+      client: collectorClient(batchedReadClient(timing.chainCall, deployment.rpcUrl, collectorRpcFetch(guard)), guard),
       transport: communityIpfsTransport(deployment, send),
       configurationBytes: guarded(configurationBytes, guard),
       setupConfigurationBytes: guarded(setupConfigurationBytes, guard),

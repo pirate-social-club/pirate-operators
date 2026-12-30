@@ -556,6 +556,46 @@ test("a refusal or unrelated conflict ends polling without retry", { timeout: 30
     assert.equal(reads, 1);
   }
 });
+test("a lost acknowledgement retires the answer or upload and refreshes authority before polling",
+  { timeout: 30_000 }, async t => {
+    const f = await song(t, { named: true });
+    const worker = await workerMailbox(t, f.service, f);
+    const ports = f.host.ports.catalog!;
+    for (const status of [408, 429, 503]) {
+      const stop = new AbortController(), resumed = Promise.withResolvers<void>();
+      let polls = 0, deliveries = 0, refreshes = 0, lostAt = 0;
+      const site = runRecognitionCollector({ ...ports, async currentConfiguration() {
+        if (lostAt && ++refreshes === 1) throw new Error("Network connection lost.");
+        return ports.currentConfiguration();
+      } }, worker.selection, async request => {
+        const route = new URL(request.url).pathname.split("/")[4];
+        if (route === "collect" && ++polls <= 2) {
+          // Keep the other readers on their initial polls until shutdown.
+          return new Promise<Response>((_, reject) => {
+            request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+          });
+        }
+        if (lostAt && route === "challenge") {
+          assert.equal(refreshes, 2);
+          assert.ok(performance.now() - lostAt >= 500);
+          resumed.resolve();
+        }
+        const reply = await worker.send(request);
+        if (route !== "answer" && route !== "upload") return reply;
+        assert.equal(++deliveries, 1);
+        assert.equal(reply.status, route === "upload" ? 200 : 204);
+        await reply.body?.cancel();
+        lostAt = performance.now();
+        return new Response(null, { status });
+      }, stop.signal);
+      try {
+        const read = status === 503 ? worker.client.audio(f.intent) : worker.client.read(f.jobId);
+        await Promise.race([Promise.all([read, resumed.promise]), site.then(() => assert.fail("early exit"))]);
+        assert.equal(deliveries, 1);
+      } finally { stop.abort(); await site; }
+    }
+  });
+
 test("an answer conflict never repeats the same reservation or answer", { timeout: 30_000 }, async t => {
   const f = await song(t, { named: true });
   const worker = await workerMailbox(t, f.service, f, 1_500);

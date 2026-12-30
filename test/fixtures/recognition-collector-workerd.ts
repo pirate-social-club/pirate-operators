@@ -3,7 +3,7 @@ import { batchedReadClient } from "../../packages/community/chain-batch-limits.t
 import { CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import type { CollectorSelection } from "../../packages/recognition/collector-channel.ts";
-import { collectorClient, collectorFetch, type CollectorCheck } from "../../services/collector-operations.ts";
+import { collectorClient, collectorRpcFetch, type CollectorCheck } from "../../services/collector-operations.ts";
 import type { CommunityDeploymentProfile } from "../../services/community-deployment-profile.ts";
 import { ownerSongRuntime, type FirstSongRuntimeEnv } from "../../services/first-song-runtime.ts";
 import { linuxRecognitionCollector } from "../../services/linux-recognition-collector.ts";
@@ -33,16 +33,15 @@ export default {
     const refusals: (number | undefined)[] = [];
     // One URL per logical read, including every internal retry of that read.
     async function currentConfiguration(check: CollectorCheck = () => {}) {
-      const guarded = collectorFetch(check);
-      const client = collectorClient(batchedReadClient(undefined, env.LOCAL + "/rpc/" + ++attempts,
-        async (input, init) => {
-          const response = await guarded(input, init);
-          if (response.status === 403) {
-            // Only cut the unfinished HTTP body once workerd has the headers.
-            await fetch(env.LOCAL + "/cut", { redirect: "manual", signal: check.signal });
-          }
-          return response;
-        }), check);
+      const guarded = collectorRpcFetch(check, async (input, init) => {
+        const response = await fetch(input, init);
+        if (response.status === 403) {
+          // Only cut the unfinished HTTP body once workerd has the headers.
+          await fetch(env.LOCAL + "/cut", { redirect: "manual", signal: check.signal });
+        }
+        return response;
+      });
+      const client = collectorClient(batchedReadClient(undefined, env.LOCAL + "/rpc/" + ++attempts, guarded), check);
       const digest = client.readContract({
         address: config.directory, abi: parseAbi(["function configurationHash() view returns (bytes32)"]),
         functionName: "configurationHash",
