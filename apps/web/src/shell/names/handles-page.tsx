@@ -1,6 +1,6 @@
 // Production Handles page backed by /api/pirate-names/* (English and Arabic).
 // One serialized refresh() reads /mine then /holdings sequentially and is the ONLY writer of page state.
-import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { HandlesList } from "./claim-names.tsx";
 import {
@@ -227,8 +227,11 @@ export function HandlesPage(props: HandlesPageProps) {
               if (lateReads === 0) lateReadPrePutRevision = null;
             }
           }
-          const pending = pendingClaimFromMine(mine);
-          if (pending && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
+          // A lost submission still owns its TLD before it has a request ID.
+          // Only an idle session can pick up a pending claim from another TLD.
+          const activeTld = claimSession.isActive() ? untrack(claimSession.activeDisplay)?.tld : undefined;
+          const pending = activeTld ? claimForTld(mine, activeTld) : pendingClaimFromMine(mine);
+          if (pending?.state === "pending" && !claimSession.isObservedExpired(pending.tld, pending.requestId)) {
             claimSession.resumePending(pending, tldsView.tlds);
           }
         }

@@ -4029,6 +4029,71 @@ describe("HandlesPage", () => {
     expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
   });
 
+  test.each(["consumed", "absent"] as const)(
+    "a pending first TLD cannot interrupt recovery of the selected second TLD (%s)",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const tlds = ["harbor", "lights"].map((tld, order) => ({ tld, order, claimsEnabled: true }));
+      const second = makeClaim({ tld: "lights", requestId: "0x" + "78".repeat(32), state: "consumed" });
+      let posts = 0;
+      const settled = () => posts > 1 || (posts === 1 && outcome === "consumed");
+      let recoveryReads = 0;
+      const { fetchMock, requests } = createTransport((req) => {
+        const [path, query] = req.url.split("?");
+        if (path.endsWith("/tlds")) return jsonResponse({ schema: "pirate.v4-name-tlds/1", tlds });
+        if (path.endsWith("/mine")) {
+          const first = posts && ++recoveryReads === 1
+            ? makeClaim({ transactionHash: null })
+            : makeClaim({ state: "superseded" });
+          return jsonResponse({
+            schema: "pirate.v4-name-mine/1",
+            tld: "harbor",
+            claim: first,
+            tlds: [{ ...tlds[0], claim: first }, { ...tlds[1], claim: settled() ? second : null }],
+          });
+        }
+        if (path.endsWith("/holdings")) {
+          return jsonResponse(makeHoldings(settled() ? [makeHolding({ tld: "lights" })] : []));
+        }
+        if (path.endsWith("/quote")) return jsonResponse(makeQuote({ tld: new URLSearchParams(query).get("tld")! }));
+        if (path.endsWith("/claims")) {
+          if (++posts === 1) throw new TypeError("lost reply on second TLD");
+          return jsonResponse(second);
+        }
+        if (path.endsWith("/resume")) return jsonResponse({ error: "policy_changed" }, 409);
+        return jsonResponse({ error: "not_found" }, 404);
+      });
+      const client = createMemberNamesClient({ fetch: fetchMock, csrfToken: () => "csrf", nowMs: () => NOW_MS });
+      const host = document.createElement("div");
+      document.body.append(host);
+      disposers.push(render(
+        () => <HandlesPage client={client} market="https://market.example" onBack={() => {}} pollIntervalMs={1000} />,
+        host,
+      ));
+      await vi.advanceTimersByTimeAsync(10);
+      flush();
+      [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(nameText("add", {}, "en")))!.click();
+      flush();
+      await vi.advanceTimersByTimeAsync(10);
+      flush();
+      const choices = document.body.querySelectorAll<HTMLInputElement>("input[type='radio']");
+      expect(choices[0].checked).toBe(true);
+      choices[1].click();
+      flush();
+      buttonByText(document.body, nameText("claim", {}, "en"))!.click();
+      flush();
+      await vi.advanceTimersByTimeAsync(5000);
+      flush();
+      const submissions = requests.filter((r) => r.url.endsWith("/claims"));
+      expect(submissions[0].body).toMatchObject({ label: "nightowl", tld: "lights", idempotencyKey: expect.any(String) });
+      expect(requests.filter((r) => r.url.includes("/resume"))).toHaveLength(0);
+      expect(submissions).toHaveLength(outcome === "consumed" ? 1 : 2);
+      if (outcome === "absent") expect(submissions[1].body).toEqual(submissions[0].body);
+      expect(document.body.textContent).toContain(nameText("ready", {}, "en"));
+      expect(document.body.textContent).toContain("nightowl.lights");
+    },
+  );
+
   test("reload restores the sole superseded choice on the second open TLD and waits for a click", async () => {
     const page = await mountPolicyChange("later", true);
     disposers.pop()!();
