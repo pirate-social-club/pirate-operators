@@ -313,7 +313,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   type ReadMode = LoadMode | "initial" | "refresh" | ReceiptCommand | { recheck: string };
   const read = async (
     scope: Scope, mode: ReadMode = "refresh", cleanupFailed = false, attempt?: Attempt,
-    options?: { boundMs?: number; endedNotice?: string; snapshotLoaded?: Thread },
+    options?: { boundMs?: number; endedNotice?: string },
   ): Promise<Thread | SongVote | undefined> => {
     let idleStop: AbortController | undefined;
     let abortIdle: (() => void) | undefined;
@@ -413,7 +413,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       const recheck = typeof mode === "object" && "recheck" in mode ? mode.recheck : undefined;
       const recovery = !!removal || !!voteCheck || !!recheck || (!intent && (mode === "retry" || mode === "initial") &&
         wanted.some(id => id && stored?.removed?.has(id)));
-      const loaded = options?.snapshotLoaded ?? (verified() && (recovery || more) ? thread() : undefined);
+      const loaded = verified() && (recovery || more) ? thread() : undefined;
       const selected = loaded?.comments.find(row => row.id === (recheck ?? (removal ?? voteCheck)?.commentId));
       const position = selected && positions.get(selected);
       // Never skip an earlier unresolved gap to check a row in the old suffix.
@@ -681,13 +681,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
   // A verification refresh can end before a displaced row even when the
   // draft parent is present. Check that tap from the earliest gap, once.
   const notVerified = () => songPageText(access() === "blocked" ? "palmTaken" : "notVerified");
-  async function refreshAction(
-    attempt: Attempt, command: Command, ended?: string, snapshotRow?: Row, snapshotLoaded?: Thread,
-  ) {
+  async function refreshAction(attempt: Attempt, command: Command, ended?: string) {
     const { scope, current } = attempt;
-    const before = snapshotRow ?? actionRow(command);
+    const before = actionRow(command);
     if (!before || !positions.get(before)?.snapshot) return !!await read(scope, "refresh", false, attempt);
-    const fresh = await read(scope, { recheck: before.id }, false, attempt, { snapshotLoaded });
+    const fresh = await read(scope, { recheck: before.id }, false, attempt);
     if (!fresh || !current() || !("comments" in fresh)) return false;
     if (!verified()) {
       setNotice(ended ?? notVerified());
@@ -822,8 +820,6 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
     if (leaseSignal?.aborted) return false;
 
     let scanDone = false;
-    let snapshotRow: Row | undefined;
-    let snapshotLoaded: Thread | undefined;
     const onLeaseAbort = () => endScan("aborted");
     // The one end for every scan outcome, whether or not the page was ever left:
     // drop cached scores/choices, free the action at once, and start one bounded read.
@@ -832,20 +828,19 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
       scanDone = true;
       if (scope.scanEnd === endScan) scope.scanEnd = undefined;
       leaseSignal?.removeEventListener("abort", onLeaseAbort);
-      if (outcome === "done" && verified()) {
-        const row = actionRow(next);
-        if (row && positions.get(row)?.snapshot) {
-          snapshotRow = row;
-          snapshotLoaded = thread();
-        }
-      }
       scope.approved = undefined;
-      setData(undefined);
-      setVotesUnavailable(false);
       if (outcome === "done") {
+        // An already-verified member completed at open without a scan; keep the mounted form
+        // during readback+send and preserve snapshot row metadata for recheck.
+        if (!verified()) {
+          setData(undefined);
+          setVotesUnavailable(false);
+        }
         attempt.allow(actionLimit);
         return;
       }
+      setData(undefined);
+      setVotesUnavailable(false);
       if (endedNotice && active(scope)) setNotice(endedNotice);
       attempt.finish(outcome);
       if (outcome !== "session" && active(scope)) {
@@ -879,7 +874,7 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         return false;
       }
       endScan("done");
-      const fresh = await refreshAction(attempt, next, undefined, snapshotRow, snapshotLoaded);
+      const fresh = await refreshAction(attempt, next);
       if (!fresh || !current()) return false;
       if (verified()) return true;
     } catch (error) {
