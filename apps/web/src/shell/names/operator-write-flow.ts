@@ -1243,14 +1243,22 @@ export class OperatorWriteController {
     return promise;
   }
 
-  // A superseded receipt has no session, lock or prompt. Each read backs off
-  // independently so a slow predecessor cannot stall the current save.
-  private checkDetachedReceipts(tld: string, immediate = false): void {
+  // Receipts without a visible save are read independently, without a lock or wallet.
+  private checkDetachedReceipts(tld: string, immediate = false, late?: HashDelivery): void {
     if (this.disposed || this.forbidden) return;
-    for (const item of this.store.inspect(tld).receipts) {
+    const outstanding = () => {
+      const { active, receipts } = this.store.inspect(tld);
+      const session = this.sessions.get(tld);
+      if (late && (!session || session.phase === "changed") && active?.state === "confirming" &&
+          active.transactionHash && sameDelivery({ ...active, transactionHash: active.transactionHash }, late)) {
+        return [...receipts, late];
+      }
+      return receipts;
+    };
+    for (const item of outstanding()) {
       const key = hashPostKey(tld, item.attemptId, item.transactionHash);
       if (this.receiptReads.has(key)) continue;
-      const pending = () => this.store.inspect(tld).receipts.some((entry) => sameDelivery(entry, item));
+      const pending = () => outstanding().some((entry) => sameDelivery(entry, item));
       const read = async (attempt: number) => {
         this.receiptReads.set(key, null);
         try {
@@ -1285,7 +1293,7 @@ export class OperatorWriteController {
     if (!stillPending) return "done";
 
     const result = await this.postAttemptHashOnce(stillPending);
-    this.checkDetachedReceipts(item.tld);
+    this.checkDetachedReceipts(item.tld, false, item);
     if (this.forbidden) return "done";
     if (result.kind === "forbidden") {
       if (!this.disposed) {
@@ -1298,8 +1306,8 @@ export class OperatorWriteController {
       const stored = this.store.inspect(item.tld).active;
       const session = this.sessions.get(item.tld);
       if (!this.disposed && stored?.state === "conflict" && stored.attemptId === item.attemptId &&
-          (!session || session.activeAttemptId === item.attemptId)) {
-        this.adoptCurrentAttempt(stored, { openSheet: session?.sheetOpen ?? false });
+          session?.activeAttemptId === item.attemptId && session.phase === "unsure") {
+        this.adoptCurrentAttempt(stored, { openSheet: session.sheetOpen });
       }
       return "conflict";
     }
@@ -1319,13 +1327,13 @@ export class OperatorWriteController {
     return "retry";
   }
 
-  private async deliverPostUnmount(item: HashDelivery, attempt: number): Promise<void> {
+  private async deliverLateHash(item: HashDelivery, attempt: number): Promise<void> {
     if (this.forbidden) return;
     const outcome = await this.deliverOneEntry(item);
-    if (outcome !== "retry" || attempt >= MAX_POST_UNMOUNT_DELIVERY_RETRIES || this.forbidden) return;
+    if (outcome !== "retry" || this.forbidden || (this.disposed && attempt >= MAX_POST_UNMOUNT_DELIVERY_RETRIES)) return;
     const delayMs = Math.min(this.pollBaseMs * 2 ** Math.min(attempt, 3), this.maxPollMs);
     setTimeout(() => {
-      void this.deliverPostUnmount(item, attempt + 1);
+      void this.deliverLateHash(item, attempt + 1);
     }, delayMs);
   }
 
@@ -1337,13 +1345,9 @@ export class OperatorWriteController {
       return;
     }
     if (this.deliveryTimers.has(tld)) return;
-    const session = this.sessions.get(tld);
     const { active, unacked } = this.store.inspect(tld);
-    // An unrelated observer cannot take over the current submitter's POST.
-    // A late wallet answer from our own session still needs immediate delivery.
-    const pending = unacked.filter((item) =>
-      item.attemptId !== active?.attemptId ||
-      (session?.activeAttemptId === item.attemptId && session.pendingHash === null));
+    // Restore handles the active save separately. An observer must not steal its POST.
+    const pending = unacked.filter((item) => item.attemptId !== active?.attemptId);
     if (pending.length === 0) return;
 
     this.drainingTlds.add(tld);
@@ -2293,13 +2297,8 @@ export class OperatorWriteController {
       this.store.apply(s.tld, { kind: "hash", item });
       this.checkDetachedReceipts(s.tld);
       if (!isStillActiveRun) {
-        if (this.disposed && !this.forbidden) void this.deliverPostUnmount(item, 0);
-        else {
-          const timer = this.deliveryTimers.get(s.tld);
-          if (timer !== undefined) clearTimeout(timer);
-          this.deliveryTimers.delete(s.tld);
-          void this.drainDeliveries(s.tld);
-        }
+        // The wallet callback owns exactly this delivery, even after dismissal.
+        void this.deliverLateHash(item, 0);
         return;
       }
 
@@ -2318,27 +2317,23 @@ export class OperatorWriteController {
       return;
     }
 
-    // Golden invariant: an older run's non-sent answer NEVER touches phase, timer, lock, or current record.
+    const declined = sendResult.status === "rejected" || sendResult.status === "wrong-wallet" ||
+      sendResult.status === "failed" || sendResult.status === "cancelled";
+    if (declined) this.store.apply(s.tld, { kind: "decline", id: attemptId, expected: attemptBase });
+
     if (!isStillActiveRun) {
-      if (
-        this.disposed &&
-        (sendResult.status === "rejected" ||
-          sendResult.status === "wrong-wallet" ||
-          sendResult.status === "failed" ||
-          sendResult.status === "cancelled")
-      ) {
-        this.store.apply(s.tld, { kind: "decline", id: attemptId });
+      // A newer prompt can decline first, leaving this attempt adopted by a
+      // different run. Only that exact owner may dismiss its now-empty recovery.
+      const owner = this.sessions.get(s.tld);
+      if (declined && owner?.phase === "unsure" && owner.activeAttemptId === attemptId &&
+          owner.planId === ready.planId && !this.store.inspect(s.tld).active) {
+        this.endSession(owner);
+        this.callbacks.onStateChange();
       }
       return;
     }
 
-    if (
-      sendResult.status === "rejected" ||
-      sendResult.status === "wrong-wallet" ||
-      sendResult.status === "failed" ||
-      sendResult.status === "cancelled"
-    ) {
-      this.store.apply(s.tld, { kind: "decline", id: attemptId });
+    if (declined) {
       const previous = this.store.inspect(s.tld).active;
       s.activeAttemptId = previous?.attemptId ?? null;
       if (previous && (previous.state !== "next_part" || sendResult.status === "cancelled")) {

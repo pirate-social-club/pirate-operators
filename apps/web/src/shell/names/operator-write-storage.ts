@@ -29,7 +29,7 @@ interface SaveRecord {
 
 type Event =
   | { kind: "reserve"; expected: ActiveSave | null; attempt: OperatorCurrentAttemptRecord }
-  | { kind: "decline"; id: string }
+  | { kind: "decline"; id: string; expected?: Pick<ActiveSave, "planId" | "stepIndex"> }
   | { kind: "finish"; id: string; expected?: ActiveSave | null }
   | { kind: "hash"; item: HashDelivery }
   | { kind: "ack"; item: HashDelivery; outcome: "complete" | "noop" | "receipt_unconfirmed" | "conflict" }
@@ -106,10 +106,15 @@ function transition(active: ActiveSave, event: Event): ActiveSave | null {
   if (event.kind === "reserve") return active;
   const id = "id" in event ? event.id : event.item.attemptId;
   if (active.attemptId !== id) {
-    if (!active.fallback || event.kind === "decline" || event.kind === "finish") return active;
-    return { ...active, fallback: transition(active.fallback, event) ?? undefined };
+    if (!active.fallback || event.kind === "finish") return active;
+    const fallback = transition(active.fallback, event);
+    return fallback === active.fallback ? active : { ...active, fallback: fallback ?? undefined };
   }
-  if (event.kind === "decline") return active.state === "pending_send" ? active.fallback ?? null : active;
+  if (event.kind === "decline") {
+    if (active.state !== "pending_send" || active.transactionHash !== null) return active;
+    if (event.expected && (event.expected.planId !== active.planId || event.expected.stepIndex !== active.stepIndex)) return active;
+    return active.fallback ?? null;
+  }
   if (event.kind === "finish") {
     if (event.expected !== undefined && !sameAttempt(active, event.expected)) return active;
     return hasPendingReceipt(active) ? active : null;
@@ -164,6 +169,7 @@ function reduce(record: SaveRecord, event: Event): SaveRecord | null {
   // exact delivery can create receipt evidence or retire it on a terminal reply.
   let receipts = [...record.receipts, ...confirmations(active)];
   if (active) active = transition(active, event);
+  if (event.kind === "decline" && active === record.active) return record;
   if ("item" in event && event.item) {
     const item = event.item;
     const matches = (entry: HashDelivery) => sameDelivery(entry, item);
@@ -265,7 +271,7 @@ export class OperatorSaveStore {
       const current = this.read(tld);
       raw = current.raw;
       record = reduce(current.record, event);
-      if (!record) return false;
+      if (!record || record === current.record) return false;
       if (this.persist(tld, record, event.kind === "reserve")) {
         if (current.legacy) this.storage.removeItem(writeDeliveryQueueKey(tld));
         return true;

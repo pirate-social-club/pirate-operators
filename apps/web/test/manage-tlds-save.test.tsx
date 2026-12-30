@@ -6336,8 +6336,9 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(wallet.sendSpy).not.toHaveBeenCalled();
     });
 
-    test.each(["reload", "decline", "closed decline", "closed hash", "closed uncertain", "other tab"])(
-      "a refused replacement preview preserves the original wallet until its answer (%s)", async (answer) => {
+    test.each([
+      "reload", "decline", "closed decline", "closed hash", "closed uncertain", "closed receipt", "other tab",
+    ])("a refused replacement preview preserves the original wallet until its answer (%s)", async (answer) => {
       vi.useFakeTimers();
       const { state, mount, writeStorage, previews } = editor();
       let first!: (value: OperatorWalletSendResult) => void;
@@ -6386,11 +6387,20 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       const resumes: OperatorWriteResumeRequest[] = [];
       state.resume = async (body) => {
         resumes.push(body);
+        if (answer === "closed receipt" && body.transactionHash) {
+          return jsonResponse({ status: "waiting", reason: "receipt_unconfirmed", planId: PLAN_ID });
+        }
         return jsonResponse({ status: "complete", planId: PLAN_ID, completed: 1, effects: [], confirmed: [] });
       };
       first({ status: "sent", transactionHash: TX_HASH_1 });
       await settle(60);
       expect(resumes).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+      if (answer === "closed receipt") {
+        expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", transactionHash: TX_HASH_1 });
+        await vi.advanceTimersByTimeAsync(100);
+        await settle();
+        expect(resumes).toEqual([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }, { planId: PLAN_ID }]);
+      }
       if (answer === "other tab") {
         expect(readSave(writeStorage).active).toEqual(other);
         expect(readSave(writeStorage).unacked).toEqual([delivery]);
