@@ -63,6 +63,10 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
     for await (const chunk of req) chunks.push(chunk);
     const rpc = JSON.parse(Buffer.concat(chunks).toString());
     if (rpc.method === "eth_getBlockByNumber" && rpc.params[0] === "safe" && safe !== undefined) rpc.params[0] = numberToHex(safe);
+    // A duplicate winner can conceal an omitted deposit while preserving the count.
+    if (fault === "duplicate" && rpc.method === "eth_getLogs" && rpc.params[0].topics[0] === bidTopic) {
+      rpc.params[0].topics.length = 2;
+    }
     const upstream = await fetch(stack.rpcUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(rpc) });
     const reply = JSON.parse(await upstream.text());
     if (rpc.method === "eth_getLogs") {
@@ -72,7 +76,10 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
       const logs: RpcLog[] = reply.result;
       const i = logs.findIndex((log) => log.topics[0] === bidTopic && BigInt(log.topics[2]!) === BigInt(memberA.address));
       if (i >= 0 && fault === "omitted") logs.splice(i, 1);
-      if (i >= 0 && fault === "duplicate") logs.splice(i, 1, logs.find((log) => log.topics[0] === bidTopic && log !== logs[i]) ?? logs[i]);
+      if (i >= 0 && fault === "duplicate") {
+        const winner = logs.find((log) => log.topics[0] === bidTopic && BigInt(log.topics[2]!) === BigInt(memberB.address));
+        if (winner) logs[i] = winner;
+      }
       if (i >= 0 && fault === "wrong bidder") logs[i].topics[2] = numberToHex(BigInt(admin.address), { size: 32 });
     }
     res.writeHead(upstream.status, { "content-type": "application/json" }).end(JSON.stringify(reply));
@@ -81,7 +88,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   t.after(() => { proxy.close(); });
   const rpcUrl = `http://127.0.0.1:${(proxy.address() as { port: number }).port}`;
   const origin = "https://community.example";
-  const store = sqliteHighestBidAuctionStore(join(dir, "intents.sqlite"));
+  let store = sqliteHighestBidAuctionStore(join(dir, "intents.sqlite"));
   async function api(path: string, body?: unknown, operator = false) {
     const request = new Request(origin + "/api/pirate-names/" + path, {
       method: body ? "POST" : "GET", headers: { "content-type": "application/json", origin, "sec-fetch-site": "same-origin" },
@@ -147,6 +154,8 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   const expectedLotHash = (await lot(2n)).lotHash, deadline = start + 600n;
   const bid = await api("member/highest-bid-auctions/2/bid", { ...caps, enrollmentEpoch: 1, expectedLotHash, amount: String(price), deadline: String(deadline) });
   assert.equal(bid.step, "bid", JSON.stringify(bid));
+  const originalStore = store;
+  const saved = store.get(bid.intentId)!;
   const deposit = await mined(await wallet(memberA).sendTransaction({ to: auction, data: bid.call.data }));
   await write(admin, paymentToken, token, "setBlacklisted", [memberA.address, true]);
   await write(memberB, auction, abi, "bid", [2n, expectedLotHash, memberB.address, price * 2n, 200_000n, 500, deadline]);
@@ -155,6 +164,8 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
   await stack.settle();
   for (const issue of ["omitted", "duplicate", "wrong bidder"]) {
     await t.test(issue + " bid evidence cannot disprove a deposit after closing", async () => {
+      store = sqliteHighestBidAuctionStore(join(dir, issue + ".sqlite"));
+      store.create(saved);
       fault = issue;
       queries = 0;
       const result = await api(resume, { intentId: bid.intentId });
@@ -166,6 +177,7 @@ test("highest-bid recovery requires evidence for this listing and the full bid h
       assert.equal((await api("highest-bid-auctions")).pendingRefund, String(price));
     });
   }
+  store = originalStore;
   fault = "";
   const recovered = await api(resume, { intentId: bid.intentId });
   assert.equal(recovered.status, "settled");
