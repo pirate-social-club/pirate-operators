@@ -1245,7 +1245,9 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
     if (disposed || forbidden || !writeController) return;
     if (currentView.page === "list") return;
     const wireTld = currentView.tld;
-    const hasPendingBanner = writeController.getViewState(wireTld)?.banner !== undefined;
+    const hasPendingBanner =
+      writeController.getViewState(wireTld)?.banner !== undefined ||
+      writeController.hasPersistedPending(wireTld);
     if (hasPendingBanner && !writeController.matchesPendingChanges(wireTld, changes)) {
       const pendingDesc = writeController.describePendingChanges(wireTld);
       setSaveFormError({
@@ -1744,12 +1746,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "prices"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && activeWriteState()?.banner}>
+                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
                     <Button
                       size="sm"
                       onClick={() => {
                         const tld = activeTld();
-                        if (tld) writeController?.openSheet(tld);
+                        if (tld) {
+                          writeController?.restorePendingForTld(tld);
+                          writeController?.openSheet(tld);
+                        }
                       }}
                     >
                       Open pending save
@@ -1796,12 +1801,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "premium"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && activeWriteState()?.banner}>
+                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
                     <Button
                       size="sm"
                       onClick={() => {
                         const tld = activeTld();
-                        if (tld) writeController?.openSheet(tld);
+                        if (tld) {
+                          writeController?.restorePendingForTld(tld);
+                          writeController?.openSheet(tld);
+                        }
                       }}
                     >
                       Open pending save
@@ -1848,12 +1856,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "reserved"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && activeWriteState()?.banner}>
+                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
                     <Button
                       size="sm"
                       onClick={() => {
                         const tld = activeTld();
-                        if (tld) writeController?.openSheet(tld);
+                        if (tld) {
+                          writeController?.restorePendingForTld(tld);
+                          writeController?.openSheet(tld);
+                        }
                       }}
                     >
                       Open pending save
@@ -1913,12 +1924,15 @@ export function ManageTldsPage(props: ManageTldsPageProps) {
               <Show when={saveFormError()?.tld === activeTld() && saveFormError()?.page === "tld"}>
                 <div class="flex flex-wrap items-center gap-2">
                   <p role="alert" class="text-destructive-text">{saveFormError()!.message}</p>
-                  <Show when={saveFormError()?.showPendingAction && activeWriteState()?.banner}>
+                  <Show when={saveFormError()?.showPendingAction && (activeWriteState()?.banner || (activeTld() && writeController?.hasPersistedPending(activeTld()!)))}>
                     <Button
                       size="sm"
                       onClick={() => {
                         const tld = activeTld();
-                        if (tld) writeController?.openSheet(tld);
+                        if (tld) {
+                          writeController?.restorePendingForTld(tld);
+                          writeController?.openSheet(tld);
+                        }
                       }}
                     >
                       Open pending save

@@ -278,6 +278,7 @@ function makeStoredAttempt(
       },
       changes: { royaltyBps: 500 },
     },
+    baseline: { royaltyBps: 250 },
     createdAtMs: Date.now(),
     transactionHash: null,
     ...overrides,
@@ -3726,6 +3727,18 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
               premiums: [{ label: "gold", price: { primary: E18("50"), renewal: E18("50") } }],
             },
           },
+          baseline: {
+            premiums: [
+              {
+                label: "gold",
+                hasPremiumPrice: false,
+                primaryPrice: null,
+                annualRenewalPrice: null,
+                isBlocked: false,
+                reservedFor: null,
+              },
+            ],
+          },
         }),
       ),
     );
@@ -4926,6 +4939,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
           conflict: true,
           checkedBlockNumber: "105",
           request: makeStoredAttempt().request,
+          baseline: makeStoredAttempt().baseline,
         },
       ] satisfies OperatorPendingHashDelivery[]),
     );
@@ -5304,20 +5318,31 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       return jsonResponse({ error: "not_found" }, 404);
     });
     const [viewB, setViewB] = createSignal<ManageTldsView>({ page: "reserved", tld: "harbor" });
-    const hostB = await mountPage({
-      client: createOperatorNamesClient({ fetch: fetchB }),
-      wallet: makeWallet({
-        sendCall: () => {
-          walletCallsB += 1;
-          return new Promise<OperatorWalletSendResult>(() => {});
-        },
-      }).wallet,
-      writeStorage: createMemoryWriteStorage(),
-      writePollBaseMs: 100,
-      get view() {
-        return viewB();
+    const hostB = document.createElement("div");
+    document.body.appendChild(hostB);
+    const clientB = createOperatorNamesClient({ fetch: fetchB });
+    const walletB = makeWallet({
+      sendCall: () => {
+        walletCallsB += 1;
+        return new Promise<OperatorWalletSendResult>(() => {});
       },
-    });
+    }).wallet;
+    const storageB = createMemoryWriteStorage();
+    disposers.push(
+      render(
+        () => (
+          <ManageTldsPage
+            client={clientB}
+            wallet={walletB}
+            writeStorage={storageB}
+            writePollBaseMs={100}
+            view={viewB()}
+          />
+        ),
+        hostB,
+      ),
+    );
+    await settle(30);
     hostB.querySelector<HTMLButtonElement>('button[aria-label="Remove ownhold.harbor"]')!.click();
     await settle();
     findButtonByText(hostB, /^Save$/u).click();
@@ -5498,6 +5523,54 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
     expect(previewBodiesD[1]?.changes.premiums).toEqual([{ label: "dj", price: null }]);
     expect(walletCallsD).toBe(2);
     expect(document.body.textContent).toContain("Saved");
+
+    // E. Legacy/unsupported stored record WITHOUT baseline NEVER enables Save again or sends a preview,
+    // while read-only Check again still detects an already-applied change as Saved!
+    for (const d of disposers) d();
+    disposers = [];
+    document.body.replaceChildren();
+    const storageLegacy = createMemoryWriteStorage();
+    const legacyAttempt = makeStoredAttempt({ attemptId: "att-legacy-no-baseline", transactionHash: null });
+    delete (legacyAttempt as { baseline?: unknown }).baseline;
+    storageLegacy.setItem(writeStorageKey("harbor"), JSON.stringify(legacyAttempt));
+    let legacyRoyalty = 250;
+    const legacyPreviews: OperatorWritePreviewRequest[] = [];
+    const fetchLegacy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/pirate-names/operator/tlds") return jsonResponse({ tlds: [makeSummary()] });
+      if (url === "/api/pirate-names/operator/tlds/harbor/claims-enabled") return jsonResponse(makeClaims());
+      if (url === "/api/pirate-names/operator/tlds/harbor/policy") {
+        return jsonResponse(
+          makePolicy({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1, royaltyBps: legacyRoyalty }),
+        );
+      }
+      if (url.startsWith("/api/pirate-names/operator/tlds/harbor/overrides")) {
+        return jsonResponse(makeOverrides({ safeBlockNumber: "101", safeBlockHash: TX_HASH_1 }));
+      }
+      if (url === "/api/pirate-names/operator/tlds/harbor/write-preview") {
+        legacyPreviews.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
+        return jsonResponse(makeReady());
+      }
+      return jsonResponse({ error: "not_found" }, 404);
+    });
+    const hostLegacy = await mountPage({
+      client: createOperatorNamesClient({ fetch: fetchLegacy }),
+      wallet: makeWallet().wallet,
+      writeStorage: storageLegacy,
+      writePollBaseMs: 100,
+      initialView: { page: "tld", tld: "harbor" },
+    });
+    findButtonByText(hostLegacy, /Saving…/u).click();
+    await settle(40);
+    // Block 101 is newer, but missing baseline -> Save again MUST stay disabled with ZERO preview!
+    expect(findButtonByText(document.body, /^Save again$/u).disabled).toBe(true);
+    expect(legacyPreviews).toHaveLength(0);
+    // Read-only Check again still proves Saved if the change landed on-chain!
+    legacyRoyalty = 500;
+    findButtonByText(document.body, /^Check again$/u).click();
+    await settle(40);
+    expect(document.body.textContent).toContain("Saved");
+    expect(legacyPreviews).toHaveLength(0);
     vi.useRealTimers();
   });
 });

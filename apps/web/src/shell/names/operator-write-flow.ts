@@ -443,41 +443,60 @@ function requestNeedsOverridesPin(request: OperatorWritePreviewRequest): boolean
 }
 
 type ReplacementSnapshotCheck =
-  | { readonly status: "eligible"; readonly review: OperatorWriteReview }
+  | {
+      readonly status: "eligible";
+      readonly review: OperatorWriteReview;
+      readonly remainingChanges: OperatorWritePreviewRequest["changes"];
+    }
   | { readonly status: "binding_changed" }
+  | { readonly status: "unsupported" }
   | { readonly status: "not_newer" }
   | { readonly status: "incomplete" };
+
+type TouchedFieldCompatibility = "compatible" | "incompatible" | "missing_baseline";
 
 function areTouchedFieldsStillCompatible(
   request: OperatorWritePreviewRequest,
   fresh: FreshTldSnapshot,
   baseline: OperatorWriteBaseline | null | undefined,
-): boolean {
-  if (!baseline || !fresh.policy) return true;
-  if (baseline.royaltyBps !== undefined) {
+): TouchedFieldCompatibility {
+  if (!fresh.policy) return "incompatible";
+  // Missing evidence never proves touched fields stayed the same.
+  if (!baseline) return "missing_baseline";
+  if (request.changes.royaltyBps !== undefined) {
+    if (baseline.royaltyBps === undefined) return "missing_baseline";
     const cur = fresh.policy.royaltyBps;
-    if (cur !== baseline.royaltyBps && cur !== request.changes.royaltyBps) return false;
+    if (cur !== baseline.royaltyBps && cur !== request.changes.royaltyBps) return "incompatible";
   }
-  if (baseline.salesEnabled !== undefined) {
+  if (request.changes.salesEnabled !== undefined) {
+    if (baseline.salesEnabled === undefined) return "missing_baseline";
     const cur = fresh.policy.salesEnabled;
-    if (cur !== baseline.salesEnabled && cur !== request.changes.salesEnabled) return false;
+    if (cur !== baseline.salesEnabled && cur !== request.changes.salesEnabled) return "incompatible";
   }
-  if (baseline.tiers && fresh.policy.lengthPrices) {
+  if (request.changes.tiers !== undefined) {
+    if (!baseline.tiers || baseline.tiers.length === 0) return "missing_baseline";
+    if (!fresh.policy.lengthPrices) return "incompatible";
     for (const orig of baseline.tiers) {
       const cur = fresh.policy.lengthPrices.find((p) => p.length === orig.length);
-      if (!cur) return false;
-      const reqTier = request.changes.tiers?.[orig.length - 1];
+      if (!cur) return "incompatible";
+      const reqTier = request.changes.tiers[orig.length - 1];
       const matchesOrig =
         cur.primaryPrice === orig.primaryPrice && cur.annualRenewalPrice === orig.annualRenewalPrice;
       const matchesReq =
         reqTier !== undefined &&
         cur.primaryPrice === reqTier.primary &&
         cur.annualRenewalPrice === reqTier.renewal;
-      if (!matchesOrig && !matchesReq) return false;
+      if (!matchesOrig && !matchesReq) return "incompatible";
     }
   }
-  if (baseline.premiums && fresh.overrides) {
-    for (const orig of baseline.premiums) {
+  if (request.changes.premiums && request.changes.premiums.length > 0) {
+    if (!baseline.premiums) return "missing_baseline";
+    if (!fresh.overrides) return "incompatible";
+    for (const reqPrem of request.changes.premiums) {
+      const orig = baseline.premiums.find(
+        (b) => b.label.toLowerCase() === reqPrem.label.toLowerCase(),
+      );
+      if (!orig) return "missing_baseline";
       const cur = fresh.overrides.overrides.find(
         (o) => o.label.toLowerCase() === orig.label.toLowerCase(),
       );
@@ -494,23 +513,25 @@ function areTouchedFieldsStillCompatible(
         curBlocked === orig.isBlocked &&
         curReserved === origReserved;
       if (matchesOrig) continue;
-      const reqPrem = request.changes.premiums?.find(
-        (p) => p.label.toLowerCase() === orig.label.toLowerCase(),
-      );
       const matchesReq =
-        reqPrem !== undefined &&
-        (reqPrem.price === null
+        reqPrem.price === null
           ? !curHasPremium && !curBlocked && curReserved === origReserved
           : curHasPremium &&
             curPrimary === reqPrem.price.primary &&
             curRenewal === reqPrem.price.renewal &&
             !curBlocked &&
-            curReserved === origReserved);
-      if (!matchesReq) return false;
+            curReserved === origReserved;
+      if (!matchesReq) return "incompatible";
     }
   }
-  if (baseline.reservations && fresh.overrides) {
-    for (const orig of baseline.reservations) {
+  if (request.changes.reservations && request.changes.reservations.length > 0) {
+    if (!baseline.reservations) return "missing_baseline";
+    if (!fresh.overrides) return "incompatible";
+    for (const reqRes of request.changes.reservations) {
+      const orig = baseline.reservations.find(
+        (b) => b.label.toLowerCase() === reqRes.label.toLowerCase(),
+      );
+      if (!orig) return "missing_baseline";
       const cur = fresh.overrides.overrides.find(
         (o) => o.label.toLowerCase() === orig.label.toLowerCase(),
       );
@@ -523,19 +544,75 @@ function areTouchedFieldsStillCompatible(
         curReserved === origReserved &&
         curHasPremium === orig.hasPremiumPrice;
       if (matchesOrig) continue;
-      const reqRes = request.changes.reservations?.find(
-        (r) => r.label.toLowerCase() === orig.label.toLowerCase(),
-      );
-      const reqClaimant = reqRes?.claimant?.toLowerCase() ?? null;
+      const reqClaimant = reqRes.claimant?.toLowerCase() ?? null;
       const matchesReq =
-        reqRes !== undefined &&
         curReserved === reqClaimant &&
         curHasPremium === orig.hasPremiumPrice &&
         (reqClaimant === null ? !curBlocked : true);
-      if (!matchesReq) return false;
+      if (!matchesReq) return "incompatible";
     }
   }
-  return true;
+  return "compatible";
+}
+
+function omitAlreadyAppliedChanges(
+  changes: OperatorWritePreviewRequest["changes"],
+  fresh: FreshTldSnapshot,
+): OperatorWritePreviewRequest["changes"] {
+  const next: {
+    royaltyBps?: number;
+    salesEnabled?: boolean;
+    tiers?: readonly OperatorWritePricePair[];
+    premiums?: OperatorWritePreviewRequest["changes"]["premiums"];
+    reservations?: OperatorWritePreviewRequest["changes"]["reservations"];
+  } = {};
+  if (changes.royaltyBps !== undefined && fresh.policy?.royaltyBps !== changes.royaltyBps) {
+    next.royaltyBps = changes.royaltyBps;
+  }
+  if (changes.salesEnabled !== undefined && fresh.policy?.salesEnabled !== changes.salesEnabled) {
+    next.salesEnabled = changes.salesEnabled;
+  }
+  if (changes.tiers !== undefined) {
+    const lengthPrices = fresh.policy?.lengthPrices ?? [];
+    const allTiersApplied =
+      lengthPrices.length >= changes.tiers.length &&
+      changes.tiers.every((tier, idx) => {
+        const cur = lengthPrices.find((p) => p.length === idx + 1);
+        return cur !== undefined && cur.primaryPrice === tier.primary && cur.annualRenewalPrice === tier.renewal;
+      });
+    if (!allTiersApplied) {
+      next.tiers = changes.tiers;
+    }
+  }
+  if (changes.premiums && changes.premiums.length > 0) {
+    const remainingPremiums = changes.premiums.filter((reqPrem) => {
+      const cur = fresh.overrides?.overrides.find(
+        (o) => o.label.toLowerCase() === reqPrem.label.toLowerCase(),
+      );
+      const curHasPremium = cur?.hasPremiumPrice ?? false;
+      const curPrimary = cur?.primaryPrice ?? null;
+      const curRenewal = cur?.annualRenewalPrice ?? null;
+      if (reqPrem.price === null) return curHasPremium;
+      return !(curHasPremium && curPrimary === reqPrem.price.primary && curRenewal === reqPrem.price.renewal);
+    });
+    if (remainingPremiums.length > 0) {
+      next.premiums = remainingPremiums;
+    }
+  }
+  if (changes.reservations && changes.reservations.length > 0) {
+    const remainingReservations = changes.reservations.filter((reqRes) => {
+      const cur = fresh.overrides?.overrides.find(
+        (o) => o.label.toLowerCase() === reqRes.label.toLowerCase(),
+      );
+      const curReserved = cur?.reservedFor?.toLowerCase() ?? null;
+      const reqClaimant = reqRes.claimant?.toLowerCase() ?? null;
+      return curReserved !== reqClaimant;
+    });
+    if (remainingReservations.length > 0) {
+      next.reservations = remainingReservations;
+    }
+  }
+  return next;
 }
 
 /** Single validated snapshot gate for BOTH automatic unsure polling and manual Check again. */
@@ -566,10 +643,11 @@ function validateReplacementSnapshot(
       return { status: "incomplete" };
     }
   }
-  if (!areTouchedFieldsStillCompatible(request, fresh, baseline)) {
-    return { status: "binding_changed" };
-  }
-  return { status: "eligible", review: freshReview };
+  const compat = areTouchedFieldsStillCompatible(request, fresh, baseline);
+  if (compat === "incompatible") return { status: "binding_changed" };
+  if (compat === "missing_baseline") return { status: "unsupported" };
+  const remainingChanges = omitAlreadyAppliedChanges(request.changes, fresh);
+  return { status: "eligible", review: freshReview, remainingChanges };
 }
 
 /** Clarification B: Every run owns its own object. An older run can ONLY put a returned hash
@@ -603,6 +681,7 @@ interface TldSaveSession {
   supersededPlanId: string | null;
   /** Fresh review on a strictly newer safe block of the same binding, enabling Save again (Clarification A). */
   newerReviewForAgain: OperatorWriteReview | null;
+  newerChangesForAgain: OperatorWritePreviewRequest["changes"] | null;
   /** Actual server checkedBlock.number for the current/uncertain step (floor for Save again). */
   stepCheckedBlock: string | null;
   snapshotReadFailed: boolean;
@@ -803,16 +882,31 @@ export class OperatorWriteController {
     }
   }
 
-  /** Returns true if `changes` matches the active pending save's exact changes for `tld`. */
-  matchesPendingChanges(tld: string, changes: OperatorWritePreviewRequest["changes"]): boolean {
-    const s = this.sessions.get(tld);
-    if (!s || !s.initialRequest) return false;
-    return JSON.stringify(s.initialRequest.changes) === JSON.stringify(changes);
+  /** Returns true if storage holds an unresolved attempt or conflict for `tld`. */
+  hasPersistedPending(tld: string): boolean {
+    if (this.readCurrentAttempt(tld) !== null) return true;
+    return this.readDeliveryList(tld).some((entry) => entry.conflict);
   }
 
-  /** Human-readable summary of the active pending save for `tld`, used when another draft is blocked. */
+  private getPendingRequestForTld(tld: string): OperatorWritePreviewRequest | null {
+    const live = this.sessions.get(tld)?.initialRequest;
+    if (live) return live;
+    const stored = this.readCurrentAttempt(tld);
+    if (stored?.request) return stored.request;
+    const conflict = this.readDeliveryList(tld).find((entry) => entry.conflict);
+    return conflict?.request ?? null;
+  }
+
+  /** Returns true if `changes` matches the active or persisted pending save's exact changes for `tld`. */
+  matchesPendingChanges(tld: string, changes: OperatorWritePreviewRequest["changes"]): boolean {
+    const req = this.getPendingRequestForTld(tld);
+    if (!req) return false;
+    return JSON.stringify(req.changes) === JSON.stringify(changes);
+  }
+
+  /** Human-readable summary of the active or persisted pending save for `tld`, used when another draft is blocked. */
   describePendingChanges(tld: string): string {
-    const changes = this.sessions.get(tld)?.initialRequest?.changes;
+    const changes = this.getPendingRequestForTld(tld)?.changes;
     if (!changes) return "other changes";
     if (changes.royaltyBps !== undefined && changes.tiers !== undefined) return "prices and royalty";
     if (changes.royaltyBps !== undefined) return "royalty";
@@ -920,6 +1014,7 @@ export class OperatorWriteController {
     const expectedAttemptId = s.activeAttemptId;
     const expectedSupersededId = action.kind === "again" ? (expectedAttemptId ?? s.supersededAttemptId) : s.supersededAttemptId;
     const againReview = action.kind === "again" ? s.newerReviewForAgain : null;
+    const againChanges = action.kind === "again" ? s.newerChangesForAgain : null;
     const uncertainReq = s.initialRequest;
     const uncertainPlanId = s.planId;
 
@@ -1022,7 +1117,7 @@ export class OperatorWriteController {
           this.callbacks.onStateChange();
           return;
         }
-        s.initialRequest = { review: againReview, changes: uncertainReq.changes };
+        s.initialRequest = { review: againReview, changes: againChanges ?? uncertainReq.changes };
         s.supersededPlanId = uncertainPlanId ?? s.supersededPlanId;
         s.planId = null;
         await this.runPreview(s, run);
@@ -1133,6 +1228,7 @@ export class OperatorWriteController {
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
+      newerChangesForAgain: null,
       stepCheckedBlock: null,
       snapshotReadFailed: false,
       steps: 1,
@@ -1572,6 +1668,7 @@ export class OperatorWriteController {
       conflictDeliveryId: null,
       supersededPlanId: null,
       newerReviewForAgain: null,
+      newerChangesForAgain: null,
       stepCheckedBlock: record.checkedBlockNumber ?? record.request.review.safeBlockNumber,
       snapshotReadFailed: false,
       steps: Math.max(record.totalSteps, 1),
@@ -1757,18 +1854,28 @@ export class OperatorWriteController {
     }
     if (check.status === "eligible") {
       s.newerReviewForAgain = check.review;
+      s.newerChangesForAgain = check.remainingChanges;
+      s.snapshotReadFailed = false;
+      this.callbacks.onStateChange();
+      return;
+    }
+    if (check.status === "unsupported") {
+      s.newerReviewForAgain = null;
+      s.newerChangesForAgain = null;
       s.snapshotReadFailed = false;
       this.callbacks.onStateChange();
       return;
     }
     if (check.status === "incomplete") {
       s.newerReviewForAgain = null;
+      s.newerChangesForAgain = null;
       s.snapshotReadFailed = true;
       this.callbacks.onStateChange();
       scheduleNext();
       return;
     }
     s.newerReviewForAgain = null;
+    s.newerChangesForAgain = null;
     if (s.snapshotReadFailed) {
       s.snapshotReadFailed = false;
       this.callbacks.onStateChange();
@@ -1915,11 +2022,18 @@ export class OperatorWriteController {
         }
         if (check.status === "eligible") {
           s.newerReviewForAgain = check.review;
+          s.newerChangesForAgain = check.remainingChanges;
+          s.snapshotReadFailed = false;
+          this.callbacks.onStateChange();
+        } else if (check.status === "unsupported") {
+          s.newerReviewForAgain = null;
+          s.newerChangesForAgain = null;
           s.snapshotReadFailed = false;
           this.callbacks.onStateChange();
         } else {
           // Rule 3: invalidate cached review on incomplete or not-newer read and resume bounded polling!
           s.newerReviewForAgain = null;
+          s.newerChangesForAgain = null;
           s.snapshotReadFailed = check.status === "incomplete";
           this.callbacks.onStateChange();
           restartBoundedPoll();
