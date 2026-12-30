@@ -306,7 +306,7 @@ export function Lines(props: { lines: readonly (readonly [string, string])[] }) 
 export function NamesPage(props: { title: string; onBack: () => void; children: JSX.Element }) {
   return (
     <div class="flex min-h-dvh flex-col bg-background text-foreground">
-      <MobilePageHeader class="sticky md:hidden" density="compact" title={props.title} onBackClick={() => props.onBack()} />
+      <MobilePageHeader class="sticky md:hidden" density="compact" title={props.title} backIcon={<IconArrowLeft class="size-5 rtl:rotate-180" />} onBackClick={() => props.onBack()} />
       <main class="mx-auto flex w-full max-w-[640px] flex-1 flex-col gap-6 p-5 md:py-8">
         <div class="flex items-center gap-2 max-md:sr-only">
           <IconButton aria-label={nameText("back")} class="-ms-2 max-md:hidden" variant="ghost" onClick={() => props.onBack()}>
