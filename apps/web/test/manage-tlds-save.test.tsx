@@ -5758,6 +5758,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       const previews: OperatorWritePreviewRequest[] = [];
       const state = {
         policy: makePolicy(),
+        readPolicy: undefined as (() => Promise<Response>) | undefined,
         overrides: makeOverrides(),
         preview: (): Response | Promise<Response> => jsonResponse(makeReady()),
         resume: async (_body: OperatorWriteResumeRequest) => jsonResponse({ error: "not_found" }, 404),
@@ -5766,7 +5767,7 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
         const url = String(input);
         if (url.endsWith("/tlds")) return jsonResponse({ tlds: [makeSummary()] });
         if (url.endsWith("/claims-enabled")) return jsonResponse(makeClaims());
-        if (url.endsWith("/policy")) return jsonResponse(state.policy);
+        if (url.endsWith("/policy")) return state.readPolicy?.() ?? jsonResponse(state.policy);
         if (url.includes("/overrides")) return jsonResponse(state.overrides);
         if (url.endsWith("/write-preview")) {
           previews.push(JSON.parse(String(init?.body)) as OperatorWritePreviewRequest);
@@ -6668,6 +6669,125 @@ describe("ManageTldsPage (Track Q2c-1 C2 + Wallet Save Flows)", () => {
       expect(readSave(writeStorage).active).toMatchObject({ state: "confirming", planId: thirdPlan, transactionHash: TX_HASH_2 });
       expect(await writeLock.isHeld(key)).toBe(true);
     });
+
+    test.each(["decline", "missing", "missing with receipt", "detached receipt", "shorter chain"])(
+      "reopening keeps the chain seen before the first policy read (%s)", async (outcome) => {
+        vi.useFakeTimers();
+        const { state, mount, writeStorage, writeLock, previews } = editor();
+        const prompts: { resolve: (hash: string) => void; reject: (reason: unknown) => void }[] = [];
+        const wallet = createEip1193OperatorWallet({
+          request: async ({ method }) => {
+            if (method === "eth_accounts") return [OPERATOR_ADDR];
+            if (method === "eth_chainId") return "0x18c7";
+            if (method === "eth_sendTransaction") {
+              return new Promise<string>((resolve, reject) => { prompts.push({ resolve, reject }); });
+            }
+            throw new Error(method);
+          },
+        });
+        const again = () => findButtonByText(document.body, /^Save again$/u);
+        const removeFallback = () => {
+          const record = JSON.parse(writeStorage.getItem(key)!);
+          expect(record.active.fallback.planId).toBe(PLAN_ID);
+          delete record.active.fallback;
+          writeStorage.setItem(key, JSON.stringify(record));
+        };
+        await saveRoyalty(await mount({ wallet }, "prices"));
+        state.policy = makePolicy(newer);
+        if (outcome !== "decline") {
+          state.preview = () => jsonResponse(makeReady({ planId: TX_HASH_1 }));
+          await vi.advanceTimersByTimeAsync(120_000);
+          await settle();
+          again().click();
+          await settle(60);
+          expect(prompts).toHaveLength(2);
+          state.policy = makePolicy({ safeBlockNumber: "102", safeBlockHash: TX_HASH_2 });
+        }
+        disposers.pop()!();
+        await settle();
+        // Isolate the receipt guard by adopting an already shortened chain.
+        if (outcome === "detached receipt") removeFallback();
+        const host = await mount({ wallet });
+        let release!: (response: Response) => void;
+        state.readPolicy = () => new Promise((resolve) => { release = resolve; });
+        state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+        state.resume = async ({ planId }) => jsonResponse({ status: "waiting", planId, reason: "receipt_unconfirmed" });
+        findButtonByText(host, /Saving…/u).click();
+        await settle();
+        expect(release).toBeTypeOf("function");
+        if (outcome === "decline") {
+          prompts[0]!.reject({ code: 4001 });
+          await settle(60);
+          expect(writeStorage.getItem(key)).toBeNull();
+        } else if (outcome !== "detached receipt") removeFallback();
+        state.readPolicy = undefined;
+        release(jsonResponse(state.policy));
+        await settle(60);
+        expect(again().disabled).toBe(false);
+        if (outcome.endsWith("receipt")) {
+          prompts[0]!.resolve(TX_HASH_1);
+          await settle(60);
+          expect(readSave(writeStorage).receipts).toMatchObject([{ planId: PLAN_ID, transactionHash: TX_HASH_1 }]);
+        }
+        if (outcome !== "decline" && outcome !== "shorter chain") {
+          prompts[1]!.reject({ code: 4001 });
+          await settle(60);
+          expect(readSave(writeStorage).active).toBeNull();
+        }
+        again().click();
+        await settle(80);
+        expect(prompts).toHaveLength(2);
+        expect(previews.map((p) => p.review.safeBlockNumber)).toEqual(["100", "101"]);
+        if (outcome === "decline") {
+          expect(readSave(writeStorage).active?.planId).toBe(thirdPlan);
+          expect(await writeLock.isHeld(key)).toBe(true);
+        } else {
+          expect(document.body.textContent).toContain("Something changed");
+          expect(await writeLock.isHeld(key)).toBe(false);
+          if (outcome.endsWith("receipt")) expect(readSave(writeStorage).receipts).toHaveLength(1);
+        }
+      },
+    );
+
+    test.each(["exact", "changed hash"])(
+      "Check again resolves only the fallback seen before the first policy read (%s)", async (outcome) => {
+        const { state, mount, writeStorage, previews } = editor();
+        const wallet = makeWallet({ sendCall: unresolved });
+        const prior = { ...makeStoredAttempt(), state: "confirming", transactionHash: TX_HASH_1 };
+        const active = { ...makeStoredAttempt(), attemptId: "replacement", planId: TX_HASH_2,
+          state: "pending_send", fallback: prior };
+        writeStorage.setItem(key, JSON.stringify({ active, unacked: [], receipts: [] }));
+        state.policy = makePolicy(newer);
+        state.preview = () => jsonResponse(makeReady({ planId: thirdPlan }));
+        state.resume = async ({ planId }) => planId === PLAN_ID ? conflict(planId)
+          : jsonResponse({ status: "waiting", planId, reason: "missing_transaction_hash" });
+        const host = await mount(wallet);
+        findButtonByText(host, /Saving…/u).click();
+        await settle();
+        const again = () => findButtonByText(document.body, /^Save again$/u);
+        expect(again().disabled).toBe(true);
+        if (outcome === "changed hash") {
+          const record = JSON.parse(writeStorage.getItem(key)!);
+          record.active.fallback.transactionHash = TX_HASH_2;
+          writeStorage.setItem(key, JSON.stringify(record));
+        }
+        findButtonByText(document.body, /^Check again$/u).click();
+        await settle(60);
+        expect(readSave(writeStorage).active).toMatchObject({ planId: TX_HASH_2, fallback: { state: "conflict" } });
+        expect(wallet.sendSpy).not.toHaveBeenCalled();
+        expect(again().disabled).toBe(false);
+        again().click();
+        await settle(60);
+        if (outcome === "exact") {
+          expect(previews.map((p) => p.review.safeBlockNumber)).toEqual(["101"]);
+          expect(wallet.sendSpy).toHaveBeenCalledTimes(1);
+        } else {
+          expect(previews).toEqual([]);
+          expect(wallet.sendSpy).not.toHaveBeenCalled();
+          expect(document.body.textContent).toContain("Something changed");
+        }
+      },
+    );
 
     test.each(["earlier", "current"])("two definitive wallet declines leave no pending save, %s first", async (order) => {
       vi.useFakeTimers();
