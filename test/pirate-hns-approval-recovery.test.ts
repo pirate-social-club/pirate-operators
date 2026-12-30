@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { createWalletClient, http, keccak256, parseAbi, type Address, type Hex } from "viem";
+import { startLocalV4Stack } from "../harness/hns-v4-local-stack.ts";
+import { sqliteMemberPaymentStore } from "../packages/community-names/member-payment-store.ts";
+import { memberPaymentApi, type MemberPaymentApiOptions } from "../services/pirate-member-payment-api.ts";
+
+test("submitted allowances survive a lost reply, restart, competing resume, expiry and rollback", { timeout: 120_000 }, async t => {
+  const stack = await startLocalV4Stack();
+  t.after(() => stack.dispose());
+  const dir = mkdtempSync(join(tmpdir(), "approval-recovery-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { admin, memberA, memberB } = stack.accounts;
+  const { registry, paymentToken, publicClient, testClient } = stack;
+  const communityId: Hex = `0x${"cd".repeat(32)}`;
+  const { namespaceId } = await stack.admitTld({
+    tld: "fleet", communityId, authTag: "recovery", scopeTag: "recovery", salesEnabled: true,
+    premiumLabels: ["harbor", "anchor"].map(label => ({ label, price: 10_000_000n, renewalPrice: 100_000n })),
+  });
+  const claimsDbPath = join(dir, "claims.sqlite");
+  const paymentPath = join(dir, "payments.sqlite");
+  const payments = () => sqliteMemberPaymentStore(paymentPath);
+  const db = new DatabaseSync(claimsDbPath);
+  t.after(() => db.close());
+  db.exec(readFileSync(new URL("../schema/pirate-name-claims-v4.sql", import.meta.url), "utf8"));
+  db.prepare("INSERT INTO pirate_v5_db_scope VALUES (1, ?, ?, ?, ?, 0)")
+    .run(communityId, 31337, registry.toLowerCase(), stack.source.deployment.blockNumber);
+  db.prepare("INSERT INTO pirate_v4_tlds (tld, namespace_id, sort_order, claims_enabled, retired, enrollment_epoch, updated_at_ms) VALUES ('fleet', ?, 0, 1, 0, 1, 0)").run(namespaceId);
+  const wallet = (account: typeof admin) => createWalletClient({ account, transport: http(stack.rpcUrl), chain: testClient.chain });
+  const send = (account: typeof admin, call: { to: Address; data: Hex }) =>
+    wallet(account).sendTransaction({ to: call.to, data: call.data, gas: 1_500_000n });
+  async function mined(hash: Hex) {
+    assert.equal((await publicClient.waitForTransactionReceipt({ hash, pollingInterval: 100, timeout: 10_000 })).status, "success");
+    return hash;
+  }
+  await stack.writeReg(0, "gift", [namespaceId, "anchor", memberB.address]);
+  for (const account of [memberA, memberB]) {
+    await mined(await wallet(admin).writeContract({
+      address: paymentToken, abi: parseAbi(["function mint(address,uint256)"]), functionName: "mint", args: [account.address, 50_000_000n],
+    }));
+  }
+  await mined(await wallet(memberB).writeContract({
+    address: paymentToken, abi: parseAbi(["function approve(address,uint256) returns (bool)"]), functionName: "approve", args: [registry, 1n],
+  }));
+  await stack.settle();
+
+  const origin = "https://member.example";
+  async function post(path: string, body: unknown, options: Partial<MemberPaymentApiOptions> = {}) {
+    const response = await memberPaymentApi(new Request(origin + "/api/pirate-names/member/payments/" + path, {
+      method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body),
+    }), {
+      claimsDbPath, communityId, sourceOptions: options.sourceOptions ?? await stack.sourceOptions(), store: payments(),
+      entranceLabel: () => null,
+      authenticate: async () => ({ status: "authenticated", subject: "member", linkedWallets: [memberA.address, memberB.address], csrfVerified: true }),
+      ...options,
+    });
+    assert.ok(response);
+    return JSON.parse(await response.text());
+  }
+  const resume = (quoteId: Hex, transactionHash?: Hex, options?: Partial<MemberPaymentApiOptions>) =>
+    post("resume", { quoteId, transactionHash }, options);
+  function waiting(answer: Record<string, unknown>, hash: Hex) {
+    assert.equal(answer.status, "waiting");
+    assert.equal(answer.call, undefined);
+    assert.equal(answer.pendingTxHash, hash);
+    assert.deepEqual(answer.pendingTxHashes, []);
+    assert.equal(answer.claimedPaymentTxHash, null);
+    assert.deepEqual(answer.confirmedSteps, []);
+  }
+
+  const buy = await post("quote", { action: "buy", tld: "fleet", label: "harbor", years: 1, signerWallet: memberA.address, deadlineSeconds: 60 });
+  assert.equal(buy.call.kind, "approve");
+  // Open a pre-upgrade progress row in the same two-table store.
+  const legacy = new DatabaseSync(paymentPath);
+  try {
+    legacy.prepare("UPDATE member_payment_intent SET progress=json_set(json_remove(progress, '$.approvalAttempts', '$.pendingTxHashes'), '$.pendingTxHash', NULL) WHERE id=?").run(buy.quoteId);
+  } finally { legacy.close(); }
+  const signed = await memberA.signTransaction({
+    type: "legacy", chainId: testClient.chain.id, gasPrice: 3_000_000_000n, gas: 100_000n,
+    nonce: await publicClient.getTransactionCount({ address: memberA.address }), to: buy.call.to, data: buy.call.data,
+  });
+  const hash = keccak256(signed);
+  const sourceOptions = await stack.sourceOptions();
+  const reading = Promise.withResolvers<void>();
+  const older = resume(buy.quoteId, undefined, {
+    sourceOptions: { ...sourceOptions, get rpcUrl() { reading.resolve(); return sourceOptions.rpcUrl; } },
+  });
+  await reading.promise;
+  const failed = await resume(buy.quoteId, hash, {
+    sourceOptions: { ...sourceOptions, get rpcUrl(): string { throw new Error("source interrupted before receipt lookup"); } },
+  });
+  assert.equal(failed.error, "source_unavailable");
+  const stale = await older;
+  assert.equal(stale.call?.kind, undefined, "an older resume must not repeat the submitted approval");
+  waiting(await resume(buy.quoteId), hash);
+  assert.deepEqual(payments().get(buy.quoteId)!.progress.pendingTxHashes, []);
+  await testClient.increaseTime({ seconds: 90 });
+  await stack.settle();
+  waiting(await resume(buy.quoteId), hash);
+  assert.equal(await mined(await wallet(memberA).sendRawTransaction({ serializedTransaction: signed })), hash);
+  await stack.settle();
+  const late = await resume(buy.quoteId);
+  assert.equal(late.status, "expired");
+  assert.equal(late.residualAllowance, "10000000");
+  assert.equal(late.call, undefined);
+  assert.equal(payments().get(buy.quoteId)!.progress.claimedPaymentTxHash, null);
+
+  const renew = () => post("quote", { action: "renew", tld: "fleet", label: "anchor", years: 1, signerWallet: memberB.address });
+  const renewal = await renew();
+  const other = await renew();
+  assert.equal(renewal.call.kind, "reset");
+  const before = payments().get(renewal.quoteId);
+  assert.equal((await resume(renewal.quoteId, hash, {
+    authenticate: async () => ({ status: "authenticated", subject: "other", linkedWallets: [memberB.address], csrfVerified: true }),
+  })).error, "quote_not_found");
+  assert.deepEqual(payments().get(renewal.quoteId), before);
+  const wrong = await renew();
+  assert.equal((await resume(wrong.quoteId, hash)).error, "transaction_mismatch");
+  assert.equal((await resume(wrong.quoteId)).call, undefined);
+  const fork = await testClient.snapshot();
+  const resetBytes = await memberB.signTransaction({
+    type: "legacy", chainId: testClient.chain.id, gasPrice: 3_000_000_000n, gas: 100_000n,
+    nonce: await publicClient.getTransactionCount({ address: memberB.address }), to: renewal.call.to, data: renewal.call.data,
+  });
+  const submitReset = () => wallet(memberB).sendRawTransaction({ serializedTransaction: resetBytes });
+  await testClient.setAutomine(false);
+  const reset = await submitReset();
+  await resume(renewal.quoteId, reset); // Lose the reply.
+  waiting(await resume(renewal.quoteId), reset);
+  assert.equal((await resume(other.quoteId)).call.kind, "reset");
+  const mismatch = await resume(renewal.quoteId, hash);
+  assert.equal(mismatch.error, "transaction_mismatch");
+  waiting(await resume(renewal.quoteId), reset);
+  const unknown: Hex = `0x${"ab".repeat(32)}`;
+  waiting(await resume(other.quoteId, unknown), unknown);
+  await testClient.mine({ blocks: 1 });
+  await testClient.setAutomine(true);
+  await mined(reset);
+  await stack.settle();
+  // An exact alternate receipt alone cannot explain a missing original.
+  waiting(await resume(other.quoteId, reset), unknown);
+  waiting(await resume(other.quoteId), unknown);
+  const next = await resume(renewal.quoteId);
+  assert.equal(next.call.kind, "approve");
+  assert.equal(next.call.amount, "100000");
+  assert.deepEqual(next.pendingTxHashes, []);
+  await testClient.revert({ id: fork });
+  await stack.settle();
+  waiting(await resume(renewal.quoteId), reset);
+  assert.equal(await mined(await submitReset()), reset);
+  await stack.settle();
+  const approval = await resume(renewal.quoteId);
+  assert.equal(approval.call.kind, "approve");
+  const approved = await mined(await send(memberB, approval.call));
+  await stack.settle();
+  const debit = await resume(renewal.quoteId, approved);
+  assert.equal(debit.call.kind, "renew");
+  assert.deepEqual(debit.confirmedSteps, []);
+  const paid = await mined(await send(memberB, debit.call));
+  await stack.settle();
+  const settled = await resume(renewal.quoteId, paid);
+  assert.equal(settled.status, "settled");
+  assert.equal(settled.claimedPaymentTxHash, paid);
+  assert.deepEqual(settled.confirmedSteps.map((proof: { txHash: Hex }) => proof.txHash), [paid]);
+  db.exec("UPDATE pirate_v4_tlds SET retired=1, claims_enabled=0, enrollment_epoch=2");
+  const pending = payments().get(other.quoteId);
+  const retired = await resume(other.quoteId, paid);
+  assert.equal(retired.outcome, "unresolved");
+  assert.equal(retired.call, undefined);
+  assert.deepEqual(payments().get(other.quoteId), pending);
+  t.diagnostic("Late allowance remained visible after expiry. Only the verified renewal claimed a debit.");
+});
