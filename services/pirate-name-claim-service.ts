@@ -2040,7 +2040,7 @@ export class PirateNameClaimService {
    * return 409 `policy_changed` (no new row, no reservation, no signature). */
   async #drivePersistedClaim(
     row: StoredClaimRow,
-    subjectId: string,
+    subject: PirateClaimSubject,
     driveOptions?: {
       triggerContentionRecovery?: boolean;
       retryDelaysMs?: readonly number[];
@@ -2066,13 +2066,13 @@ export class PirateNameClaimService {
       ...(existingSigned ? { signed: existingSigned } : {}),
     });
     if (precheck.state === "consumed" || precheck.state === "expired-unconsumed") {
-      return this.reconcileClaim(row.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subject);
     }
 
     // Never resend an already-signed row from ANY HTTP retry (ordinary POST or POST .../resume):
     // dropped-tx rebroadcast is owned strictly by the validated signed-only worker.
     if (existingSigned) {
-      return this.reconcileClaim(row.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subject);
     }
 
     const accepted = envelopeAcceptedTerms(envelope);
@@ -2187,7 +2187,7 @@ export class PirateNameClaimService {
     const nowSec = await this.#currentNowSec(opts);
     if (!originalRowOnly && (nowSec >= prepared.submitBy || nowSec >= prepared.claim.deadline)) {
       // At or past submitBy or deadline on ordinary retry: do not sign or send late; return honest reconciliation view.
-      return this.reconcileClaim(row.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subject);
     }
     if (this.config.blockNewReservations) {
       throw new PirateClaimServiceError("service_unavailable", 503, "missing stored sponsorship settings");
@@ -2202,7 +2202,7 @@ export class PirateNameClaimService {
       if (originalRowOnly) {
         throw new PirateClaimServiceError("claims_closed", 409, "claim is no longer eligible to resume");
       }
-      return this.reconcileClaim(row.request_id, subjectId);
+      return this.reconcileClaim(row.request_id, subject);
     }
     const { grantSignature, pendingGrantArtifact } = ensuredGrant;
     if (!existingSigned) {
@@ -2211,7 +2211,7 @@ export class PirateNameClaimService {
         if (originalRowOnly) {
           throw new PirateClaimServiceError("claim_expired", 409, "claim submission window elapsed");
         }
-        return this.reconcileClaim(row.request_id, subjectId);
+        return this.reconcileClaim(row.request_id, subject);
       }
     }
 
@@ -2282,7 +2282,7 @@ export class PirateNameClaimService {
         timeoutMs: driveOptions?.receiptWaitTimeoutMs ?? 60_000,
       });
     }
-    return this.reconcileClaim(row.request_id, subjectId);
+    return this.reconcileClaim(row.request_id, subject);
   }
 
   /** Inspect one blocking active-nonce claim owned by THIS TLD service under the submitter lock.
@@ -2626,7 +2626,7 @@ export class PirateNameClaimService {
           "claim was superseded and can no longer be resumed",
         );
       }
-      return await this.#drivePersistedClaim(row, subject.subjectId, {
+      return await this.#drivePersistedClaim(row, subject, {
         triggerContentionRecovery: true,
         originalRowOnly: true,
         canSend: options?.canSend,
@@ -2707,7 +2707,7 @@ export class PirateNameClaimService {
       const existing = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
       if (existing) {
         assertSameKeyCompatible(existing);
-        return await this.#drivePersistedClaim(existing, subject.subjectId, { canSend: options?.canSend });
+        return await this.#drivePersistedClaim(existing, subject, { canSend: options?.canSend });
       }
 
       const initialOpts = await this.config.sourceOptions();
@@ -2745,7 +2745,7 @@ export class PirateNameClaimService {
       const existingSubject = await this.#findSubjectClaim(subject.subjectId);
       if (existingSubject) {
         const sameKeyWinner = await recheckSameKey();
-        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject, { canSend: options?.canSend });
         try {
           subjectSupersede = await this.#evaluateAccountClaimRelease(
             "subject",
@@ -2754,7 +2754,7 @@ export class PirateNameClaimService {
           );
         } catch (err) {
           const raced = await recheckSameKey();
-          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, { canSend: options?.canSend });
+          if (raced) return await this.#drivePersistedClaim(raced, subject, { canSend: options?.canSend });
           throw err;
         }
       }
@@ -2763,7 +2763,7 @@ export class PirateNameClaimService {
       const existingRecipient = await this.#findRecipientClaim(recipient);
       if (existingRecipient) {
         const sameKeyWinner = await recheckSameKey();
-        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
+        if (sameKeyWinner) return await this.#drivePersistedClaim(sameKeyWinner, subject, { canSend: options?.canSend });
         try {
           recipientSupersede = await this.#evaluateAccountClaimRelease(
             "recipient",
@@ -2772,7 +2772,7 @@ export class PirateNameClaimService {
           );
         } catch (err) {
           const raced = await recheckSameKey();
-          if (raced) return await this.#drivePersistedClaim(raced, subject.subjectId, { canSend: options?.canSend });
+          if (raced) return await this.#drivePersistedClaim(raced, subject, { canSend: options?.canSend });
           throw err;
         }
       }
@@ -2829,7 +2829,7 @@ export class PirateNameClaimService {
         const sameKeyWinner = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
         if (sameKeyWinner) {
           assertSameKeyCompatible(sameKeyWinner);
-          return await this.#drivePersistedClaim(sameKeyWinner, subject.subjectId, { canSend: options?.canSend });
+          return await this.#drivePersistedClaim(sameKeyWinner, subject, { canSend: options?.canSend });
         }
         try {
           supersede = await this.#evaluateSlotRelease(activeSlot, quoted.snapshot.quote);
@@ -2837,7 +2837,7 @@ export class PirateNameClaimService {
           const racedSameKey = await this.#findByIdempotency(subject.subjectId, input.idempotencyKey);
           if (racedSameKey) {
             assertSameKeyCompatible(racedSameKey);
-            return await this.#drivePersistedClaim(racedSameKey, subject.subjectId, { canSend: options?.canSend });
+            return await this.#drivePersistedClaim(racedSameKey, subject, { canSend: options?.canSend });
           }
           throw slotErr;
         }
@@ -2882,7 +2882,7 @@ export class PirateNameClaimService {
       );
       // Always drive from the persisted winning row (never localPrepared) so concurrent
       // same-key callers converge on one exact requestId, claim, grant, and transaction.
-      return await this.#drivePersistedClaim(row, subject.subjectId, { canSend: options?.canSend });
+      return await this.#drivePersistedClaim(row, subject, { canSend: options?.canSend });
     } catch (error) {
       throw mapError(error);
     }
@@ -3143,9 +3143,8 @@ export class PirateNameClaimService {
         )
         .bind(row.request_id, obsDigest, result.state, obsJson, this.#nowMs())
         .run();
-      // Correction #4 + Review-13 Point 1: decide `selectAsPrimary: true` STRICTLY ONCE on the first
-      // confirmed consumption, storing `"applied"` or `"skipped"` durably so later reads never reconsider it.
-      // If chain checks are transiently unreadable, decide nothing so later reconciliation / background loop retries.
+      // Confirmation is independent of publication. Missing proof leaves the wish
+      // open for a later authenticated request or a worker with a live checker.
       let choiceApplied = false;
       if (
         result.state === "consumed" &&
@@ -3171,6 +3170,7 @@ export class PirateNameClaimService {
             : {}),
           sourceOptions: this.config.sourceOptions,
           isWalletLinked: this.config.isWalletLinked,
+          requestSubject: typeof caller === "object" ? caller : undefined,
           nowMs: () => this.#nowMs(),
         }).catch((err) => {
           if (err instanceof V4RegistryError && err.code === "indexer_scope_mismatch") throw err;
@@ -3215,9 +3215,9 @@ export class PirateNameClaimService {
     }
   }
 
-  /** Finish any pending or undecided claims with `selectAsPrimary: true` on this TLD
-   * automatically in the background once the safe block catches up, without requiring the
-   * member to keep the page open. Selects ONLY undecided requests directly in SQL. */
+  /** Settle pending claims even if unlink already cancelled their primary wish.
+   * After consumption a worker can still protect an existing valid choice.
+   * Without a checker or an existing selection, wait for an authenticated request. */
   async reconcilePendingPrimaryChoiceClaims(): Promise<number> {
     const namespaceId = sharedNamespaceIdFor(this.config.tld);
     const candidates = (
@@ -3232,12 +3232,23 @@ export class PirateNameClaimService {
                WHERE o.request_id = c.request_id
                  AND (
                    o.state = 'expired-unconsumed'
-                   OR json_extract(o.observation_json, '$.kind') = 'pirate.v5-primary-choice-decision/1'
+                   OR (o.state = 'consumed' AND (
+                     EXISTS (
+                       SELECT 1 FROM pirate_v4_claim_observations d
+                       WHERE d.request_id = c.request_id
+                         AND json_extract(d.observation_json, '$.kind') = 'pirate.v5-primary-choice-decision/1'
+                     )
+                     OR (? = 0 AND NOT EXISTS (
+                       SELECT 1 FROM pirate_v5_selected_handles s
+                       WHERE s.community_id = lower(c.community_id) AND s.subject_id = c.subject_id
+                         AND s.status = 'selected'
+                     ))
+                   ))
                  )
              )
            ORDER BY c.created_at_ms ASC`,
         )
-        .bind(namespaceId)
+        .bind(namespaceId, this.config.isWalletLinked ? 1 : 0)
         .all<{ request_id: Hex; prepared_json: string }>()
     ).results;
 

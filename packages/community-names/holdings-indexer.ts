@@ -1365,8 +1365,10 @@ async function readSubjectSelectionRow(
   };
 }
 
-/** If a member's chosen wallet is no longer in their server-proven linked wallets (e.g. after unlink),
- * atomically clear their selection so unlinking ends publication permanently even if later re-linked. */
+/**
+ * Accept only a complete current snapshot from the ordered unlink writer. Request
+ * wallets can prove membership, never removal. Return whether anything changed.
+ */
 export async function reconcileMemberUnlinkedWalletsV5(
   db: D1Database,
   input: {
@@ -1376,22 +1378,49 @@ export async function reconcileMemberUnlinkedWalletsV5(
     nowMs?: number;
   },
 ): Promise<boolean> {
-  const existing = await readSubjectSelectionRow(db, input.communityId, input.subjectId);
-  if (!existing || existing.status !== "selected" || !existing.chosenWallet) return false;
-  const linkedLower = new Set(input.linkedWallets.map((w) => w.toLowerCase()));
-  if (linkedLower.has(existing.chosenWallet.toLowerCase())) return false;
+  const community = input.communityId.toLowerCase();
+  const linked = JSON.stringify(
+    input.linkedWallets.map((wallet) => requireNonzeroAddress(wallet, "invalid_wallet").toLowerCase()),
+  );
   const now = input.nowMs ?? Date.now();
-  const res = await db
-    .prepare(
-      `UPDATE pirate_v5_selected_handles
-       SET status='cleared', tld=NULL, namespace_id=NULL, label=NULL, token_id=NULL,
-           generation=NULL, expected_record_version=NULL, chosen_wallet=NULL,
-           selection_revision = selection_revision + 1, updated_at_ms = ?
-       WHERE community_id = ? AND subject_id = ? AND selection_revision = ?`,
-    )
-    .bind(now, input.communityId.toLowerCase(), input.subjectId, existing.selectionRevision)
-    .run();
-  return (res.meta?.changes ?? 0) === 1;
+  const outstanding = `SELECT c.request_id FROM pirate_v4_claims c
+    WHERE lower(c.community_id) = ? AND c.subject_id = ?
+      AND lower(c.recipient) NOT IN (SELECT value FROM json_each(?))
+      AND json_extract(c.prepared_json, '$.selectAsPrimary') = 1
+      AND NOT EXISTS (
+        SELECT 1 FROM pirate_v4_claim_observations o WHERE o.request_id = c.request_id
+          AND json_extract(o.observation_json, '$.kind') = 'pirate.v5-primary-choice-decision/1'
+      )`;
+
+  // Decision digests are computed outside SQLite. Recheck coverage inside the
+  // transaction in case another claim was reserved while collecting request IDs.
+  for (let attempt = 0; ; attempt++) {
+    const wishes = await db.prepare(outstanding).bind(community, input.subjectId, linked).all<{ request_id: Hex }>();
+    const guard = `unlink:${now}:${Math.random().toString(16).slice(2)}`;
+    try {
+      const results = await db.batch([
+        // Test the wallet at write time. A confirmation that won the race is
+        // cleared here. A later confirmation loses its immutable decision insert.
+        db.prepare(
+          `UPDATE pirate_v5_selected_handles
+           SET status='cleared', tld=NULL, namespace_id=NULL, label=NULL, token_id=NULL,
+               generation=NULL, expected_record_version=NULL, chosen_wallet=NULL, source_request_id=NULL,
+               selection_revision = selection_revision + 1, updated_at_ms = ?
+           WHERE community_id = ? AND subject_id = ? AND status = 'selected'
+             AND chosen_wallet NOT IN (SELECT value FROM json_each(?))`,
+        ).bind(now, community, input.subjectId, linked),
+        ...wishes.results.map((row) => skipClaimChoiceStatement(db, row.request_id, "recipient_wallet_unlinked", now)),
+        db.prepare(
+          `INSERT INTO pirate_v4_transaction_guards(guard_id, valid)
+           SELECT ?, 0 WHERE EXISTS (${outstanding})`,
+        ).bind(guard, community, input.subjectId, linked),
+      ]);
+      return results.some((result) => (result.meta?.changes ?? 0) > 0);
+    } catch (err) {
+      const missedWish = err instanceof Error && err.message.includes("CHECK constraint failed: valid=1");
+      if (!missedWish || attempt >= 2) throw err;
+    }
+  }
 }
 
 function classifyIndexedTokenStatus(tok: IndexedTokenRow, nowSec: bigint): "active" | "grace" | "released" {
@@ -2303,12 +2332,12 @@ export async function readClaimPrimaryChoiceDecision(
   return "skipped";
 }
 
-async function recordClaimChoiceSkipped(
+function skipClaimChoiceStatement(
   db: D1Database,
   requestId: Hex,
   reason: string,
   now: number,
-): Promise<void> {
+): D1PreparedStatement {
   const digest = primaryChoiceDecisionDigest(requestId);
   const payload = JSON.stringify({
     kind: "pirate.v5-primary-choice-decision/1",
@@ -2316,13 +2345,17 @@ async function recordClaimChoiceSkipped(
     reason,
     decidedAtMs: now,
   });
-  await db
+  // A skipped wish is never evidence of consumption, even if recorded before settlement.
+  return db
     .prepare(
       `INSERT OR IGNORE INTO pirate_v4_claim_observations(request_id, observation_digest, state, observation_json, created_at_ms)
-       VALUES(?, ?, 'consumed', ?, ?)`,
+       VALUES(?, ?, 'pending', ?, ?)`,
     )
-    .bind(requestId.toLowerCase(), digest, payload, now)
-    .run();
+    .bind(requestId.toLowerCase(), digest, payload, now);
+}
+
+async function recordClaimChoiceSkipped(db: D1Database, requestId: Hex, reason: string, now: number): Promise<void> {
+  await skipClaimChoiceStatement(db, requestId, reason, now).run();
 }
 
 export type ClaimPrimaryChoiceOutcome =
@@ -2330,10 +2363,8 @@ export type ClaimPrimaryChoiceOutcome =
   | { readonly outcome: "skipped"; readonly reason: string }
   | { readonly outcome: "uncertain"; readonly reason: string };
 
-/** Correction #4 + Review-13 Point 1: decide a claim's explicit `selectAsPrimary` wish STRICTLY ONCE
- * with the first confirmed result, recording `"applied"` or `"skipped"` durably in `pirate_v4_claim_observations`
- * so later reads never reconsider it. If the chain cannot be read (or safe and latest disagree), decide
- * NOTHING (`uncertain`) so a later reconciliation / server background tick tries again. */
+/** Decide a confirmed primary wish at most once. Unavailable evidence leaves it
+ * open for a later request or worker. Unlink can already have retired the wish. */
 export async function applyClaimAttachedPrimaryChoiceV5(options: {
   db: D1Database;
   communityId: Hex;
@@ -2345,6 +2376,8 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   recipient: Address;
   tokenId: bigint;
   generation: bigint;
+  /** Only positive evidence from this authenticated request, never from a stored claim. */
+  requestSubject?: { subjectId: string; wallets?: readonly Address[] };
   claimTimeSelectionRevision: number;
   claimTimeTldEpoch?: number;
   sourceOptions: () => Promise<SharedV4SourceOptions>;
@@ -2354,7 +2387,6 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   const now = (options.nowMs ?? Date.now)();
   const reqLower = options.requestId.toLowerCase() as Hex;
 
-  // Already decided once on an earlier confirmed observation -> never reconsider!
   const priorDecision = await readClaimPrimaryChoiceDecision(options.db, reqLower);
   if (priorDecision !== null) {
     return { outcome: "skipped", reason: `already_decided_${priorDecision}` };
@@ -2428,6 +2460,27 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
     }
   }
 
+  // The live checker takes precedence over any proxy evidence. Absence from
+  // a request's wallet list is not an authoritative unlink.
+  if (options.isWalletLinked) {
+    let linked: boolean;
+    try {
+      linked = await options.isWalletLinked(options.subjectId, options.recipient);
+    } catch {
+      return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+    }
+    if (linked === false) {
+      await recordClaimChoiceSkipped(options.db, reqLower, "recipient_wallet_unlinked", now);
+      return { outcome: "skipped", reason: "recipient_wallet_unlinked" };
+    }
+    if (linked !== true) return { outcome: "uncertain", reason: "wallet_link_unreadable" };
+  } else if (
+    options.requestSubject?.subjectId !== options.subjectId ||
+    !options.requestSubject.wallets?.some(wallet => wallet.toLowerCase() === options.recipient.toLowerCase())
+  ) {
+    return { outcome: "uncertain", reason: "recipient_wallet_unproven" };
+  }
+
   // Verify the newly claimed token is STILL active, held by `recipient`, at `recordVersion === 0n`
   // with safe+latest agreement (and if chain is unreadable or unsettled, decide nothing!).
   let live: LiveTokenAgreementV5;
@@ -2453,20 +2506,6 @@ export async function applyClaimAttachedPrimaryChoiceV5(options: {
   ) {
     await recordClaimChoiceSkipped(options.db, reqLower, "claimed_token_ineligible", now);
     return { outcome: "skipped", reason: "claimed_token_ineligible" };
-  }
-
-  // Verify recipient wallet is still linked when a live wallet checker is wired.
-  if (options.isWalletLinked) {
-    let recipientLinked: boolean;
-    try {
-      recipientLinked = await options.isWalletLinked(options.subjectId, options.recipient);
-    } catch {
-      return { outcome: "uncertain", reason: "wallet_link_unreadable" };
-    }
-    if (!recipientLinked) {
-      await recordClaimChoiceSkipped(options.db, reqLower, "recipient_wallet_unlinked", now);
-      return { outcome: "skipped", reason: "recipient_wallet_unlinked" };
-    }
   }
 
   // Do not overwrite if another account using this wallet already chose this name first.

@@ -2091,6 +2091,8 @@ test("Part 2.5 (REVIEW-13 points 1, 2, 3, 4): claim choice decided once, uncerta
       const pendingClaim = (await pendingClaimRes.json()) as PirateClaimView;
       assert.equal(pendingClaim.state, "pending", "claim must return pending while safe block is behind");
 
+      server.services.get("secondtld")!.config.isWalletLinked = async (subject, wallet) =>
+        subject === "club.local:acct-c" && wallet === stack.accounts.holderC.address;
       // Unfreeze safe block (member NEVER calls GET /claims/:id or GET /mine!).
       frozenSafeHex = null;
       let autoApplied = false;
@@ -3659,6 +3661,9 @@ test("Part 2.7 (REVIEW-14 points 1-6 + 2 missed protections): DB-only zero-RPC /
 
     // 3a: Normal background worker (startup/timer) finishes pending wish WITHOUT any member HTTP route!
     const bgServer = await startPirateNameClaimServer({
+      isWalletLinked: async (subject, wallet) =>
+        (subject === "club.local:acct-b" && wallet === stack.accounts.memberB.address) ||
+        (subject === "club.local:acct-c" && wallet === stack.accounts.holderC.address),
       config: bgBaseConfig,
       proofsByTld: new Map([
         ["testtld", makeProofs(tld1.authHash, tld1.scopeAuth.evidenceHash)],
@@ -4330,6 +4335,8 @@ test("Part 2.8 (REVIEW-15 points 1-3 + age limit): PUT /primary refuses concurre
       // `alreadyConsumed` is true, ONLY `choiceApplied` is true -> triggers immediate holdings sync!
       failEffectiveOwnerCalls = false;
       failRangeLogsCount = 0;
+      server.services.get("thirdtld")!.config.isWalletLinked = async (subject, wallet) =>
+        subject === "club.local:acct-b" && wallet === stack.accounts.memberB.address;
       const workerCount = await server.reconcilePendingPrimaryChoices();
       assert.ok(workerCount >= 1);
       assert.equal(
