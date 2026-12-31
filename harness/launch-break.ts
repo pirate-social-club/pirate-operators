@@ -1,7 +1,7 @@
 // Operator entry point for the attended handoff after arming. No owner actions.
 import { mkdir, rename, lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { bytes32, CommunityError, hashJson, object } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashJson, object, text } from "../packages/community/common.ts";
 import type { SignedRecord, TrustAnchor } from "../deploy/linux/record-verification.ts";
 import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
@@ -15,6 +15,7 @@ import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
 import { deliver } from "./launch-break-delivery.ts";
 import { earlyEvidence } from "./launch-break-dispatch.ts";
+import { checkPlan } from "./launch-setup-check.ts";
 
 const section = "Approval 2, Install on this server";
 export const closeRegistration = section + '. To close registration from the operator tools, use ' +
@@ -70,12 +71,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   if (checkOnly) {
     const look = validateLook(await pinnedJSON(lookFile, lookPin), rightsPin, 1, null, 0);
     freshLook(look, true);
-    for (const key of sources) if (key !== "workers") await source(key);
+    await checkPlan(plan, source, io);
     await verifySelection({ plan, io, source }, binding, selection, comparisons());
     windowOpen(await source("terms"));
     // Every registrar command makes this check first. After approval 2 a refusal would leave registration open.
-    check(typeof request.deployment === "string");
-    await io.registrar(request.deployment, bytes32(object(request.target).packageDigest));
+    await io.registrar(text(request.deployment), bytes32(object(request.target).packageDigest));
     const probe = await io.host(plan, "registration");
     check(probe.state === "waiting");
     io.notice("Inputs checked. The server reports waiting. Operator account ID not compared.");

@@ -6,7 +6,7 @@ import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { bytes32, canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
 import { parseRolePlan } from "./create-install-roles.ts";
 import { freshLook, validateLook } from "./launch-break-approvals.ts";
-import { parsePlan, pinProblems, planFields, planProblems, sha, sources, type BreakPlan, type Ports, type Problem } from "./launch-break-inputs.ts";
+import { parsePlan, pinProblems, planFields, planProblems, sha, sources, type BreakPlan, type Ports, type Problem, type Source } from "./launch-break-inputs.ts";
 import { learningContract, rolesOf, windowOpen } from "./launch-break-rules.ts";
 import { fixedCode, pinnedJSON } from "./launch-cli.ts";
 import { associationEvidence, catalogBinding } from "./launch-journal-values.ts";
@@ -62,14 +62,67 @@ const release: Record<string, Problem> = {
   break_tools_files_changed: { what: "tools folder", reason: "holds a file that differs from SHA256SUMS. Unpack the archive again" },
 };
 
+/** Runs a step. Gives its value, or undefined after naming the problem. */
+const stepsInto = (problems: Problem[]) => async function step<T>(what: string, reason: string | Record<string, string>, run: () => T | Promise<T>): Promise<T | undefined> {
+  try { return await run(); }
+  catch (error) { problems.push({ what, reason: typeof reason === "string" ? reason : reason[fixedCode(error)] ?? "cannot be read" }); }
+};
+
+/** The files against each other and against the fields beside them. The check of
+ * the setup and that of the handoff share this. A file that is not in `got` is left out. */
+async function compareFiles(v: Row, pins: Row, got: Record<string, Row | undefined>, problems: Problem[], io: Pick<Ports, "notice">, owner: "settings" | "plan") {
+  const step = stepsInto(problems);
+  /** Runs when the file could be read, and nothing is wrong with the others that it is compared with. */
+  const about = async (key: string, reason: string, run: (...rows: Row[]) => unknown, ...needs: string[]) => {
+    const rows = [key, ...needs].map(name => got[name]);
+    if (rows.every(row => row !== undefined) && !problems.some(({ what }) => needs.some(name => what === "pins." + name))) await step("pins." + key, reason, () => run(...rows));
+  };
+  const same = (a: unknown, b: unknown) => insist(canonical(a) === canonical(b), "different");
+  await about("complete", "is not complete.json of the registration service", row => { insist(typeof row.deployment === "string", "different"); object(row.target); });
+  await about("policy", "is not a registration policy: it has no noticeSha256", row => bytes32(row.noticeSha256));
+  await about("rolePlan", "is not a role plan as docs/create-install-roles.md describes it", row => same(parseRolePlan(row), row));
+  await about("rolePlan", `names another prefix, project, Infisical site or environment than the ${owner}`, row =>
+    insist(problems.some(({ what }) => ["prefix", "projectId", "automationProject"].includes(what)) || rolesOf(v as unknown as BreakPlan, row), "different"));
+  await about("identities", "was not made from this rolePlan", (row, plan) => insist(row.schema === "pirate.install-role-identities/1" && row.approval === hashJson(plan), "different"), "rolePlan");
+  for (const [key, role] of [["serviceTrust", "serviceIssuer"], ["inputsTrust", "managedInputs"]] as const)
+    await about(key, `is not the public key of ${role} in identities`, (row, saved) => same(row, object(object(saved!.roles)[role]).trust), "identities");
+  await about("services", "has no recognition section, or a learning section without a contract", row => { object(row.recognition); learningContract(row); });
+  await about("binding", "is not a finished recognition binding with its evidence digest", row => catalogBinding(row, "required"));
+  await about("catalog", "is not the evidence that the binding names, or the catalog was not empty", (_, binding) =>
+    associationEvidence(binding, (pins.catalog as { path: string }).path, "required"), "binding");
+  await about("values", "is not a file of launch-journal-values.ts init-epoch", row => {
+    for (const service of ["publishing", "recognition"]) for (const key of ["epoch", "restoreAnchorSha256"]) bytes32(object(row[service])[key]);
+  });
+  await about("terms", "is not a terms file as step 5 of the guide describes it", async () => {
+    const { path, sha256 } = pins.terms as { path: string; sha256: string };
+    for (const line of lowLimits((await termsFrom(path, sha256)).terms)) io.notice("Warning. pins.terms: " + line);
+  });
+  await about("terms", "has a period that has not begun, or that ends within 16 minutes", row => windowOpen(row));
+  await about("others", "must hold otherCatalogs with a list, and nothing else", row => { exact(row, ["otherCatalogs"]); insist(Array.isArray(row.otherCatalogs), "different"); });
+  await about("release", "is not a release build manifest", row => insist(row.schema === "pirate.linux-web2-release-build-manifest/1" && row.profile === "web2-first-song/1" &&
+    [row.sourceHead, row.sourceTree].every(x => typeof x === "string" && /^[0-9a-f]{40}$/.test(x)) && bytes32(row.artifactDigest) && bytes32(row.sourceDigest), "different"));
+  await about("tools", "is not the report of the operator tools archive", row => insist(row.schema === "pirate.operator-tools/1" && typeof row.listSha256 === "string", "different"));
+  await about("tools", "is of another release than pins.release", (row, manifest) => same([row.sourceHead, row.sourceTree], [manifest!.sourceHead, manifest!.sourceTree]), "release");
+}
+
+/** What the handoff would otherwise compare only after approval 2, when a changed
+ * plan is refused. For its check before registration is opened by hand. */
+export async function checkPlan(plan: BreakPlan, source: (key: Source) => Promise<Row>, io: Pick<Ports, "notice">) {
+  const problems: Problem[] = [], got: Record<string, Row> = {}, step = stepsInto(problems);
+  for (const key of sources) if (key !== "workers") got[key] = await source(key);
+  await compareFiles(plan as unknown as Row, plan.pins, got, problems, io, "plan");
+  await step("name", "is not the community name in pins.request", () =>
+    insist(object(object(object(object(got.request!.selection).preparation).config).app).label === plan.name, "different"));
+  await step("rpcOrigin", "is not the origin of chainRpcUrl in pins.services", () =>
+    insist(new URL(String(got.services!.chainRpcUrl)).origin === plan.rpcOrigin, "different"));
+  for (const { what, reason } of problems) io.notice(what + " " + reason + ".");
+  insist(!problems.length, "break_inputs_refused");
+}
+
 export async function checkInputs(file: string, lookFile: string, io: Pick<Ports, "release" | "notice">): Promise<Problem[]> {
   const problems: Problem[] = [];
   const bad = (what: string, reason: string) => { problems.push({ what, reason }); };
-  /** The value, or undefined after naming the problem. */
-  async function step<T>(what: string, reason: string | Record<string, string>, run: () => T | Promise<T>): Promise<T | undefined> {
-    try { return await run(); }
-    catch (error) { bad(what, typeof reason === "string" ? reason : reason[fixedCode(error)] ?? "cannot be read"); }
-  }
+  const step = stepsInto(problems);
   const look = await step("administrator statement", files, async () => pinnedJSON(lookFile, await sha(lookFile)));
   const pin = await step("settings file", files, () => sha(file));
   const v = pin && await step("settings file", files, () => pinnedJSON(file, pin));
@@ -107,37 +160,7 @@ export async function checkInputs(file: string, lookFile: string, io: Pick<Ports
     if (key === "workers") await step("pins.workers", files, async () => insist(await sha(path) === sha256, "launch_input_digest_mismatch"));
     else got[key] = await step("pins." + key, files, () => pinnedJSON(path, sha256));
   }
-  /** Runs when the file could be read, and nothing is wrong with the others that it is compared with. */
-  const about = async (key: string, reason: string, run: (...rows: Row[]) => unknown, ...needs: string[]) => {
-    const rows = [key, ...needs].map(name => got[name]);
-    if (rows.every(row => row !== undefined) && !problems.some(({ what }) => needs.some(name => what === "pins." + name))) await step("pins." + key, reason, () => run(...rows));
-  };
-  const same = (a: unknown, b: unknown) => insist(canonical(a) === canonical(b), "different");
-  await about("complete", "is not complete.json of the registration service", row => { insist(typeof row.deployment === "string", "different"); object(row.target); });
-  await about("policy", "is not a registration policy: it has no noticeSha256", row => bytes32(row.noticeSha256));
-  await about("rolePlan", "is not a role plan as docs/create-install-roles.md describes it", row => same(parseRolePlan(row), row));
-  await about("rolePlan", "names another prefix, project, Infisical site or environment than the settings", row =>
-    insist(problems.some(({ what }) => ["prefix", "projectId", "automationProject"].includes(what)) || rolesOf(v as unknown as BreakPlan, row), "different"));
-  await about("identities", "was not made from this rolePlan", (row, plan) => insist(row.schema === "pirate.install-role-identities/1" && row.approval === hashJson(plan), "different"), "rolePlan");
-  for (const [key, role] of [["serviceTrust", "serviceIssuer"], ["inputsTrust", "managedInputs"]] as const)
-    await about(key, `is not the public key of ${role} in identities`, (row, saved) => same(row, object(object(saved!.roles)[role]).trust), "identities");
-  await about("services", "has no recognition section, or a learning section without a contract", row => { object(row.recognition); learningContract(row); });
-  await about("binding", "is not a finished recognition binding with its evidence digest", row => catalogBinding(row, "required"));
-  await about("catalog", "is not the evidence that the binding names, or the catalog was not empty", (_, binding) =>
-    associationEvidence(binding, (pins.catalog as { path: string }).path, "required"), "binding");
-  await about("values", "is not a file of launch-journal-values.ts init-epoch", row => {
-    for (const service of ["publishing", "recognition"]) for (const key of ["epoch", "restoreAnchorSha256"]) bytes32(object(row[service])[key]);
-  });
-  await about("terms", "is not a terms file as step 5 of the guide describes it", async () => {
-    const { path, sha256 } = pins.terms as { path: string; sha256: string };
-    for (const line of lowLimits((await termsFrom(path, sha256)).terms)) io.notice("Warning. pins.terms: " + line);
-  });
-  await about("terms", "has a period that has not begun, or that ends within 16 minutes", row => windowOpen(row));
-  await about("others", "must hold otherCatalogs with a list, and nothing else", row => { exact(row, ["otherCatalogs"]); insist(Array.isArray(row.otherCatalogs), "different"); });
-  await about("release", "is not a release build manifest", row => insist(row.schema === "pirate.linux-web2-release-build-manifest/1" && row.profile === "web2-first-song/1" &&
-    [row.sourceHead, row.sourceTree].every(x => typeof x === "string" && /^[0-9a-f]{40}$/.test(x)) && bytes32(row.artifactDigest) && bytes32(row.sourceDigest), "different"));
-  await about("tools", "is not the report of the operator tools archive", row => insist(row.schema === "pirate.operator-tools/1" && typeof row.listSha256 === "string", "different"));
-  await about("tools", "is of another release than pins.release", (row, manifest) => same([row.sourceHead, row.sourceTree], [manifest!.sourceHead, manifest!.sourceTree]), "release");
+  await compareFiles(v, pins, got, problems, io, "settings");
 
   // Last, because it reads every file of the tools folder.
   if (!problems.length) try {

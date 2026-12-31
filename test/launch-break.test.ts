@@ -73,6 +73,8 @@ async function staleWorkers(dir: string, primary: boolean) {
 // may fall between the two looks at the account: it must not stop the deployment.
 // Before registration is opened by hand, the check must name a Worker file for the other
 // kind of address, and a registrar whose package the closing command would refuse.
+// Nor may it pass a value or a file that is compared only after approval 2, when
+// the plan cannot be changed any more. It must name each one, and no other.
 // A Handshake site whose registration was opened by hand signs its posting source
 // too, and may stop after any step, that one included.
 // Opened by hand, the registration may be sent and then refused: the service must
@@ -169,7 +171,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     sourceTree: release.sourceTree, listSha256: "f".repeat(64) };
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
-    draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
+    draft: { name: config.app.label, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
   const files = {
     tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
@@ -186,7 +188,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   })));
   pins.workers = scenario.endsWith("-stale-source") ? await staleWorkers(dir, primary)
     : await workersFor(primary && scenario !== "setup-primary-ordinary");
-  const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
+  const base = { schema: "pirate.launch-break/1", pins, site, name: config.app.label, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     ...projects,
@@ -378,7 +380,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
       if (action === "approved") {
         if (++asked === 1) return { waiting: true };
         events.push(action);
-        return { name: site, preparation: input.plan, hostPolicy, hostTrust: trust, credential: files.credential };
+        return { name: config.app.label, preparation: input.plan, hostPolicy, hostTrust: trust, credential: files.credential };
       }
       if (action === "registration" && (late || primary && primaryPhase !== "signed")) return { state: "waiting" };
       events.push(action);
@@ -620,10 +622,37 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     foreignRegistrar = true;
     await assert.rejects(probe("waiting"), /stock_dependencies_changed/);
     foreignRegistrar = false;
+    // The server answers as it should, so that only the comparison can refuse.
+    const ready = { ...ports, host: async () => ({ state: "waiting" }) };
     const swapped = join(dir, "swapped.json"), swappedLook = join(dir, "swapped-look.json");
     const swappedPin = await save(swapped, { ...plan, pins: { ...pins, workers: await workersFor(!primary) } });
-    await assert.rejects(runBreak(swapped, swappedPin, ports, swappedLook, await save(swappedLook, { ...first, pin: swappedPin }),
+    await assert.rejects(runBreak(swapped, swappedPin, ready, swappedLook, await save(swappedLook, { ...first, pin: swappedPin }),
       { checkOnly: true }), /install_prebundle_entry_changed/);
+    // [the changed fields, the changed file, what must be named]
+    const { catalog, identities, serviceTrust, values, terms } = files, { recognition: _recognition, ...half } = values, { quotas: _quotas, ...open } = terms;
+    const late: [object, Record<string, unknown>, RegExp][] = [
+      [{ prefix: "pirate-other", publishingOrigin: "https://pirate-other.example" }, {}, /^pins\.rolePlan names another prefix, .* than the plan\.$/],
+      [{ projectId: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
+      [{ automationProject: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
+      [{ name: "Another community" }, {}, /^name is not the community name in pins\.request\.$/],
+      [{ rpcOrigin: "https://other.example" }, {}, /^rpcOrigin is not the origin of chainRpcUrl in pins\.services\.$/],
+      [{}, { identities: { ...identities, approval: h("9") } }, /^pins\.identities was not made from this rolePlan\.$/],
+      [{}, { serviceTrust: files.inputsTrust }, /^pins\.serviceTrust is not the public key of serviceIssuer/],
+      [{}, { inputsTrust: serviceTrust }, /^pins\.inputsTrust is not the public key of managedInputs/],
+      [{}, { values: half }, /^pins\.values is not a file of launch-journal-values/],
+      // Still empty, but not the reading that the binding names.
+      [{}, { catalog: { ...catalog, reads: catalog.reads.map(row => ({ ...row, capturedAtMs: 1 })) } }, /^pins\.catalog is not the evidence that the binding names/],
+      [{}, { terms: open }, /^pins\.terms is not a terms file/],
+    ];
+    for (const [index, [fields, changed, expected]] of late.entries()) {
+      const at = (name: string) => join(dir, "late-" + index + "-" + name + ".json"), own: Record<string, unknown> = { ...pins };
+      for (const [key, value] of Object.entries(changed)) own[key] = { path: at(key), sha256: await save(at(key), value) };
+      const latePin = await save(at("plan"), { ...plan, ...fields, pins: own }), said: string[] = [];
+      await assert.rejects(runBreak(at("plan"), latePin, { ...ready, notice: line => { said.push(line); } }, at("look"),
+        await save(at("look"), { ...first, pin: latePin }), { checkOnly: true }), /break_inputs_refused/, String(expected));
+      const named = said.filter(line => !line.startsWith("Warning. "));
+      assert(named.length === 1 && expected.test(named[0]!), expected + "\n" + said.join("\n"));
+    }
     assert.deepEqual(checks, ["registration", "registration", "registration"]);
     assert.equal(events.length, 0);
     await assert.rejects(lstat(root), { code: "ENOENT" });
