@@ -24,7 +24,7 @@ import { applyWeb2PolicyFeatures, web2TargetDigest, type Web2RuntimeBindingInput
 import { installedCollection } from "../../deploy/linux/web2-service.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import { bytes32, canonical } from "../../packages/community/common.ts";
-import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
+import { initializeWeb2NativeOriginal, web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
 import { privateCollectorRequest, siteStart, startupCollector } from "../../services/linux-collector-binding.ts";
@@ -163,7 +163,18 @@ export async function collectorHost(t: TestContext) {
     record: await saved("plans/web2-original.json"), release: launch.applicationRelease, trust: launch.trust, durableScope }) + "\n";
   const profile = buildWeb2PrivatePracticeFromPolicy(deployment, durableScope, template)
     .applicationBindings.find(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON")!.text!;
-  const environment = (bootId: string) => ({ NATIVE_APPLICATION_ORIGINAL_JSON: original,
+  // The application compares its original with the one row its setup stored.
+  const row: Record<string, unknown> = {};
+  await initializeWeb2NativeOriginal({ withSession: () => ({ prepare: (sql: string) => ({
+    bind(...values: unknown[]) {
+      if (sql.startsWith("INSERT")) [row.original_digest, row.original_json] = values;
+      return this;
+    },
+    run: async () => ({}), first: async () => row,
+  }) }) } as unknown as D1Database, original);
+  const DB = { withSession: () => ({ prepare: (sql: string) => sql,
+    batch: async (reads: string[]) => reads.map(sql => ({ results: sql.includes("sqlite_schema") ? [] : [row] })) }) };
+  const environment = (bootId: string) => ({ DB, NATIVE_APPLICATION_ORIGINAL_JSON: original,
     COMMUNITY_DEPLOYMENT_PROFILE_JSON: canonical(deployment), WEB2_PUBLISHING_ACTIVATION_JSON: activationText,
     RECOGNITION_PROFILE_JSON: canonical(configuration.policies.recognition), COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: profile,
     NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest: canonicalDigest(practice.body) }),
