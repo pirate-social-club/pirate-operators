@@ -3,10 +3,9 @@
 // the selected site answers, or that the original lookup is charged just once.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { createServer, type IncomingMessage, request as unixRequest } from "node:http";
-import { loadavg, tmpdir } from "node:os";
-import { join } from "node:path";
+import { loadavg } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import test from "node:test";
@@ -68,9 +67,7 @@ function callback(socketPath: string, paths: string[], timing: ReturnType<typeof
 
 test("first song uses the activated service socket through settlement and drain", { timeout: 180_000 }, async t => {
   const started = performance.now();
-  const root = await realpath(await mkdtemp(join(tmpdir(), "post-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const { child, site, mailbox, selected, bootId, socketPath, authority, binding, ports, cost } = await collectorSong(t, root);
+  const { child, site, mailbox, selected, bootId, socketPath, authority, binding, ports, cost } = await collectorSong(t);
   const reasons: string[] = [];
   const startupPaths: string[] = [], appPaths: string[] = [];
   const timing = callbackTiming();

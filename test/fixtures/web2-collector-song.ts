@@ -2,7 +2,9 @@
 // source reads the real files, approval, managed record, storage journal and
 // chain. Load this only after primary-service-key.ts has set the registrar.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../../deploy/linux/installed-records.ts";
@@ -17,6 +19,7 @@ import { readCollectorManaged, readCollectorPins } from "../../deploy/linux/web2
 import type { Web2HostAdmission, Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
 import type { Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
+import { megaethReadClient } from "../../packages/community/chain.ts";
 import { canonical, hashJson, hashText } from "../../packages/community/common.ts";
 import { parsePlan, parsePolicyDocument, planDocument } from "../../packages/community/hosted-enrollment.ts";
 import { web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
@@ -59,18 +62,22 @@ function costs() {
   };
 }
 
-export async function collectorSong(t: TestContext, root: string) {
+export async function collectorSong(t: TestContext) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "post-")));
+  // Last opened, first closed: the folder goes after all that lives in it.
+  const cleanup: Array<() => unknown> = [() => rm(root, { recursive: true, force: true })];
+  t.after(async () => { for (const step of cleanup) await step(); });
   const installationId = "web2-first-song-fixture-installation", durableScope = "a".repeat(64);
   const origin = "https://song.hns-test", { host, service, installed, config } = await renewalFixture();
   let child: LinuxCommunityEnv, mailbox!: Awaited<ReturnType<typeof postMailbox>>;
   const bootId = "b".repeat(64);
   const place = await collectorPlace(root, { origin, installationId, durableScope, answering: () => ({ env: child, bootId }) });
-  t.after(place.close);
+  cleanup.unshift(place.close);
   const { at, save, ingress, hostFingerprint, targetDigest } = place;
   const site = await web2FirstSongFixture({ nativeOriginal: true, discussionRenewal: true, authorizationVersion: 2, origin,
     evidenceDirectory: at("evidence"), offlineCollector: { targetDigest, transport: request => mailbox.question(request),
       host: { fingerprint: hostFingerprint, trust: host.trust, sign: host.sign } } });
-  t.after(site.close);
+  cleanup.unshift(site.close);
   const { application, chain } = site, { env, deployment, grant } = application;
   const activation = env.WEB2_PUBLISHING_ACTIVATION_JSON!;
   const native = await web2NativeOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON!), plan = native.record.body as Web2InstallPlan;
@@ -155,18 +162,18 @@ export async function collectorSong(t: TestContext, root: string) {
     publisherPolicy: managedPolicy, collector: slots, managedProfileHash: hashText("actual Web2 fixture managed"), managedProfileGeneration: 2 }));
 
   const lock = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
-  t.after(lock.closeControl);
+  cleanup.unshift(lock.closeControl);
   const cost = costs(), lease = { ...lock.lease, assertHeld: cost.timed("lease", () => lock.lease.assertHeld()) };
   const keys = await communityStorageHost(installationId), storage = filebaseBuckets(), stateRoot = at("plans/wizard");
-  t.after(keys.close);
+  cleanup.unshift(keys.close);
   const token = Buffer.from(crypto.randomUUID() + ":secret:community").toString("base64");
   storage.key(token);
   const vault = await openCommunityMediaVault({ stateRoot, lease, channel: keys.channel, keyRef: "community-media",
     keyGeneration: 1, installationId, send: storage.send });
-  t.after(() => vault.dispose());
+  cleanup.unshift(() => vault.dispose());
   assert.equal((await vault.checkAndSave({ requestId: "11".repeat(16), token, baseGeneration: null })).state, "saved");
   const pins = await openWeb2ConfigurationPins({ stateRoot, vault, lease, installationId, send: storage.send });
-  t.after(() => pins.close());
+  cleanup.unshift(() => pins.close());
   for (const [operationId, uri, value] of [
     [parsePlan(registration.body.registrationOriginal.plan).commitment, chain.original.plan.uri, first],
     [hashJson({ schema: "pirate.web2-activation-rev2-pin/1", communityId: scope.communityId, sha256: hashJson(second) }), log.args.uri, second],
@@ -200,7 +207,7 @@ export async function collectorSong(t: TestContext, root: string) {
     confirmedPins: cost.timed("pins", expected => readCollectorPins(pins, vault, expected)),
   };
   const binding = { policy, bootstrap: host.sign({ artifactDigest, sourceDigest }), trust: host.trust, lease,
-    chain: { client: chain.client, send: communityIpfsTransport(deployment), now: () => BigInt(Math.floor(Date.now() / 1000)),
+    chain: { client: megaethReadClient(undefined, deployment.rpcUrl), send: communityIpfsTransport(deployment), now: () => BigInt(Math.floor(Date.now() / 1000)),
       maxSafeBlockAgeSeconds: 600n, deployment: directoryDeployment, registrar, registrarRevision, initialSetup: true },
   } as unknown as Web2RuntimeBindingInputs;
   return { at, save, site, child, mailbox, selected: slots.practice.body, bootId, socketPath, authority: at("inputs/collector.sock"),
