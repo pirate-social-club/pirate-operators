@@ -2207,9 +2207,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 ? await awaitSentActivation(requestDigest)
                 : await finishSentActivation();
             } catch {
-              // Not known yet. The page waits and looks again before it offers this.
+              // Not known yet. The page waits and looks again before it offers this,
+              // and then still says why the wallet did not finish.
               setActivationLooked(false);
-              return api.state();
+              throw unfinished;
             }
             if (finished) return finished;
             throw unfinished;
