@@ -1,10 +1,18 @@
 # Recognition for an unreachable site
 
-This development transport is disabled. The managed Worker selects no
-installations. It has no mailbox namespace, exported storage class or migration.
-No site starts a collector. Ordinary sites continue using their configured
-HTTPS origin. A selected site must fail closed if its binding or proof is
-missing. A name alone establishes no authority.
+A managed package with a recognition policy has a mailbox and serves the
+collector routes. The server of a site selected by its signed policy starts
+collection from its permanent service. The launcher gives that boot the
+service's socket. The application asks there before every exchange, and sends
+only through its egress Worker, whose signed list has to name the recognition
+origin. An application without the socket answers 404. No exchange has begun
+then, and changes in the Wizard go on. Ordinary sites continue using their
+configured HTTPS origin. A selected site must fail closed if its binding or
+proof is missing. A name alone establishes no authority.
+
+`test/web2-collector-packaged-song.test.ts` posts two songs through the bundled
+application in workerd. `PIRATE_RELEASE_WORKERD` names the release's own file.
+Without it the test uses the workerd of the test dependencies and says so.
 
 ## Delivery and recovery
 
