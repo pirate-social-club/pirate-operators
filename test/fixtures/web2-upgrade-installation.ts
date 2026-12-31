@@ -61,6 +61,7 @@ import {
   type Web2SigningAdmission,
 } from "../../deploy/linux/managed-key-channel.ts";
 import { type PublicIngress } from "../../deploy/linux/public-ingress.ts";
+import { sharedLeaf } from "./shared-ingress.ts";
 import { type Web2SchemaPlan } from "../../deploy/linux/web2-initialization.ts";
 import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import {
@@ -1377,6 +1378,8 @@ export async function createDisposableCommunityHost(
     runtimeDirectory?: string;
     lowFeeQuote?: boolean;
     recognitionProfile?: RecognitionProfile;
+    /** The main address is a Handshake name. */
+    primary?: boolean;
   } = {},
 ) {
   const rootPrefix = options.rootPrefix ?? "pirate-web2-upgrade-";
@@ -1412,9 +1415,9 @@ export async function createDisposableCommunityHost(
 
   const installationId = "linux-web2-upgrade-disposable";
   const durableScope = hash("durable-scope:" + installationId);
-  const origin = "https://upgrade-disposable.example";
+  const origin = options.primary ? "https://upgrade-disposable.hns-test" : "https://upgrade-disposable.example";
   const originHost = new URL(origin).host;
-  const upstreamServerName = "pirate-app.internal";
+  const upstreamServerName = options.primary ? originHost : "pirate-app.internal";
 
   const dirs = {
     control: join(root, "control"),
@@ -1454,7 +1457,7 @@ export async function createDisposableCommunityHost(
   await mkdir(ingressPkiDir, { recursive: true, mode: 0o700 });
   await writeFile(join(ingressPkiDir, "root.crt"), ingressCa, { mode: 0o600 });
   const readbackKeyFile = join(dirs.secrets, "readback.key");
-  await writeFile(readbackKeyFile, randomBytes(32), { mode: 0o600 });
+  await writeFile(readbackKeyFile, options.primary ? randomBytes(32).toString("hex") : randomBytes(32), { mode: 0o600 });
   const publisherKeyFile = join(dirs.secrets, "publisher.key");
   await writeFile(publisherKeyFile, "0x" + "5".padStart(64, "0") + "\n", {
     mode: 0o600,
@@ -1936,6 +1939,8 @@ export async function seedDisposableSong(input: {
 export async function createDisposableInstallationFixture(
   t: TestContext,
   options: {
+    /** The main address is a Handshake name, with its own entrance and publisher custody. */
+    primary?: boolean;
     seedPost?: boolean;
     appendPrivateDance?: boolean;
     studyBaseline?: boolean;
@@ -1987,11 +1992,13 @@ export async function createDisposableInstallationFixture(
     deployment,
     draft,
     chain,
+    prepared,
   } = await createDisposableCommunityHost({
     ...(options.lowFeeQuote ? { lowFeeQuote: true } : {}),
     ...(options.recognitionProfile
       ? { recognitionProfile: options.recognitionProfile }
       : {}),
+    ...(options.primary ? { primary: true } : {}),
   });
   // Registered before the rest of the setup. Were that to fail, whatever it had
   // left open would keep the test process from ever exiting. Port leases stay
@@ -2189,6 +2196,9 @@ export async function createDisposableInstallationFixture(
   await once(dummySocketServer, "listening");
   await chmod(dockerSocket, 0o600);
 
+  // The entrance keeps its key in a folder that no part of the site is in.
+  const entranceRoot = options.primary ? await mkdtemp(join(dirname(root), "pirate-web2-entrance-")) : undefined;
+  if (entranceRoot) cleanups.push(() => rm(entranceRoot, { recursive: true, force: true }));
   const ingress: PublicIngress = {
     schema: "pirate.linux-public-ingress/1",
     origin,
@@ -2205,6 +2215,11 @@ export async function createDisposableInstallationFixture(
     httpsPort: options.hnsRedirect ? 443 : ingressHttpsPort,
     tls: { kind: "local-fixture-ca" },
     ...(options.hnsRedirect ? { hnsRedirect: options.hnsRedirect } : {}),
+    ...(entranceRoot ? {
+      configurationFile: join(root, "Caddyfile"), httpPort: 80, httpsPort: 443,
+      tls: { kind: "hns-primary", entrance: await sharedLeaf(entranceRoot, "DNS:" + originHost, originHost),
+        placement: { ipv4: "192.0.2.1", ipv6: null, hostFingerprint } },
+    } : {}),
   };
 
   const makeTarget = (container: InstalledContainer): InstalledTarget => ({
@@ -2460,7 +2475,9 @@ export async function createDisposableInstallationFixture(
         ownerAuthorizationTypedData(authBody, input.config),
       ),
     },
-    custodyBindingDigest: hashText("upgrade-fixture-custody") as `0x${string}`,
+    custodyBindingDigest: (options.primary
+      ? hashJson({ ...priorPolicyBody.publisherCustody, installationId })
+      : hashText("upgrade-fixture-custody")) as `0x${string}`,
   };
   const activationBody = web2PublishingActivationBodyFor({
     plan: gen1OriginalPlanBody,
@@ -2923,6 +2940,7 @@ export async function createDisposableInstallationFixture(
     upstreamCa,
     ingressCa,
     chain,
+    prepared,
     docker,
     keyServer,
     ingress,

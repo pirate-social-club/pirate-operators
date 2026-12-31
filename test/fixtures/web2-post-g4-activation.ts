@@ -19,7 +19,8 @@ import {
   signRecord,
   type SignedRecord,
 } from "../../deploy/linux/installed-records.ts";
-import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
+import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
+import { applyWeb2PolicyFeatures, type Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import type { Web2PrivatePracticePolicySelection } from "../../deploy/linux/web2-private-practice-release.ts";
 import { web2ActivationProposal } from "../../apps/community-wizard/server/web2-activation-setup.ts";
 import { canonical, hashJson, hashText } from "../../packages/community/common.ts";
@@ -275,6 +276,14 @@ export async function setupDualActivePostG4Gen1(
     ...(options.speechDailyUnits === undefined ? {} : { speechDailyUnits: options.speechDailyUnits }),
     ...(options.speechGuestDailyUnits === undefined ? {} : { speechGuestDailyUnits: options.speechGuestDailyUnits }),
   };
+  if (f.ingress.tls.kind === "hns-primary") {
+    // Such a site is installed with the collector's target in its signed release.
+    const launchFile = join(f.dirs.plan, "web2-launch.json"), { gen1FullReleaseBody: body } = f;
+    const launch = JSON.parse(await readFile(launchFile, "utf8")) as Web2LaunchConfiguration;
+    launch.release = signRecord({ ...body, graph: applyWeb2PolicyFeatures(body.graph, priorPolicyBody, f.gen1OriginalPlanBody.draft) },
+      f.trust, f.signingKey);
+    await writeFile(launchFile, JSON.stringify(launch, null, 2) + "\n", { mode: 0o600 });
+  }
   const priorPolicy = signRecord(priorPolicyBody, f.trust, f.signingKey);
   const successorPolicy = signRecord(successorPolicyBody, f.trust, f.signingKey);
   const gen2Approval = await f.signControllerApproval(

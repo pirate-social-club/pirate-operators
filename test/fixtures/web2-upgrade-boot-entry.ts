@@ -31,11 +31,13 @@ export async function hashTree(rootDir: string): Promise<Record<string, string>>
 }
 
 export async function createInstalledBootEntry(
-  f: Awaited<ReturnType<typeof createDisposableInstallationFixture>>,
+  f: Pick<Awaited<ReturnType<typeof createDisposableInstallationFixture>>, "root" | "deployment" | "installationId" | "dirs" | "gen1Bootstrap" |
+    "trust" | "priorPolicy" | "keyAuthenticationFile" | "keySocket" | "hosted" | "origin" | "ingress" | "ingressTlsCertFile" | "input" | "policyDoc">,
+  /** A site on a primary Handshake name has its Wizard beside its entrance file. */
+  serviceWizardDir = join(f.root, "boot-wizard"),
 ) {
   const serviceDir = join(f.root, "installed-service-boot");
   const serviceSecretsDir = join(serviceDir, "service-secrets");
-  const serviceWizardDir = join(f.root, "boot-wizard");
   const serviceNonceDir = join(f.root, "boot-nonces");
   await mkdir(serviceSecretsDir, { recursive: true, mode: 0o700 });
   await chmod(serviceDir, 0o700);
@@ -85,7 +87,7 @@ export async function createInstalledBootEntry(
     signingOrigin: f.origin,
     wizardDirectory: serviceWizardDir,
     media: { keyRef: "media-vault", keyGeneration: 1 },
-    dns: { serverIpv4: "127.0.0.1" },
+    dns: { serverIpv4: f.ingress.tls.kind === "hns-primary" ? f.ingress.tls.placement!.ipv4 : "127.0.0.1" },
     canonicalIngress: { port: f.ingress.httpsPort, caFile: f.ingressTlsCertFile },
     wizard: {
       notice: "Test boot entry",
