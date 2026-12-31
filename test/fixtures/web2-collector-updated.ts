@@ -14,7 +14,7 @@ import { collectorInstallationBytes, readCollectorInstallation } from "../../dep
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
 import type { Web2LaunchConfiguration } from "../../deploy/linux/web2-launch.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../../deploy/linux/web2-private-practice-release.ts";
-import type { Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
+import { createWeb2RuntimeBinder, type Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
 import { installedCollection } from "../../deploy/linux/web2-service.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
@@ -97,5 +97,12 @@ export async function collectorUpdated(t: TestContext, u: Awaited<ReturnType<typ
     cleanup.unshift(() => collection.close().catch(() => {}));
     return collection;
   }
-  return { boot, collect, evidence, reasons, readbacks, polls, socket, container };
+  /** What the service on this server gives its installation. */
+  async function hostInputs() {
+    const signs = async () => assert.fail("a site after an update signs nothing");
+    const binder = await createWeb2RuntimeBinder({ policy, bootstrap, trust: f.trust, lease: held.lease, chain: f.chain, now: Date.now,
+      signRelease: signs, signApplicationRelease: signs, signAdmission: signs, signProfile: signs }, files.wizardDirectory!);
+    return binder.retained();
+  }
+  return { boot, collect, evidence, reasons, readbacks, polls, socket, container, hostInputs };
 }

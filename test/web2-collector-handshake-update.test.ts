@@ -27,6 +27,10 @@ for (const hops of [1, 2]) test("signed polls after update " + hops + " of a sit
   if (hops === 2) await u.upgrade(undefined, await u.third());
   assert.equal((await u.answers()).reading.upgrade!.active.upgrade.record.body.generation, hops + 1);
   const site = await collectorUpdated(t, u), app = await site.boot(), { collector, close } = site.collect();
+  // The service hands its installation the updater's own check of this update.
+  const host = await site.hostInputs(), checked = await host?.completedUpgrade?.();
+  assert.equal(checked?.completed.generation, hops + 1);
+  assert.equal(checked?.upgradeDigest, host?.activeUpgrade?.upgradeDigest);
   const running = collector.run();
   void running.catch(() => {});
   await until("polls", () => site.polls.length > 3, site.reasons);
