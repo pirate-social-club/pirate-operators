@@ -9,6 +9,7 @@ import { canonicalDigest, signRecord, type SignedRecord } from "../../deploy/lin
 import {
   CollectorClosed, collectorInstallationBytes, readCollectorInstallation, type CollectorInstallationFiles,
 } from "../../deploy/linux/web2-collector-installation.ts";
+import { listenCommunityDanceRenderer } from "../../deploy/linux/community-dance-renderer-socket.ts";
 import { createInstalledArtifactVerificationScope } from "../../deploy/linux/installed-release.ts";
 import { compareSettledCollectorReceipts } from "../../deploy/linux/web2-collector-receipts.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
@@ -17,17 +18,28 @@ import {
 } from "../../deploy/linux/web2-state-preserving-upgrade.ts";
 import { web2TargetDigest } from "../../deploy/linux/web2-runtime-binding.ts";
 import type { Web2PublishingActivation } from "../../packages/community/web2-publishing-activation.ts";
+import { collectorManagedService } from "./web2-collector-managed.ts";
 import { FIXTURE_RENDERER_TRANSPORT, setupDualActivePostG4Gen1 } from "./web2-post-g4-activation.ts";
 import {
   createDisposableInstallationFixture, createImmutableReleaseTree, loadMigrationAndSchemaPlan, makeContainerSpec, restoreWritable,
 } from "./web2-upgrade-installation.ts";
 import { openFixtureUpgradeSigner } from "./web2-upgrade-signer.ts";
 
-export async function collectorUpdater(t: TestContext) {
+/** The updater takes a release without this file for one that knew no speech. */
+const SPEECH_AWARE = { "source/deploy/linux/community-speech-bootstrap.ts": "// fixture speech\n" };
+
+/** With `primary` the main address is a Handshake name. Such a site can only be
+ * updated together with its service. */
+export async function collectorUpdater(t: TestContext, { primary = false } = {}) {
   // Before the installation's own cleanup, which removes the whole folder.
-  let thirdRelease: string | undefined;
-  t.after(() => thirdRelease && restoreWritable(thirdRelease));
-  const f = await createDisposableInstallationFixture(t, { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
+  const beforeRemoval: Array<() => unknown> = [];
+  t.after(async () => { for (const step of beforeRemoval) await step(); });
+  const f = await createDisposableInstallationFixture(t, primary ? { primary, gen2ExtraFiles: SPEECH_AWARE } : { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
+  if (primary) {
+    const renderer = await listenCommunityDanceRenderer(f.priorPolicy.body.graph.readbackKeyFile,
+      async () => Response.json({ ok: true, ffmpeg: { ffmpegVersion: "stand-in" } }));
+    t.after(() => renderer.close());
+  }
   const site = await setupDualActivePostG4Gen1(f), { priorPolicy, successorPolicy, containerKey } = site;
   const plan = f.gen1OriginalPlanBody, at = (name: string) => join(f.dirs.plan, name);
   const save = (path: string, value: unknown) => writeFile(path,
@@ -35,6 +47,7 @@ export async function collectorUpdater(t: TestContext) {
   // The service writes this one. The updater's fixture starts the container itself.
   await save(at("web2-start-intent.json"), { planId: plan.planId, planDigest: canonicalDigest(plan),
     targetDigest: plan.targetDigest, installationId: plan.installationId });
+  const managed = primary ? await collectorManagedService(f, site) : undefined;
   // The policy and release that the service on this server was started with.
   const service: Array<{ policy: typeof priorPolicy; bootstrap: typeof f.gen1Bootstrap }> = [{ policy: priorPolicy, bootstrap: f.gen1Bootstrap }];
   const verificationScope = createInstalledArtifactVerificationScope();
@@ -51,7 +64,8 @@ export async function collectorUpdater(t: TestContext) {
     try {
       const outcome = await executeWeb2StatePreservingUpgrade({
         lease, trust: f.trust, chain: f.chain, now: Date.now, ...hop,
-        allowHeadlessWithoutServiceBoot: true, wizardDirectory: site.wizardDir,
+        ...(managed ? { serviceConfigurationFile: managed.serviceConfigurationFile, serviceSpeech: managed.serviceSpeech }
+          : { allowHeadlessWithoutServiceBoot: true }), wizardDirectory: site.wizardDir,
         readback: { expectedPostId: f.postId, timeoutMs: 25_000 }, ...signer.callbacks, onPhasePersisted,
       });
       service.push({ policy: hop.successorPolicy, bootstrap: hop.successorBootstrap });
@@ -68,7 +82,8 @@ export async function collectorUpdater(t: TestContext) {
   const rollback = (hop = first) => held(lease => rollbackStoppedWeb2Upgrade({ lease, ...policies(hop) }));
   /** A third release, for the update after the first one. */
   async function third(): Promise<typeof first> {
-    const root = thirdRelease = join(f.root, "release-gen3"), image = "sha256:" + hash("image:gen3"), state = await f.docker.readState();
+    const root = join(f.root, "release-gen3"), image = "sha256:" + hash("image:gen3"), state = await f.docker.readState();
+    beforeRemoval.push(() => restoreWritable(root));
     state.availableImages.push(image);
     await f.docker.writeState(state);
     const bootstrap = await createImmutableReleaseTree(root, "3".repeat(40), "4".repeat(40), image,
@@ -99,5 +114,5 @@ export async function collectorUpdater(t: TestContext) {
   }
   /** What an open session compares at every check. Nothing if it fails. */
   const present = () => { try { return JSON.stringify(collectorInstallationBytes(files).map(b => b.toString("hex"))); } catch { return; } };
-  return { f, site, files, at, save, upgrade, restore, rollback, third, closed, answers, present };
+  return { f, site, managed, service, beforeRemoval, files, at, save, upgrade, restore, rollback, third, closed, answers, present };
 }

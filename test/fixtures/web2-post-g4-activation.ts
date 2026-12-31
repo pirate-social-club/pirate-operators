@@ -185,6 +185,9 @@ export async function setupDualActivePostG4Gen1(
   await writeFile(dancePublisherKeyFile, signerKey, { mode: 0o600 });
 
   const nowSec = Math.floor(Date.now() / 1000);
+  // A site on a Handshake name is updated together with its service, and that
+  // refuses a renderer's address. It has the host's renderer, here a stand-in.
+  const hostRenderer = f.ingress.tls.kind === "hns-primary";
   const template: Web2PrivatePracticePolicySelection = {
     schema: "pirate.web2-private-practice-policy/1",
     learning: {
@@ -236,7 +239,7 @@ export async function setupDualActivePostG4Gen1(
       source: danceSource,
       rendererService: "dance-renderer",
       rendererStateRoot,
-      rendererUpstreamUrl: FIXTURE_RENDERER_ORIGIN,
+      ...(hostRenderer ? {} : { rendererUpstreamUrl: FIXTURE_RENDERER_ORIGIN }),
       publisherKeyFile: dancePublisherKeyFile,
     },
   };
