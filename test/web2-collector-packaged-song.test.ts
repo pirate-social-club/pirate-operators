@@ -6,13 +6,14 @@ import { runFolder } from "./fixtures/run-folder.ts";
 import { packagedApplication, packagedStorage, releaseWorkerd } from "./fixtures/web2-collector-packaged.ts";
 import { collectorSongService } from "./fixtures/web2-collector-song-service.ts";
 
-test("the packaged application posts across a handover and after a refused answer", { timeout: 420_000 }, async t => {
+for (const updated of [false, true]) test("the packaged application posts across a handover and after a refused answer" +
+  (updated ? ", on a site after a finished update" : ""), { timeout: 420_000 }, async t => {
   const workerd = await releaseWorkerd();
   process.env.TMPDIR = runFolder;
   const runtime = packagedStorage();
   t.after(() => runtime.dispose());
   const { state, until, start, handover, post, close } = await collectorSongService(t,
-    { runtime, application: packagedApplication(workerd, runtime) });
+    { runtime, updated, application: packagedApplication(workerd, runtime) });
   start();
   await until("polls of the first service", () => state.polls >= 3);
   await handover();

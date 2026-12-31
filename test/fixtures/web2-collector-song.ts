@@ -2,7 +2,7 @@
 // source reads the real files, approval, managed record, storage journal and
 // chain. Load this only after primary-service-key.ts has set the registrar.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
@@ -21,10 +21,12 @@ import { collectorPins, readCollectorManaged } from "../../deploy/linux/web2-pro
 import type { Web2HostAdmission, Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
 import type { Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
+import type { CompletedWeb2UpgradeReceipt, VerifiedCompletedWeb2Upgrade } from "../../deploy/linux/web2-state-preserving-upgrade.ts";
 import { megaethReadClient } from "../../packages/community/chain.ts";
 import { canonical, hashJson, hashText } from "../../packages/community/common.ts";
 import { parsePlan, parsePolicyDocument, planDocument } from "../../packages/community/hosted-enrollment.ts";
-import { web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
+import { nativeCanonical } from "../../packages/community/native-business-binding.ts";
+import { web2NativeOriginal, web2NativeUpgrade, type Web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { linuxWeb2DraftFrom } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -77,8 +79,10 @@ function costs() {
   };
 }
 
-/** With `runtime` the caller owns the community's database and files. */
-export async function collectorSong(t: TestContext, { runtime }: { runtime?: Miniflare } = {}) {
+/** With `runtime` the caller owns the community's database and files. `updated`
+ * is a site after one finished update. Its records have the updater's formats,
+ * and web2-collector-handshake-update.test.ts has them from the updater itself. */
+export async function collectorSong(t: TestContext, { runtime, updated = false }: { runtime?: Miniflare; updated?: boolean } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "post-")));
   // Last opened, first closed: the folder goes after all that lives in it.
   const cleanup: Array<() => unknown> = [() => rm(root, { recursive: true, force: true })];
@@ -90,14 +94,25 @@ export async function collectorSong(t: TestContext, { runtime }: { runtime?: Min
   const place = await collectorPlace(root, { origin, installationId, durableScope, answering: () => ({ env: child, bootId }) });
   cleanup.unshift(place.close);
   const { at, save, ingress, hostFingerprint, targetDigest } = place;
-  const site = await web2FirstSongFixture({ runtime, nativeOriginal: true, discussionRenewal: true, authorizationVersion: 2, origin,
+  const site = await web2FirstSongFixture({ runtime, nativeOriginal: true, discussionRenewal: true,
+    discussionUpgrade: updated, authorizationVersion: 2, origin,
     evidenceDirectory: at("evidence"), offlineCollector: { targetDigest, transport: request => mailbox.question(request),
       host: { fingerprint: hostFingerprint, trust: host.trust, sign: host.sign } } });
   cleanup.unshift(site.close);
   const { application, chain } = site, { env, deployment, grant } = application;
   const activation = env.WEB2_PUBLISHING_ACTIVATION_JSON!;
   const native = await web2NativeOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON!), plan = native.record.body as Web2InstallPlan;
-  const { generation, draft, releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest } = plan;
+  /** The signed update. Like the updater, it takes the registration's block from the chain. */
+  async function signedUpdate() {
+    const upgrade = JSON.parse(application.nextNativeRelease!) as Web2NativeUpgrade, { body } = upgrade.record;
+    const { blockNumber, blockHash } = await megaethReadClient(undefined, deployment.rpcUrl)
+      .getTransactionReceipt({ hash: chain.original.transactionHash });
+    const enrollment = { ...body.enrollment, registrationBlock: String(blockNumber), registrationBlockHash: blockHash };
+    return web2NativeUpgrade(nativeCanonical({ ...upgrade, record: host.sign({ ...body, enrollment }) }), env.NATIVE_APPLICATION_ORIGINAL_JSON!);
+  }
+  const next = updated ? await signedUpdate() : undefined;
+  const active = (next?.upgrade.record.body ?? plan) as Web2InstallPlan, { draft } = plan;
+  const { generation, releaseArtifactDigest: artifactDigest, releaseSourceDigest: sourceDigest } = active;
   const planDigest = canonicalDigest(plan);
   const publishing = web2PublishingActivationBody(verifyRecord(JSON.parse(activation), host.trust), plan);
   const { scope, admissionReference } = publishing.attachment.selection, first = application.configuration();
@@ -123,14 +138,15 @@ export async function collectorSong(t: TestContext, { runtime }: { runtime?: Min
   const template = renewalPractice(draft, root, false);
   template.learning!.contract = second.learningRecords;
   const { policy, release, launch } = place.release(host, draft, { template, artifactDigest, sourceDigest,
-    deployment: env.COMMUNITY_DEPLOYMENT_PROFILE_JSON!, recognition: env.RECOGNITION_PROFILE_JSON!, custody });
+    deployment: env.COMMUNITY_DEPLOYMENT_PROFILE_JSON!, recognition: env.RECOGNITION_PROFILE_JSON!, custody,
+    generation, upgradeDigest: next?.upgradeDigest });
   const practice = host.sign(web2PrivatePracticeActivationBodyFor({ plan, privatePractice: template,
     configurationRevision: 2, configurationUri: log.args.uri, configurationSha256: hashJson(second),
     activationTransactionHash: log.transactionHash }));
   const running = [{ key: "app", id: "1".repeat(64), startedAt: "2026-12-28T00:01:00Z" }];
   const issuedAt = Date.now() - 1000, practiceActivationDigest = canonicalDigest(practice.body);
   await save("plans/web2-original.json", native.record);
-  await save("plans/web2-launch.json", launch(native.release));
+  await save("plans/web2-launch.json", launch((next?.upgrade ?? native).release));
   await save("plans/web2-start-intent.json", { planId: plan.planId, planDigest, targetDigest, installationId });
   await save("admission/web2-host-admission.json", host.sign<Web2HostAdmission>({
     schema: "pirate.linux-web2-host-admission/1", installationId, directoryInstallationId: scope.installationId,
@@ -145,15 +161,41 @@ export async function collectorSong(t: TestContext, { runtime }: { runtime?: Min
     activationTransactionHash: log.transactionHash, learningRecords: second.learningRecords, restartElapsedMs: 1000,
     publishingActivationDigest: canonicalDigest(publishing) });
 
+  let completedUpgrade: (() => Promise<VerifiedCompletedWeb2Upgrade>) | undefined;
+  if (next) {
+    const { upgrade, upgradeDigest, originalDigest } = next, previousGeneration = plan.generation;
+    const about = { installationId, durableScope, originalDigest, previousGeneration, generation, upgradeDigest,
+      priorPolicyDigest: "7".repeat(64), successorPolicyDigest: canonicalDigest(policy.body) };
+    await save("plans/web2-original-native.json", native);
+    await save("plans/web2-upgrade.json", upgrade);
+    await save("plans/web2-upgrade-completed.json", { schema: "pirate.web2-state-preserving-upgrade-completed/1", ...about,
+      originalPlanDigest: planDigest, previousReleaseSha256: upgrade.previousReleaseSha256, releaseSha256: upgrade.releaseSha256,
+      successorBootstrapDigest: "8".repeat(64), controllerApprovalDigest: "9".repeat(64), targetDigest } satisfies CompletedWeb2UpgradeReceipt);
+    await mkdir(at("maintenance/backups/upgrade-opened"), { recursive: true, mode: 0o700 });
+    await save("maintenance/backups/upgrade-opened/web2-upgrade-opened-" + upgradeDigest + ".json",
+      { schema: "pirate.web2-upgrade-opened/1", ...about, openedAt: "2026-12-28T00:01:30Z" });
+    // The row that the update's own migration writes.
+    await env.DB.batch([env.DB.prepare(`CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,
+      generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)`),
+    env.DB.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,?,?,?,?)")
+      .bind(originalDigest, generation, upgradeDigest, upgrade.releaseSha256, nativeCanonical(upgrade))]);
+    env.NATIVE_APPLICATION_UPGRADE_JSON = nativeCanonical(upgrade) + "\n";
+    // Stands in for the updater's check, which wants a whole release on disk.
+    completedUpgrade = async () => ({ completed: await saved("plans/web2-upgrade-completed.json"), originalPlan: plan,
+      originalNative: await saved("plans/web2-original-native.json"), originalNativeDigest: originalDigest,
+      upgrade: await saved("plans/web2-upgrade.json"), upgradePlan: active, upgradeDigest, launch: await saved("plans/web2-launch.json") });
+  }
+
   // As the launcher builds it: from the files, in the order they were written.
   const saved = async (path: string) => JSON.parse(await readFile(at(path), "utf8"));
   const started = await saved("plans/web2-launch.json");
-  const original = JSON.stringify({ schema: "pirate.web2-native-application-original/1",
+  const original = next ? nativeCanonical(native) + "\n" : JSON.stringify({ schema: "pirate.web2-native-application-original/1",
     record: await saved("plans/web2-original.json"), release: started.applicationRelease, trust: started.trust, durableScope }) + "\n";
   const profile = buildWeb2PrivatePracticeFromPolicy(draft.deployment, durableScope, template)
     .applicationBindings.find(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON")!.text!;
   const directory = await mkdtemp(at("run/boot-")), socketPath = directory + "/serve.sock";
   await save(directory.slice(root.length + 1) + "/web2-original.json", original);
+  if (next) await save(directory.slice(root.length + 1) + "/web2-upgrade.json", env.NATIVE_APPLICATION_UPGRADE_JSON!);
   // Only what a server binds. The installed application adds the rest itself.
   const { CATALOG_ACCOUNT_FENCE: _fence, CATALOG_TRANSPORT: _transport, ...bindings } = env;
   const bound = { ...bindings, DB: keptD1Handles(env.DB), NATIVE_APPLICATION_ORIGINAL_JSON: original,
@@ -208,7 +250,8 @@ export async function collectorSong(t: TestContext, { runtime }: { runtime?: Min
 
     const managedHost = { bindingPolicy: policy.body, managedInputsTrust: host.trust, policy: parsePolicyDocument(managedPolicy) };
     const ownFiles = { planDirectory: at("plans"), wizardDirectory: stateRoot,
-      maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust };
+      maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust,
+      ...(completedUpgrade ? { completedUpgrade } : {}) };
     const files = cost.timed("files", () => readCollectorInstallation(ownFiles));
     const approval = cost.timed("approval", () => primaryAdmission(ingress, identity, true));
     // The installation's own `load` verifies the plan again. Its gate needs Caddy.
@@ -249,6 +292,7 @@ export async function collectorSong(t: TestContext, { runtime }: { runtime?: Min
   const current = await serve(true);
   return { at, save, site, child, mailbox, selected: slots.practice.body, bootId, socketPath, authority: at("inputs/collector.sock"),
     ...current, cost, release, hostKey: host, readbacks: place.readbacks, practiceDigest: practiceActivationDigest,
+    started: { original, upgrade: next ? env.NATIVE_APPLICATION_UPGRADE_JSON! : null, generation, upgradeDigest: next?.upgradeDigest },
     /** Stops the stand-in for the application's own entrance and frees its port. */
     entranceClosed: place.closed,
     /** The next service on this server, after `stop`. The application goes on. */

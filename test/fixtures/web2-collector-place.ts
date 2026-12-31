@@ -90,8 +90,10 @@ export async function collectorPlace(root: string, { origin, installationId, dur
   function release(host: Host, draft: LinuxWeb2Draft, input: {
     template: Web2PrivatePracticePolicySelection; artifactDigest: string; sourceDigest: string;
     deployment: string; recognition: string; custody?: Web2RuntimeBindingPolicy["publisherCustody"];
+    /** The generation of a finished update, and the digest that its launch file names. */
+    generation?: number; upgradeDigest?: string;
   }) {
-    const { template, artifactDigest, sourceDigest } = input, now = Date.now();
+    const { template, artifactDigest, sourceDigest, generation = 1, upgradeDigest } = input, now = Date.now();
     const graph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
       installationId, durableScope, releaseRoot: "/release", schemaPath: "/release/workerd.capnp",
       stateRoots: { configuration: "/plans", database: "/db", objects: "/objects", jobs: "/jobs",
@@ -104,7 +106,7 @@ export async function collectorPlace(root: string, { origin, installationId, dur
       migrationPlanFile: "/release/migration-plan.json", probePlanFile: at("inputs/probe-plan.json"),
       readbackKeyFile: at("inputs/readback.key"),
     };
-    const policy = host.sign<Web2RuntimeBindingPolicy>({ schema: "pirate.web2-runtime-binding-policy/1", generation: 1, installationId,
+    const policy = host.sign<Web2RuntimeBindingPolicy>({ schema: "pirate.web2-runtime-binding-policy/1", generation, installationId,
       origin, hostFingerprint, ingress, graph, target, nativeRuntimeDirectory: at("run"), currentAdmissionFile,
       bindingDirectory: at("plans"), bootstrapArtifactDigest: artifactDigest, bootstrapSourceDigest: sourceDigest,
       issuedAt: now - 1000, expiresAt: now + 3600_000, privatePracticeTemplate: template,
@@ -112,8 +114,8 @@ export async function collectorPlace(root: string, { origin, installationId, dur
     const full = host.sign({ schema: "pirate.complete-linux-web2-release/1", root: graph.releaseRoot, artifactDigest, sourceDigest,
       graph: applyWeb2PolicyFeatures({ ...graph, directoryRuntimeBinding: input.deployment }, policy.body, draft) } as FullRelease);
     return { policy, release: full, launch: (applicationRelease: unknown) => ({ schema: "pirate.linux-web2-launch/1", trust: host.trust,
-      minimumGeneration: 1, release: full, applicationRelease, currentAdmissionFile, privateRuntimeDirectory: at("run"),
-      maintenanceDirectory: at("maintenance") }) };
+      minimumGeneration: generation, release: full, applicationRelease, currentAdmissionFile, privateRuntimeDirectory: at("run"),
+      maintenanceDirectory: at("maintenance"), ...(upgradeDigest ? { upgradeDigest } : {}) }) };
   }
   return { at, save, ingress, hostFingerprint, targetDigest: web2TargetDigest(target, ingress, at("run")), readbacks,
     entrance: leaf, currentAdmissionFile, release, close, closed };

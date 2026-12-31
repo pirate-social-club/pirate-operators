@@ -164,10 +164,10 @@ export const packagedApplication = (workerd: Workerd, storage: Miniflare): Appli
       routes: [{ origin: chain, upstream: "http://10.0.0.1:1/fixture/chain" },
         { origin: service, upstream: "http://10.0.0.1:1/fixture/recognition" }] } };
   const nativeOriginalFile = dirname(socketPath) + "/web2-original.json";
-  const expected = await expectedCollectorLoaded(graph, "serve", bootId, { original: await readFile(nativeOriginalFile, "utf8"),
-    upgrade: null, generation: 1, upgradeDigest: undefined }, practiceDigest, at("admission/web2-host-admission.json"));
+  const nativeUpgradeFile = song.started.upgrade === null ? undefined : dirname(socketPath) + "/web2-upgrade.json";
+  const expected = await expectedCollectorLoaded(graph, "serve", bootId, song.started, practiceDigest, at("admission/web2-host-admission.json"));
   assert(expected);
-  let rendered = renderWeb2Boot(graph, { mode: "serve", bootId, socket: socketPath, nativeOriginalFile, practiceDigest });
+  let rendered = renderWeb2Boot(graph, { mode: "serve", bootId, socket: socketPath, nativeOriginalFile, nativeUpgradeFile, practiceDigest });
   const { port } = network.address() as { port: number }, kept = (await storage.ready).host;
   const elsewhere = (name: string, address: string, options: string) => {
     const lines = rendered.split("\n"), first = lines.findIndex(line => line.includes(`(name="${name}",`) && /worker=|network=/.test(line));

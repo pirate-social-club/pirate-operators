@@ -67,12 +67,13 @@ const here = (connected: "both" | "startup" | "none") => async (song: Song, mana
   };
 };
 
-export async function collectorSongService(t: TestContext, { connected = "both", application = here(connected), runtime }: {
+export async function collectorSongService(t: TestContext, { connected = "both", application = here(connected), runtime, updated }: {
   connected?: "both" | "startup" | "none";
   application?: (song: Song, managed: Managed) => Promise<Application>;
   runtime?: Miniflare;
+  updated?: boolean;
 } = {}) {
-  const song = await collectorSong(t, { runtime }), { site, mailbox, selected, authority } = song;
+  const song = await collectorSong(t, { runtime, updated }), { site, mailbox, selected, authority } = song;
   const started = performance.now(), log = (event: string) => t.diagnostic(Math.round(performance.now() - started) + " ms " + event);
   const reasons: string[] = [], deliveries = new Map<string, number>();
   const state = { polls: 0, exchanges: 0, reasons,
