@@ -8,7 +8,7 @@ import test from "node:test";
 import { build } from "esbuild";
 import { Miniflare, Response as LocalResponse } from "miniflare";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
-import { checkCollectorLoaded, expectedCollectorLoaded } from "../deploy/linux/web2-launch.ts";
+import { checkCollectorLoaded, expectedCollectorLoaded, renderWeb2Boot } from "../deploy/linux/web2-launch.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { nativeCanonical } from "../packages/community/native-business-binding.ts";
 import { collectorLoaded } from "../services/linux-community.ts";
@@ -69,6 +69,13 @@ test("only the initialized private service reports the application bindings and 
   for (const g of [unselected, suppressed]) assert.equal(await expectedCollectorLoaded(g, "serve", bootId,
     originalBoot, null, admission), undefined);
   assert.equal(await expectedCollectorLoaded(graph, "initialize", bootId, originalBoot, null, admission), undefined);
+  // Both peers reach the service only in a boot whose expected state was read. A server
+  // whose folders cannot carry the socket still starts, and only collects nothing.
+  const boot = (practiceDigest: string | null | undefined, readbackKeyFile = "/site/inputs/readback.key") =>
+    renderWeb2Boot({ ...graph, readbackKeyFile, stateRoots: { ...graph.stateRoots, configuration: "/plans" } },
+      { mode: "serve", bootId, socket: "/run/site/boot-abcdef/serve.sock", nativeOriginalFile: "/original", practiceDigest })
+      .split('(name="COLLECTOR_AUTHORITY",service="collector-authority")').length - 1;
+  assert.deepEqual([boot(null), boot(undefined), boot(null, "/site/other/readback.key")], [2, 0, 0]);
   const bundle = async (path: string) => (await build({ entryPoints: [path], bundle: true, write: false,
     platform: "browser", format: "esm", external: ["node:*", "cloudflare:workers"], logLevel: "silent" })).outputFiles[0]!.text;
   const app = await bundle("services/linux-community.ts"), startup = await bundle("deploy/linux/full-startup.worker.ts");

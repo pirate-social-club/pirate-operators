@@ -7,7 +7,7 @@ import { nativeDigest } from "../packages/community/native-business-binding.ts";
 import type { Web2NativeUpgrade } from "../packages/community/web2-native-business-binding.ts";
 import type { Web2PublishingActivation } from "../packages/community/web2-publishing-activation.ts";
 import { recognitionProfile } from "../packages/recognition/intent.ts";
-import { web2ApplicationRelease } from "./application-native-readback.ts";
+import { web2AccountFence, web2ApplicationRelease } from "./application-native-readback.ts";
 import { web2PublishingActivationEnvironment, type CommunityEnv } from "./community-application.ts";
 import { communityPrivatePractice } from "./community-private-practice.ts";
 import { siteCollectorSelection } from "./linux-recognition-confirmation.ts";
@@ -53,7 +53,8 @@ export async function linuxCollectorChoice(input: SiteInstallation) {
 
   const text = env.WEB2_PUBLISHING_ACTIVATION_JSON;
   insist(text, "collector_activation_required", 409);
-  const activatedEnv = await web2PublishingActivationEnvironment({ ...env, MANAGED_PROFILE_HASH: "" }, original);
+  const activatedEnv = { ...await web2PublishingActivationEnvironment({ ...env, MANAGED_PROFILE_HASH: "" }, original),
+    CATALOG_ACCOUNT_FENCE: web2AccountFence(env.DB, original, draft.deployment) };
   const activation: Web2PublishingActivation = JSON.parse(text).body;
   insist(pins.managedProfileHash && activatedEnv.MANAGED_PROFILE_HASH === pins.managedProfileHash &&
     activation.managedProfileGeneration && activation.managedProfileGeneration === pins.managedProfileGeneration &&

@@ -13,7 +13,7 @@ import type { SongServeAdmission } from "./song-engagement-verifier.ts";
 import { linuxDiscussion, type LinuxSongBoot } from "./linux-song-engagement.ts";
 import { privateFileRelease } from "./community-live.ts";
 import { RequestTiming } from "./request-timing.ts";
-import { nativeApplicationOriginal, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
+import { nativeApplicationOriginal, web2AccountFence, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage, releaseFile,
   TelegramSignupFreeStateImplementation,
@@ -134,18 +134,10 @@ async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeplo
     const original=verified ?? await web2ApplicationOriginal(env);
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
     const activated=await web2PublishingActivationEnvironment(env,original),
-      digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
+      CATALOG_ACCOUNT_FENCE=web2AccountFence(env.DB,original,deployment);
     if (activated.WEB2_PUBLISHING_ATTACHMENT_JSON)
       insist(activated.COMMUNITY_PIN_SERVICE, "community_pin_service_unavailable", 503);
-    return {...activated,async CATALOG_ACCOUNT_FENCE(accountId:string,wallet:string,authorId:string){
-      const row=await env.DB.withSession("first-primary").prepare(`SELECT a.account_id
-        FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
-        JOIN application_identity i ON i.id=1 AND i.community_id=? AND i.community_origin=?
-        JOIN native_application_original o ON o.singleton=1 AND o.original_digest=?
-        WHERE a.account_id=? AND a.author_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?`)
-        .bind(communityId,origin,digest,accountId,authorId,wallet).first();
-      insist(row,"owner_account_fence_changed",403);
-    }};
+    return {...activated,CATALOG_ACCOUNT_FENCE};
   }
   await nativeApplicationOriginal(env);return env;
 }
