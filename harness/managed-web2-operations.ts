@@ -123,7 +123,8 @@ export interface ManagedWeb2DeploymentReadback {
       readonly className: string;
       readonly storage: string;
       readonly namespaceId: string;
-      readonly migrationTag: string;
+      /** Absent when Cloudflare reports none, as for declarative exports. */
+      readonly migrationTag?: string;
     };
     readonly name: string;
     readonly versionId: string;
@@ -376,7 +377,7 @@ export function verifyManagedWeb2DeploymentReadback(
     const proof = rawReadback.recognitionWorker.mailbox;
     insist(proof && proof.scriptName === recW.name && proof.className === "Mailbox" && proof.storage === "sqlite" &&
       typeof proof.namespaceId === "string" && proof.namespaceId.trim().length > 0 &&
-      typeof proof.migrationTag === "string" && proof.migrationTag.trim().length > 0,
+      (proof.migrationTag === undefined || (typeof proof.migrationTag === "string" && proof.migrationTag.trim().length > 0)),
       "managed_mailbox_readback_required", 409);
   } else insist(recW.mailbox === undefined, "managed_mailbox_binding_changed", 409);
   if (rb.queues !== undefined) {
