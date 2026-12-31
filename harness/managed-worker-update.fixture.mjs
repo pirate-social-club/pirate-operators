@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import * as m from "./managed-worker-update.mjs"
+import { recognitionWorkerVersion } from "../test/fixtures/recognition-worker-version.ts"
 process.umask(0o077)
 
 export const root = mkdtempSync(join(realpathSync(tmpdir()), "worker-update-")), CANARY = "SECRET-CANARY", TOKEN = "offline-token"
@@ -27,6 +28,8 @@ export function pack(label, change = {}) {
   return { dir, code, p, hash: "0x" + m.sha(text) }
 }
 export const OLD = pack("old"), NEW = pack("new")
+/** Packages whose recognition Worker has a Mailbox. `world` then gives it every field of a real answer. */
+export const NAMESPACE = "9".repeat(32), withMailbox = { extra: { recognitionPolicy: { kind: "hns-primary" } } }, MAIL = { old: pack("old", withMailbox), next: pack("new", withMailbox) }
 
 export const reply = (status, x) => ({ status, redirected: false, arrayBuffer: async () => new TextEncoder().encode(typeof x === "string" ? x : JSON.stringify(x)).buffer })
 export function world({ next = NEW, old = OLD, target = {} } = {}) {
@@ -42,6 +45,8 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
       modules: [{ name: role === "publish" ? "worker.mjs" : "recognition.mjs", content_type: "application/javascript+module", content_base64: Buffer.from(old.code(role)).toString("base64") }], bindings } },
       deployments: [{ id: "d-" + n, versions: [{ version_id: v, percentage: 100 }] }], crons: [{ cron: "* * * * *", modified_on: "x" }], subdomain: { enabled: true, previews_enabled: false }, domains: [],
       record: { id: WID[role], name, updated_on: 1, observability: { enabled: true } } }
+    if (role === "recognition" && old.p.recognitionPolicy) { const { env, ...real } = recognitionWorkerVersion(name, NAMESPACE), own = w.workers[name].versions[v]
+      w.workers[name].versions[v] = { ...real, id: v, number: 1, modules: own.modules, bindings: [...real.bindings.filter(b => !bindings.some(x => x.name === b.name)), ...bindings] } }
     w.queues.push({ queue_id: qid, queue_name: name + "-jobs", modified_on: "x", settings: { delivery_paused: false }, producers: [{ type: "worker", script: name }], consumers: [{ type: "worker", script: name, settings: { batch_size: 1, max_concurrency: 1 } }] })
     w.queues.at(-1).full = [{ type: "worker", script_name: name, settings: { batch_size: 1, max_concurrency: 1 } }]
     const d = role === "publish" ? [["0001_managed.sql", "one"], ["0002_admission.sql", "three"], ["0003_rotation.sql", "four"]] : [["0001_recognition.sql", "two"]]
@@ -68,7 +73,11 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
       if (method === "GET" && y.startsWith("versions?")) return paged(Object.values(k.versions).map(({ id, number }) => ({ id, number })))
       if (method === "GET") return k.versions[p.split("/")[5].split("?")[0]]
       assert(readdirSync(w.state).some(f => f.startsWith("intent-")), "intent first")
-      const id = uuid(w.ids++), n = { id, number: w.number++, created_on: "y", source: "api", ...clone(body), bindings: body.bindings.map(b => clone(k.versions[b.version_id].bindings.find(o => o.name === b.name))) }
+      // As documented: a Worker with declared Durable Objects has to declare them in every version, and the answer then reports what that changed.
+      const hosts = body.bindings.some(b => clone(k.versions[b.version_id].bindings.find(o => o.name === b.name)).type === "durable_object_namespace")
+      if (hosts !== Boolean(body.exports)) throw Object.assign(Error("exports"), { status: 400 })
+      const id = uuid(w.ids++), n = { id, number: w.number++, created_on: "y", source: "api", ...clone(body), bindings: body.bindings.map(b => clone(k.versions[b.version_id].bindings.find(o => o.name === b.name))),
+        ...(hosts ? { exports_reconciliation: Object.fromEntries(["created", "updated", "deleted", "renamed", "transferred", "transfer_pending", "removable_entries", "info", "warnings"].map(x => [x, []])) } : {}) }
       w.writes.push("upload " + ROLE[name]); w.hooks.upload?.(n, name); k.versions[id] = n; w.hooks.uploaded?.(name); return { id }
     }
     const k = w.workers[x]

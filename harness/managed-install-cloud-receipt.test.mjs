@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { registerHooks } from "node:module"
 import { join } from "node:path"
 import * as m from "./managed-worker-update.mjs"
-import { A, NEW, OLD, ORIGIN, P, R, TID, TOKEN, WID, clone, pack, root, uuid, world } from "./managed-worker-update.fixture.mjs"
+import { A, MAIL, NAMESPACE, NEW, OLD, ORIGIN, P, R, TID, TOKEN, WID, clone, pack, root, uuid, world } from "./managed-worker-update.fixture.mjs"
 
 const STAND_INS = {
   "../packages/release/managed-publishing-admission.ts": `export const managedDigest = x => x, managedPrivatePracticeTarget = () => null`,
@@ -106,5 +106,10 @@ await t("(d) after a rollback the inspection passes without and with the old rec
 await t("(d) an update after a rollback needs its own receipt", async () => { const { w, use } = await updated(); await w.run("rollback"); await w.plan(); const r = await w.run("update"); await refuses(() => inspect(w, use), "receipt_was_rolled_back"); assert.equal((await inspect(w, { state: w.state, receipt: r.receipt })).publishingWorker.versionId, r.versions.publish) })
 await t("(d) half rolled back is refused", async () => { const { w, use } = await updated(); w.push(P, uuid(1)); await refuses(() => inspect(w, use), "new_version_unexpected"); await refuses(() => inspect(w)) })
 await t("half of the receipt settings is refused", async () => { const { w, use } = await updated(); await refuses(() => inspect(w, { state: use.state, receipt: "" }), undefined, "install_worker_update_invalid") })
+await t("a recognition Worker with a Mailbox passes before, after and without its update, and another namespace does not", async () => {
+  const p = { ...loaded, packageDir: MAIL.old.dir, profileHash: MAIL.old.hash, profile: { ...loaded.profile, ...MAIL.old.p } }, mail = globalThis.installedStack.workers[1]; mail.mailboxNamespaceId = NAMESPACE
+  try { const { w, use, versions } = await updated(MAIL); await refuses(() => inspect(w, undefined, { package: p })); const r = await inspect(w, use, { package: p }); assert.equal(r.recognitionWorker.versionId, versions.recognition); assert.deepEqual(r.recognitionWorker.mailbox, { scriptName: R, className: "Mailbox", storage: "sqlite", namespaceId: NAMESPACE })
+    const b = w.versionOf(R).bindings.find(x => x.type === "durable_object_namespace"); b.namespace_id = "8".repeat(32); await refuses(() => inspect(w, use, { package: p }), "new_version_changes_more_than_the_script"); b.namespace_id = NAMESPACE
+    await w.run("rollback"); assert.equal((await inspect(w, undefined, { package: p })).recognitionWorker.versionId, uuid(2)) } finally { delete mail.mailboxNamespaceId } })
 rmSync(root, { recursive: true, force: true })
 console.log(`${passed} passed, ${failed} failed`); process.exitCode = failed ? 1 : 0

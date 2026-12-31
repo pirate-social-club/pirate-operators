@@ -290,6 +290,7 @@ const NEXT: Record<string, string> = {
   workers_have_unknown_code: "Nothing was changed. The Workers run code that no package in this folder has. Ask for help before you change them.",
   release_changes_migrations: "Nothing was changed. This release changes a database of the Workers, and this command never does that. Ask for help.",
   release_changes_the_resource_program: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",
+  release_changes_the_mailbox: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",
   release_changes_configuration: "Nothing was changed. This release reads the settings of the Workers differently. Ask for help.",
   publishing_does_not_answer: "Both Workers have the code of this release, but the publishing Worker does not answer the site. It did not before this update either, or an earlier run has already seen it work. Look at the site’s Status page, and repeat the command when it is well.",
   new_workers_do_not_answer: "The old code is back and serves. Ask for help before you repeat.",
