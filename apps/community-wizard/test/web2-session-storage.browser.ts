@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { goLive, openSettings, settingsRow } from "./web2-live.ts";
+import { routeFirst } from "./route-first.ts";
 
 const savedToken = "filebase_fixture_saved_secret";
 const replacementToken = "filebase_fixture_replacement_secret";
@@ -149,7 +150,8 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       // The owner can leave while it runs, so the message waits on that page.
       let answer!: () => void;
       const left = new Promise<void>((resolve) => (answer = resolve));
-      await page.route(
+      await routeFirst(
+        page,
         "**/api/web2/storage-check",
         async (route) => {
           await left;
@@ -162,7 +164,6 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
             }),
           });
         },
-        { times: 1 },
       );
       await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
       await button("Back").click();
@@ -184,7 +185,8 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       await expect(storageSection).toContainText("Filebase refused the key.");
 
       // The next check fails as a request: the key is still known to be refused.
-      await page.route(
+      await routeFirst(
+        page,
         "**/api/web2/storage-check",
         (route) =>
           route.fulfill({
@@ -195,7 +197,6 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
               code: "media_storage_unavailable",
             }),
           }),
-        { times: 1 },
       );
       await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
       await expect(storageSection).toContainText("Filebase check failed temporarily.");

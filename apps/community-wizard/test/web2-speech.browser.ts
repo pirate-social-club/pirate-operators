@@ -4,6 +4,7 @@ import { web2RequestTimeoutMs } from "../../../packages/community-setup/web2-req
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fixtures/elevenlabs.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
+import { routeFirst } from "./route-first.ts";
 
 // Required community ElevenLabs speech key step (pirate-web2-wizard-speech-key-required-20261207):
 // setup requires a verified active speech credential after Filebase storage and the address
@@ -139,7 +140,8 @@ test("setup requires a verified community speech key, recovers a lost reply acro
     f.elevenlabs.accepted.add("sk_fixture_speech_alpha");
     const probesBeforeSave = f.elevenlabs.calls.length;
     let interceptedSaveReply = false;
-    await page.route(
+    await routeFirst(
+      page,
       "**/api/web2/speech-save",
       async (route) => {
         const fetched = route.fetch();
@@ -148,7 +150,6 @@ test("setup requires a verified community speech key, recovers a lost reply acro
         interceptedSaveReply = true;
         await route.abort("failed");
       },
-      { times: 1 },
     );
     await key.fill("sk_fixture_speech_alpha");
     await page.getByRole("button", { name: "Save", exact: true }).click();

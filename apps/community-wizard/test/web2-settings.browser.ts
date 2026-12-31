@@ -11,6 +11,7 @@ import { createWizardServer } from "../server/http.ts";
 import type { Web2WizardView } from "../server/web2-setup.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { liveView, openSettings, settingsRow } from "./web2-live.ts";
+import { routeFirst } from "./route-first.ts";
 
 const GB = 1024 ** 3;
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
@@ -377,7 +378,7 @@ test("a failed Telegram disconnect on one bot never shows Try again after anothe
     await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
 
     // Pre-server drop on disconnecting generation 1 sets disconnectFailed for generation 1 only.
-    await page.route("**/api/web2/telegram-disconnect", (route) => route.abort("failed"), { times: 1 });
+    await routeFirst(page, "**/api/web2/telegram-disconnect", (route) => route.abort("failed"));
     await button(page, "Disconnect").click();
     await expect(page.getByText("Couldn’t disconnect harborlightsbot.", { exact: true })).toBeVisible();
     await expect(button(page, "Try again")).toBeVisible();
