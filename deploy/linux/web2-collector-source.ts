@@ -223,7 +223,7 @@ export function installedCollectorSource(
         if (revocation.current() === lost) revocation.revoke("collector_evidence_refused");
       }
       // Another process cannot revoke first. This finds its change soon after.
-      let rounds = 0, busy = false;
+      let rounds = 0, reads = 0, busy = false;
       const watch = setInterval(async () => {
         if (busy) return;
         busy = true;
@@ -243,7 +243,6 @@ export function installedCollectorSource(
       if (lost.aborted || signal.aborted) clearInterval(watch);
       await check();
       current();
-      reported = undefined;
       const { bootId, digest } = loaded, { managed } = second;
       return {
         target: policy.target, readbackKeyFile: policy.graph.readbackKeyFile,
@@ -256,6 +255,9 @@ export function installedCollectorSource(
             stop.throwIfAborted();
             lost.throwIfAborted();
             const now = await check().catch(error => { refuse(error); throw error; });
+            // The holder's own inspection reads once. A later read belongs to an
+            // open exchange, and only then is the last reason out of date.
+            if (++reads > 1) reported = undefined;
             const { files, managed: { registration, slots }, pins } = now;
             return { lost, bootId, running, primary: true, retired: true, holds: [], storagePins: pins,
               admission: files.admission, activation: files.activation, applied: files.applied,

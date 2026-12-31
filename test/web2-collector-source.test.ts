@@ -108,9 +108,9 @@ test("each missing or changed fact keeps collection closed until it is put back"
   };
   const said: Record<string, string> = {};
   for (const [name, change] of Object.entries(closed)) {
-    const before = site.reasons.length, back = await change(site, app);
+    const back = await change(site, app);
     const result = await collector.run().catch((error: Error) => "refused: " + error.message);
-    said[name] = site.reasons.length > before ? site.reasons.at(-1)! : result;
+    said[name] = result === "disabled" ? site.reasons.at(-1)! : result;
     assert(result === "disabled" || result.startsWith("refused"), name + ": " + result);
     assert.equal(app.sessions, 0, name);
     await back();

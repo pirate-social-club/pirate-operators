@@ -149,7 +149,9 @@ export async function collectorHost(t: TestContext) {
     "admission/web2-publishing-activation.json": activationText,
     "admission/web2-private-practice-activation.json": practiceText,
     "plans/web2-publishing-activation-applied.json": { schema: "pirate.web2-publishing-activation-applied/1", planId: plan.planId,
-      planDigest, activationDigest: canonicalDigest(activation.body), containers: [container] },
+      planDigest, activationDigest: canonicalDigest(activation.body),
+      // Practice was applied by a later start of the same container.
+      containers: [{ ...container, startedAt: new Date(now - 120_000).toISOString() }] },
     "plans/web2-private-practice-activation-applied.json": { schema: "pirate.web2-private-practice-activation-applied/1",
       planId: plan.planId, planDigest, activationDigest: canonicalDigest(practice.body), containers: [container],
       configurationRevision: 2, activationTransactionHash: practice.body.activationTransactionHash,
