@@ -1587,7 +1587,7 @@ In `selection`, `trust` is the host issuer’s `keyId` and `spki`, and `hostPoli
 
 ### Approve a primary Handshake site
 
-Only for a site whose own address is a Handshake name. Its registrar must name this one site before registration opens, and again before each later recheck. Do this after approval 1 and before `plan` of the opening. It uses none of the 15 minutes.
+Only for a site whose own address is a Handshake name. Its registrar must name this one site before registration opens, and again before each later recheck. Do this after approval 1 and before `plan` of the opening. It uses none of the 15 minutes. Use the tools of the release that you install, because [the handoff program](BARE-SERVER-GUIDE.md#a-handshake-main-address-needs-the-handoff-program) that such a site needs refuses a registrar from other tools.
 
 `SITE_REQUEST` is a private JSON file, mode `0600`, with `deployment` and `target` as in the registration request, `journal` as a new empty directory with mode `0700`, and `site` with these fields.
 
