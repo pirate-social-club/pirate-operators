@@ -4,24 +4,20 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer as createUnixServer, request as unixRequest } from "node:http";
-import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { keccak256, stringToHex } from "viem";
-import type { NativeGraph } from "../../deploy/linux/full-native-config.ts";
 import { canonicalDigest, verifyRecord } from "../../deploy/linux/installed-records.ts";
-import type { FullRelease } from "../../deploy/linux/installed-release.ts";
-import { publicIngressFrom } from "../../deploy/linux/public-ingress.ts";
 import { readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../../deploy/linux/web2-private-practice-release.ts";
 import { authenticateWeb2InstallationAuthorization, type Web2HostAdmission, type Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
-import { applyWeb2PolicyFeatures, web2TargetDigest, type Web2RuntimeBindingInputs, type Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
+import type { Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
 import { installedCollection } from "../../deploy/linux/web2-service.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import { bytes32, canonical } from "../../packages/community/common.ts";
@@ -32,91 +28,28 @@ import { web2PublishingActivationBodyFor } from "../../packages/community/web2-p
 import { collectorPost, collectorUrl, verifyCollectorProof } from "../../packages/recognition/collector-channel.ts";
 import { privateCollectorRequest, siteStart, startupCollector } from "../../services/linux-collector-binding.ts";
 import { linuxCollectorPeer } from "../../services/linux-collector-peer.ts";
-import { collectorLoaded, type LinuxCommunityEnv } from "../../services/linux-community.ts";
+import type { LinuxCommunityEnv } from "../../services/linux-community.ts";
 import { siteCollectorSelection } from "../../services/linux-recognition-confirmation.ts";
-import { registrationIngress } from "./origin-signer.ts";
-import { sharedLeaf } from "./shared-ingress.ts";
+import { collectorPlace } from "./web2-collector-place.ts";
 import { h } from "./web2-directory.ts";
 import { web2Publisher } from "./web2-first-song-chain.ts";
 import { renewalInstallation } from "./web2-renewal-installation.ts";
 import { renewalPractice } from "./web2-renewal-practice.ts";
 
-const gateway = (await import(new URL("../../deploy/linux/full-gateway.worker.mjs", import.meta.url).href)).default;
-
 export async function collectorHost(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "collector-host-")));
   const cleanup: Array<() => unknown> = [() => rm(root, { recursive: true, force: true })];
   t.after(async () => { for (const step of cleanup) await step(); });
-  const at = (...path: string[]) => join(root, ...path);
-  for (const path of ["control", "inputs", "plans", "plans/wizard", "admission", "maintenance", "run"])
-    await mkdir(at(path), { mode: 0o700 });
-
   const site = await renewalInstallation(true, 3600), { draft, authority, f: { host, service, scope } } = site;
-  const { deployment, configuration, origin } = draft, { trust } = host, hostname = new URL(origin).hostname;
-  const installationId = scope.hostInstallationId, durableScope = "2".repeat(64), hostFingerprint = "1".repeat(64);
-  const readbackKey = randomBytes(32).toString("hex"), now = Date.now();
-  const save = (path: string, value: unknown) => writeFile(at(path),
-    typeof value === "string" ? value : canonical(value) + "\n", { mode: 0o600 });
-  await save("inputs/readback.key", readbackKey);
-
-  // The application's readback goes through the shipped gateway.
-  const leaf = await sharedLeaf(root, "DNS:" + hostname, hostname), ca = await readFile(leaf.tlsCertFile);
+  const { deployment, configuration, origin } = draft, { trust } = host;
+  const installationId = scope.hostInstallationId, durableScope = "2".repeat(64), now = Date.now();
   let answering: { env: LinuxCommunityEnv; bootId: string } | undefined;
-  const readbacks: string[] = [];
-  const server = createServer({ cert: ca, key: await readFile(leaf.tlsKeyFile) }, (req, res) => {
-    const headers = new Headers();
-    for (let i = 0; i < req.rawHeaders.length; i += 2) headers.append(req.rawHeaders[i]!, req.rawHeaders[i + 1]!);
-    readbacks.push(req.url!);
-    void (async () => {
-      const reply: Response = await gateway.fetch(new Request(origin + req.url, { headers }), { READBACK_KEY: readbackKey,
-        STARTUP: { fetch: async (url: string) => url.endsWith("/loaded")
-          ? collectorLoaded.fetch(new Request(url), answering!.env)
-          : Response.json({ initialized: true, bootId: answering!.bootId }) } });
-      const body = Buffer.from(await reply.arrayBuffer());
-      res.writeHead(reply.status, Object.fromEntries(reply.headers)).end(body);
-    })().catch(() => res.destroy());
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  cleanup.unshift(() => { server.close(); server.closeAllConnections(); });
-  const { port } = server.address() as { port: number };
-
-  const primary = registrationIngress(origin, true);
-  const ingress = publicIngressFrom({ ...primary, upstream: "https://127.0.0.1:" + port, upstreamServerName: hostname,
-    upstreamCaFile: leaf.tlsCertFile, upstreamCaSha256: leaf.tlsCertSha256,
-    tls: { ...primary.tls, placement: { ipv4: "192.0.2.1", ipv6: null, hostFingerprint } } });
-  const graph: Omit<NativeGraph, "directoryRuntimeBinding"> = {
-    installationId, durableScope, releaseRoot: "/release", schemaPath: "/release/workerd.capnp",
-    stateRoots: { configuration: "/plans", database: "/db", objects: "/objects", jobs: "/jobs",
-      scheduler: "/scheduler", readiness: "/ready" }, socket: at("run/control.sock"),
-    applicationBindings: [{ name: "RECOGNITION_PROFILE_JSON", text: canonical(configuration.policies.recognition) },
-      { name: "WEB2_PUBLISHING_ACTIVATION_JSON", file: at("admission/web2-publishing-activation.json") }],
-    actors: [], secretBindings: [], requiredRoles: ["application"], queueConfiguration: { scope: durableScope },
-    maintenanceConfiguration: { scope: durableScope }, allowedOrigins: [origin],
-    listenAddress: "127.0.0.1:" + port, tls: { keyFile: leaf.tlsKeyFile, certificateFile: leaf.tlsCertFile },
-    migrationPlanFile: "/release/migration-plan.json", probePlanFile: at("inputs/probe-plan.json"),
-    readbackKeyFile: at("inputs/readback.key"),
-  };
-  const inputs = at("inputs"), user = process.getuid!() + ":" + process.getgid!();
-  const target: Web2RuntimeBindingPolicy["target"] = {
-    installationId, daemonId: "fixture", docker: "/fixture/docker", dockerSha256: "b".repeat(64),
-    socket: "/fixture/socket", dockerConfig: "/fixture/client", stateRoot: root, maintenanceDirectory: at("maintenance"),
-    resourceDirectory: "/fixture/resources", outputDirectory: "/fixture/output", cwd: "/fixture", environment: {},
-    hostWriters: [], allowedReadOnlyRoots: [inputs], allowedWritableRoots: [],
-    containers: [{ key: "application", name: "fixture", imageId: "fixture", configurationDigest: "c".repeat(64), ingress: true,
-      user, argv: [], roles: ["application"], network: "fixture",
-      mounts: [{ source: inputs, target: inputs, readOnly: true }],
-      ports: [{ ip: "127.0.0.1", host: port, container: 8443 }] }],
-  };
-  const template = renewalPractice(draft, root, false), currentAdmissionFile = at("admission/web2-host-admission.json");
-  const artifactDigest = h("4"), sourceDigest = h("5");
-  const policy = host.sign<Web2RuntimeBindingPolicy>({ schema: "pirate.web2-runtime-binding-policy/1", generation: 1, installationId,
-    origin, hostFingerprint, ingress, graph, target, nativeRuntimeDirectory: at("run"), currentAdmissionFile,
-    bindingDirectory: at("plans"), bootstrapArtifactDigest: artifactDigest, bootstrapSourceDigest: sourceDigest,
-    issuedAt: now - 1000, expiresAt: now + 3600_000, privatePracticeTemplate: template, preassignedCommunityKey: configuration.communityKey });
-  const targetDigest = web2TargetDigest(target, ingress, at("run"));
-  const release = host.sign({ schema: "pirate.complete-linux-web2-release/1", root: graph.releaseRoot, artifactDigest, sourceDigest,
-    graph: applyWeb2PolicyFeatures({ ...graph, directoryRuntimeBinding: canonical(deployment) }, policy.body, draft) } as FullRelease);
+  const place = await collectorPlace(root, { origin, installationId, durableScope, answering: () => answering! });
+  cleanup.unshift(place.close);
+  const { at, save, hostFingerprint, targetDigest, readbacks, currentAdmissionFile } = place;
+  const template = renewalPractice(draft, root, false), artifactDigest = h("4"), sourceDigest = h("5");
+  const installed = place.release(host, draft, { template, artifactDigest, sourceDigest,
+    deployment: canonical(deployment), recognition: canonical(configuration.policies.recognition) }), { policy, release } = installed;
   const applicationRelease = host.sign(web2ApplicationReleaseBody(release.body));
   // The plan is signed before the registration, as the Wizard does it.
   const plan: Web2InstallPlan = { schema: "pirate.linux-web2-install-plan/1", generation: 1, installationId, durableScope,
@@ -145,8 +78,7 @@ export async function collectorHost(t: TestContext) {
   const activationText = canonical(activation) + "\n", practiceText = canonical(practice) + "\n";
   const files: Record<string, unknown> = {
     "plans/web2-original.json": record,
-    "plans/web2-launch.json": { schema: "pirate.linux-web2-launch/1", trust, minimumGeneration: 1, release, applicationRelease,
-      currentAdmissionFile, privateRuntimeDirectory: at("run"), maintenanceDirectory: at("maintenance") },
+    "plans/web2-launch.json": installed.launch(applicationRelease),
     "plans/web2-start-intent.json": { planId: plan.planId, planDigest, targetDigest, installationId },
     "admission/web2-host-admission.json": host.sign(admission),
     "admission/web2-publishing-activation.json": activationText,

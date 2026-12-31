@@ -13,6 +13,7 @@ import { ownerReleaseKey } from "../../packages/release/owner-release.ts";
 import {managedAdmissionFixture} from "./managed-admission-gate.ts";
 import { web2OwnerAuthorizationData } from "./web2-first-song-chain.ts";
 import type { OwnerAuthorization } from "../../packages/community/owner-authorization.ts";
+import type { SignedRecord, TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { execFileSync } from "node:child_process";
 // Actual application/managed/catalog handlers, D1/R2 and local V3/Posts RPC.
 // External ACRCloud and IPFS/Filebase are explicit transport simulations.
@@ -105,6 +106,8 @@ type FixtureSong = {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Ui
 interface OfflineCollector {
   targetDigest: string;
   transport(request: Request): Promise<Response>;
+  /** Signs the installation's records in place of a key made here. */
+  host?: { fingerprint: string; trust: TrustAnchor; sign<T>(body: T): SignedRecord<T> };
 }
 
 export async function web2FirstSongFixture(options: { offlineCollector?: OfflineCollector; member?: MemberInstallation; origin?: string; memberOrigins?: string[]; runtime?: Miniflare; localStorage?: boolean; song?: FixtureSong; matchAudio?: boolean; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; discussionUpgrade?: boolean; discussionRenewal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
@@ -534,8 +537,9 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
         ],
       },
     });
+    const host = options.offlineCollector?.host;
     const nativeKeys = generateKeyPairSync("ed25519"),
-      nativeTrust = {
+      nativeTrust = host?.trust ?? {
         keyId: "web2-first-song-native-fixture",
         spki: nativeKeys.publicKey
           .export({ format: "der", type: "spki" })
@@ -545,6 +549,7 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
         format: "der",
         type: "pkcs8",
       });
+    const sign: <T>(body: T) => SignedRecord<T> = host?.sign ?? (body => signRecord(body, nativeTrust, nativePrivateKey));
     const registeredEnrollment = {
       schema: "pirate.linux-web2-enrollment-evidence/1" as const,
       transactionHash: c.original.transactionHash,
@@ -569,7 +574,7 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
         ? { publishingAttachmentDigest: attachment.digest }
         : {}),
       targetDigest: options.offlineCollector?.targetDigest ?? "d".repeat(64),
-      hostFingerprint: "web2-first-song-fixture-host",
+      hostFingerprint: host?.fingerprint ?? "web2-first-song-fixture-host",
       enrollment: renewalEnrollment
         ? {
             schema: "pirate.linux-web2-installation-authorization/1" as const,
@@ -607,8 +612,8 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
       schema: "pirate.web2-native-application-original/1" as const,
       trust: nativeTrust,
       durableScope: installPlan.durableScope,
-      record: signRecord(installPlan, nativeTrust, nativePrivateKey),
-      release: signRecord(applicationRelease, nativeTrust, nativePrivateKey),
+      record: sign(installPlan),
+      release: sign(applicationRelease),
     };
     nativeOriginalJson = nativeCanonical(nativeOriginal);
     if (options.discussionRenewal) {
@@ -624,8 +629,8 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
       const successorBody = web2PublishingActivationBodyFor({
         plan: installPlan, attachment: renewedAttachment, managedProfileHash: hashText("actual Web2 fixture managed"), managedProfileGeneration: 2,
       });
-      const previousActivation = signRecord(previousBody, nativeTrust, nativePrivateKey);
-      const successorActivation = signRecord(successorBody, nativeTrust, nativePrivateKey);
+      const previousActivation = sign(previousBody);
+      const successorActivation = sign(successorBody);
       const foreignKeys = generateKeyPairSync("ed25519");
       const foreignTrust = {
         keyId: nativeTrust.keyId,
@@ -671,7 +676,7 @@ export async function web2FirstSongFixture(options: { offlineCollector?: Offline
         schema: "pirate.web2-native-application-upgrade/1", originalDigest: canonicalDigest(nativeOriginal),
         previousGeneration: 1, previousPlanDigest: canonicalDigest(installPlan),
         previousReleaseSha256: "1".repeat(64), releaseSha256: "2".repeat(64),
-        record: signRecord(next, nativeTrust, nativePrivateKey), release: signRecord(release, nativeTrust, nativePrivateKey),
+        record: sign(next), release: sign(release),
         trust: nativeTrust, durableScope: next.durableScope,
       });
     }
