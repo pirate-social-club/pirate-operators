@@ -21,7 +21,7 @@ The machine also needs `/usr/bin/flock`, `jq`, `curl` and `python3`, and a signe
 
 The archive does not hold `operator-signing-helper-cli.ts`. The operator of a signing site packages, deploys and checks that site from a source checkout, as [its own page](operator-signing-helper-cli.md) describes, and gives you the site's origin and `closureSha256`. The command needs a retained dependency tree in that person's home folder and the `alchemy` program, and the archive has neither.
 
-`managed-install-cli.ts --action prebundle` runs from the archive without a network. It produces the same Worker file as the source that the archive was packed from.
+`managed-install-cli.ts --action prebundle` runs from the archive without a network. It produces the same Worker file as the source that the archive was packed from. For a site with a Handshake main address, use [`--action prebundle-collector`](managed-worker-prebundle.md#release-builder) instead.
 
 [Setup with one start](launch-setup.md) and [the publishing handoff](launch-break.md) run from the same operator folder. They also need the system SSH client and the administrator’s previously verified host key.
 
