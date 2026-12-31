@@ -1007,9 +1007,11 @@ function CommunityPage(props: {
     return olderSongs.next() !== null;
   }
   /** A failure is tried again by the end of the list that asks. */
-  const loadOlderSongs = () =>
-    olderSongs.load().then(read => {
-      if (!read) return false;
+  const loadOlderSongs = () => {
+    const generation = olderSongs.pageGeneration();
+    if (generation === undefined) return Promise.resolve(false);
+    return olderSongs.load().then(read => {
+      if (!read || generation !== olderSongs.pageGeneration()) return false;
       const more = showOlderSongs();
       // Check one unresolved link at the end of a scroll. A success may
       // already have arrived between pages under an older head.
@@ -1019,6 +1021,7 @@ function CommunityPage(props: {
       }
       return more;
     }, () => false);
+  };
   /** How far back the songs on show go. One without a time is an old one. */
   const songsShown = () => {
     const shown = feed(), last = shown?.posts.at(-1);
@@ -1756,11 +1759,12 @@ function CommunityPage(props: {
     }));
     setSongFeed(shown);
     setFeedMisses(0);
-    if (songs && before) {
+    const generation = olderSongs.pageGeneration();
+    if (songs && before && generation !== undefined) {
       const page = olderSongs.refresh();
       const checked = checkRetained(moved ? pendingLink(read) : undefined);
       void page.then(updated => {
-        if (!updated) return;
+        if (!updated || generation !== olderSongs.pageGeneration()) return;
         showOlderSongs();
         if (!checked) checkRetained();
       });

@@ -109,6 +109,9 @@ export function createOlderSongs(
   }
   return {
     stamp, observe, record, has, next,
+    // A terminal page still belongs to a partial head. Only a complete
+    // head or a reset retires even the callbacks of already resolved pages.
+    pageGeneration: () => end ? generation : undefined,
     missingAt(id: string, at: number) {
       const row = rows.get(id);
       return row?.at === at && !row.song;

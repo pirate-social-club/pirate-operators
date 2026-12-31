@@ -795,6 +795,54 @@ test("a partial scroll leaves a pending song beyond its continuation alone", asy
   expect(lookedUpSongs).toEqual([postId(1)]);
 });
 
+test.each(["head", "scroll", "refresh"])("a delayed complete feed keeps a newer link without asking twice (%s)", async source => {
+  pollClock();
+  try {
+    all = source === "head" ? [10, 9, 8] : [10, 9, 8, 7, 6];
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual(all.slice(0, first)));
+    let page: ReturnType<typeof holdNext> | undefined;
+    if (source !== "head") {
+      await soon(() => expect(ends.size).toBeGreaterThan(0));
+      if (source === "refresh") {
+        scroll(true);
+        await soon(() => expect(listed()).toEqual(all));
+      }
+      page = holdNext("/api/public/songs");
+      if (source === "refresh") await poll();
+      else scroll(true);
+      await soon(() => expect(pages).toEqual(source === "refresh" ? [postId(7), postId(7)] : [postId(7)]));
+    }
+    all = [10, 9, 8];
+    revisedSongs.set(10, postId(50));
+    const head = holdNext("/api/feed");
+    await poll();
+    expect(head.polls()).toBe(1);
+    all.unshift(11);
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(shown()).toEqual([11]));
+    expect(lookedUpSongs).toEqual([postId(11)]);
+
+    // Deliver the terminal page first in the same turn so the complete
+    // feed can overtake its continuation. The direct read has finished.
+    page?.release();
+    head.release();
+    await quiet();
+    expect(shown()).toEqual([11]);
+    location.hash = "#/community";
+    await soon(() => expect(songTitle(10)?.textContent).toContain("Revised"));
+    expect(listed()).toEqual([10, 9, 8, 11]);
+    expect(lookedUpSongs).toEqual([postId(11)]);
+
+    all.unshift(12);
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(lookedUpSongs).toEqual([postId(11), postId(8)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("a complete feed without a cursor supersedes an unplaced lookup", async () => {
   pollClock();
   try {
