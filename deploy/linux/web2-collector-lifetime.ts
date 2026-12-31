@@ -152,7 +152,8 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       response.on("data", (chunk: Buffer) => {
         text += chunk.toString("latin1");
         const { reason, rest } = readCollectorEnded(text);
-        if (reason && !expected) {
+        // Also beside a stop from here that crossed it. `stop` asks only once.
+        if (reason) {
           early = reason;
           stop();
         }

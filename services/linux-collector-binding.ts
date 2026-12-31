@@ -1,5 +1,5 @@
 import { collectorVerifier } from "./linux-collector-authority.ts";
-import { CollectorUnproven, linuxCollectorPeer } from "./linux-collector-peer.ts";
+import { CollectorEndedItself, CollectorUnproven, linuxCollectorPeer } from "./linux-collector-peer.ts";
 import { collectorNotConnected, collectorReplyLimit, readCollectorEnded, siteStart, type SiteVerifier } from "./linux-collector-start.ts";
 export { siteStart, type SitePins, type SiteVerifier } from "./linux-collector-start.ts";
 
@@ -100,7 +100,7 @@ export function startupCollector() {
           throw new CollectorUnproven("collector_binding_unconfirmed", { cause: error });
         }
         // Confirmed, so the service may hear why.
-        if (reason) throw Error(reason);
+        if (reason) throw new CollectorEndedItself(reason);
       }) };
     }), wait);
   };

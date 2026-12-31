@@ -30,6 +30,10 @@ function endReason(error: unknown) {
 }
 /** Work went on elsewhere and its end was not confirmed. No receipt may follow. */
 export class CollectorUnproven extends Error {}
+/** The work ended by itself, before anybody stopped it. A stop can cross this
+ * end: a refusal drops the other calls, and the service answers a dropped call
+ * with a stop. The reason is still the true one, so it is reported all the same. */
+export class CollectorEndedItself extends Error {}
 const stopLine = /^\{"action":"stop","stopId":"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"\}\n$/;
 
 // Two short, exact ASCII records. Fence on the first byte after start,
@@ -129,6 +133,9 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     check();
     await grant.run({ signal, check, enter });
     if (!signal.aborted) throw Error("collector_ended");
+  } catch (error) {
+    if (signal.aborted || error instanceof CollectorUnproven) throw error;
+    throw new CollectorEndedItself(endReason(error));
   } finally {
     revoke();
     clearTimeout(timer);
@@ -191,12 +198,14 @@ export function linuxCollectorPeer(site = false) {
           if (site) {
             // An ordinary refusal ends the work. What counts is that supervise
             // returns only once every entered call has settled.
+            let itself = false;
             const reason = await work.then(() => "collector_ended", error => {
               if (error instanceof CollectorUnproven) throw error;
+              itself = error instanceof CollectorEndedItself;
               lease.abort();
               return endReason(error);
             });
-            if (!wire.stopping && !wire.dropped) output!.enqueue(new TextEncoder().encode(collectorEnded(reason)));
+            if ((itself || !wire.stopping) && !wire.dropped) output!.enqueue(new TextEncoder().encode(collectorEnded(reason)));
           } else await work;
         }
         const stopId = await stopped;
