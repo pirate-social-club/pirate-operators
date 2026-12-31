@@ -204,6 +204,9 @@ export async function collectorHost(t: TestContext) {
               await session.enter(async () => { state.entries++; });
               await new Promise(resolve => setTimeout(resolve, 20));
             }
+          } catch (error) {
+            // The product's poll loop also ends quietly once it was revoked.
+            if (!session.signal.aborted) throw error;
           } finally { state.open = false; }
         } };
       }, wait);
