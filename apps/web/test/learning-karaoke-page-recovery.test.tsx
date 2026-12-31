@@ -251,6 +251,19 @@ test("a Resume accepted on a later try sings on, with the song playing", async (
   expect(capture.started).toHaveBeenCalledTimes(2);
   expect(service.ticket).not.toHaveBeenCalled();
 }, 20_000);
+test("a microphone refused on a later try of Resume is what the page says", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue(left);
+  const { host, capture } = mount(service, "idle");
+  capture.refuse(1);
+  await start(host, "Resume");
+  await vi.waitFor(() => expect(host.textContent).toContain("Checking your last take…"));
+  capture.started.mockReturnValue("refused");
+  await vi.waitFor(() => expect(host.textContent).not.toContain("Checking your last take…"), { timeout: 12_000 });
+  expect(host.textContent).toContain("Microphone is off. Allow it, then try again.");
+  expect(host.textContent).not.toContain("That didn’t work. Try again.");
+  expect(service.ticket).not.toHaveBeenCalled();
+}, 20_000);
 test("a refused take that leaves nothing goes back to Start and buys nothing", async () => {
   const service = port();
   vi.mocked(service.attempt)

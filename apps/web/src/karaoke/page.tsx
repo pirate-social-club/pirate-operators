@@ -606,32 +606,38 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setNotice(message);
     capture.controls.abort("karaoke_scoring_unavailable");
   }
+  const captureFailure = () => {
+    if (!isCurrentOwner()) return null;
+    const state = capture.state();
+    if (
+      state?.status !== "error" ||
+      state.error?.code === "karaoke_scoring_unavailable"
+    )
+      return null;
+    const microphone = state.micError?.code === "permission_denied"
+      ? "Microphone is off. Allow it, then try again."
+      : state.micError?.code === "no_device"
+        ? "No microphone found"
+        : state.micError?.code === "unsupported_browser"
+          ? unsupportedBrowserMessage()
+          : state.micError
+            ? "Couldn’t use the microphone. Try again."
+            : null;
+    return {
+      microphone: microphone !== null,
+      text: microphone ??
+        (state.error?.code === "karaoke_audio_closed"
+          ? "Playback stopped"
+          : "That didn’t work. Try again."),
+    };
+  };
+  type CaptureFailure = NonNullable<ReturnType<typeof captureFailure>>;
+  function sayFailure(message: CaptureFailure) {
+    if (message.microphone && !sung) setMicrophoneError(message.text);
+    else setNotice(message.text);
+  }
   createEffect(
-    () => {
-      if (!isCurrentOwner()) return null;
-      const state = capture.state();
-      if (
-        state?.status !== "error" ||
-        state.error?.code === "karaoke_scoring_unavailable"
-      )
-        return null;
-      const microphone = state.micError?.code === "permission_denied"
-        ? "Microphone is off. Allow it, then try again."
-        : state.micError?.code === "no_device"
-          ? "No microphone found"
-          : state.micError?.code === "unsupported_browser"
-            ? unsupportedBrowserMessage()
-            : state.micError
-              ? "Couldn’t use the microphone. Try again."
-              : null;
-      return {
-        microphone: microphone !== null,
-        text: microphone ??
-          (state.error?.code === "karaoke_audio_closed"
-            ? "Playback stopped"
-            : "That didn’t work. Try again."),
-      };
-    },
+    captureFailure,
     (message) => {
       if (!message || retrying()) return;
       const ticketId = untrack(refusedTake);
@@ -640,8 +646,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         return;
       }
       setStarting(false);
-      if (message.microphone && !sung) setMicrophoneError(message.text);
-      else setNotice(message.text);
+      sayFailure(message);
     },
   );
   createEffect(
@@ -679,7 +684,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         await openCapture(ticketId, 0);
         await until(() => !mine() || ["active", "error"].includes(capture.state()?.status ?? ""));
         if (!mine() || capture.state()?.status === "active") return;
-        if (capture.state()?.micError) break;
+        const refused = captureFailure();
+        if (refused?.microphone) return sayFailure(refused);
       }
       setNotice("That didn’t work. Try again.");
     } catch (failure) {
