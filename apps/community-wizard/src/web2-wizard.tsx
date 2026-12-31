@@ -903,17 +903,19 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   createEffect(
     () => ({
       screen: view()?.primaryRecheck?.challenge ? "wallet" : activeScreen(),
+      // Only Connect wallet and the approval of a moved server wait for this check.
+      needed: !continuation() || Boolean(view()?.primaryRecheck?.challenge),
       publisher: Boolean(view()?.serverPublisher),
       signingOrigin: view()?.signingOrigin ?? null,
     }),
-    ({ screen: currentScreen, publisher, signingOrigin }) => {
+    ({ screen: currentScreen, needed, publisher, signingOrigin }) => {
       if (currentScreen !== "wallet") {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
         setSigningPreflight("idle");
         return;
       }
-      if (!publisher && !view()?.primaryRecheck?.challenge) return;
+      if (!needed || (!publisher && !view()?.primaryRecheck?.challenge)) return;
       if (!signingOrigin) {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
