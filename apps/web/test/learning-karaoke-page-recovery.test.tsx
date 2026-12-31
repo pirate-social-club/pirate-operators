@@ -251,6 +251,19 @@ test("a Resume accepted on a later try sings on, with the song playing", async (
   expect(capture.started).toHaveBeenCalledTimes(2);
   expect(service.ticket).not.toHaveBeenCalled();
 }, 20_000);
+test("a microphone refused on a later try of Resume is what the page says", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue(left);
+  const { host, capture } = mount(service, "idle");
+  capture.refuse(1);
+  await start(host, "Resume");
+  await vi.waitFor(() => expect(host.textContent).toContain("Checking your last take…"));
+  capture.started.mockReturnValue("refused");
+  await vi.waitFor(() => expect(host.textContent).not.toContain("Checking your last take…"), { timeout: 12_000 });
+  expect(host.textContent).toContain("Microphone is off. Allow it, then try again.");
+  expect(host.textContent).not.toContain("That didn’t work. Try again.");
+  expect(service.ticket).not.toHaveBeenCalled();
+}, 20_000);
 test("a refused take that leaves nothing goes back to Start and buys nothing", async () => {
   const service = port();
   vi.mocked(service.attempt)
@@ -466,6 +479,46 @@ test("a missing result can be checked again without another ticket or capture", 
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(service.ticket).not.toHaveBeenCalled();
   expect(capture.started).toHaveBeenCalledOnce();
+});
+
+test("Check again says that it checks, and asks once however often it is pressed", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue(opened);
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  vi.useFakeTimers();
+  host.querySelector("audio")!.dispatchEvent(new Event("ended"));
+  await vi.advanceTimersByTimeAsync(90_000);
+  const answers: Array<(view: KaraokeAttemptView | Error) => void> = [];
+  vi.mocked(service.attempt).mockImplementation(() => new Promise((resolve, reject) => {
+    answers.push((view) => view instanceof Error ? reject(view) : resolve(view));
+  }));
+  // Both presses of a double tap reach the button before the page is drawn again.
+  const press = async () => {
+    const check = buttonNamed(host, "Check again")!;
+    check.click();
+    check.click();
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await press();
+  expect(answers).toHaveLength(1);
+  expect(host.textContent).toContain("Checking your result…");
+  answers[0]!(new Error("offline"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t load your result");
+  await press();
+  expect(answers).toHaveLength(2);
+  answers[1]!(finishedWith({ state: "pending" }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.textContent).toContain("Great work!");
+  // The same for a result on screen that is not published yet.
+  await press();
+  expect(answers).toHaveLength(3);
+  expect(host.textContent).toContain("Great work!");
+  answers[2]!(finishedWith({ state: "published" }));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.textContent).toContain("Your result is published.");
 });
 
 // Audit finding 15. The page handed the lyric stage an uncached expression,
