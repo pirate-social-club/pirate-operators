@@ -79,8 +79,8 @@ function launchedWith(ports: CollectorEvidencePorts, files: CollectorInstallatio
   const { policy, trust, bootstrap } = ports, { launch } = files;
   const plan = verifyRecord(files.record, trust), release = verifyRecord(launch.release, trust);
   // The same checks as the launcher's own, which read this file at the start.
-  assert.deepEqual(Object.keys(launch).sort(), ["applicationRelease", "currentAdmissionFile", "maintenanceDirectory",
-    "minimumGeneration", "privateRuntimeDirectory", "release", "schema", "trust"], "collector_launch_changed");
+  assert(Object.keys(launch).sort().join() === ["applicationRelease", "currentAdmissionFile", "maintenanceDirectory",
+    "minimumGeneration", "privateRuntimeDirectory", "release", "schema", "trust"].join(), "collector_launch_changed");
   assert(launch.schema === "pirate.linux-web2-launch/1" && release.schema === "pirate.complete-linux-web2-release/1" &&
     launch.maintenanceDirectory === policy.target.maintenanceDirectory &&
     launch.minimumGeneration === 1 && launch.currentAdmissionFile === policy.currentAdmissionFile &&
