@@ -3703,6 +3703,7 @@ test("primary Handshake service recovers its listener after registration", { tim
   assert(offline.probes > 0 && primary.clientReads.length === 0);
   const [original] = await processes();
   assert(original);
+  await assert.rejects(service.collector.read(), { message: "member_gate_closed" });
   offline.register();
   primary.unavailable = true;
   await acceptPrimaryApproval(ingress, ids, issue({ schema: "pirate.hns-primary-approval/1", origin, ...ids,
@@ -3783,5 +3784,25 @@ test("primary Handshake service recovers its listener after registration", { tim
   primary.unavailable = false;
   assert.equal((await service.activatePublishing!(h.selection, digest)).state, "running");
   assert.deepEqual(await processes(), children);
+  assert.equal((await h.docker.readState()).startCount, 1);
+  // The collector's source reads this same installation and changes nothing.
+  await assert.rejects(service.collector.read(), { message: "practice_not_activated" });
+  const practice = ["web2-private-practice-activation.json", "web2-private-practice-activation-applied.json"];
+  await writeFile(join(dirname(h.admissionFile), practice[0]!), "{}\n", { mode: 0o600 });
+  await writeFile(join(h.planDir, practice[1]!), "{}\n", { mode: 0o600 });
+  const reading = await service.collector.read();
+  assert.equal(reading.record.body.planId, h.selection.planId);
+  assert.deepEqual(reading.practice, { text: "{}\n", applied: "{}\n" });
+  const later = spawn("sleep", ["300"], { stdio: "ignore" });
+  t.after(() => { later.kill(); });
+  await once(later, "spawn");
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: later.pid! });
+  const state = await h.docker.readState(), seen = await service.collector.inspect(t.signal);
+  assert.deepEqual(seen.running, [{ key: "application", id: state.containerId, startedAt: state.startedAt }]);
+  assert.equal(seen.alive(), true);
+  const gone = once(later, "exit");
+  later.kill();
+  await gone;
+  assert.equal(seen.alive(), false);
   assert.equal((await h.docker.readState()).startCount, 1);
 });
