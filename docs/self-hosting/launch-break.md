@@ -2,21 +2,33 @@
 
 This is a rehearsal path for the [bare server guide](../BARE-SERVER-GUIDE.md). The guide's restrictions on service keys and recognition signing still apply. The program has no authority to approve for an owner. The operator must already have authority for the existing issuer commands. Never widen a login to get past a refusal.
 
-[Setup with one start](launch-setup.md) runs this handoff and the opening of registration before it. Use this page alone only when registration was opened by hand.
+[Setup with one start](launch-setup.md) runs this handoff and the opening of registration before it. Use this page alone only when registration was opened by hand. A site with a Handshake main address is always installed this way, because the manual commands of step 9 have no field for its signed posting source. Before approval 1, follow [the guide](../BARE-SERVER-GUIDE.md#a-handshake-main-address-needs-the-handoff-program).
 
 ## Before you start
 
-Use the operator tools of the release you install, unpacked and checked as in step 1 of the guide. The release must contain `harness/launch-break.ts`. An older release has to use the manual commands of step 9.
+Use the operator tools of the release you install, unpacked and checked as in step 1 of the guide. The release must contain `harness/launch-break.ts`. An older release has to use the manual commands of step 9. The registration service must have been made with the same tools folder, because the program closes it with these tools.
 
 Use the signed-in operator profile for both calls. An Infisical administrator inspects rights separately and handles an authorized paste if needed. Never sign in as administrator to run the program. The server administrator SSH alias is independent of the Infisical login.
 
 Run from `$TOOLS_PARENT/operator-tools`, with the guide's `clean_env`, signed-in operator profile, core dumps disabled and private files. Use an administrator SSH alias with a verified host key. Batch access must already work without agent forwarding, passwords or new privileges. The administrator must have prepared `$HOME/server.env` for the same site and be able to run the guide's noninteractive commands. The two machine login values must already be in the operator project's bootstrap folder for the publishing prefix. Keep them out of the shell.
 
-Complete steps 1 through 7, approval 1 and the registration plan as usual. Get the review of the registration preview before arming. Prepare the file below and check every input before opening registration. Run the check before the timed setup and before arming. It verifies the tools folder, the private inputs, preview and first rights statement. It makes a read-only SSH query using the administrator alias, server.env and sudo. Only a saved registration state of `waiting` passes. It creates no journal and does not check provider access.
+Complete steps 1 through 7, approval 1 and the registration plan as usual. Get the review of the registration preview before arming. Prepare the file below and check every input before opening registration. Run the check before the timed setup and before arming. It verifies the tools folder, the private inputs, preview and first rights statement. It makes a read-only SSH query using the administrator alias, server.env and sudo. Only a saved registration state of `waiting` passes. It compares the plan and its files with each other: the role plan with `prefix` and both projects, the identities with the role plan, both public keys and both signers, the journal values, the catalog evidence with the binding, the list of other catalogs, the credential, `name`, the recognition section and the binding with the request, the registration policy with the reviewed registration plan, `managedInputsTrust` in `SERVICES` with the inputs key, and `publishingOrigin` and `rpcOrigin` with `SERVICES`. It refuses `admission`, `period` and terms that the signers would refuse after approval 2. It creates no journal and does not check provider access. It also reads the package of the registration service in the folder that `REQUEST` names, but does not ask the service whether it is closed. `ready` does that.
 
 ```sh
 clean_env node harness/launch-break.ts --check "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
 ```
+
+If it fails, do not arm. It names the reason.
+
+| Reason | What to do |
+| --- | --- |
+| `break_target_invalid`, `break_pin_required` | A field of the plan has another form than the table below describes |
+| `break_inputs_refused` | The lines above name each wrong field or file of the plan. Correct it now: after approval 2 a changed plan is refused |
+| `install_prebundle_entry_changed` | The Worker file is for the other kind of main address. Make it again: `--action prebundle-collector` for a Handshake name, `--action prebundle` for an ordinary web address |
+| `install_prebundle_source_changed` | The Worker file is from another release. Make it with these tools |
+| `stock_dependencies_changed`, `stock_stack_changed` | The registration service was made with other tools or in another tools folder. After approval 2 these tools could not close it. Do not arm. Tell the reviewer: the site needs a service made with these tools |
+| `stock_package_changed` | `target` in `REQUEST` is not that of this package. After `site-apply`, use the `target` that it printed |
+| `break_unconfirmed` | A comparison did not match, or the server does not wait for this registration. Check the SSH alias, server.env, the saved state and the files of the plan |
 
 Only after that check and the normal arm and observation succeed, start the command in an attended terminal while the owner completes approval 2.
 
@@ -34,13 +46,13 @@ Use a mode 0600 JSON object with these fields. The table names values from the g
 | --- | --- |
 | `schema` | `pirate.launch-break/1` |
 | `site`, `prefix`, `review` | `SITE`, `PUBLISHING_PREFIX`, approved registration `REVIEW` including `0x` |
-| `name` | The community name that the owner entered |
+| `name` | The community name exactly as the owner entered it |
 | `admin`, `state` | SSH alias and the absolute server `STATE` directory |
-| `admission`, `period` | Issuer's `ADMISSION` and `PERIOD` |
-| `publishingOrigin`, `rpcOrigin` | HTTPS origins without a trailing slash, path or credentials |
+| `admission`, `period` | Issuer's `ADMISSION` and `PERIOD`. Both are names and not free texts: see [Sign the registration](../BARE-SERVER-GUIDE.md#sign-the-registration) for the characters |
+| `publishingOrigin`, `rpcOrigin` | HTTPS origins without a trailing slash, path or credentials. `publishingOrigin` is `deployment.managedOrigin` in `SERVICES`, and `rpcOrigin` that of `chainRpcUrl` |
 | `projectId`, `automationProject` | Distinct staging Infisical project IDs from the approved role plan |
-| `accountId`, `cloudTokenId`, `bootstrapTokenId` | Cloudflare account and token identifiers only |
-| `clientId`, `operatorProfile` | Client ID of the machine identity, and the `INFISICAL_PROFILE` of the operator. The default name, which is the address of the account, works |
+| `accountId`, `cloudTokenId`, `bootstrapTokenId` | Cloudflare account and token identifiers only. The check sees their form only, so the reviewer compares all three by hand with the Cloudflare account |
+| `clientId`, `operatorProfile` | Client ID of the machine identity, and the `INFISICAL_PROFILE` of the operator. The default name, which is the address of the account, works. Compare `clientId` by hand with `INFISICAL_CLIENT_ID` in `/services/<publishing prefix>/bootstrap` of `projectId`. The check does not log in, so it cannot see a wrong one, and the program would stop only after the deployment |
 | `pins` | Exact file map below |
 
 Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths and independently reviewed plain file hashes. For example, an entry for the release Worker file has the form `{"path":"/private/workers.json","sha256":"<reviewed hash>"}`. Never put a credential in this map.
@@ -54,7 +66,7 @@ Every entry of `pins` contains exactly `path` and `sha256`. Use absolute paths a
 | `services`, `binding`, `values` | `SERVICES`, final `BINDING_FILE`, `JOURNAL_VALUES` |
 | `terms` | `TERMS` accepted by both the owner and reviewer |
 | `tools`, `release` | `OPERATOR_TOOLS_JSON`, `RELEASE_BUILD_MANIFEST` |
-| `others`, `catalog`, `workers` | Reviewed `OTHER_CATALOGS`, original `ACRCLOUD_READBACK`, release `WORKERS` |
+| `others`, `catalog`, `workers` | Reviewed `OTHER_CATALOGS`, original `ACRCLOUD_READBACK`, release `WORKERS`. For a Handshake main address `WORKERS` comes from `--action prebundle-collector` |
 
 The reviewer checks each file against its source, and then gives the plan's SHA-256 by a separate route. The reviewer also confirms two things no command can prove: that this catalog project and bucket belong to this site alone, and who outside has access to them. If that review has not happened, stop before arming. The command cannot make or update the plan.
 

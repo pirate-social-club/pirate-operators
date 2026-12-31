@@ -3,7 +3,7 @@
 // writer, dependency reader, verifier and both commands are the real ones.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, chmod, cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -19,6 +19,7 @@ for (const path of [home, empty, modules]) await mkdir(path, { recursive: true, 
 process.env.HOME = home;
 const { bootstrapCommand } = await import("../harness/enrollment-bootstrap.ts");
 const { verifyStockPackage } = await import("../harness/enrollment-origin-package.ts");
+const { terminal } = await import("../harness/launch-break-terminal.ts");
 after(async () => { process.chdir(repository); await rm(root, { recursive: true, force: true }); });
 
 const save = async (path: string, body: string) => {
@@ -135,6 +136,30 @@ test("enrollment uses only the dependencies its package records", async t => {
     assert(!(await readdir(operation)).includes("intent.json"));
     assert.deepEqual(commands(), all("managed_infisical_login_failed"));
     assert.deepEqual(await readdir(home), []);
+  });
+
+  // The check before registration is opened by hand has to refuse what `disarm`
+  // refuses, and nothing that it accepts. Another tools folder has other modules,
+  // and another release can have another stack file.
+  await t.test("the check of the handoff accepts and refuses the same packages as disarm", async () => {
+    const registrar = () => terminal.registrar(planned.deployment, planned.packageDigest);
+    const disarm = () => commands().find(([action]) => action === "disarm")![2];
+    await registrar();
+    assert.equal(disarm(), "managed_infisical_login_failed");
+    const other = join(root, "other-tools"), otherWizard = join(other, "apps/community-wizard");
+    await mkdir(otherWizard, { recursive: true });
+    await cp(modules, join(otherWizard, "node_modules"), { recursive: true });
+    for (const name of ["package.json", "package-lock.json"]) await cp(join(wizard, name), join(otherWizard, name));
+    process.chdir(other);
+    try { await assert.rejects(registrar(), { message: "stock_dependencies_changed" }); }
+    finally { process.chdir(checkout); }
+    const stack = join(planned.deployment, "alchemy.run.ts"), body = await readFile(stack);
+    await writeFile(stack, "// another release\n");
+    try {
+      await assert.rejects(registrar(), { message: "stock_stack_changed" });
+      assert.equal(disarm(), "stock_stack_changed");
+    } finally { await writeFile(stack, body); }
+    await registrar();
   });
 
   await t.test("without TMPDIR both commands make, use and remove a private folder of their own", async () => {

@@ -14,6 +14,7 @@ import { resourcesFor } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
 import { clearLeftKey } from "../harness/launch-key-custody.ts";
 import { runBreak } from "../harness/launch-break.ts";
+import { emptyStartAnchor } from "../harness/launch-journal-values.ts";
 import { runSetup } from "../harness/launch-setup.ts";
 import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "../harness/managed-package.ts";
 import { collectorEntry, loadWorkerBuild, saveWorkerBuild, workerSources } from "../harness/managed-worker-prebundle.ts";
@@ -27,6 +28,7 @@ import { a, h } from "./fixtures/web2-directory.ts";
 
 const workerFolder = await mkdtemp(join(tmpdir(), "launch-workers-"));
 after(() => rm(workerFolder, { recursive: true, force: true }));
+const identitiesOf = <T extends { roles: object }>(saved: T) => (role: string, value: unknown) => ({ ...saved, roles: { ...saved.roles, [role]: value } });
 const variants = new Map<boolean, ReturnType<typeof launchWorkers>>();
 function workersFor(primary: boolean) {
   if (!variants.has(primary)) variants.set(primary, launchWorkers(join(workerFolder, primary ? "primary.json" : "ordinary.json"), primary));
@@ -71,6 +73,13 @@ async function staleWorkers(dir: string, primary: boolean) {
 // added or deployed again. If that happens later still, nothing is deployed before
 // the next start. Closing registration deploys that service's own Worker again, and this
 // may fall between the two looks at the account: it must not stop the deployment.
+// Before registration is opened by hand, the check must name a Worker file for the other
+// kind of address, and a registrar whose package the closing command would refuse.
+// Nor may it pass a value or a file that is compared only after approval 2, when
+// the plan cannot be changed any more, nor one that a signer or the seal refuses then.
+// It must name each one, and no other.
+// A Handshake site whose registration was opened by hand signs its posting source
+// too, and may stop after any step, that one included.
 // Opened by hand, the registration may be sent and then refused: the service must
 // still be closed. The next start may come a day later, when the approvals
 // have ended. The deployment may stop after its claim and before its intent, with
@@ -99,14 +108,17 @@ const forbidden: Record<string, string> = {
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign", "sent-refused": "observe-inclusion",
 };
-for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused", "setup-primary-planned",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
-  ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
+  "hand-primary", "hand-primary-after",
+  ...Object.keys(forbidden)]) test("attended handoff / " + named, async t => {
+  // The same scenarios with a Handshake main address and registration opened by hand.
+  const byHand = named.startsWith("hand-primary"), scenario = byHand ? named.slice("hand-primary-".length) || "normal" : named;
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -116,7 +128,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     return hash(value);
   };
   const read = async (path: string) => JSON.parse(await readFile(path, "utf8"));
-  const site = "pirate-example", prefix = site + "-publish", primary = scenario.startsWith("setup-primary");
+  const site = "pirate-example", prefix = site + "-publish", primary = byHand || scenario.startsWith("setup-primary");
   const now = Date.now(), inputs = setupInputs(prefix, now, { songs: scenario === "tracks" ? 1 : 0 });
   const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
   if (delayed || tomorrow || scenario === "evidence-old") t.mock.timers.enable({ apis: ["Date"], now });
@@ -124,6 +136,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   inputs.identities.roles.serviceIssuer.trust = inputs.serviceTrust = service.trust;
   inputs.identities.roles.managedInputs.trust = inputs.inputsTrust = sealIssuer.trust;
   const fixture = await launchSelection(site, dir, inputs.binding, primary, scenario === "songs-only");
+  Object.assign(fixture.services, { managedInputsTrust: inputs.inputsTrust });
   const { request, preview, registrationOriginal, deployment: profile } = fixture;
   const { hostPolicy, trust, preparation } = request.selection;
   if (scenario === "setup-service-profile" || scenario.startsWith("setup-catalog-")) {
@@ -162,7 +175,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     sourceTree: release.sourceTree, listSha256: "f".repeat(64) };
   const host = { schema: "pirate.linux-web2-install-plan/1", installationId: site, generation: 1,
     planId: "web2-" + id.slice(2), releaseArtifactDigest: release.artifactDigest, releaseSourceDigest: release.sourceDigest,
-    draft: { name: site, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
+    draft: { name: config.app.label, origin: config.app.origin, configuration: config, enrollment: input.enrollment, deployment: input.deployment } };
   const files = {
     tools: scenario === "tested" || scenario === "setup-manifest" ? { ...tools, sourceHead: "a".repeat(40) } : tools,
     release: { schema: "pirate.linux-web2-release-build-manifest/1", profile: "web2-first-song/1", ...release },
@@ -179,7 +192,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   })));
   pins.workers = scenario.endsWith("-stale-source") ? await staleWorkers(dir, primary)
     : await workersFor(primary && scenario !== "setup-primary-ordinary");
-  const base = { schema: "pirate.launch-break/1", pins, site, name: site, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
+  const base = { schema: "pirate.launch-break/1", pins, site, name: config.app.label, prefix, review, clientId: "client", operatorProfile: "operator.name+site@example.invalid",
     admin: "fixture", state: "/state", admission: "registration", period: "first",
     publishingOrigin: "https://" + prefix + ".example", rpcOrigin: "https://rpc.example",
     ...projects,
@@ -228,8 +241,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
   let polls = 0, openedAt = 0, longest = 0, busy = scenario === "setup-busy" ? 3 : 0;
-  const sent = scenario === "setup-sent" || scenario === "setup-unsettled", timedOut = late || sent || primary;
-  let primaryPhase = "unprepared";
+  const sent = scenario === "setup-sent" || scenario === "setup-unsettled", timedOut = late || sent || primary && setup;
+  let primaryPhase = byHand ? "signed" : "unprepared";
   const intents = new Set<string>(), guards: number[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
     // Signed or not, nothing was saved. The same command signs the same input again.
@@ -238,6 +251,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     if (scenario === "lost-" + operation) throw Error("lost");
   };
   const interruptions = new Set<string>();
+  let foreignRegistrar = false;
   let stateDir = "", absences = 0, planned = 0, finishing: [string, string][] = [];
   let opened = 0, dropped = false, logins = 0, loggingIn = 0, repaired = false;
   const ports: Ports = {
@@ -284,6 +298,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
     },
     release: async () => scenario === "folder" ? "c".repeat(64) : tools.listSha256,
+    registrar: async (directory, digest) => {
+      assert.deepEqual([directory, digest], [request.deployment, request.target.packageDigest]);
+      if (foreignRegistrar) throw Error("stock_dependencies_changed");
+    },
     hostPlan: (original, anchor) => {
       assert.deepEqual(anchor, trust);
       if (scenario === "trust") throw Error("signature");
@@ -366,7 +384,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       if (action === "approved") {
         if (++asked === 1) return { waiting: true };
         events.push(action);
-        return { name: site, preparation: input.plan, hostPolicy, hostTrust: trust, credential: files.credential };
+        return { name: config.app.label, preparation: input.plan, hostPolicy, hostTrust: trust, credential: files.credential };
       }
       if (action === "registration" && (late || primary && primaryPhase !== "signed")) return { state: "waiting" };
       events.push(action);
@@ -605,6 +623,62 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await probe("waiting");
     await assert.rejects(probe("consumed"));
     await assert.rejects(probe("unknown"));
+    foreignRegistrar = true;
+    await assert.rejects(probe("waiting"), /stock_dependencies_changed/);
+    foreignRegistrar = false;
+    // The server answers as it should, so that only the comparison can refuse.
+    const ready = { ...ports, host: async () => ({ state: "waiting" }) };
+    const swapped = join(dir, "swapped.json"), swappedLook = join(dir, "swapped-look.json");
+    const swappedPin = await save(swapped, { ...plan, pins: { ...pins, workers: await workersFor(!primary) } });
+    await assert.rejects(runBreak(swapped, swappedPin, ready, swappedLook, await save(swappedLook, { ...first, pin: swappedPin }),
+      { checkOnly: true }), /install_prebundle_entry_changed/);
+    // [the changed fields, the changed file, what must be named]
+    const roles = identitiesOf(files.identities), { sha256: _sha256, ...profileBody } = files.services.recognition;
+    const otherProfile = { ...profileBody, origin: "https://other.example" };
+    const { catalog, identities, serviceTrust, values, terms } = files, { recognition: _recognition, ...half } = values, { quotas: _quotas, ...open } = terms;
+    const late: [object, Record<string, unknown>, RegExp][] = [
+      [{ prefix: "pirate-other", publishingOrigin: "https://pirate-other.example" }, { services: { ...files.services, deployment: { managedOrigin: "https://pirate-other.example" } } }, /^pins\.rolePlan names another prefix, .* than the plan\.$/],
+      [{ projectId: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
+      [{ automationProject: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
+      [{ name: "Another community" }, {}, /^name is not the community name in pins\.request\.$/],
+      [{ rpcOrigin: "https://other.example" }, {}, /^rpcOrigin is not the origin of chainRpcUrl in pins\.services\.$/],
+      [{ publishingOrigin: "https://" + prefix + ".other.example" }, {}, /^publishingOrigin is not deployment\.managedOrigin in pins\.services\.$/],
+      [{}, { policy: { ...files.policy, noticeSha256: h("9") } }, /^pins\.policy is not the policy of the registration plan/],
+      [{}, { identities: { ...identities, approval: h("9") } }, /^pins\.identities was not made from this rolePlan\.$/],
+      [{}, { serviceTrust: files.inputsTrust }, /^pins\.serviceTrust is not the public key of serviceIssuer/],
+      [{}, { inputsTrust: serviceTrust }, /^pins\.inputsTrust is not the public key of managedInputs/],
+      [{}, { values: half }, /^pins\.values is not a file of launch-journal-values/],
+      // Still empty, but not the reading that the binding names.
+      [{}, { catalog: { ...catalog, reads: catalog.reads.map(row => ({ ...row, capturedAtMs: 1 })) } }, /^pins\.catalog is not the evidence that the binding names/],
+      [{}, { terms: open }, /^pins\.terms is not a terms file/],
+      // What the signers and the seal would refuse.
+      [{ admission: "Trial of 31 December" }, {}, /^admission may hold only letters, digits/],
+      [{ period: "First" }, {}, /^period must be 2 to 64 small letters/],
+      [{}, { terms: { ...terms, requestCap: 101 } }, /^pins\.terms requestCap is above the most that can be signed\.$/],
+      [{}, { terms: { ...terms, limits: { ...terms.limits, songs: 10_000_001 } } }, /^pins\.terms limits\.songs is above the most/],
+      [{}, { terms: { ...terms, quotas: { service: 1000, community: 1001 } } }, /^pins\.terms quotas\.community is above quotas\.service\.$/],
+      [{}, { values: { ...values, publishing: { ...values.publishing, restoreAnchorSha256: h("9") } } }, /^pins\.values is not a file of/],
+      [{}, { values: { publishing: values.publishing, recognition: { epoch: values.publishing.epoch,
+        restoreAnchorSha256: emptyStartAnchor("recognition", values.publishing.epoch) } } }, /^pins\.values is not a file of/],
+      // Both name the same key, but not the one of the role plan.
+      [{}, { identities: roles("serviceIssuer", { trust: { ...serviceTrust, keyId: "another" } }), serviceTrust: { ...serviceTrust, keyId: "another" } }, /^pins\.identities was not made from this rolePlan\.$/],
+      [{}, { identities: roles("moderationSigner", { address: a("9") }) }, /^pins\.identities has another moderation or recognition signer/],
+      [{}, { identities: roles("recognitionSigner", { address: a("9") }) }, /^pins\.identities has another moderation or recognition signer/],
+      [{}, { credential: { ...files.credential, sha256: id.slice(2) } }, /^pins\.credential must have ref service-auth/],
+      [{}, { others: { otherCatalogs: [{ worker: "another-recognition", projectId: files.binding.projectId, bucketId: "9" }] } }, /^pins\.others names a Worker that cannot/],
+      [{}, { services: { ...files.services, managedInputsTrust: serviceTrust } }, /^pins\.services has another managedInputsTrust/],
+      [{}, { services: { ...files.services, recognition: { ...otherProfile, sha256: hashJson(otherProfile) } } }, /^pins\.services has another recognition section/],
+      [{}, { binding: { ...files.binding, namespace: h("9") } }, /^pins\.binding is not the catalog binding that pins\.request names\.$/],
+    ];
+    for (const [index, [fields, changed, expected]] of late.entries()) {
+      const at = (name: string) => join(dir, "late-" + index + "-" + name + ".json"), own: Record<string, unknown> = { ...pins };
+      for (const [key, value] of Object.entries(changed)) own[key] = { path: at(key), sha256: await save(at(key), value) };
+      const latePin = await save(at("plan"), { ...plan, ...fields, pins: own }), said: string[] = [];
+      await assert.rejects(runBreak(at("plan"), latePin, { ...ready, notice: line => { said.push(line); } }, at("look"),
+        await save(at("look"), { ...first, pin: latePin }), { checkOnly: true }), /break_inputs_refused/, String(expected));
+      const named = said.filter(line => !line.startsWith("Warning. "));
+      assert(named.length === 1 && expected.test(named[0]!), expected + "\n" + said.join("\n"));
+    }
     assert.deepEqual(checks, ["registration", "registration", "registration"]);
     assert.equal(events.length, 0);
     await assert.rejects(lstat(root), { code: "ENOENT" });
@@ -656,7 +730,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       try { await run(); break; }
       catch (error) { assert.equal((error as Error).message, "interruption"); }
     }
-    assert.equal(interruptions.size, 24);
+    assert.equal(interruptions.size, primary ? 25 : 24);
     for (const action of ["deploy", "seal", "recognition"]) assert.equal(events.filter(x => x === action).length, 1);
     assert.equal(grants.size, 4);
     assert(events.includes("attach-health"));
@@ -669,7 +743,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
   }
-  if (primary) {
+  if (primary && setup) {
     const stopped = async (reason: RegExp) => {
       await assert.rejects(run(), reason);
       assert.equal(armed, false);
@@ -868,4 +942,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", ...(scenario === "lost-attach" ? ["attach-health"] : scenario === "safe-behind" ? ["attach-health", "attach-health"] : []), "attach-health"]);
   if (scenario === "safe-behind")
     assert.equal(notices.filter(line => line.includes("goes on by itself")).length, 1, "the wait is named once");
+});
+
+test("a failed check says why, and says not to open registration", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const plan = join(dir, "plan.json");
+  await writeFile(plan, saved({}), { mode: 0o600 });
+  const result = await finished(process.execPath, [join(repo, "harness/launch-break.ts"), "--check", plan, "0".repeat(64), plan, "0".repeat(64)]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^Check failed: launch_input_digest_mismatch\. Do not arm\./m);
 });
