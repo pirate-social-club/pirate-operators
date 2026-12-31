@@ -14,6 +14,7 @@ import { resourcesFor } from "../harness/launch-break-rules.ts";
 import { machinePolicy } from "../harness/launch-break-approvals.ts";
 import { clearLeftKey } from "../harness/launch-key-custody.ts";
 import { runBreak } from "../harness/launch-break.ts";
+import { emptyStartAnchor } from "../harness/launch-journal-values.ts";
 import { runSetup } from "../harness/launch-setup.ts";
 import { buildManagedWeb2WorkerBundle, MANAGED_WEB2_WORKER_ENTRIES } from "../harness/managed-package.ts";
 import { collectorEntry, loadWorkerBuild, saveWorkerBuild, workerSources } from "../harness/managed-worker-prebundle.ts";
@@ -27,6 +28,7 @@ import { a, h } from "./fixtures/web2-directory.ts";
 
 const workerFolder = await mkdtemp(join(tmpdir(), "launch-workers-"));
 after(() => rm(workerFolder, { recursive: true, force: true }));
+const identitiesOf = <T extends { roles: object }>(saved: T) => (role: string, value: unknown) => ({ ...saved, roles: { ...saved.roles, [role]: value } });
 const variants = new Map<boolean, ReturnType<typeof launchWorkers>>();
 function workersFor(primary: boolean) {
   if (!variants.has(primary)) variants.set(primary, launchWorkers(join(workerFolder, primary ? "primary.json" : "ordinary.json"), primary));
@@ -74,7 +76,8 @@ async function staleWorkers(dir: string, primary: boolean) {
 // Before registration is opened by hand, the check must name a Worker file for the other
 // kind of address, and a registrar whose package the closing command would refuse.
 // Nor may it pass a value or a file that is compared only after approval 2, when
-// the plan cannot be changed any more. It must name each one, and no other.
+// the plan cannot be changed any more, nor one that a signer or the seal refuses then.
+// It must name each one, and no other.
 // A Handshake site whose registration was opened by hand signs its posting source
 // too, and may stop after any step, that one included.
 // Opened by hand, the registration may be sent and then refused: the service must
@@ -133,6 +136,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   inputs.identities.roles.serviceIssuer.trust = inputs.serviceTrust = service.trust;
   inputs.identities.roles.managedInputs.trust = inputs.inputsTrust = sealIssuer.trust;
   const fixture = await launchSelection(site, dir, inputs.binding, primary, scenario === "songs-only");
+  Object.assign(fixture.services, { managedInputsTrust: inputs.inputsTrust });
   const { request, preview, registrationOriginal, deployment: profile } = fixture;
   const { hostPolicy, trust, preparation } = request.selection;
   if (scenario === "setup-service-profile" || scenario.startsWith("setup-catalog-")) {
@@ -629,6 +633,8 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     await assert.rejects(runBreak(swapped, swappedPin, ready, swappedLook, await save(swappedLook, { ...first, pin: swappedPin }),
       { checkOnly: true }), /install_prebundle_entry_changed/);
     // [the changed fields, the changed file, what must be named]
+    const roles = identitiesOf(files.identities), { sha256: _sha256, ...profileBody } = files.services.recognition;
+    const otherProfile = { ...profileBody, origin: "https://other.example" };
     const { catalog, identities, serviceTrust, values, terms } = files, { recognition: _recognition, ...half } = values, { quotas: _quotas, ...open } = terms;
     const late: [object, Record<string, unknown>, RegExp][] = [
       [{ prefix: "pirate-other", publishingOrigin: "https://pirate-other.example" }, { services: { ...files.services, deployment: { managedOrigin: "https://pirate-other.example" } } }, /^pins\.rolePlan names another prefix, .* than the plan\.$/],
@@ -645,6 +651,24 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
       // Still empty, but not the reading that the binding names.
       [{}, { catalog: { ...catalog, reads: catalog.reads.map(row => ({ ...row, capturedAtMs: 1 })) } }, /^pins\.catalog is not the evidence that the binding names/],
       [{}, { terms: open }, /^pins\.terms is not a terms file/],
+      // What the signers and the seal would refuse.
+      [{ admission: "Trial of 31 December" }, {}, /^admission may hold only letters, digits/],
+      [{ period: "First" }, {}, /^period must be 2 to 64 small letters/],
+      [{}, { terms: { ...terms, requestCap: 101 } }, /^pins\.terms requestCap is above the most that can be signed\.$/],
+      [{}, { terms: { ...terms, limits: { ...terms.limits, songs: 10_000_001 } } }, /^pins\.terms limits\.songs is above the most/],
+      [{}, { terms: { ...terms, quotas: { service: 1000, community: 1001 } } }, /^pins\.terms quotas\.community is above quotas\.service\.$/],
+      [{}, { values: { ...values, publishing: { ...values.publishing, restoreAnchorSha256: h("9") } } }, /^pins\.values is not a file of/],
+      [{}, { values: { publishing: values.publishing, recognition: { epoch: values.publishing.epoch,
+        restoreAnchorSha256: emptyStartAnchor("recognition", values.publishing.epoch) } } }, /^pins\.values is not a file of/],
+      // Both name the same key, but not the one of the role plan.
+      [{}, { identities: roles("serviceIssuer", { trust: { ...serviceTrust, keyId: "another" } }), serviceTrust: { ...serviceTrust, keyId: "another" } }, /^pins\.identities was not made from this rolePlan\.$/],
+      [{}, { identities: roles("moderationSigner", { address: a("9") }) }, /^pins\.identities has another moderation or recognition signer/],
+      [{}, { identities: roles("recognitionSigner", { address: a("9") }) }, /^pins\.identities has another moderation or recognition signer/],
+      [{}, { credential: { ...files.credential, sha256: id.slice(2) } }, /^pins\.credential must have ref service-auth/],
+      [{}, { others: { otherCatalogs: [{ worker: "another-recognition", projectId: files.binding.projectId, bucketId: "9" }] } }, /^pins\.others names a Worker that cannot/],
+      [{}, { services: { ...files.services, managedInputsTrust: serviceTrust } }, /^pins\.services has another managedInputsTrust/],
+      [{}, { services: { ...files.services, recognition: { ...otherProfile, sha256: hashJson(otherProfile) } } }, /^pins\.services has another recognition section/],
+      [{}, { binding: { ...files.binding, namespace: h("9") } }, /^pins\.binding is not the catalog binding that pins\.request names\.$/],
     ];
     for (const [index, [fields, changed, expected]] of late.entries()) {
       const at = (name: string) => join(dir, "late-" + index + "-" + name + ".json"), own: Record<string, unknown> = { ...pins };

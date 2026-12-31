@@ -1581,7 +1581,7 @@ The output is a new `.json` file. Run this export before approval 4 changes the 
 
 ### Sign the registration
 
-Build the input from the records. `ADMISSION` is a free text of up to 200 characters that names this admission, for example `pirate-community-example:original:1`. `PERIOD` is a name of up to 64 characters for the moderation budget, for example `pirate-community-example-1`. The service issuer chooses both.
+Build the input from the records. `ADMISSION` names this admission, for example `pirate-community-example:original:1`. It has up to 200 characters, only letters without accents, digits and `:`, `_`, `.`, `/`, `-`, and no space. `PERIOD` names the moderation budget, for example `pirate-community-example-1`. It has 2 to 64 characters, only small letters without accents, digits, `_` and `-`, and begins with a letter or digit. The signer refuses anything else. The service issuer chooses both.
 
 ```sh
 node --input-type=module - "$REGISTRATION_INPUT" "$REGISTRATION_ORIGINAL" "$TERMS" "$CREDENTIAL" \

@@ -4,6 +4,7 @@
 // 3. It names no field, or another one, or gives a reason that does not fit.
 // 4. It prints a value: a token in the wrong field, a path, file text.
 // 5. It refuses settings that the setup accepts.
+// 6. It passes a value that the signers refuse after approval 2, or refuses one that they accept.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
@@ -11,9 +12,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { hash } from "../deploy/linux/backend-state.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
 import { checkInputs } from "../harness/launch-setup-check.ts";
+import { buildRegistrationFromInput } from "../harness/managed-registration-cli.ts";
 import { CommunityError } from "../packages/community/common.ts";
+import { authenticatedManagedRegistration } from "../packages/release/managed-publishing-admission.ts";
+import { trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
 import { projects, saved, setupInputs } from "./fixtures/setup-inputs.ts";
+import { disposableIssuer, syntheticCommunity } from "./fixtures/synthetic-launch-signing.ts";
 
 type Row = Record<string, any>;
 const prefix = "pirate-example-publish", listSha256 = "f".repeat(64), token = "cfut_" + "Ab3dEf".repeat(7);
@@ -61,6 +67,45 @@ test("a complete set of settings and files passes, also without learning", async
   assert.deepEqual(await check(await prepared(t, c => { Object.assign(c.files.terms, { limits: large, quotas: { service: 20_000_000, community: 20_000_000 } }); })), []);
   assert.deepEqual(notices, []);
   assert.deepEqual(await check(await prepared(t, c => { delete c.files.services.learning; })), []);
+  assert.deepEqual(await check(await prepared(t, c => { c.files.others.otherCatalogs = [{ worker: "another-recognition", projectId: "8", bucketId: "9" }]; })), []);
+});
+
+test("the check and the signers accept and refuse the same values", async t => {
+  const { registrationInput, recognitionBody } = await syntheticCommunity(), { trust, der } = disposableIssuer("synthetic-service");
+  const signs = (value: Row) => {
+    const { limits, requestCap, quotas } = value.terms, input: Row = structuredClone(registrationInput);
+    Object.assign(input, { admissionReference: value.admission, moderation: { budgetPeriod: value.period, requestCap } });
+    input.grant.limits = limits;
+    try {
+      const registration = signRecord(buildRegistrationFromInput(input, trust), trust, der);
+      authenticatedManagedRegistration(registration, trust);
+      trustedRecognitionConfiguration(signRecord({ ...recognitionBody(registration), quotas } as SharedRecognitionConfiguration, trust, der), trust);
+      return true;
+    } catch { return false; }
+  };
+  const limit = (name: string, value: unknown) => (c: Case) => { c.files.terms.limits[name] = value; };
+  const text = (name: string, value: string) => (c: Case) => { c.settings[name] = value; };
+  const quotas = (service: number, community: number) => (c: Case) => { c.files.terms.quotas = { service, community }; };
+  const cases: [good: boolean, what: string, edit: (c: Case) => void][] = [
+    [true, "", () => {}],
+    ...["a", "A z".replace(" ", ":") + "_./-9", "x".repeat(200)].map(value => [true, "admission", text("admission", value)] as [boolean, string, (c: Case) => void]),
+    ...["a b", "x".repeat(201), "a,b", "ä", "a\u2028"].map(value => [false, "admission", text("admission", value)] as [boolean, string, (c: Case) => void]),
+    ...["ab", "9_-", "x".repeat(64)].map(value => [true, "period", text("period", value)] as [boolean, string, (c: Case) => void]),
+    ...["a", "Ab", "-a", "_a", "a.b", "a b", "x".repeat(65)].map(value => [false, "period", text("period", value)] as [boolean, string, (c: Case) => void]),
+    [true, "requestCap", c => { c.files.terms.requestCap = 100; }], [false, "requestCap", c => { c.files.terms.requestCap = 101; }],
+    [true, "songs", limit("songs", 10_000_000)], [false, "songs", limit("songs", 10_000_001)],
+    [true, "pinAdds", limit("pinAdds", 30_000_000)], [false, "pinAdds", limit("pinAdds", 30_000_001)],
+    [true, "pinBytes", limit("pinBytes", "219902325555200")], [false, "pinBytes", limit("pinBytes", "219902325555201")],
+    [true, "recognitionRequests", limit("recognitionRequests", 20_000_000)], [false, "recognitionRequests", limit("recognitionRequests", 20_000_001)],
+    [true, "postFeeWei", limit("postFeeWei", "10000000000000000000")], [false, "postFeeWei", limit("postFeeWei", "10000000000000000001")],
+    [true, "quotas", quotas(20_000_000, 20_000_000)], [false, "quotas", quotas(20_000_001, 1)], [false, "quotas", quotas(10, 11)],
+  ];
+  for (const [index, [good, what, edit]] of cases.entries()) {
+    const c = await prepared(t, edit), problems = await check(c);
+    const { admission, period } = c.settings, label = index + " " + what + " " + JSON.stringify(problems);
+    assert.equal(signs({ admission, period, terms: c.files.terms }), good, "the signers: " + label);
+    assert.equal(problems.length, good ? 0 : 1, "the check: " + label);
+  }
 });
 
 test("every wrong setting or file is named with its reason, and no value is shown", async t => {
@@ -73,6 +118,8 @@ test("every wrong setting or file is named with its reason, and no value is show
     ["admin", /SSH alias/, c => { c.settings.admin = "-oProxyCommand=" + token; }],
     ["rpcOrigin", /without a path/, c => { c.settings.rpcOrigin = "https://rpc.example/" + token; }],
     ["publishingOrigin", /start with the prefix/, c => { c.settings.publishingOrigin = "https://other.example"; }],
+    ["admission", /no space/, c => { c.settings.admission = "Trial " + token; }],
+    ["period", /small letters/, c => { c.settings.period = "First"; }],
     ["operatorProfile", /space/, c => { c.settings.operatorProfile = "operator "; }],
     ["schema", /pirate\.launch-setup\/1/, c => { c.settings.schema = "pirate.launch-break/1"; }],
     ["review", /not a setting/, c => { c.settings.review = "0x" + "1".repeat(64); }],
@@ -101,8 +148,11 @@ test("every wrong setting or file is named with its reason, and no value is show
     ["pins.catalog", /not empty/, c => { c.files.catalog.reads[1].response.data.num = 1; }],
     ["pins.values", /init-epoch/, c => { delete c.files.values.recognition; }],
     ["pins.terms", /step 5/, c => { delete c.files.terms.quotas; }],
+    ["pins.terms", /requestCap is above the most/, c => { c.files.terms.requestCap = 101; }],
     ["pins.terms", /not begun/, c => { c.files.terms.expiresAt = Math.floor(Date.now() / 1000) + 600; }],
     ["pins.others", /otherCatalogs/, c => { c.files.others.more = true; }],
+    ["pins.others", /another site/, c => { c.files.others.otherCatalogs = [{ worker: token, projectId: "8" }]; }],
+    ["pins.others", /another site/, c => { const other = { worker: "another", projectId: "8", bucketId: "9" }; c.files.others.otherCatalogs = [other, other]; }],
     ["pins.release", /build manifest/, c => { c.files.release.profile = "other"; }],
     ["pins.tools", /another release/, c => { c.files.tools.sourceHead = "a".repeat(40); }],
     ["administrator statement", /other settings/, c => { c.look.pin = "1".repeat(64); }],
