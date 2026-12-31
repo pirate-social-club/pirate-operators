@@ -5,7 +5,7 @@
  * same in its own control directory. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { link, lstat, mkdtemp, open, readdir, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import {
   type ProcessIdentity,
 } from "./backend-state.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
+import { withFileNow } from "./private-files-now.ts";
 import { assertDeadServiceLock, assertProcessAbsent, serviceBootId } from "./web2-service-takeover.ts";
 
 export interface AcquireWeb2ServiceControlOptions {
@@ -416,18 +417,12 @@ export async function acquireWeb2ServiceControl(
   async function assertHeld() {
     assert(!closed, "web2_service_control_closed");
     await original.assertHeld();
-    const current = await privateFile(path, 65536);
-    try {
-      const info = await current.stat();
-      assert(
-        info.dev === identity.dev &&
-          info.ino === identity.ino &&
-          (await current.readFile()).equals(bytes),
-        "web2_service_control_changed",
-      );
-    } finally {
-      await current.close();
-    }
+    // On this thread, like the operation lease above. Waiting for a worker
+    // thread at each small call outlasted the work that this check guards.
+    withFileNow(path, 65536, (file, info) => assert(
+      info.dev === identity.dev && info.ino === identity.ino && readFileSync(file).equals(bytes),
+      "web2_service_control_changed",
+    ));
   }
   const lease: OperationLease = {
     ...original,
