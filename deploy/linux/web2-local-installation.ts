@@ -316,6 +316,8 @@ export async function createWeb2Installation(
   input: Web2InstallationHostInputs,
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
+  /** Ends what the collector was admitted on. Called without waiting. */
+  revoke?: (reason: string) => void,
 ): Promise<Web2InstalledService> {
   const { lease, signProfile, now, checkVacancy } = input;
   const selected = structuredClone({
@@ -797,6 +799,7 @@ export async function createWeb2Installation(
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
     ingressMissing: () => !edge || edge.exited(),
+    ended: () => revoke?.("application_ended"),
     repair: () => exclusive(repairStoppedApp, true),
     answers: () => new Promise<boolean>((resolve) => {
       const { hostname, port } = new URL(ingress.upstream);
@@ -1404,7 +1407,8 @@ export async function createWeb2Installation(
       };
       const proof = primary ? await currentProof() : undefined;
       if (edge && proof) await edge.recheckPrimary(communityId, proof);
-      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined);
+      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined,
+        () => revoke?.("member_gate_closed"));
     } catch (error) {
       if (error instanceof IngressStartupFailure) ingressFailure = error;
       throw error;

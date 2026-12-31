@@ -4,7 +4,9 @@
  * - a loop tries every few seconds for ever, and its files add up;
  * - a refused start does not count, or counts differently from a crash;
  * - some good minutes inside a loop make it fast again;
- * - one crash after a healthy hour has to wait for ten minutes. */
+ * - one crash after a healthy hour has to wait for ten minutes;
+ * - an ended application is only noticed after the repair, or never while another
+ *   operation runs. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -77,3 +79,41 @@ for (const kind of ["crashes", "refused starts"] as const)
     assert(await pauseAfterRunning(50 * MINUTE) >= 10 * MINUTE, "fifty good minutes do not end the loop");
     assert(await pauseAfterRunning(61 * MINUTE) <= 6 * SECOND, "a healthy hour does");
   });
+
+test("an ended application is reported once, before its repair and during another operation", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const child = spawn("sleep", ["300"], { stdio: "ignore" });
+  await once(child, "spawn");
+  const events: string[] = [];
+  let time = 0, busy = false;
+  const watch = createWeb2AppWatch({
+    now: () => time,
+    busy: () => busy,
+    answers: async () => false,
+    ended: () => { events.push("ended"); },
+    async repair() { events.push("repair"); throw new Error("fixture_refused"); },
+  });
+  t.after(() => { watch.stop(); child.kill("SIGKILL"); });
+  const look = async (times = 1) => {
+    for (; times > 0; times--) {
+      time += LOOK;
+      t.mock.timers.tick(LOOK);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  watch.watch([{ actual: { State: { Pid: child.pid! } } }]);
+  await look(3);
+  assert.deepEqual(events, []);
+  busy = true;
+  const ended = once(child, "exit");
+  child.kill("SIGKILL");
+  await ended;
+  await look(3);
+  assert.deepEqual(events, ["ended"]);
+  busy = false;
+  await look(3);
+  assert.deepEqual(events, ["ended", "repair"]);
+  watch.watch([{ actual: { State: { Pid: NO_PROCESS } } }]);
+  await look();
+  assert.deepEqual(events, ["ended", "repair", "ended"]);
+});

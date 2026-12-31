@@ -436,10 +436,13 @@ export async function startPublicIngress(
   communityId?: string,
   readback?: PrimaryReadback,
   currentProof?: () => Promise<PrimaryReadback>,
+  /** Called without waiting, right before members are shut out or the listener
+   * is stopped, and when it has ended by itself. */
+  closing?: () => void,
 ) {
   const p = publicIngressFrom(value);
   try {
-    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback, currentProof);
+    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback, currentProof, closing);
   } catch (error) {
     // This type also means that no child remains. Uncertain custody has its own.
     if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
@@ -467,6 +470,7 @@ async function launchPublicIngress(
   communityId?: string,
   readback?: PrimaryReadback,
   currentProof?: () => Promise<PrimaryReadback>,
+  closing?: () => void,
 ) {
   const p = publicIngressFrom(value);
   if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
@@ -598,6 +602,7 @@ async function launchPublicIngress(
   async function shutdown() {
     try {
       let result: IngressTerminal;
+      closing?.();
       try { gate?.closeMembers(); }
       finally { result = await terminateOwned(); }
       return result;
@@ -743,7 +748,10 @@ async function launchPublicIngress(
       if (reason) {
         // Removing the marker stops new requests. Abort streams already
         // forwarded to the application before a later approval can reopen.
-        if (members) phone?.closeMembers();
+        if (members) {
+          closing?.();
+          phone?.closeMembers();
+        }
         gate.closeMembers();
         members = false;
         retryAt = 0;
@@ -774,7 +782,7 @@ async function launchPublicIngress(
     } finally { checking = false; }
   }
   const watch = gate && setInterval(() => void refresh(), 1000);
-  if (watch) void terminal.then(() => { stopping = true; clearInterval(watch); });
+  if (watch) void terminal.then(() => { stopping = true; clearInterval(watch); closing?.(); });
   const captured = identity;
   return {
     async recheckPrimary(expected: string, proof: PrimaryReadback) {
