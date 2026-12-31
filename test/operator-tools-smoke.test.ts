@@ -87,6 +87,8 @@ const lazyModules: Record<string, Record<string, string[]>> = {
     "harness/cloudflare-runner-token.ts": ["runnerCloudflareToken"],
   },
   "harness/managed-package.ts": { "services/managed-publishing-worker.ts": ["operatorSigningClosure"] },
+  "harness/community-copy.ts": { "deploy/linux/community-return-names.ts": ["openedPageProblems"] },
+  "harness/launch-break-rules.ts": { "harness/managed-package.ts": ["reviewedWorkerKind"] },
 };
 const lazyPackages: Record<string, Record<string, string[]>> = {
   "harness/enrollment-bootstrap-alchemy.ts": {
@@ -205,7 +207,8 @@ test("the deep check names every module that a deployment command loads late", a
   for (const path of graph.files) if (/^harness\/[^/]+\.ts$/.test(path) &&
     /\bimport\((?!"node:)/.test((await readFile(join(root, path), "utf8")).replace(/: import\(/g, ""))) late.push(path);
   assert.deepEqual(late.sort(), known);
-  for (const command of ["harness/enrollment-origin-ledger.ts", "harness/launch-setup.ts"]) {
+  for (const command of ["harness/enrollment-origin-ledger.ts", "harness/launch-setup.ts", "harness/community-copy.ts",
+    "harness/launch-break-rules.ts"]) {
     const targets = (await found(command, /await import\("(\.\.?\/[^"]+)"\)/g)).map(path => join("harness", path)).sort();
     assert.deepEqual(targets, Object.keys(lazyModules[command]!).sort(), command);
     for (const target of targets) assert.ok(graph.files.includes(target), target);
