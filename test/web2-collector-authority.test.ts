@@ -226,7 +226,7 @@ test("a service running as root never opens the socket", async t => {
   // The container agrees, so that only the refusal of root itself is left. A
   // later refusal would name the private directory, which root does not own.
   app!.user = "0:" + process.getgid!();
-  const root = t.mock.method(process, "getuid", () => 0);
+  const root = t.mock.method(process as { getuid(): number }, "getuid", () => 0);
   await assert.rejects(listen(), error => error instanceof assert.AssertionError && !/backend_private/.test(error.message));
   root.mock.restore();
   app!.user = user;
