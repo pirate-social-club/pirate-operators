@@ -23,6 +23,9 @@ interface Boot {
 
 /** "ended" is a confirmed drain that the application itself began, and why. */
 type Result = "pending" | "cancelled" | "drained" | `ended:${string}`;
+/** The reason of a stop that nobody here decided on. The application dropped a
+ * call to the service, so it is ending already and may still say why. */
+export const collectorCallDropped = Error("collector_call_dropped");
 const mime = "application/x-ndjson";
 const openingMs = 15_000;
 const drainMs = 10_000;
@@ -96,7 +99,7 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       method: "POST", path: exchangeId ? "/collector/" + exchangeId : "/collector", socketPath, agent: false,
       headers: { "content-type": mime },
     });
-    let sent = false, done = false, text = "", early: string | undefined;
+    let sent = false, done = false, asked = false, text = "", early: string | undefined;
     let expected: string | undefined;
     let timer: ReturnType<typeof setTimeout>, expiry: ReturnType<typeof setTimeout>;
     let deadline = Date.now() + openingMs;
@@ -117,6 +120,7 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       if (done || expected) return;
       if (!sent) return finish("cancelled");
       if (Date.now() >= deadline) return fail();
+      asked = !early && signal.reason !== collectorCallDropped;
       const stopId = randomUUID();
       expected = JSON.stringify({ status: "drained", stopId }) + "\n";
       clearTimeout(timer);
@@ -152,8 +156,8 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       response.on("data", (chunk: Buffer) => {
         text += chunk.toString("latin1");
         const { reason, rest } = readCollectorEnded(text);
-        // Also beside a stop from here that crossed it. `stop` asks only once.
-        if (reason) {
+        // After a stop that the service decided on, an end is only its consequence.
+        if (reason && !asked) {
           early = reason;
           stop();
         }

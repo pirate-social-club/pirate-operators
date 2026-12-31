@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { siteStart, type SiteVerifier } from "../../services/linux-collector-start.ts";
 import { privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
 import { reclaimDeadSocket } from "./community-dead-socket.ts";
+import { collectorCallDropped } from "./web2-collector-lifetime.ts";
 import type { InstalledContainer, InstalledTarget } from "./local-target-controller.ts";
 
 type Target = Pick<InstalledTarget, "installationId" | "stateRoot" | "allowedReadOnlyRoots" | "allowedWritableRoots"> &
@@ -172,7 +173,7 @@ function exchange(lease: OperationLease, boot: string, opening: string, verify: 
   }
   return {
     id, signal, ask, check() { check(application ?? startup!); },
-    stop: () => stopped.abort(),
+    dropped: () => stopped.abort(collectorCallDropped),
     async retire() {
       stopped.abort();
       await Promise.allSettled(pending);
@@ -192,7 +193,7 @@ export async function listenCollectorAuthority(lease: OperationLease, target: Ta
         !req.headers["content-encoding"] && (req.headers["content-length"] ?? "0") === "0");
       socket.check();
       const answer = active.ask(req.url);
-      res.once("close", () => { if (!res.writableFinished) active.stop(); });
+      res.once("close", () => { if (!res.writableFinished) active.dropped(); });
       const body = await answer;
       assert(active === current && !closing && !res.destroyed);
       socket.check();
