@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
-import { containerStartEnded, recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
+import { recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { finishCommunityReturn, hasCommunityReturn, recheckCommunityReturn } from "./community-return-finish.ts";
 import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -1590,8 +1590,7 @@ export async function createWeb2Installation(
     async ended(application, stop) {
       const own = await createLocalController(selected.target, await collectorRounds.begin());
       try {
-        const { resources } = await own.inspect(AbortSignal.any([serviceStop, stop]));
-        return containerStartEnded(application, resources.find(({ spec }) => spec.key === application.key)?.actual);
+        return await own.startEnded(application, AbortSignal.any([serviceStop, stop]));
       } finally { await own.dispose(); }
     },
   };
