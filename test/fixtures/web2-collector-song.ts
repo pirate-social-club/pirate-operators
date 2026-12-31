@@ -61,7 +61,7 @@ function costs() {
 
 export async function collectorSong(t: TestContext, root: string) {
   const installationId = "web2-first-song-fixture-installation", durableScope = "a".repeat(64);
-  const origin = "https://web2.community.example", { host, service, installed, config } = await renewalFixture();
+  const origin = "https://song.hns-test", { host, service, installed, config } = await renewalFixture();
   let child: LinuxCommunityEnv, mailbox!: Awaited<ReturnType<typeof postMailbox>>;
   const bootId = "b".repeat(64);
   const place = await collectorPlace(root, { origin, installationId, durableScope, answering: () => ({ env: child, bootId }) });
@@ -132,7 +132,7 @@ export async function collectorSong(t: TestContext, root: string) {
   const directory = await mkdtemp(at("run/boot-")), socketPath = directory + "/serve.sock";
   await save(directory.slice(root.length + 1) + "/web2-original.json", original);
   const bound = { ...env, DB: keptD1Handles(env.DB), NATIVE_APPLICATION_ORIGINAL_JSON: original,
-    COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: profile,
+    COMMUNITY_DEPLOYMENT_PROFILE_JSON: env.COMMUNITY_DEPLOYMENT_PROFILE_JSON!, COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: profile,
     NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest }),
     UPGRADE_HOLD: { fetch: async () => new Response(null, { status: 404 }) } as unknown as NonNullable<typeof env.UPGRADE_HOLD> };
   child = bound;
