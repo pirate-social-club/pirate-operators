@@ -132,6 +132,10 @@ test("each missing or changed fact keeps collection closed until it is put back"
     assert.equal(app.sessions, 0, name);
     await back();
   }
+  // The readback would refuse most of these too, but only after it was asked.
+  for (const name of ["a launch of a later generation", "a launch of an upgrade", "a launch with an unknown field",
+    "a launch for another maintenance folder", "a release of another kind", "an application release for another graph",
+    "an activation file elsewhere"]) assert.equal(said[name], "collector_launch_changed", name);
   t.diagnostic(JSON.stringify(said));
   void collector.run().catch(() => {});
   await until("a session with everything put back", () => app.entries > 2, site.reasons);

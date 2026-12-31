@@ -7,9 +7,9 @@ import { canonical, hashJson } from "../packages/community/common.ts";
 import { parsePolicyDocument } from "../packages/community/hosted-enrollment.ts";
 import { selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import type { CollectorSelection } from "../packages/recognition/collector-channel.ts";
-import { verifyRecord } from "../deploy/linux/installed-records.ts";
+import { readPrivateJSON, verifyRecord } from "../deploy/linux/installed-records.ts";
 import { acceptImport, firstImport, verifyAttendedRole } from "../deploy/linux/web2-attended-import.ts";
-import { authenticateHostManagedInputs } from "../deploy/linux/web2-production-bootstrap.ts";
+import { authenticateHostManagedInputs, readCollectorManaged } from "../deploy/linux/web2-production-bootstrap.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { ipv4 } from "./fixtures/member-install.ts";
 import { registrationIngress, signer } from "./fixtures/origin-signer.ts";
@@ -57,6 +57,26 @@ test("attended import and reopen require the host's exact original and practice 
   assert.throws(() => authenticateHostManagedInputs(record, policy(false)).requireOriginal(consumed), /collector_selection_unexpected/);
   authenticateHostManagedInputs(plain, policy(false)).requireOriginal(consumed);
   authenticateHostManagedInputs(single, policy(true, false)).requireOriginal(consumed);
+
+  // The collector's own view of the file, read again on each call.
+  const managed = files.path("collector-managed"), collected = () => readCollectorManaged(() => readPrivateJSON(managed), primary);
+  await assert.rejects(collected(), { message: "managed_registration_missing" });
+  await files.save("collector-managed", record);
+  assert.deepEqual(await collected(), { managedTrust: service.trust, managedProfileHash: body.managedProfileHash,
+    managedProfileGeneration: 1, registration: body.registration, slots: collector });
+  const { managedProfileHash: _, managedProfileGeneration: __, ...unnamed } = body;
+  const changed: [string, unknown, RegExp][] = [
+    ["another practice", other, /collector_installation_changed/], ["no slots", plain, /collector_selection_required/],
+    ["another signer", service.sign(record.body), /record_issuer_mismatch/],
+    ["an edited body", { ...record, body: { ...record.body, managedProfileGeneration: 2 } }, /record/],
+    ["no profile", host.sign({ ...unnamed, collector }), /managed_installed_binding_changed/],
+  ];
+  for (const [name, value, reason] of changed) {
+    await writeFile(managed, JSON.stringify(value));
+    await assert.rejects(collected(), reason, name);
+  }
+  await writeFile(managed, JSON.stringify(record));
+  assert.deepEqual((await collected()).slots, collector);
 
   const gate = { managedInputsFile: files.path("inputs"), inputsTrust: host.trust };
   const packet = { commitment: hashJson("install"), initialized: hashJson("initialized"), record };
