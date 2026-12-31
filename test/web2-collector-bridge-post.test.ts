@@ -2,11 +2,13 @@
 // A signed poll alone cannot prove that later operations are admitted, that
 // the selected site answers, or that the original lookup is charged just once.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, request as unixRequest } from "node:http";
-import { tmpdir } from "node:os";
+import { loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { canonicalDigest, verifyRecord } from "../deploy/linux/installed-records.ts";
@@ -195,6 +197,43 @@ function callbackTiming() {
   };
 }
 
+// Split one guarded entry from outside: lease checks, the source read, and the
+// host's own verification between that read and the next lease check.
+function inspectTiming() {
+  const entry = new AsyncLocalStorage<{ readAt: number }>();
+  const totals = { entries: 0, readMs: 0, verifyMs: 0, verifyMaxMs: 0, leaseChecks: 0, leaseMs: 0 };
+  return {
+    lease<T extends { assertHeld(): Promise<void> }>(lease: T): T {
+      return { ...lease, async assertHeld() {
+        const started = performance.now(), open = entry.getStore();
+        if (open?.readAt) {
+          totals.verifyMs += started - open.readAt;
+          totals.verifyMaxMs = Math.max(totals.verifyMaxMs, started - open.readAt);
+          open.readAt = 0;
+        }
+        try { await lease.assertHeld(); }
+        finally {
+          totals.leaseChecks++;
+          totals.leaseMs += performance.now() - started;
+        }
+      } };
+    },
+    read<A extends unknown[], R>(work: (...args: A) => Promise<R>) {
+      return async (...args: A) => {
+        const started = performance.now(), open = { readAt: 0 };
+        entry.enterWith(open);
+        try { return await work(...args); }
+        finally {
+          totals.entries++;
+          open.readAt = performance.now();
+          totals.readMs += open.readAt - started;
+        }
+      };
+    },
+    snapshot: () => Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, Math.round(value)])),
+  };
+}
+
 // Stand in for workerd's HTTP binding only. Both recipients must reach
 // the service's own listener, including every later operation callback.
 function callback(socketPath: string, paths: string[], timing: ReturnType<typeof callbackTiming>) {
@@ -238,7 +277,9 @@ test("first song uses the activated service socket through settlement and drain"
   const wait = (job: Promise<void>) => { jobs.push(job.finally(() => { ended++; })); };
   const startup = startupCollector(), polling = Promise.withResolvers<void>();
   const nonces = new Set<string>();
-  const traffic = { claims: 0, reclaimed: 0, expiredAtArrival: 0, conflicts: 0, errors: 0, cancelled: 0 };
+  const traffic = { claims: 0, reclaimed: 0, expiredAtArrival: 0, conflicts: 0, errors: 0, cancelled: 0,
+    delivered: 0, deliveryMaxMs: 0 };
+  const arrived = new Map<string, number>();
   const app = createCollectorSession(undefined, async request => {
     if (request.url === collectorUrl(selected, "/collect")) {
       const proof = await verifyCollectorProof(selected, "/collect", request.headers);
@@ -250,12 +291,21 @@ test("first song uses the activated service socket through settlement and drain"
       const response = await mailbox.collect(request);
       if (response.status === 200 && request.url === collectorUrl(selected, "/collect")) {
         // Only small poll envelopes. Never tee an audio stream or log a claim.
-        const { generation, leaseUntil } = await response.clone().json() as { generation: number; leaseUntil: number };
+        const { wire, generation, leaseUntil } = await response.clone().json() as
+          { wire: unknown; generation: number; leaseUntil: number };
+        arrived.set(hashJson(wire) + "/" + generation, performance.now());
         traffic.claims++;
         if (generation > 1) traffic.reclaimed++;
         if (leaseUntil <= Date.now()) traffic.expiredAtArrival++;
       } else if (response.status === 409) traffic.conflicts++;
       else if (!response.ok) traffic.errors++;
+      else if (!request.url.includes("/challenge/")) {
+        const at = arrived.get(request.url.split("/").slice(-2).join("/"));
+        if (at !== undefined) {
+          traffic.delivered++;
+          traffic.deliveryMaxMs = Math.max(traffic.deliveryMaxMs, Math.round(performance.now() - at));
+        }
+      }
       return response;
     } catch (error) {
       if (request.signal.aborted) traffic.cancelled++;
@@ -297,12 +347,27 @@ test("first song uses the activated service socket through settlement and drain"
   let lookups = 0, rounds = 0, phase = "startup", holderState = "idle", wireState = "waiting";
   // Emit while the test is still alive, including on timeout. Only counts,
   // fixed states and durations, with at most 18 periodic samples.
+  const inspecting = inspectTiming(), loop = monitorEventLoopDelay({ resolution: 10 });
+  loop.enable();
+  let cpu = process.cpuUsage(), sampled = started;
+  // Load and loop delay since the previous sample, beside the counts they slow.
+  function machine() {
+    const now = performance.now(), used = process.cpuUsage(cpu);
+    const values = { load: Math.round(loadavg()[0]! * 10) / 10,
+      cpu: Math.round((used.user + used.system) / (now - sampled) / 10) / 100, loopMeanMs: Math.round(loop.mean / 1e6),
+      loopP99Ms: Math.round(loop.percentile(99) / 1e6), loopMaxMs: Math.round(loop.max / 1e6) };
+    loop.reset();
+    cpu = process.cpuUsage();
+    sampled = now;
+    return values;
+  }
   function sample(reason: string) {
     console.log(JSON.stringify({ event: "bridge_post", reason, ms: Math.round(performance.now() - started),
       phase, rounds, holderState, wireState, jobs: jobs.length, ended, lookups, hostStats,
       startup: startupPaths.length, application: appPaths.length, callbacks: timing.snapshot(),
       rpc: site.chain.rpcMethods.length, documents: site.chain.documentReads.length,
-      polls: mailbox.polls, audio: mailbox.audio, answers: mailbox.answers, traffic }));
+      polls: mailbox.polls, audio: mailbox.audio, answers: mailbox.answers, traffic,
+      inspect: inspecting.snapshot(), machine: machine() }));
   }
   let samples = 0;
   const timer = setInterval(() => {
@@ -312,13 +377,13 @@ test("first song uses the activated service socket through settlement and drain"
   const aborted = () => { clearInterval(timer); sample("abort"); invalidate(); };
   t.signal.addEventListener("abort", aborted, { once: true });
   void exchange.promise.then(() => { wireState = "receipt"; }, () => { wireState = "failed"; sample("wire"); });
-  const holder = serviceCollector(lock.lease, t.signal, async signal => {
+  const holder = serviceCollector(inspecting.lease(lock.lease), t.signal, async signal => {
     lookups++;
     const current = await site.application.liveConfiguration();
     if (current.configurationRevision === 1) return;
     assert.equal(hashJson(current), selected.configurationSha256);
     await refresh(signal);
-    return { source, target, readbackKeyFile: join(inputs, "readback.key") };
+    return { source: { ...source, read: inspecting.read(source.read) }, target, readbackKeyFile: join(inputs, "readback.key") };
   });
   try {
     server.listen(socketPath);
@@ -439,6 +504,7 @@ test("first song uses the activated service socket through settlement and drain"
     clearInterval(timer);
     t.signal.removeEventListener("abort", aborted);
     sample("cleanup");
+    loop.disable();
     invalidate();
     mailbox.release.resolve();
     await holder.close().catch(() => {});
