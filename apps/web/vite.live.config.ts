@@ -5,8 +5,10 @@ import tailwindcss from "@tailwindcss/vite";
 import { alias, dedupe } from "./vite.shared.ts";
 import { buildNamedFiles } from "./scripts/lib/build-named-files.ts";
 
-/** Pages whose address alone says that their code is needed. */
+/** Pages whose code is fetched ahead of its use, most of them because their
+ * address alone says that it is needed. */
 const PAGE_CODE = {
+  composer: "./src/live/composer-feature.tsx",
   dance: "./src/live/dance-pages.tsx",
   wallet: "./src/live/rewards.tsx",
   home: "./src/media/home-feed.tsx",

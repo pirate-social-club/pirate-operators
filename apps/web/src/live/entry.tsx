@@ -3123,6 +3123,8 @@ function CommunityPage(props: {
       },
       () => {
         if (composerDisposed) return;
+        // Opening Post again asks again.
+        composerLoadStarted = false;
         setComposerLoadFailed(true);
       },
     );
@@ -3138,6 +3140,12 @@ function CommunityPage(props: {
     count: () => composerScopeInstance()?.count() ?? 0,
   };
   const [homeShown, setHomeShown] = createSignal(false, { ownedWrite: true });
+  // Ahead of its use the code is only fetched, and run once it is all here. A
+  // browser may keep a failed import() until the page is loaded again, so a
+  // download lost in the background must not be one.
+  const prefetchComposer = createPrefetchStep("composer", async () => ensureComposerLoaded());
+  const loadComposerAhead = () =>
+    void prefetchComposer().then(ensureComposerLoaded, () => undefined);
   // It is large. Whoever opens it gets it at once. A member who may post gets
   // it ahead of that, once Home's first video shows and the page is idle, or
   // after 15 seconds if it never shows. A visitor never does.
@@ -3159,10 +3167,10 @@ function CommunityPage(props: {
       }
       if (when !== "idle") return;
       if (typeof requestIdleCallback === "function") {
-        const idle = requestIdleCallback(() => ensureComposerLoaded());
+        const idle = requestIdleCallback(loadComposerAhead);
         return () => cancelIdleCallback(idle);
       }
-      const later = setTimeout(ensureComposerLoaded, 1_000);
+      const later = setTimeout(loadComposerAhead, 1_000);
       return () => clearTimeout(later);
     },
   );

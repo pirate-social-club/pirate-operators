@@ -1598,6 +1598,42 @@ test("publisher can listen and check pending songs before downloading recording 
   }
 });
 
+test("Post opens after its code was lost in the background", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const srv = await startFirstListenServer({ signedIn: true });
+  const errors: string[] = [];
+  page.on("pageerror", error => errors.push(error.message));
+  let asked = 0;
+  try {
+    await page.route("**/composer-feature-*.js", async route => {
+      asked++;
+      if (asked > 1) return route.continue();
+      await route.fulfill({
+        status: 503,
+        contentType: "text/plain",
+        headers: { "cache-control": "no-store" },
+        body: "Temporary outage",
+      });
+    });
+    const lost = page.waitForResponse(response =>
+      response.url().includes("/composer-feature-") && response.status() === 503);
+    await page.goto(srv.origin, { waitUntil: "domcontentloaded" });
+    await lost;
+    // Nothing asks again by itself, and the page shows no fault.
+    await page.waitForTimeout(1_500);
+    expect(asked).toBe(1);
+    await expect(page.locator("[data-deferred-feature-error]")).toHaveCount(0);
+
+    await page.locator("[data-community-post-slot]").click();
+    await expect(page.locator('input[aria-label="Upload audio"]')).toHaveCount(1);
+    await expect(page.locator("[data-deferred-feature-error]")).toHaveCount(0);
+    expect(errors).toEqual([]);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await srv.close();
+  }
+});
+
 test("direct entry to deferred lazy routes loads and mounts each feature cleanly", async ({
   page,
 }) => {
