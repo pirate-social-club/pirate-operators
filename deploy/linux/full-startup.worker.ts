@@ -13,7 +13,7 @@ interface Env {
  * The public gateway stays closed until this boot's real durable services reply. */
 export class BootAdmission extends DurableObject<Env> {
  private readonly site=startupCollector();
- // No authenticated foreground service link on installed boots.
+ // Never set. An installed boot asks the service through COLLECTOR_AUTHORITY.
  protected readonly verifySite?:SiteVerifier;
  async fetch(request:Request){
   if(!/^[a-f0-9]{64}$/.test(this.env.BOOT_ID))throw Error("actual_boot_identity_required");

@@ -261,7 +261,7 @@ test("first activation starts signed collection without restarting the service, 
       })), reply);
     };
     const probe = () => new Request("http://private/collector/" + crypto.randomUUID(), { method: "POST" });
-    assert.equal((await collectorSession.fetch(probe(), sessionEnv, { waitUntil: wait })).status, 404);
+    assert.equal((await collectorSession.fetch(probe(), child, { waitUntil: wait })).status, 404);
     assert.equal((await app.fetch(probe(), child, { waitUntil: wait })).status, 404);
     assert.equal((await startup(probe(), bootId, ready, binding, undefined, wait)).status, 404);
     assert.deepEqual(appPaths, []);

@@ -43,7 +43,14 @@ export async function collectorReadback({ origin, readbackKey, cert, key, port =
   await once(server, "listening");
   // A fixture that fails later must still let its test process end.
   server.unref();
-  return { readbacks, port: (server.address() as { port: number }).port, close() { server.close(); server.closeAllConnections(); } };
+  return { readbacks, port: (server.address() as { port: number }).port,
+    close() { server.close(); server.closeAllConnections(); },
+    async closed() {
+      const done = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await done;
+    } };
 }
 
 export async function collectorPlace(root: string, { origin, installationId, durableScope, answering }: {
@@ -61,7 +68,7 @@ export async function collectorPlace(root: string, { origin, installationId, dur
   const leaf = await sharedLeaf(root, "DNS:" + hostname, hostname), ca = await readFile(leaf.tlsCertFile);
   // The entrance keeps its folder to itself, so the readback's own copy is apart.
   await save("plans/upstream.pem", ca.toString());
-  const { readbacks, port, close } = await collectorReadback({ origin, readbackKey, cert: ca, key: await readFile(leaf.tlsKeyFile), answering });
+  const { readbacks, port, close, closed } = await collectorReadback({ origin, readbackKey, cert: ca, key: await readFile(leaf.tlsKeyFile), answering });
 
   const primary = registrationIngress(origin, true);
   const ingress = publicIngressFrom({ ...primary, upstream: "https://127.0.0.1:" + port, upstreamServerName: hostname,
@@ -109,5 +116,5 @@ export async function collectorPlace(root: string, { origin, installationId, dur
       maintenanceDirectory: at("maintenance") }) };
   }
   return { at, save, ingress, hostFingerprint, targetDigest: web2TargetDigest(target, ingress, at("run")), readbacks,
-    entrance: leaf, currentAdmissionFile, release, close };
+    entrance: leaf, currentAdmissionFile, release, close, closed };
 }

@@ -116,7 +116,7 @@ test("first song uses the activated service socket through settlement and drain"
     }
   });
   const probe = () => new Request("http://private/collector/" + crypto.randomUUID(), { method: "POST" });
-  assert.equal((await collectorSession.fetch(probe(), env, { waitUntil: wait })).status, 404);
+  assert.equal((await collectorSession.fetch(probe(), child, { waitUntil: wait })).status, 404);
   assert.equal((await app.fetch(probe(), child, { waitUntil: wait })).status, 404);
   assert.equal((await startup(probe(), bootId, ready, request => app.fetch(request, env, { waitUntil: wait }),
     undefined, wait)).status, 404);

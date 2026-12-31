@@ -75,3 +75,6 @@ export function readCollectorEnded(text: string) {
   return found ? { reason: found[1]!, rest: text.slice(found[0].length) } : { reason: undefined, rest: text };
 }
 export const collectorReplyLimit = 256;
+/** The reason for a 404. Both peers give it before their slot, and only where a
+ * boot has no connection for collection. So no exchange of that boot ever began. */
+export const collectorNotConnected = "collector_not_connected";

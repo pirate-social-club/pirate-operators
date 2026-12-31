@@ -1082,8 +1082,11 @@ if (cmd[0] === "info") {
     };
     const { binding, closeControl } = await makeBindingInputs(bindingPolicy);
     const resumeRenewalCutover = cutoverHook;
+    const absent = (): never => { throw Error("managed_record_absent_here"); };
     return {
       binding,
+      // As in production. This site has no managed record, so nothing collects.
+      collector: { managed: { bytes: absent, read: async () => absent() }, confirmedPins: absent },
       ...(resumeRenewalCutover ? { resumeRenewalCutover } : {}),
       ...(ensMirrorOptions ? { communityEnsMirror: ensMirrorOptions } : {}),
       closeControl,
@@ -1298,6 +1301,12 @@ test(
     const capture = captureVerificationEvents();
     t.after(capture.restore);
 
+    const closed: string[] = [], write = process.stderr.write.bind(process.stderr);
+    t.mock.method(process.stderr, "write", ((chunk: unknown, ...rest: never[]) => {
+      if (typeof chunk === "string" && chunk.includes('"event":"web2_collector_closed"')) closed.push(JSON.parse(chunk).reason);
+      return write(chunk as string, ...rest);
+    }) as typeof process.stderr.write);
+
     // 1. Fresh unbound startup: 1 scan across openWeb2ServiceInputs + binder creation + beforeListen.
     capture.reset();
     const session1 = await h.withRuntimeEnv(() =>
@@ -1319,6 +1328,11 @@ test(
       1,
       `expected 1 scan on fresh launchWeb2LocalInstallation, got ${freshStartupScans}`,
     );
+
+    // A launched service looks for something to collect by itself. This site
+    // was signed without a publisher, so its source says no.
+    for (let n = 0; !closed.length && n < 500; n++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(closed, ["installation_not_supported"]);
 
     const port1 = h.getPort();
     assert(port1, "launchWeb2LocalInstallation must supply installation port");

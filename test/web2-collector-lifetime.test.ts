@@ -149,7 +149,7 @@ test("an end that the application reports is asked to confirm like any other", a
       peer.res.write(ended.slice(cut));
     }
     peer.res.end(await receipt);
-    assert.equal(await running, crossed ? "drained" : "ended:poll_refused_403");
+    assert.equal(await running, "ended:poll_refused_403");
   }
   // The report without the receipt, or twice, leaves the end unproven.
   for (const tail of ["", ended]) {

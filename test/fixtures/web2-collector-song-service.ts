@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { createServer, request as unixRequest } from "node:http";
 import { Readable } from "node:stream";
 import type { TestContext } from "node:test";
+import type { Miniflare } from "miniflare";
 import { collectorUrl } from "../../packages/recognition/collector-channel.ts";
 import { startupCollector } from "../../services/linux-collector-binding.ts";
 import { createCollectorSession } from "../../services/linux-community.ts";
@@ -17,37 +18,36 @@ import "./primary-service-key.ts";
 const { installedCollection } = await import("../../deploy/linux/web2-service.ts");
 const { collectorSong } = await import("./web2-collector-song.ts");
 
-export async function collectorSongService(t: TestContext) {
-  const song = await collectorSong(t), { child, site, mailbox, selected, bootId, socketPath, authority } = song;
-  const started = performance.now(), log = (event: string) => t.diagnostic(Math.round(performance.now() - started) + " ms " + event);
-  const reasons: string[] = [], jobs: Promise<void>[] = [], deliveries = new Map<string, number>();
-  const state = { polls: 0, exchanges: 0, reasons,
-    /** Answers instead of the mailbox while it returns something. */
-    refuse: undefined as ((request: Request) => Response | undefined) | undefined };
+export type Song = Awaited<ReturnType<typeof collectorSong>>;
+interface Application { cut(): void; close(): Promise<void> }
+interface Managed {
+  /** The managed service as the application reaches it. */
+  collect(request: Request): Promise<Response>;
+  exchange(): void;
+  log(event: string): void;
+}
+
+/** The shipped code of both peers in this process. `connected` names the peers
+ * that were started with the service's callback. */
+const here = (connected: "both" | "startup" | "none") => async (song: Song, managed: Managed): Promise<Application> => {
+  const { child, bootId, socketPath, authority } = song, jobs: Promise<void>[] = [];
   const wait = (job: Promise<void>) => { jobs.push(job); };
   const authorityCall = (input: Request) => new Promise<Response>((resolve, reject) => {
     unixRequest({ socketPath: authority, path: new URL(input.url).pathname, method: input.method, signal: input.signal, agent: false },
       res => resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
         status: res.statusCode, headers: { "content-type": res.headers["content-type"]! } }))).on("error", reject).end();
   });
-  const env = { ...child, COLLECTOR_AUTHORITY: { fetch: authorityCall } };
-  const app = createCollectorSession(undefined, async request => {
-    const { pathname } = new URL(request.url), delivery = /\/(?:answer|upload)\/([^/]+)\//.exec(pathname);
-    if (delivery && !pathname.includes("/challenge/")) deliveries.set(delivery[1]!, (deliveries.get(delivery[1]!) ?? 0) + 1);
-    const refused = state.refuse?.(request);
-    if (refused) return refused;
-    const response = await mailbox.collect(request);
-    if (request.url === collectorUrl(selected, "/collect") && response.ok) state.polls++;
-    return response;
-  });
+  const env = connected === "both" ? { ...child, COLLECTOR_AUTHORITY: { fetch: authorityCall } } : child;
+  const app = createCollectorSession(undefined, managed.collect);
   const startup = startupCollector(), ready = async () => ({ initialized: true, bootId });
   const server = createServer((req, res) => {
-    state.exchanges++;
+    managed.exchange();
     const loss = new AbortController();
     res.once("close", () => loss.abort());
     const incoming = new Request("http://private" + req.url, { method: req.method, signal: loss.signal, duplex: "half",
       headers: { "content-type": req.headers["content-type"]! }, body: Readable.toWeb(req) as ReadableStream<Uint8Array> } as RequestInit);
-    void startup(incoming, bootId, ready, request => app.fetch(request, env, { waitUntil: wait }), undefined, wait, authorityCall)
+    void startup(incoming, bootId, ready, request => app.fetch(request, env, { waitUntil: wait }), undefined, wait,
+      connected === "none" ? undefined : authorityCall)
       .then(async reply => {
         res.writeHead(reply.status, Object.fromEntries(reply.headers));
         res.flushHeaders();
@@ -57,8 +57,38 @@ export async function collectorSongService(t: TestContext) {
   });
   server.listen(socketPath);
   await once(server, "listening");
+  return {
+    cut: () => server.closeAllConnections(),
+    async close() {
+      server.close();
+      server.closeAllConnections();
+      await Promise.all(jobs);
+    },
+  };
+};
+
+export async function collectorSongService(t: TestContext, { connected = "both", application = here(connected), runtime }: {
+  connected?: "both" | "startup" | "none";
+  application?: (song: Song, managed: Managed) => Promise<Application>;
+  runtime?: Miniflare;
+} = {}) {
+  const song = await collectorSong(t, { runtime }), { site, mailbox, selected, authority } = song;
+  const started = performance.now(), log = (event: string) => t.diagnostic(Math.round(performance.now() - started) + " ms " + event);
+  const reasons: string[] = [], deliveries = new Map<string, number>();
+  const state = { polls: 0, exchanges: 0, reasons,
+    /** Answers instead of the mailbox while it returns something. */
+    refuse: undefined as ((request: Request) => Response | undefined) | undefined };
+  const app = await application(song, { log, exchange: () => { state.exchanges++; }, async collect(request) {
+    const { pathname } = new URL(request.url), delivery = /\/(?:answer|upload)\/([^/]+)\//.exec(pathname);
+    if (delivery && !pathname.includes("/challenge/")) deliveries.set(delivery[1]!, (deliveries.get(delivery[1]!) ?? 0) + 1);
+    const refused = state.refuse?.(request);
+    if (refused) return refused;
+    const response = await mailbox.collect(request);
+    if (request.url === collectorUrl(selected, "/collect") && response.ok) state.polls++;
+    return response;
+  } });
   /** The service's own wiring and times, with the one switch set to on. */
-  function collect({ binding, ports }: Pick<typeof song, "binding" | "ports">) {
+  function collect({ binding, ports }: Pick<Song, "binding" | "ports">) {
     const collection = installedCollection({ binding, collector: ports }, t.signal, true, { report: reason => {
       reasons.push(reason);
       log(reason);
@@ -66,12 +96,11 @@ export async function collectorSongService(t: TestContext) {
     collection.attach(ports.installation);
     return collection;
   }
-  let run: Pick<typeof song, "binding" | "ports" | "stop"> = song, collection = collect(run);
+  let run: Pick<Song, "binding" | "ports" | "stop"> = song, collection = collect(run), posted = 0;
   // Also after a failed test, which would otherwise never end.
   t.after(async () => {
     await collection.close().catch(() => {});
-    server.close();
-    server.closeAllConnections();
+    await app.close().catch(() => {});
   });
   mailbox.release.resolve();
   site.chain.releaseSafe();
@@ -87,6 +116,8 @@ export async function collectorSongService(t: TestContext) {
   return {
     state, until, site,
     start: () => collection.collector.start(),
+    /** A change by the Wizard, as the service carries it out. */
+    change: <T>(action: () => Promise<T>) => collection.collector.change(action),
     /** This service stops as the setup's does, and the permanent one starts. */
     async handover() {
       await collection.close();
@@ -98,19 +129,25 @@ export async function collectorSongService(t: TestContext) {
       log("the next service");
     },
     /** The connections break and the application goes on. */
-    cut: () => server.closeAllConnections(),
-    /** Nobody restarts anything from here on. */
+    cut: app.cut,
+    /** Nobody restarts anything from here on. A later song has the same recording. */
     async post() {
       const published = await site.publish(await site.login(), { deliver: async (_id, run) => { await run(); } });
       assert.equal(published.job.phase, "published");
-      await site.assertPublicSong(published);
+      if (!posted++) {
+        await site.assertPublicSong(published);
+        assert.equal(site.effects.catalogUploads, 1);
+      } else {
+        const { posts } = await (await site.application.fetch("/api/feed")).json() as { posts: unknown[] };
+        assert.equal(posts.length, posted);
+      }
       log("published");
       assert.deepEqual([...deliveries].filter(([, times]) => times > 1), [], "a signed request was carried out again");
-      assert.deepEqual([site.effects.broadcasts, site.effects.catalogUploads], [1, 1]);
+      assert.equal(site.effects.broadcasts, posted);
     },
     async close() {
       await collection.close();
-      await Promise.all(jobs);
+      await app.close();
       assert(!existsSync(song.at("control/collector-exchange.json")));
     },
   };

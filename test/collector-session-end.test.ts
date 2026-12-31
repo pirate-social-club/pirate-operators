@@ -63,6 +63,28 @@ test("a refusal inside the application ends both peers and leaves room for the n
   await Promise.all(jobs);
 });
 
+test("a stop that crosses a refusal does not hide the reason, and one without a refusal names none", async () => {
+  for (const refused of [true, false]) {
+    const left = Promise.withResolvers<void>(), held = Promise.withResolvers<void>();
+    const { open, jobs } = site(async ({ signal, enter }) => {
+      void enter(() => held.promise);
+      left.resolve();
+      if (refused) throw Error("poll_refused_403");
+      await stopped(signal);
+      throw Error("stopped_403");
+    });
+    const only = open(), reply = await only.reply;
+    await left.promise;
+    // The refusal waits for the call that is still open. The stop arrives first.
+    await turn();
+    only.stop();
+    await turn();
+    held.resolve();
+    assert.equal(await reply.text(), (refused ? collectorEnded("poll_refused_403") : "") + receipt);
+    await Promise.all(jobs);
+  }
+});
+
 for (const [name, change] of Object.entries<(reply: Response) => Response>({
   "a wrong receipt": reply => new Response(collectorEnded("poll_refused_403") + receipt, reply),
   "an end without a receipt": reply => new Response(collectorEnded("poll_refused_403"), reply),
