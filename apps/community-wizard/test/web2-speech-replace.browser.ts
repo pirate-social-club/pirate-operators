@@ -5,6 +5,7 @@ import { elevenLabsMissingPermission, elevenLabsRefusal } from "../../../test/fi
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
 import { goLive, openSettings, settingsRow } from "./web2-live.ts";
+import { routeFirst } from "./route-first.ts";
 
 // Replacing the community's ElevenLabs key from the finish page. ElevenLabs is
 // simulated; the Wizard server, its encrypted key vault and the page are real.
@@ -194,7 +195,8 @@ test.describe("ElevenLabs key replacement", () => {
       await w.expectStillReplacing("Couldn’t reach ElevenLabs. Try again.");
 
       // A refusal that shares the pairing's status is not an ended pairing.
-      await page.route(
+      await routeFirst(
+        page,
         "**/api/web2/speech-save",
         (route) =>
           route.fulfill({
@@ -202,7 +204,6 @@ test.describe("ElevenLabs key replacement", () => {
             contentType: "application/json",
             body: JSON.stringify({ error: "The service refused this address.", code: "origin_not_admitted" }),
           }),
-        { times: 1 },
       );
       await w.save(newKey);
       await w.expectStillReplacing("The service refused this address.");

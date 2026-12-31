@@ -26,6 +26,7 @@ import {
 } from "../server/web2-ens-mirror.ts";
 import type { Web2ActionView, Web2WizardView } from "../server/web2-setup.ts";
 import { openSettings, settingsRow } from "./web2-live.ts";
+import { routeFirst } from "./route-first.ts";
 
 const COMMUNITY_KEY: Hex = `0x${"ab".repeat(32)}`;
 const COMMUNITY_ID: Hex = directoryInstanceId(6343, COMMUNITY_KEY);
@@ -526,7 +527,7 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
 
     // A lost browser reply must lead to a fresh read and a separate owner click.
     const update = page.getByRole("button", { name: "Publish update", exact: true });
-    await page.route("**/ens-publish", route => route.abort(), { times: 1 });
+    await routeFirst(page, "**/ens-publish", route => route.abort());
     await update.click();
     const before = sentPublishes();
     const recheck = page.waitForResponse(response => response.url().endsWith("/ens-refresh"), { timeout: 5000 });
@@ -545,12 +546,12 @@ test("Status publishes the ENS name set on the server with one click, shows Cont
     await open();
     await expect(update).toBeEnabled();
     const written = providerWrites;
-    await page.route("**/ens-publish", async route => {
+    await routeFirst(page, "**/ens-publish", async route => {
       const reply = await route.fetch();
       expect(reply.status()).toBe(200);
       expect((await reply.json()).view.outcome.state).toBe("published");
       await route.abort();
-    }, { times: 1 });
+    });
     await update.click();
     await expect(connected).toBeVisible();
     await expect(update).toHaveCount(0);
