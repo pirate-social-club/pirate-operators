@@ -1386,6 +1386,12 @@ test("Try again refreshes deeper pages and a separate saved link after missed po
       scroll(true);
       scroll(false);
       await soon(() => expect(listed()).toHaveLength(count));
+      if (count === 7) {
+        // LoadAtEnd clears its loading flag after two frames and a real timer turn.
+        vi.advanceTimersToNextFrame();
+        vi.advanceTimersToNextFrame();
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+      }
     }
     all = all.filter(n => n !== 4 && n !== 1);
     await poll();
