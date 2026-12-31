@@ -134,6 +134,13 @@ async function ensureAttemptStart(env: Env, store: Store, ticket: Ticket, attemp
   return saved;
 }
 
+/** Whether a ticket's singer is proven, as the community signed it when it last
+ * prepared the ticket. No row means not proven. */
+function setSingerProven(store: Store, ticketId: string, proven: boolean) {
+  if (proven) store.set(`karaokeSingerProven:${ticketId}`, true);
+  else store.delete(`karaokeSingerProven:${ticketId}`);
+}
+
 type Status = NonNullable<Attempt["ended"]>["status"];
 /**
  * `endedAt` is when the operator decides; `performanceEndedAt` is when singing
@@ -562,6 +569,7 @@ export async function karaokeRoute(
       manifest: KaraokeManifest;
       preparation?: KaraokePreparation;
       existingOnly?: boolean;
+      provenSinger?: Signed<{ ticketId: Hex }>;
     }>(request);
     if (input.preparation)
       return Response.json(
@@ -588,6 +596,10 @@ export async function karaokeRoute(
     );
     const old = store.get<Signed<Ticket>>(`ticket:${ticket.ticketId}`);
     if (old) check(digest(old) === digest(input.ticket), "ticket_conflict");
+    if (input.provenSinger) {
+      const proven = await verify(input.provenSinger, "karaoke_singer_proven", env.ISSUER, signatureChainId(env));
+      check(proven.ticketId === ticket.ticketId, "ticket_conflict");
+    }
     // A V4 ticket names the learner's sign-in authorization; V2/V3 tickets
     // bind the learner's enrollment as before.
     if (ticket.authorizationId !== undefined)
@@ -605,8 +617,10 @@ export async function karaokeRoute(
       const retained = load(store, ticket.ticketId);
       check(old && retained.manifest && digest(retained.manifest) === ticket.manifestSha256,
         "attempt_preparation_unavailable");
+      setSingerProven(store, ticket.ticketId, !!input.provenSinger);
       return Response.json({ prepared: true });
     }
+    setSingerProven(store, ticket.ticketId, !!input.provenSinger);
     store.set(`ticket:${ticket.ticketId}`, input.ticket);
     store.set(`manifest:${ticket.manifestSha256}`, input.manifest);
     return Response.json({ prepared: true });

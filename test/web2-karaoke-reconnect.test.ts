@@ -8,7 +8,7 @@ import { accounts, keys } from "../harness/runtime.ts";
 import { simulatedAlignment } from "../harness/karaoke-elevenlabs-simulator.ts";
 import { alignmentResult } from "../packages/alignment/elevenlabs-response.ts";
 import { hashJson, hashText } from "../packages/community/common.ts";
-import { digest, type Signed, type Ticket } from "../packages/protocol/index.ts";
+import { digest, sign, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import { communityIpfsTransport } from "../services/community-deployment-profile.ts";
 import { publicLyricManifest } from "../services/community-public.ts";
 import type { WalletState } from "../services/community-purchases.ts";
@@ -18,9 +18,11 @@ import { songKeyOf } from "../packages/protocol/records.ts";
 import type { Attempt } from "../services/karaoke-result.ts";
 import { reconnectDraw } from "./quicknet-reconnect-draw.ts";
 import { karaokeRoute } from "../services/karaoke.ts";
+import { admittedKaraokeAdapter } from "../services/karaoke-speech-adapter.ts";
 import type { Env } from "../services/runtime.ts";
 import { D1Store } from "../services/storage.ts";
 import { operatorDatabase } from "./fixtures/publication-app-http.ts";
+import { provenMembers } from "./fixtures/proven-members.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 
@@ -43,6 +45,7 @@ const scenarios = {
   prepared: "an acknowledged ticket without a socket closes empty",
   reservation: "Rewards off recovers a private reservation before owner insertion",
   owner: "Rewards off recovers a private reservation after owner insertion",
+  proven: "a proven singer keeps the day's last quarter, by the site's own records and never past the day's limit",
   blocked: "a blocked singer gets no ticket, no reload and no new socket",
   withdrawn: "a take left on a withdrawn song never blocks another song",
 } as const;
@@ -74,7 +77,8 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
   const now = Math.floor(Date.now() / 1000);
   const journal = operatorDatabase(":memory:", now);
   t.after(journal.close);
-  const budget = speechRepairFixture({ communityId: config.communityId });
+  const budget = speechRepairFixture({ communityId: config.communityId,
+    ...(scenario === "proven" && { dailyUnits: 8, websiteStudyReservedUnits: 1, telegramTrialUnits: 0 }) });
   t.after(budget.close);
   const profile = {
     schema: "pirate.study-private-runtime/5", version: 5, chainId: 6343,
@@ -187,6 +191,61 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       await db.prepare("DELETE FROM community_sessions WHERE community_origin LIKE 'named-member:%'").run();
       await refused(await open(practicePage, next.proof));
       assert.equal(sockets, 1);
+      return;
+    }
+    if (scenario === "proven") {
+      const proofs = await provenMembers(db, config.communityId);
+      const account = async (wallet: string) => (await db.prepare(
+        "SELECT account_id FROM credential_bindings WHERE subject=?").bind(wallet).first<string>("account_id"))!;
+      const socket = { accept() {}, send() {}, close() {}, addEventListener() {} };
+      // One start of the open take at the speech provider, from what the operator has.
+      const sing = async (person: typeof first) => {
+        const { ticketId } = (await person.held())!.open!;
+        return admittedKaraokeAdapter({ env: budget.env, store: journal.store, ticketId, member: person.wallet,
+          learnerGeneration: 1, apiKey: "fixture-key", admissionRequired: true, connect: async () => socket,
+        }).start({ sessionId: ticketId, attemptId: digest(ticketId), initialSequence: 0, onMessage: async () => {} })
+          .then(() => "heard", (error: Error) => error.message);
+      };
+      const again = async (person: typeof first) => {
+        const reply = await person.reload();
+        assert.equal(reply.status, 200, await reply.clone().text());
+      };
+      const spent = "speech_budget_exhausted";
+      await proofs.join(await account(first.wallet));
+      for (const person of [first, second]) {
+        const created = await person.create();
+        assert.equal(created.status, 200, await created.clone().text());
+      }
+      // Six of the day's eight are for everybody. Study has used them.
+      for (let i = 0; i < 6; i++)
+        budget.admission.reserve({ communityId: config.communityId, keyGeneration: budget.policy.keyGeneration,
+          channel: "website-study", requestId: `study-${i}`, payloadDigest: digest("study"), units: 1 }, true);
+      assert.equal(await sing(second), spent);
+      assert.equal(await sing(first), "heard");
+
+      // The singer holds the ticket. Nothing they can add to it makes them proven.
+      const { ticketId, manifestSha256 } = (await second.held())!.open!;
+      const ticket = journal.store.get<Signed<Ticket>>("ticket:" + ticketId)!;
+      const manifest = journal.store.get<KaraokeManifest>("manifest:" + manifestSha256)!;
+      const other = (await first.held())!.open!.ticketId, issuer = app.env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex;
+      const own = await sign("karaoke_singer_proven", { ticketId }, keys[5], 6343);
+      for (const provenSinger of [true, own, { ...own, signer: ticket.signer },
+        await sign("karaoke_singer_proven", { ticketId: other }, issuer, 6343), { ...ticket }]) {
+        await karaokeRoute(new Request("http://service/prepare", { method: "POST",
+          body: JSON.stringify({ ticket, manifest, provenSinger }) }), operator, journal.store, {} as DurableObjectState)
+          .catch(() => undefined);
+        assert.equal(await sing(second), spent);
+      }
+
+      // The next opening of the page brings what the records say then.
+      await proofs.end(await account(first.wallet));
+      await again(first);
+      assert.equal(await sing(first), spent);
+      await proofs.join(await account(second.wallet));
+      await again(second);
+      assert.equal(await sing(second), "heard");
+      // Eight are used, and a proof adds none.
+      assert.equal(await sing(second), spent);
       return;
     }
     if (scenario === "blocked") {
