@@ -1,3 +1,5 @@
+import { collectorEnded } from "./linux-collector-start.ts";
+
 interface Session {
   signal: AbortSignal;
   check(): void;
@@ -20,6 +22,14 @@ export type CollectorAdmission = (bootId: string, signal: AbortSignal) => Promis
 }>;
 
 const mime = "application/x-ndjson";
+// Only a code of our own. Any other text could hold an address or a key.
+function endReason(error: unknown) {
+  const { code, status, message } = error as { code?: unknown; status?: unknown; message?: unknown };
+  const reason = typeof code === "string" ? code + (Number.isSafeInteger(status) ? "_" + status : "") : message;
+  return typeof reason === "string" && /^[a-z0-9_]{1,80}$/.test(reason) ? reason : "unrecognized_error";
+}
+/** Work went on elsewhere and its end was not confirmed. No receipt may follow. */
+export class CollectorUnproven extends Error {}
 const stopLine = /^\{"action":"stop","stopId":"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})"\}\n$/;
 
 // Two short, exact ASCII records. Fence on the first byte after start,
@@ -27,7 +37,7 @@ const stopLine = /^\{"action":"stop","stopId":"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f
 function channel(request: Request, stop: () => void, site: boolean) {
   const reader = request.body!.getReader();
   const disconnected = Promise.withResolvers<void>();
-  let bytes = "", dropped = false;
+  let bytes = "", dropped = false, stopping = false;
   const drop = () => {
     if (dropped) return;
     dropped = true;
@@ -38,9 +48,12 @@ function channel(request: Request, stop: () => void, site: boolean) {
   request.signal.addEventListener("abort", drop, { once: true });
   if (request.signal.aborted) drop();
 
-  async function line(stopping: boolean) {
+  async function line(last: boolean) {
     for (;;) {
-      if (stopping && bytes.length) stop();
+      if (last && bytes.length) {
+        stopping = true;
+        stop();
+      }
       const end = bytes.indexOf("\n");
       if (end >= 0) {
         const record = bytes.slice(0, end + 1);
@@ -48,7 +61,7 @@ function channel(request: Request, stop: () => void, site: boolean) {
         return record;
       }
       const part = await reader.read();
-      if (part.done || bytes.length + part.value.length > (site && !stopping ? 4096 + 192 : 192)) throw Error("collector_frame_required");
+      if (part.done || bytes.length + part.value.length > (site && !last ? 4096 + 192 : 192)) throw Error("collector_frame_required");
       bytes += String.fromCharCode(...part.value);
     }
   }
@@ -57,6 +70,7 @@ function channel(request: Request, stop: () => void, site: boolean) {
     drop,
     disconnected: disconnected.promise,
     get dropped() { return dropped; },
+    get stopping() { return stopping; },
     start: () => line(false),
     async finish() {
       try {
@@ -172,7 +186,19 @@ export function linuxCollectorPeer(site = false) {
           cancel: wire.drop,
         });
         ready.resolve(new Response(body, { headers: { "content-type": mime, "x-pirate-boot": bootId } }));
-        if (!lease.signal.aborted) await supervise(admission, bootId, lease, site ? opening : undefined);
+        if (!lease.signal.aborted) {
+          const work = supervise(admission, bootId, lease, site ? opening : undefined);
+          if (site) {
+            // An ordinary refusal ends the work. What counts is that supervise
+            // returns only once every entered call has settled.
+            const reason = await work.then(() => "collector_ended", error => {
+              if (error instanceof CollectorUnproven) throw error;
+              lease.abort();
+              return endReason(error);
+            });
+            if (!wire.stopping && !wire.dropped) output!.enqueue(new TextEncoder().encode(collectorEnded(reason)));
+          } else await work;
+        }
         const stopId = await stopped;
         if (!stopId || wire.dropped) throw Error("collector_stop_required");
         output!.enqueue(new TextEncoder().encode(JSON.stringify({ status: "drained", stopId }) + "\n"));

@@ -1,6 +1,6 @@
 import { collectorVerifier } from "./linux-collector-authority.ts";
-import { linuxCollectorPeer } from "./linux-collector-peer.ts";
-import { siteStart, type SiteVerifier } from "./linux-collector-start.ts";
+import { CollectorUnproven, linuxCollectorPeer } from "./linux-collector-peer.ts";
+import { collectorReplyLimit, readCollectorEnded, siteStart, type SiteVerifier } from "./linux-collector-start.ts";
 export { siteStart, type SitePins, type SiteVerifier } from "./linux-collector-start.ts";
 
 type Binding = (held: Request) => Promise<Response>;
@@ -23,13 +23,13 @@ export function privateCollectorRequest(request: Request, stage: "startup" | "ap
 // stop and require the matching inner receipt through EOF before freeing it.
 async function forward(send: Binding, path: string, bootId: string, opening: string, signal: AbortSignal) {
   const encoder = new TextEncoder();
-  let stopId: string | undefined, cancelled = false;
+  let stopId: string | undefined, cancelled = false, stop!: () => void;
   const body = new ReadableStream<Uint8Array>({
     cancel() { cancelled = true; },
     start(controller) {
       controller.enqueue(encoder.encode(opening));
-      const stop = () => {
-        if (cancelled) return;
+      stop = () => {
+        if (cancelled || stopId) return;
         stopId = crypto.randomUUID();
         controller.enqueue(encoder.encode(JSON.stringify({ action: "stop", stopId }) + "\n"));
         controller.close();
@@ -48,14 +48,18 @@ async function forward(send: Binding, path: string, bootId: string, opening: str
   for (;;) {
     const part = await reader.read();
     if (part.done) break;
-    if (!stopId || text.length + part.value.length > 128) {
+    text += String.fromCharCode(...part.value);
+    // The application may end by itself. Then ask for its receipt like for any end.
+    if (readCollectorEnded(text).reason) stop();
+    else if (text.length > collectorReplyLimit || (!stopId && text.includes("\n"))) {
       void reader.cancel().catch(() => {});
       throw Error("collector_binding_failed");
     }
-    text += String.fromCharCode(...part.value);
   }
-  if (cancelled || !stopId || text !== JSON.stringify({ status: "drained", stopId }) + "\n")
+  const { reason, rest } = readCollectorEnded(text);
+  if (cancelled || !stopId || rest !== JSON.stringify({ status: "drained", stopId }) + "\n")
     throw Error("collector_binding_unconfirmed");
+  return reason;
 }
 
 export function startupCollector() {
@@ -65,14 +69,24 @@ export function startupCollector() {
     fixed: SiteVerifier | undefined, wait: Parameters<typeof peer>[4], authority?: Binding) => {
     const route = authority && privateCollectorRequest(request, "startup", authority);
     const verify = authority ? route?.verify : fixed;
-    return peer(route?.request ?? request, id, initialized, verify && (async (bootId, signal) => {
-      // Recheck inside the slot, after any predecessor finished waiting.
-      if (uncertain) throw Error("collector_binding_unconfirmed");
+    // Asked inside the slot, after any predecessor finished waiting. So headers
+    // from here also say that the application confirmed the end of the last one.
+    const confirmed = async () => {
+      const current = await initialized();
+      return uncertain ? undefined : current;
+    };
+    return peer(route?.request ?? request, id, confirmed, verify && (async (bootId, signal) => {
       const grant = await verify("startup", bootId, signal);
       const expectedStart = siteStart(bootId, grant.pins);
       return { ...grant, expectedStart, run: session => session.enter(async () => {
-        try { await forward(send, route?.path ?? "/collector", bootId, expectedStart, session.signal); }
-        catch (error) { uncertain = true; throw error; }
+        let reason: string | undefined;
+        try { reason = await forward(send, route?.path ?? "/collector", bootId, expectedStart, session.signal); }
+        catch (error) {
+          uncertain = true;
+          throw new CollectorUnproven("collector_binding_unconfirmed", { cause: error });
+        }
+        // Confirmed, so the service may hear why.
+        if (reason) throw Error(reason);
       }) };
     }), wait);
   };
