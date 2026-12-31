@@ -34,7 +34,7 @@ import { web2Publisher } from "./web2-first-song-chain.ts";
 import { renewalFixture } from "./web2-publishing-renewal.ts";
 import { installFirstRegistration } from "./web2-renewal-installed.ts";
 
-export async function renewalInstallation(joined = false) {
+export async function renewalInstallation(joined = false, firstGrantSeconds = 30) {
   const postsCode = "0x6000";
   const f = await installFirstRegistration(
     await renewalFixture(joined ? "fixture".repeat(6) : undefined, {
@@ -49,7 +49,7 @@ export async function renewalInstallation(joined = false) {
   directoryState.safeTimestamp = directoryState.web2ObservedAt = BigInt(
     clock.now,
   );
-  const cut = clock.now + 30;
+  const cut = clock.now + firstGrantSeconds;
   const A = f.config("first", clock.now - 120, cut);
   const B = f.config("second", cut, cut + 3600);
   const a = A.registrations[0].body;
