@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, type Stats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readdir, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -118,7 +118,7 @@ function ownIdentity(): ProcessIdentity {
   return observed;
 }
 function readLease(path: string, identity: { dev: number; ino: number }) {
-  const mine = (info: ReturnType<typeof fstatSync>) =>
+  const mine = (info: Stats) =>
     info.isFile() && info.nlink === 1 && info.uid === process.getuid!() && !(info.mode & 0o077);
   assert.equal(realpathSync(path), path, "backend_file_not_canonical");
   const before = lstatSync(path);
