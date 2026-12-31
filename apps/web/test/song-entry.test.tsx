@@ -271,7 +271,8 @@ test.each(["Back", "Cancel"])("a phone launch needs a tap and %s wins over a lat
   await soon(() => expect(input()?.readOnly).toBe(false));
   page.complete();
   await new Promise(resolve => setTimeout(resolve, 0));
-  expect(page.events).toEqual(["open", "poll", "cancel"]);
+  // Every scan that ends without approval reads the song's thread once more.
+  expect(page.events).toEqual(["open", "poll", "cancel", "verify"]);
   expect(page.openApp).toHaveBeenCalledTimes(dismiss === "Cancel" ? 1 : 0);
   expect(input().value).toBe("Keep this");
   expect(dialog()).toBeNull();
