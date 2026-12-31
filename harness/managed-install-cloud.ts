@@ -139,6 +139,8 @@ async function updatedWorkers(loaded: LoadedManagedWeb2Package, accountId: strin
 
 // Verify the same version whose module and deployment are checked in serving().
 // The binding identifies the namespace. The declarative export proves storage.
+// A Worker with declarative exports has no migration tag. One that is reported
+// is kept, so that the deploy receipt also binds it.
 export function verifyMailboxVersion(selected: boolean, worker: { name: string; mailboxNamespaceId?: string },
   raw: unknown): Pick<ManagedWeb2DeploymentReadback["recognitionWorker"], "mailbox"> {
   const version = object(raw), error = "install_mailbox_version_changed";
@@ -176,8 +178,10 @@ export function verifyMailboxVersion(selected: boolean, worker: { name: string; 
     exported.type === "durable-object" && exported.storage === "sqlite" && exported.container == null &&
     exported.transfer_from == null && exported.transferred_to == null && exported.renamed_to == null &&
     (exported.state == null || exported.state === "created") &&
-    typeof migrationTag === "string" && migrationTag.length > 0 && migrationTag.trim() === migrationTag, error, 409);
-  return { mailbox: { scriptName: worker.name, className, storage: exported.storage, namespaceId, migrationTag } };
+    (migrationTag === undefined ||
+      (typeof migrationTag === "string" && migrationTag.length > 0 && migrationTag.trim() === migrationTag)), error, 409);
+  return { mailbox: { scriptName: worker.name, className, storage: exported.storage, namespaceId,
+    ...(migrationTag === undefined ? {} : { migrationTag }) } };
 }
 
 async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Stack, recognition: boolean, updated?: Served) {
