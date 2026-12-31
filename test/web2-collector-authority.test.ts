@@ -70,7 +70,7 @@ async function setup(t: TestContext, installationId = "offline") {
     allowedWritableRoots: [join(stateRoot, "data")], containers: [{ key: "application", ingress: true,
       user: process.getuid!() + ":" + process.getgid!(), mounts: [mount] }] };
   const listen = () => listenCollectorAuthority(lease, target, join(inputs, "readback.key"));
-  return { lease, listen, cleanup, mount, stateRoot, inputs, path, send: transport(path) };
+  return { lease, listen, target, cleanup, mount, stateRoot, inputs, path, send: transport(path) };
 }
 
 async function exchange(t: TestContext) {
@@ -218,6 +218,20 @@ test("missing host, writable mount, open parent and foreign sockets fail closed"
   await assert.rejects(host.close());
   await assert.rejects(listen());
   assert.equal((await lstat(path)).ino, inode);
+});
+
+test("a service running as root never opens the socket", async t => {
+  const { listen, target, cleanup } = await setup(t);
+  const [app] = target.containers, { user } = app!;
+  // The container agrees, so that only the refusal of root itself is left. A
+  // later refusal would name the private directory, which root does not own.
+  app!.user = "0:" + process.getgid!();
+  const root = t.mock.method(process, "getuid", () => 0);
+  await assert.rejects(listen(), error => error instanceof assert.AssertionError && !/backend_private/.test(error.message));
+  root.mock.restore();
+  app!.user = user;
+  const host = await listen();
+  cleanup.unshift(() => host.close());
 });
 
 // Leave only the published link, as when a service dies after publication.

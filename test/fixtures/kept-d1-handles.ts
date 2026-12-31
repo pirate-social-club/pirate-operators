@@ -14,7 +14,7 @@ export function keptD1Handles(db: D1Database): D1Database {
     const kept: Handle = { batch: statements => stub.batch!((statements as object[]).map(s => native.get(s) ?? s)) };
     for (const name of calls) kept[name] = (...args) => stub[name]!(...args);
     for (const [name, wrap] of Object.entries(makes)) kept[name] = (...args) => {
-      const plain = args.every(value => value === null || ["string", "number", "boolean"].includes(typeof value));
+      const plain = args.every(value => value === null || Number.isFinite(value) || ["string", "boolean"].includes(typeof value));
       const id = JSON.stringify([name, ...plain ? args : []]), known = plain && made.get(id);
       if (known) return known;
       const handle = wrap(stub[name]!(...args) as Handle);
