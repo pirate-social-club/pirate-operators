@@ -1,6 +1,6 @@
 import { collectorVerifier } from "./linux-collector-authority.ts";
 import { CollectorUnproven, linuxCollectorPeer } from "./linux-collector-peer.ts";
-import { collectorReplyLimit, readCollectorEnded, siteStart, type SiteVerifier } from "./linux-collector-start.ts";
+import { collectorNotConnected, collectorReplyLimit, readCollectorEnded, siteStart, type SiteVerifier } from "./linux-collector-start.ts";
 export { siteStart, type SitePins, type SiteVerifier } from "./linux-collector-start.ts";
 
 type Binding = (held: Request) => Promise<Response>;
@@ -21,6 +21,8 @@ export function privateCollectorRequest(request: Request, stage: "startup" | "ap
 
 /** The other side answered, and not as the peer does. Its slot proves nothing. */
 class BadReply extends Error {}
+/** The application has no such connection. Nothing began there. */
+class NotConnected extends Error {}
 
 // The outer connection can disappear. Keep the binding alive, send a separate
 // stop and require the matching inner receipt through EOF before freeing it.
@@ -43,6 +45,7 @@ async function forward(send: Binding, path: string, bootId: string, opening: str
   });
   const init = { method: "POST", headers: { "content-type": mime }, body, duplex: "half", redirect: "manual" as const };
   const reply = await send(new Request("http://private" + path, init));
+  if (reply.status === 404) throw new NotConnected(collectorNotConnected);
   if (reply.status !== 200 || !reply.body || reply.headers.get("x-pirate-boot") !== bootId ||
       reply.headers.get("content-type") !== mime || reply.headers.has("content-encoding"))
     throw new BadReply("collector_binding_failed");
@@ -92,6 +95,7 @@ export function startupCollector() {
         let reason: string | undefined;
         try { reason = await forward(send, route?.path ?? "/collector", bootId, expectedStart, session.signal); }
         catch (error) {
+          if (error instanceof NotConnected) throw error;
           uncertain = error instanceof BadReply ? "bad" : "broken";
           throw new CollectorUnproven("collector_binding_unconfirmed", { cause: error });
         }

@@ -6,6 +6,7 @@ import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
+import type { Miniflare } from "miniflare";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../../deploy/linux/installed-records.ts";
 import { acceptPrimaryApproval, primaryAdmission, primaryAdmissionBytes } from "../../deploy/linux/primary-admission.ts";
@@ -76,7 +77,8 @@ function costs() {
   };
 }
 
-export async function collectorSong(t: TestContext) {
+/** With `runtime` the caller owns the community's database and files. */
+export async function collectorSong(t: TestContext, { runtime }: { runtime?: Miniflare } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "post-")));
   // Last opened, first closed: the folder goes after all that lives in it.
   const cleanup: Array<() => unknown> = [() => rm(root, { recursive: true, force: true })];
@@ -88,7 +90,7 @@ export async function collectorSong(t: TestContext) {
   const place = await collectorPlace(root, { origin, installationId, durableScope, answering: () => ({ env: child, bootId }) });
   cleanup.unshift(place.close);
   const { at, save, ingress, hostFingerprint, targetDigest } = place;
-  const site = await web2FirstSongFixture({ nativeOriginal: true, discussionRenewal: true, authorizationVersion: 2, origin,
+  const site = await web2FirstSongFixture({ runtime, nativeOriginal: true, discussionRenewal: true, authorizationVersion: 2, origin,
     evidenceDirectory: at("evidence"), offlineCollector: { targetDigest, transport: request => mailbox.question(request),
       host: { fingerprint: hostFingerprint, trust: host.trust, sign: host.sign } } });
   cleanup.unshift(site.close);
@@ -244,7 +246,9 @@ export async function collectorSong(t: TestContext) {
   }
   const current = await serve(true);
   return { at, save, site, child, mailbox, selected: slots.practice.body, bootId, socketPath, authority: at("inputs/collector.sock"),
-    ...current, cost, release, hostKey: host, readbacks: place.readbacks,
+    ...current, cost, release, hostKey: host, readbacks: place.readbacks, practiceDigest: practiceActivationDigest,
+    /** Stops the stand-in for the application's own entrance and frees its port. */
+    entranceClosed: place.closed,
     /** The next service on this server, after `stop`. The application goes on. */
     again: () => serve(false) };
 }

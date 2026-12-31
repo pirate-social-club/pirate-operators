@@ -79,8 +79,8 @@ export const collectorLoaded = {
   },
 };
 
-// This entry receives the application's bindings, never a caller's env.
-// The installed export has neither an authenticated verifier nor a pinned sender.
+// This entry receives the application's bindings, never a caller's env. Without
+// the service's callback it answers 404 before anything of an exchange begins.
 export function createCollectorSession(fixed?: SiteVerifier, pinnedSend?: CollectorSend) {
   const peer = linuxCollectorPeer(true), dispatched = new Map<string, number>();
   return {
@@ -115,7 +115,9 @@ export function createCollectorSession(fixed?: SiteVerifier, pinnedSend?: Collec
     },
   };
 }
-export const collectorSession = createCollectorSession();
+// The installed application sends like all of its requests, through the egress
+// Worker, which knows only the origins that the owner signed.
+export const collectorSession = createCollectorSession(undefined, request => globalThis.fetch(request));
 
 function applicationBindings(env: LinuxCommunityEnv): LinuxCommunityEnv {
   const clean = withoutLiveHandles(env);

@@ -101,5 +101,12 @@ export async function collectorPlace(root: string, { origin, installationId, dur
       maintenanceDirectory: at("maintenance") }) };
   }
   return { at, save, ingress, hostFingerprint, targetDigest: web2TargetDigest(target, ingress, at("run")), readbacks,
-    entrance: leaf, currentAdmissionFile, release, close() { server.close(); server.closeAllConnections(); } };
+    entrance: leaf, currentAdmissionFile, release,
+    close() { server.close(); server.closeAllConnections(); },
+    async closed() {
+      const done = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await done;
+    } };
 }

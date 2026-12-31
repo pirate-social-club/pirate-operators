@@ -1,4 +1,4 @@
-import { collectorReplyLimit, readCollectorEnded, siteStart, type SitePins } from "../../services/linux-collector-start.ts";
+import { collectorNotConnected, collectorReplyLimit, readCollectorEnded, siteStart, type SitePins } from "../../services/linux-collector-start.ts";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { basename, dirname, isAbsolute, normalize } from "node:path";
@@ -139,6 +139,9 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       response.on("error", fail);
       response.once("aborted", fail);
       response.once("close", fail);
+      // An application that was started without this connection. It never holds
+      // an exchange, so this proves the end of an earlier one of this boot too.
+      if (sent && response.statusCode === 404) return finish(`ended:${collectorNotConnected}`);
       if (done || !sent || Date.now() >= deadline || response.statusCode !== 200 ||
           response.headers["content-type"] !== mime || response.headers["x-pirate-boot"] !== bootId ||
           response.headers["content-encoding"] !== undefined) return fail();

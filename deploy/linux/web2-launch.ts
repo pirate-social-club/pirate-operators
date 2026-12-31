@@ -74,7 +74,7 @@ import {
 } from "../../services/linux-discussion-policy.ts";
 import { loadedProof, loadedTexts } from "../../services/linux-collector-loaded.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
-import { collectorInputs, discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch, type NativeGraph } from "./full-native-config.ts";
+import { collectorCallbackSocket, collectorInputs, discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch, type NativeGraph } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
@@ -1616,6 +1616,26 @@ export async function checkCollectorLoaded(socketPath: string, expected: string,
   } catch { throw Error("collector_loaded_mismatch"); }
 }
 
+/** The configuration of one boot. `practiceDigest` stands only for a boot whose
+ * expected state was read. Only then may the application ask this server's
+ * service about collection. */
+export function renderWeb2Boot(graph: NativeGraph, { mode, bootId, socket, nativeOriginalFile, nativeUpgradeFile,
+  privateLive, discussion, practiceDigest }: {
+  mode: "initialize" | "serve"; bootId: string; socket: string; nativeOriginalFile: string; nativeUpgradeFile?: string;
+  privateLive?: { generation: number; originalDigest: string; feedOwner: string };
+  discussion?: DiscussionLaunch; practiceDigest?: string | null;
+}) {
+  const speech = graph.applicationBindings.some(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON") ||
+    web2TelegramUsesSpeechService(graph) ||
+    (!graph.secretBindings.some(b => b.name === "ALIGNMENT_ELEVENLABS_API_KEY") &&
+      existsSync(communitySpeechSocket(graph.readbackKeyFile)));
+  const danceRenderer = graph.actors.some(a => a.bindings.some(b => b.service === "community-dance-renderer"));
+  return renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true, speech,
+    web2TelegramIsWizardManaged(graph), danceRenderer, nativeUpgradeFile, graph.stateRoots.configuration!,
+    privateLive && { ...privateLive, bootLocal: true, author: true }, discussion, practiceDigest,
+    practiceDigest === undefined ? undefined : collectorCallbackSocket(graph, socket));
+}
+
 // This comparison has no authority over site availability or collection.
 function collectorUnavailable() {
   try { console.warn("collector_loaded_unavailable"); } catch { /* keep serving */ }
@@ -2103,16 +2123,6 @@ async function launch(
       await author.listen(scratch, playback);
     }
     const file = join(scratch, mode + ".capnp");
-    const communitySpeech =
-      graph.applicationBindings.some(
-        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-      ) ||
-      web2TelegramUsesSpeechService(graph) ||
-      (!graph.secretBindings.some(
-        (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
-      ) &&
-        existsSync(communitySpeechSocket(graph.readbackKeyFile)));
-    const communityTelegram = web2TelegramIsWizardManaged(graph);
     let loaded: { expected: string; practiceDigest: string | null } | undefined;
     if (mode === "serve" && Object.hasOwn(graph, "recognitionCollector") &&
         graph.applicationBindings.some(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON")) {
@@ -2126,22 +2136,8 @@ async function launch(
     }
     await writeExclusive(
       file,
-      renderFullNativeConfig(
-        graph,
-        mode,
-        bootId,
-        nativeOriginalFile,
-        socket,
-        true,
-        communitySpeech,
-        communityTelegram,
-        communityDanceRenderer,
-        nativeUpgradeFile,
-        graph.stateRoots.configuration!,
-        privateLive && { ...privateLive, bootLocal: true, author: true },
-        discussion,
-        loaded?.practiceDigest,
-      ),
+      renderWeb2Boot(graph, { mode, bootId, socket, nativeOriginalFile, nativeUpgradeFile,
+        privateLive, discussion, practiceDigest: loaded?.practiceDigest }),
     );
     await syncDirectory(scratch);
     await current("pre-spawn");

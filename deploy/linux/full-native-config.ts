@@ -133,6 +133,15 @@ export function collectorInputs(g: NativeGraph, mode: string, practiceActivation
   return { file: publishing[0]!.file, recognition, practiceProfile, danceExpiry, practiceActivationDigest };
 }
 
+/** The service's own socket for one serve boot. Nothing for a server whose
+ * folders cannot carry it: such a boot starts without collection. */
+export function collectorCallbackSocket(g: Pick<NativeGraph, "readbackKeyFile" | "socket">, runtimeSocket: string) {
+  const inputs = dirname(g.readbackKeyFile), path = join(inputs, "collector.sock"), boot = basename(dirname(runtimeSocket));
+  if (basename(inputs) === "inputs" && resolve(inputs) === inputs && g.readbackKeyFile === join(inputs, "readback.key") &&
+      Buffer.byteLength(path) <= 107 && /^boot-[a-zA-Z0-9]{6}$/.test(boot) &&
+      runtimeSocket === join(dirname(g.socket), boot, "serve.sock")) return path;
+}
+
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
 export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch,practiceActivationDigest?:string|null,collectorSocket?:string) {
@@ -276,15 +285,11 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   if(nativeUpgradeFile)assert(nativeOriginalFile && nativeUpgradeFile.startsWith("/"),"native_upgrade_requires_original");
   const collector = collectorInputs(g, mode, practiceActivationDigest);
   if (collector) assert(nativeOriginalFile, "collector_loaded_invalid");
-  // Separate offline opt-in. No graph field or installed caller selects it.
+  // Chosen by the launcher for its own boot. No graph field selects it.
   let callback = "";
   if (collectorSocket !== undefined) {
-    const inputs = dirname(g.readbackKeyFile);
     assert(collector && upgradeJournalRoot && upgradeJournalRoot === g.stateRoots.configuration &&
-      basename(inputs) === "inputs" && resolve(inputs) === inputs && g.readbackKeyFile === join(inputs, "readback.key") &&
-      collectorSocket === join(inputs, "collector.sock") && Buffer.byteLength(collectorSocket) <= 107 &&
-      /^boot-[a-zA-Z0-9]{6}$/.test(basename(dirname(runtimeSocket))) &&
-      runtimeSocket === join(dirname(g.socket), basename(dirname(runtimeSocket)), "serve.sock"), "collector_socket_invalid");
+      collectorSocket === collectorCallbackSocket(g, runtimeSocket), "collector_socket_invalid");
     services.push('(name="collector-authority",external=(address='+q("unix:"+collectorSocket)+',http=()))');
     callback = binding({ name: "COLLECTOR_AUTHORITY", service: "collector-authority" }) + ",";
   }
