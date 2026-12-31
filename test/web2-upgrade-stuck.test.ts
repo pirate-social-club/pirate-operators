@@ -30,7 +30,11 @@
  *    own journal and receipt, and no later command reads those.
  * 14. Power fails after a restore by hand started the old version and before it
  *    saved that. A job that waits then belongs to the old version, and every
- *    repeat of the restore refuses it. */
+ *    repeat of the restore refuses it.
+ * 15. Power fails after the receipt and the new boot files, while the journal
+ *    still says `starting`, and the new key agent never starts again. The status
+ *    hides that the upgrade can finish without it, or finishing needs it, or the
+ *    way back leaves the new boot files. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -46,7 +50,9 @@ import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts
 import { remember } from "../deploy/linux/web2-managed-record.ts";
 import { retainPublicIngress, type PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { retainWeb2Record } from "../deploy/linux/web2-runtime-binding.ts";
+import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";
 import { executeWeb2StatePreservingUpgrade, restoreWeb2PreMigrationBackup, type Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
 import {
   assertInjectedDockerFailureReached,
   createDisposableInstallationFixture,
@@ -169,6 +175,41 @@ test("an upgrade cut after its receipt but before opening can restore a lost new
     [["/" + f.priorPolicy.body.target.containers[0]!.name, true]]);
   await serves(f);
 });
+
+for (const [action, flags, release] of [["upgrade", [], "gen2Release"], ["restore-backup", ["--successor-never-opened"], "gen1Release"]] as const) {
+  test(`an upgrade cut between its new boot files and the end of its journal needs no key agent for ${action}`, async (t) => {
+    const f = await createDisposableInstallationFixture(t), paths = at(f);
+    const { serviceConfigPath } = await createInstalledBootEntry(f);
+    const service = { serviceConfigurationFile: serviceConfigPath, serviceSpeech: { keyRef: "speech-vault-v1", keyGeneration: 1 } };
+    await f.writeCliConfig(service);
+    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
+    const lease = { ...control.lease, async record(name: string, value: unknown) {
+      if (name === "web2-state-preserving-upgrade-completed") throw new Error("cut_after_boot_files");
+      return control.lease.record(name, value);
+    } };
+    const sign = async <T>(body: T) => signRecord(body, f.trust, f.signingKey);
+    try {
+      await assert.rejects(executeWeb2StatePreservingUpgrade({
+        lease, trust: f.trust, chain: f.chain, now: Date.now, ...service,
+        priorPolicy: f.priorPolicy, successorBootstrap: f.gen2Bootstrap, successorPolicy: f.successorPolicy,
+        controllerApproval: f.gen2Approval, readback: { expectedPostId: f.postId, timeoutMs: 25_000 },
+        signRelease: sign, signApplicationRelease: sign, signAdmission: sign, signProfile: sign,
+      }), /cut_after_boot_files/);
+    } finally { await control.closeControl(); }
+    await f.keyServer.close();
+    await loseContainer(f);
+    assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs.gen2Release);
+
+    // web2-upgrade-host/switch.py finishes the upgrade first because of this outcome.
+    const status = JSON.parse((await runOperatorCli(f.cliConfigPath, "status")).stdout);
+    assert.deepEqual([status.state, status.journalPhase, status.completedOutcome?.generation], ["in_progress", "starting", 2]);
+    const ended = await runOperatorCli(f.cliConfigPath, action, [...flags]);
+    assert.equal(ended.exitCode, 0, ended.stderr);
+    for (const path of [paths.journal, paths.restoring, paths.guard]) await assert.rejects(lstat(path), { code: "ENOENT" });
+    assert.equal((await resolveWeb2ServiceBootCommand(serviceConfigPath)).releaseRoot, f.dirs[release]);
+    await serves(f);
+  });
+}
 
 /** The new version never started, and the restore was cut before the swap. */
 async function restoreCutBeforeSwap(t: TestContext, seedObjects: Record<string, string> = {}) {
