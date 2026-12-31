@@ -12,6 +12,8 @@
 @source "../wallet/";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/navigation/";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vote-pill/vote-pill.tsx";
+@source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/comment-pill/comment-pill.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar/";
 @source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/sheet/";
@@ -52,6 +54,18 @@ button {
 }
 button:disabled {
   cursor: wait;
+}
+/* Keep both vote targets intact. Only the score can grow or break across lines. */
+.song-vote-pill {
+  grid-template-columns: 2.5rem minmax(2rem, max-content) 2.5rem;
+  min-width: 0;
+  min-height: 2.75rem;
+  height: auto;
+}
+.song-vote-pill > span {
+  width: auto;
+  word-break: break-all;
+  text-wrap: balance;
 }
 .live-main {
   max-width: 1000px;

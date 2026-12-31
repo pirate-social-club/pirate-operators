@@ -14,8 +14,8 @@ function Votes(props: {
   discussion: Discussion; label: string; row: { score: number; viewerVote: Vote }; id: string | null;
 }) {
   return (
-    <div role="group" aria-label={`Votes on ${props.label}`} class="flex [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-ring">
-      <VotePill allowClear score={props.row.score} viewerVote={props.row.viewerVote}
+    <div role="group" aria-label={`Votes on ${props.label}`} class="flex min-w-0 [&_button:focus-visible]:ring-2 [&_button:focus-visible]:ring-ring">
+      <VotePill class="song-vote-pill" allowClear score={props.row.score} viewerVote={props.row.viewerVote}
         busy={props.discussion.locked()} onVote={vote => { void props.discussion.vote(props.id, vote); }} />
     </div>
   );
