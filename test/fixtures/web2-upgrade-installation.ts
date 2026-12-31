@@ -892,7 +892,10 @@ export function makeContainerSpec(
   runtimeDir: string,
   containerName: string,
   upstreamPort: number,
+  /** The folder of the service's sockets, as a real server mounts it. */
+  inputs?: string,
 ): InstalledContainer {
+  const user = inputs ? process.getuid!() + ":" + process.getgid!() : "1000:1000";
   const argv = [
     join(releaseRoot, "toolchain/node"),
     join(releaseRoot, "full-launch.mjs"),
@@ -902,7 +905,7 @@ export function makeContainerSpec(
     Image: imageId,
     Entrypoint: [argv[0]!],
     Cmd: argv.slice(1),
-    User: "1000:1000",
+    User: user,
     Hostname: containerName,
     Labels: {
       "io.pirate.installation": installationId,
@@ -915,7 +918,7 @@ export function makeContainerSpec(
     imageId,
     configurationDigest: canonicalDigest(config),
     ingress: true,
-    user: "1000:1000",
+    user,
     argv,
     roles: ["application", "database", "objects", "jobs", "scheduler", "assets"],
     network: networkId,
@@ -948,6 +951,7 @@ export function makeContainerSpec(
       },
       { source: runtimeDir, target: runtimeDir, readOnly: false },
       { source: planDir, target: planDir, readOnly: true },
+      ...(inputs ? [{ source: inputs, target: inputs, readOnly: true }] : []),
     ],
   };
 }
@@ -1424,7 +1428,7 @@ export async function createDisposableCommunityHost(
     keyLease: join(root, "key-lease"),
     keyAgent: join(root, "key-agent"),
     web2Signing: join(root, "web2-signing"),
-    secrets: join(root, "secrets"),
+    secrets: join(root, options.primary ? "inputs" : "secrets"),
     plan: join(root, "plan"),
     admission: join(root, "admission"),
     state: join(root, "state"),
@@ -2112,6 +2116,7 @@ export async function createDisposableInstallationFixture(
     dirs.runtime,
     "pirate-web2-gen1",
     upstreamPort,
+    options.primary ? dirs.secrets : undefined,
   );
   const gen2ContainerSpec = makeContainerSpec(
     installationId,
@@ -2123,6 +2128,7 @@ export async function createDisposableInstallationFixture(
     dirs.runtime,
     "pirate-web2-gen2",
     upstreamPort,
+    options.primary ? dirs.secrets : undefined,
   );
 
   const gen1ContainerId = hash("initial-gen1-container:" + installationId);
@@ -2236,7 +2242,7 @@ export async function createDisposableInstallationFixture(
     cwd: root,
     environment: { HOME: process.env.HOME },
     hostWriters: [],
-    allowedReadOnlyRoots: [dirs.plan],
+    allowedReadOnlyRoots: options.primary ? [dirs.plan, dirs.secrets] : [dirs.plan],
     allowedWritableRoots: [dirs.state, dirs.runtime],
     containers: [container],
   });

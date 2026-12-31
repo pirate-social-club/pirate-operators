@@ -93,7 +93,7 @@ export async function collectorUpdater(t: TestContext, { primary = false } = {})
     Object.assign(body, { generation: 3, bootstrapArtifactDigest: artifactDigest, bootstrapSourceDigest: sourceDigest });
     Object.assign(body.graph, { releaseRoot: root, schemaPath: join(root, "workerd.capnp"), migrationPlanFile: join(root, "migration-plan.json") });
     body.target.containers = [makeContainerSpec(f.installationId, root, image, f.dirs.plan, state.networkId,
-      body.graph.stateRoots, f.dirs.runtime, "pirate-web2-gen3", f.upstreamPort)];
+      body.graph.stateRoots, f.dirs.runtime, "pirate-web2-gen3", f.upstreamPort, primary ? f.dirs.secrets : undefined)];
     return { priorPolicy: successorPolicy, successorPolicy: signRecord(body, f.trust, f.signingKey), successorBootstrap: bootstrap,
       controllerApproval: await f.signControllerApproval(3, artifactDigest as Hex, sourceDigest as Hex,
         web2TargetDigest(body.target, f.ingress, f.dirs.runtime)) };
