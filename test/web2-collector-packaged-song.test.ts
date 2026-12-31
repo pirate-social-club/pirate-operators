@@ -8,16 +8,17 @@ import { collectorSongService } from "./fixtures/web2-collector-song-service.ts"
 
 // The fixture's host admission is signed for 180 seconds. On a busy computer two
 // songs do not fit into that, so each has its own server.
-async function packaged(t: TestContext) {
+async function packaged(t: TestContext, updated: boolean) {
   const workerd = await releaseWorkerd();
   process.env.TMPDIR = runFolder;
   const runtime = packagedStorage();
   t.after(() => runtime.dispose());
-  return collectorSongService(t, { runtime, application: packagedApplication(workerd, runtime) });
+  return collectorSongService(t, { runtime, updated, application: packagedApplication(workerd, runtime) });
 }
 
-test("the packaged application posts after a handover to the permanent service", { timeout: 240_000 }, async t => {
-  const { state, until, start, handover, post, close } = await packaged(t);
+for (const [updated, site] of [[false, ""], [true, ", on a site after a finished update"]] as const) {
+test("the packaged application posts after a handover to the permanent service" + site, { timeout: 240_000 }, async t => {
+  const { state, until, start, handover, post, close } = await packaged(t, updated);
   start();
   await until("polls of the first service", () => state.polls >= 3);
   await handover();
@@ -28,8 +29,8 @@ test("the packaged application posts after a handover to the permanent service",
   await close();
 });
 
-test("the packaged application posts after a refused answer", { timeout: 240_000 }, async t => {
-  const { state, start, post, close } = await packaged(t);
+test("the packaged application posts after a refused answer" + site, { timeout: 240_000 }, async t => {
+  const { state, start, post, close } = await packaged(t, updated);
   let refused = 0;
   state.refuse = request => /\/(?:answer|upload)\//.test(request.url) && !request.url.includes("/challenge/") && !refused++
     ? new Response(null, { status: 403 }) : undefined;
@@ -39,3 +40,4 @@ test("the packaged application posts after a refused answer", { timeout: 240_000
   assert.deepEqual(state.reasons, ["application_ended_collector_answer_failed_403"]);
   await close();
 });
+}

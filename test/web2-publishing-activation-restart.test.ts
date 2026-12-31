@@ -1759,9 +1759,16 @@ export async function createInstallationHarness(
       const save = (path: string, value: unknown) => writeFile(path, canonical(value) + "\n", { mode: 0o600 });
       await save(join(planDir, "web2-original-native.json"), originalNative);
       await save(join(planDir, "web2-upgrade.json"), upgrade);
+      const about = { installationId, durableScope, originalDigest: originalNativeDigest, previousGeneration: 1, generation: 2,
+        upgradeDigest, priorPolicyDigest: hash("prior policy"), successorPolicyDigest: hash("successor policy") };
       await save(join(planDir, "web2-upgrade-completed.json"), {
-        schema: "pirate.web2-state-preserving-upgrade-completed/1", installationId, durableScope,
-        originalDigest: originalNativeDigest, upgradeDigest, targetDigest: original.body.targetDigest, generation: 2 });
+        schema: "pirate.web2-state-preserving-upgrade-completed/1", ...about, targetDigest: original.body.targetDigest });
+      // Each call stands for the only finished update of the site.
+      const opened = join(target.maintenanceDirectory, "backups/upgrade-opened");
+      await rm(opened, { recursive: true, force: true });
+      await mkdir(opened, { recursive: true, mode: 0o700 });
+      await save(join(opened, "web2-upgrade-opened-" + upgradeDigest + ".json"),
+        { schema: "pirate.web2-upgrade-opened/1", ...about, openedAt: "2026-12-28T00:00:00Z" });
       await save(join(planDir, "web2-launch.json"), { schema: "pirate.linux-web2-launch/1",
         release: bound.release, applicationRelease: bound.applicationRelease, trust,
         currentAdmissionFile: admissionFile, minimumGeneration: 2, privateRuntimeDirectory: runtimeDir,
@@ -1779,6 +1786,14 @@ export async function createInstallationHarness(
           wizardDirectory: join(planDir, "wizard"), currentAdmissionFile: admissionFile, minimumGeneration: 2,
           planDirectory: planDir, hostFingerprint, nativeRuntimeDirectory: runtimeDir, now: () => currentNowMs,
           activeUpgrade: { upgrade, upgradeDigest, originalNativeDigest },
+          // The records as they are now. The updater's own check needs its whole release.
+          async completedUpgrade() {
+            const read = async (name: string) => JSON.parse(await readFile(join(planDir, name), "utf8"));
+            const now: Web2NativeUpgrade = await read("web2-upgrade.json"), native: Web2NativeOriginal = await read("web2-original-native.json");
+            return { completed: await read("web2-upgrade-completed.json"), originalPlan: native.record.body, originalNative: native,
+              originalNativeDigest: nativeDigest(native), upgrade: now, upgradePlan: now.record.body, upgradeDigest: nativeDigest(now),
+              launch: await read("web2-launch.json") };
+          },
           signProfile: async () => assert.fail("an upgraded site signs no profile"),
         });
       };
@@ -3817,4 +3832,26 @@ test("primary Handshake service recovers its listener after registration", { tim
   await gone;
   assert.equal(seen.alive(), false);
   assert.equal((await h.docker.readState()).startCount, 1);
+
+  // The service after a finished update reads the update that it started with.
+  assert.equal(reading.upgrade, undefined);
+  await service.shutdownService();
+  const records = [join(dirname(h.activationFile), practice[0]!), join(h.planDir, practice[1]!)];
+  for (const file of records) await rm(file);
+  const next = spawn("sleep", ["300"], { stdio: "ignore" });
+  t.after(() => { next.kill(); });
+  await once(next, "spawn");
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: next.pid! });
+  service = await (await h.completeUpgrade())();
+  assert.equal((await service.resumeOriginal())?.state, "running");
+  for (const file of records) await writeFile(file, "{}\n", { mode: 0o600 });
+  const updated = await service.collector.read(), launch = JSON.parse(await readFile(join(h.planDir, "web2-launch.json"), "utf8"));
+  assert.equal(updated.upgrade?.active.upgradeDigest, launch.upgradeDigest);
+  assert.equal(updated.upgrade?.active.upgrade.record.body.generation, 2);
+  assert.equal(updated.record.body.generation, 1);
+  assert.notEqual(updated.bytes, reading.bytes);
+  // Another finished update belongs to the service that comes after this one.
+  await h.completeUpgrade(p => ({ ...p,
+    draft: { ...p.draft, enrollment: { ...p.draft.enrollment, operations: offline.consumed } } }));
+  await assert.rejects(service.collector.read(), { message: "installation_upgraded" });
 });

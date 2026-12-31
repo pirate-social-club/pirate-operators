@@ -105,7 +105,9 @@ export function cutoverFence(digest: string) {
 // Recovery keeps immutable predecessors even when a later attempt rolls back.
 // Accept only the current upgrade and its linked ancestors. The installed
 // projection separately authenticates the active signed records under lease.
-async function checkRecoveryHistory(p: Web2RuntimeBindingPolicy, names: string[]) {
+// Returns the receipts of the current upgrade and its ancestors.
+export async function checkRecoveryHistory(p: Pick<Web2RuntimeBindingPolicy, "bindingDirectory" | "installationId" | "generation"> &
+  { graph: Pick<Web2RuntimeBindingPolicy["graph"], "durableScope"> }, names: string[]) {
   const read = <T>(name: string, max = limit) => readPrivateJSON<T>(join(p.bindingDirectory, name), max);
   const current = await read<CompletedWeb2UpgradeReceipt>("web2-upgrade-completed.json");
   const upgrade = await read<Web2NativeUpgrade>("web2-upgrade.json");
@@ -162,6 +164,7 @@ async function checkRecoveryHistory(p: Web2RuntimeBindingPolicy, names: string[]
       done.upgradeDigest && rawDigest(done.upgradeDigest) &&
       rawDigest(done.backupManifestSha256), unsettled, 409);
   }
+  return [...lineage.values()];
 }
 
 interface Gen1RecoveryContext {
