@@ -30,6 +30,7 @@ import type { ManagedPublishingRegistration } from "../packages/release/managed-
 import { startupCollector } from "../services/linux-collector-binding.ts";
 import { collectorLoaded, collectorSession, createCollectorSession } from "../services/linux-community.ts";
 import { siteCollectorSelection } from "../services/linux-recognition-confirmation.ts";
+import { keptD1Handles } from "./fixtures/kept-d1-handles.ts";
 import { postMailbox } from "./fixtures/service-post-mailbox.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
@@ -91,7 +92,8 @@ async function installation(t: TestContext, root: string, socketPath: string) {
   const expectedLoaded = JSON.stringify({ bootId, digest: canonicalDigest(["pirate.linux-collector-loaded/1",
     bootId, generation, original, null, deploymentText, activation, env.RECOGNITION_PROFILE_JSON,
     practice, null, practiceActivationDigest]) });
-  const child = { ...env, COMMUNITY_DEPLOYMENT_PROFILE_JSON: deploymentText, COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: practice,
+  const child = { ...env, DB: keptD1Handles(env.DB),
+    COMMUNITY_DEPLOYMENT_PROFILE_JSON: deploymentText, COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: practice,
     NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest }),
     UPGRADE_HOLD: { fetch: async () => new Response(null, { status: 404 }) } as unknown as NonNullable<typeof env.UPGRADE_HOLD> };
   const issuedAt = Date.now() - 1000;
