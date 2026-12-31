@@ -717,8 +717,12 @@ test.each(["active member", "dismiss then edit"])("one comment across concurrent
       return Response.json({ requestId: command.requestId, targetId: id });
     }
     if (requests.length) {
-      steps.push(comments.length ? "refresh" : "readback");
-      await (comments.length ? refresh : readback).pending;
+      if (!member) {
+        steps.push("recheck");
+      } else {
+        steps.push(comments.length ? "refresh" : "readback");
+        await (comments.length ? refresh : readback).pending;
+      }
     }
     return Response.json({ communityId, postId, viewer: { authorId, access: member ? "verified" : "verify" },
       score: 0, viewerVote: null, voteVersion: 0, comments, commentCount: comments.length, nextCursor: null });
@@ -760,15 +764,16 @@ test.each(["active member", "dismiss then edit"])("one comment across concurrent
     await vi.waitFor(() => expect(close()).not.toBeNull());
     close()!.click();
     await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
-    expect(steps).toEqual(["open", "poll", "cancel"]);
+    expect(steps).toEqual(["open", "poll", "cancel", "recheck"]);
     expect(input().value).toBe("Unsent draft");
     member = true;
   }
   const previous = requests.length;
+  const previousSteps = steps.length;
   fill("Only this comment");
   submit();
   submit();
-  await vi.waitFor(() => expect(steps.slice(previous)).toEqual(["open"]));
+  await vi.waitFor(() => expect(steps.slice(previousSteps)).toEqual(["open"]));
   locked();
   open.release();
   await vi.waitFor(() => expect(steps.at(-1)).toBe("readback"));
@@ -786,7 +791,7 @@ test.each(["active member", "dismiss then edit"])("one comment across concurrent
   refresh.release();
   await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
   expect(input().value).toBe("");
-  expect(steps.slice(previous)).toEqual(["open", "readback", "send", "refresh"]);
+  expect(steps.slice(previousSteps)).toEqual(["open", "readback", "send", "refresh"]);
   const command = { kind: "comment", body: "Only this comment", parentId: null,
     authorId, communityId, requestId: requests[previous]!.requestId };
   expect(command.requestId).toEqual(expect.any(String));
@@ -794,4 +799,761 @@ test.each(["active member", "dismiss then edit"])("one comment across concurrent
   expect(requests.slice(previous)).toEqual([{ ...command, verification: "open" }, command]);
   expect(comments).toHaveLength(1);
   expect(host.textContent).toContain("Only this comment");
+});
+
+const oneEndCases = [
+  ...(["done", "provider-over", "provider-refused", "given-up", "deadline", "opening-hangs",
+    "signed-out", "blocked", "other-account", "song-left"] as const)
+    .flatMap(end => ([0, 1, 2] as const).map(hops => [end, hops] as const)),
+  ["return-after-deadline", 1] as const,
+  ["return-after-deadline", 2] as const,
+];
+
+test.each(oneEndCases)("one-end scan table: %s (%d page hops)", async (end, hops) => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const otherAuthor = "0x" + "9".repeat(64);
+    const otherPost = "0x" + "8".repeat(64);
+    const [viewer, setViewer] = createSignal<CommunitySessionView | null>({ authorId, csrf: "csrf-1" } as CommunitySessionView);
+    const [selected, select] = createSignal(postId);
+    let score = 5, access: "verify" | "verified" | "blocked" = "verify", voted = false;
+    let openCount = 0, pollCount = 0;
+    let hangOpen = end === "opening-hangs";
+    let pollAnswer: "pending" | "complete" | "over" | "refused" = "pending";
+    const writes: Record<string, unknown>[] = [];
+    const cancels: number[] = [];
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") {
+          openCount++;
+          if (hangOpen) return new Promise<Response>(() => {});
+          return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+        }
+        if (body.verification === "poll") {
+          pollCount++;
+          if (pollAnswer === "complete") return Response.json({ state: "complete" });
+          if (pollAnswer === "over") return Response.json({ error: "verification_changed" }, { status: 409 });
+          if (pollAnswer === "refused") return Response.json({ error: "verification_refused" }, { status: 403 });
+          return Response.json({ state: "pending" });
+        }
+        if (body.verification === "cancel") {
+          cancels.push(openCount);
+          return Response.json({ state: "cancelled" });
+        }
+        writes.push(body);
+        voted = true;
+        return Response.json({ requestId: body.requestId, targetId: selected() });
+      }
+      const who = viewer();
+      return Response.json({
+        communityId, postId: selected(),
+        viewer: who ? { authorId: who.authorId, access: who.authorId === authorId ? access : "verify" } : null,
+        score: voted ? score + 1 : score,
+        viewerVote: voted ? "up" : null,
+        voteVersion: voted ? 1 : 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + selected()} name="Community" communityId={communityId}
+          feed={{ posts: [song, { ...song, manifest: { ...song.manifest, postId: otherPost, title: "Other song" } }] } as never}
+          settling={false} busy={false} error={false} study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={viewer()} integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+    const dialogButton = (name: string) => [...(dialog()?.querySelectorAll<HTMLButtonElement>("button") ?? [])]
+      .find(button => (button.getAttribute("aria-label") ?? button.textContent!.trim()) === name);
+
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("5");
+    up()!.click();
+    if (hangOpen) {
+      await vi.waitFor(() => expect(openCount).toBe(1));
+      expect(up()?.disabled).toBe(true);
+    } else {
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      expect(pollCount).toBeGreaterThanOrEqual(1);
+    }
+
+    score = 70 + hops;
+    for (let i = 0; i < hops; i++) {
+      window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+      if (end === "return-after-deadline" && i === hops - 1) {
+        // Simulate device sleep: clock advances past deadline before pageshow fires.
+        vi.setSystemTime(Date.now() + 331_000);
+        window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+        flush();
+        break;
+      }
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      flush();
+      if (!hangOpen) expect(dialog()).not.toBeNull();
+      expect(cancels).toEqual([]);
+    }
+
+    if (end === "done") {
+      access = "verified";
+      pollAnswer = "complete";
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
+      expect(writes[0]).toMatchObject({ kind: "vote", vote: "up", authorId });
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(dialog()).toBeNull();
+      expect(host.textContent).toContain(String(score + 1));
+    } else if (end === "provider-over" || end === "provider-refused") {
+      pollAnswer = end === "provider-over" ? "over" : "refused";
+      await vi.advanceTimersByTimeAsync(1500);
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(host.textContent).not.toContain("5");
+      expect(writes).toEqual([]);
+    } else if (end === "given-up") {
+      dialogButton("Back")!.click();
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(writes).toEqual([]);
+    } else if (end === "deadline" || end === "opening-hangs") {
+      await vi.advanceTimersByTimeAsync(330_000);
+      flush();
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(writes).toEqual([]);
+    } else if (end === "return-after-deadline") {
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+      expect(writes).toEqual([]);
+    } else {
+      if (end === "signed-out") setViewer(null);
+      else if (end === "blocked") setViewer({ authorId, csrf: "csrf-1", blocked: true } as CommunitySessionView);
+      else if (end === "other-account") setViewer({ authorId: otherAuthor, csrf: "csrf-2" } as CommunitySessionView);
+      else if (end === "song-left") select(otherPost);
+      flush();
+      expect(dialog()).toBeNull();
+      if (end === "other-account" || end === "song-left") {
+        await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+        expect(host.textContent).toContain(String(score));
+      }
+      expect(writes).toEqual([]);
+    }
+
+    // Second scan after a non-terminal first scan survives hops and still has a live deadline.
+    if (["provider-over", "provider-refused", "given-up", "deadline", "return-after-deadline", "opening-hangs"].includes(end)) {
+      hangOpen = false;
+      pollAnswer = "pending";
+      score = 90 + hops;
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      expect(openCount).toBe(2);
+      for (let i = 0; i < hops; i++) {
+        window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+        window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+        flush();
+        expect(dialog()).not.toBeNull();
+      }
+      await vi.advanceTimersByTimeAsync(330_000);
+      flush();
+      await vi.waitFor(() => expect(dialog()).toBeNull());
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain(String(score));
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("post-end fresh read drops old score immediately, never holds the action, and is bounded", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    let hungSignal: AbortSignal | undefined;
+    let failFresh = false;
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        return Response.json({ state: "pending" });
+      }
+      reads++;
+      if (reads === 2 && failFresh) {
+        hungSignal = options?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: reads === 1 ? 14 : 88, viewerVote: null, voteVersion: 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    const retry = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Retry comments");
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("14");
+    failFresh = true;
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    await vi.advanceTimersByTimeAsync(330_000);
+    flush();
+    // Old score dropped immediately and Retry is enabled while the post-end read hangs.
+    expect(up()).toBeNull();
+    expect(host.textContent).not.toContain("14");
+    expect(retry()?.disabled).toBe(false);
+    expect(hungSignal?.aborted).toBe(false);
+    // Bounded at actionLimit (120s).
+    await vi.advanceTimersByTimeAsync(120_000);
+    flush();
+    expect(hungSignal?.aborted).toBe(true);
+    expect(retry()?.disabled).toBe(false);
+    retry()!.click();
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("88");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a scan that runs out keeps the thread of an unconfirmed vote while the fresh read hangs", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let opened = 0, hang = false, hung = 0;
+    // The tab remembers the unconfirmed vote, so no other case may share this member.
+    const voter = "0x" + "e".repeat(64);
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json(++opened === 1 ? { state: "complete" }
+          : { state: "pending", launchUrl: "veros://verify?action=verify" });
+        if (body.verification) return Response.json({ state: "pending" });
+        throw new TypeError("lost");
+      }
+      if (hang) {
+        hung++;
+        return new Promise<Response>(() => {});
+      }
+      return Response.json({ communityId, postId, viewer: { authorId: voter, access: "verified" },
+        score: 14, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId: voter, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Couldn’t confirm your change."));
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    hang = true;
+    await vi.advanceTimersByTimeAsync(330_000);
+    flush();
+    await vi.waitFor(() => expect(hung).toBe(1));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(up()?.disabled).toBe(false);
+    expect(host.querySelector('input[aria-label="Add a comment"]')).not.toBeNull();
+    expect(host.textContent).toContain("Couldn’t confirm your change.");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["stale-data", "late-error"] as const)(
+  "late post-end fresh read cannot overwrite a new scan begun at the same moment (%s)", async mode => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      let reads = 0;
+      let releaseLateRead!: () => void;
+      const lateRead = new Promise<void>(resolve => { releaseLateRead = resolve; });
+      let pollComplete = false;
+      let access: "verify" | "verified" = "verify";
+      let voted = false;
+      const writes: Record<string, unknown>[] = [];
+      const transport: typeof fetch = async (_path, options) => {
+        if (options?.method === "POST") {
+          const body = JSON.parse(String(options.body));
+          if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+          if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+          if (body.verification === "poll")
+            return Response.json(pollComplete ? { state: "complete" } : { state: "pending" });
+          writes.push(body);
+          voted = true;
+          return Response.json({ requestId: body.requestId, targetId: postId });
+        }
+        reads++;
+        if (reads === 2) {
+          // Deliberately ignore options.signal to prove late settlement cannot overwrite scan 2.
+          await lateRead;
+          if (mode === "late-error") return Response.json({ error: "fail" }, { status: 500 });
+          return Response.json({
+            communityId, postId, viewer: { authorId, access: "verify" },
+            score: 11, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+          });
+        }
+        return Response.json({
+          communityId, postId, viewer: { authorId, access },
+          score: voted ? 51 : 50, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+          comments: [], commentCount: 0, nextCursor: null,
+        });
+      };
+      vi.stubGlobal("fetch", transport);
+      const host = document.body.appendChild(document.createElement("div"));
+      dispose = render(() => {
+        const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+        return <>
+          <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+            feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+            study karaoke publisher={false} canSignIn rewards={false} offers={null}
+            session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+            integrations={{ version: 1, verifySongEngagement: verification.verify }}
+            context={() => { throw new Error("unexpected feature"); }}
+            onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+          <verification.Sheet />
+        </>;
+      }, host);
+      const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+      const retry = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "Retry comments");
+      const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      // Scan 1 hits deadline -> sets notice and starts post-end read #2 (held).
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      await vi.advanceTimersByTimeAsync(330_000);
+      await vi.waitFor(() => expect(reads).toBe(2));
+      await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+      // User retries immediately -> read #3 loads fresh score 50 -> starts scan 2 while read #2 is still unresolved.
+      retry()!.click();
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      up()!.click();
+      await vi.waitFor(() => expect(dialog()).not.toBeNull());
+      // Now late read #2 resolves with stale data or 500 error during scan 2.
+      releaseLateRead();
+      await vi.advanceTimersByTimeAsync(50);
+      flush();
+      expect(dialog()).not.toBeNull();
+      expect(host.textContent).not.toContain("11");
+      expect(host.textContent).not.toContain("Couldn’t load comments.");
+      // Scan 2 completes cleanly.
+      access = "verified";
+      pollComplete = true;
+      window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+      await vi.waitFor(() => expect(writes).toHaveLength(1));
+      await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+      expect(host.textContent).toContain("51");
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+test(".eth failed refreshSession after persisted pageshow recovers via bounded recheck without reload", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const page = "https://site.eth.limo", canonicalOrigin = "https://community.example", service = "https://192.0.2.1";
+  const html = document.documentElement;
+  vi.stubGlobal("location", new URL(page));
+  html.setAttribute("data-community-id", communityId);
+  html.setAttribute("data-member-generation", "2");
+  html.setAttribute("data-community-origin", canonicalOrigin);
+  html.setAttribute("data-community-service", service);
+  window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+  sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
+    scope: JSON.stringify([page, communityId, canonicalOrigin, 2, communityId]), until: Date.now() + 600_000,
+  }));
+  sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+  vi.resetModules();
+  try {
+    const memberService = await import("../src/live/member-service.ts");
+    const sessionRecheck = await import("../src/live/session-recheck.ts");
+    const { CommunityPages: NamedPages } = await import("../src/shell/community-pages.tsx");
+    const { createSongVerification: createNamedVerify } = await import("../src/shell/song-verification.tsx");
+    const boot = {
+      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api" as const,
+      protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+      memberAccess: { authority: communityId, generation: 2, origins: [page] },
+    };
+    expect(memberService.configureNamedMember(boot, () => import("../src/live/member-actions.ts"))).toBe(true);
+    let sessionMode: "ok" | "502" | "hang" = "ok";
+    let sessionCalls = 0, pollComplete = false, access: "verify" | "verified" = "verify", voted = false;
+    const writes: unknown[] = [];
+    const key = "A".repeat(43) + "=";
+    const launchUrl = "veros://verify?" + new URLSearchParams({ sessionId: "eth-recheck", key, action: "verify" });
+    vi.stubGlobal("fetch", async (url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/api/named/session")) {
+        sessionCalls++;
+        if (sessionMode === "hang") return new Promise<Response>(() => {});
+        if (sessionMode === "502") return new Response(null, { status: 502 });
+        return Response.json({ communityId, generation: 2, expiresInMs: 600_000 });
+      }
+      if (init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl });
+        if (body.verification === "poll") return Response.json(pollComplete ? { state: "complete" } : { state: "pending" });
+        if (body.verification === "cancel") return Response.json({ state: "cancelled" });
+        writes.push(body);
+        voted = true;
+        return Response.json({ requestId: body.requestId, targetId: postId });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access },
+        score: voted ? 21 : 20, viewerVote: voted ? "up" : null, voteVersion: voted ? 1 : 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const readSession = async () => {
+      const reply = await memberService.memberFetch("/api/session");
+      if (!reply.ok) return null;
+      return (await reply.json()) as { csrf: string };
+    };
+    const initial = await readSession();
+    expect(initial?.csrf).toBeTruthy();
+    const [viewer, setViewer] = createSignal<CommunitySessionView | null>({
+      authorId, communityId, csrf: initial!.csrf,
+    } as CommunitySessionView);
+    let rechecks = 0;
+    sessionRecheck.setSessionRecheck(async () => {
+      rechecks++;
+      const next = await readSession();
+      if (next?.csrf) setViewer({ authorId, communityId, csrf: next.csrf } as CommunitySessionView);
+    });
+
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createNamedVerify("member");
+      return <>
+        <NamedPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={viewer()} integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    // While the marker matches the lease, normal polls must never trigger session recheck.
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(rechecks).toBe(0);
+
+    // Persisted pageshow rotates session.marker while refreshSession fails (502), leaving props.session.csrf stale.
+    sessionMode = "502";
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    memberService.resumeNamedSession();
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(rechecks).toBeGreaterThanOrEqual(1);
+    expect(viewer()!.csrf).toBe(initial!.csrf);
+
+    // Recovery: /api/named/session succeeds -> marker updates under same lease -> poll & vote finish without reload.
+    sessionMode = "ok";
+    access = "verified";
+    pollComplete = true;
+    await vi.advanceTimersByTimeAsync(12_000);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    expect(viewer()!.csrf).not.toBe(initial!.csrf);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("21");
+    expect(sessionCalls).toBeGreaterThanOrEqual(3);
+  } finally {
+    vi.useRealTimers();
+    delete window.pirateAddressGuard;
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+    for (const field of ["data-community-id", "data-member-generation", "data-community-origin", "data-community-service"])
+      html.removeAttribute(field);
+    vi.resetModules();
+  }
+});
+
+test("scan ended while hidden re-reads on return after a failed hidden refresh", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let reads = 0;
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json({ state: "pending", launchUrl: "veros://verify?action=verify" });
+        return Response.json({ state: "pending" });
+      }
+      reads++;
+      if (reads === 2) return new Response(null, { status: 502 });
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: reads === 1 ? 7 : 93, viewerVote: null, voteVersion: 0,
+        comments: [], commentCount: 0, nextCursor: null,
+      });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    // Page hides during scan, then scan hits deadline while hidden and hidden refresh fails (502).
+    window.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    await vi.advanceTimersByTimeAsync(330_000);
+    await vi.waitFor(() => expect(reads).toBe(2));
+    expect(up()).toBeNull();
+    // Returning via persisted pageshow re-reads fresh so the page is never left empty.
+    window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    expect(host.textContent).toContain("93");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("Verify approval for a pending comment counts 120s from scan end, not scan start", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    const pendingAuthor = "0x" + crypto.randomUUID().replaceAll("-", "").repeat(2);
+    let access: "verify" | "verified" = "verified";
+    let failFirstSend = true;
+    let verifyCalls = 0;
+    let releaseScan!: (ok: boolean) => void;
+    const writes: Record<string, unknown>[] = [];
+    const verify = vi.fn(() => {
+      verifyCalls++;
+      return new Promise<boolean>(resolve => { releaseScan = resolve; });
+    });
+    vi.stubGlobal("fetch", async (_path: string, options: RequestInit) => {
+      if (options.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        writes.push(body);
+        if (failFirstSend) {
+          failFirstSend = false;
+          access = "verify";
+          throw new Error("lost answer");
+        }
+        return Response.json({ requestId: body.requestId, targetId: "c".repeat(64) });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId: pendingAuthor, access },
+        score: 0, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={{ authorId: pendingAuthor, csrf: "csrf-1" } as CommunitySessionView}
+        integrations={{ version: 1, verifySongEngagement: verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const input = () => host.querySelector<HTMLInputElement>('input[aria-label="Add a comment"]');
+    const button = (label: string) => [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find(b => (b.getAttribute("aria-label") ?? b.textContent!.trim()) === label);
+    await vi.waitFor(() => expect(input()?.readOnly).toBe(false));
+    input()!.value = "Pending after slow scan";
+    input()!.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    // Initial send loses its response -> comment is pending, then viewer needs Verify.
+    button("Send comment")!.click();
+    await vi.waitFor(() => expect(verifyCalls).toBe(1));
+    releaseScan(true);
+    await vi.waitFor(() => expect(writes).toHaveLength(1));
+    await vi.waitFor(() => expect(button("Verify")?.disabled).toBe(false));
+    // Verify scan takes 150 seconds (> 120s actionLimit) before completing.
+    button("Verify")!.click();
+    await vi.waitFor(() => expect(verifyCalls).toBe(2));
+    await vi.advanceTimersByTimeAsync(150_000);
+    access = "verified";
+    releaseScan(true);
+    await vi.waitFor(() => expect(button("Send comment again")?.disabled).toBe(false));
+    // Clicking Send comment again uses the fresh approval without starting a 3rd scan.
+    button("Send comment again")!.click();
+    await vi.waitFor(() => expect(writes).toHaveLength(2));
+    expect(verifyCalls).toBe(2);
+  } finally {
+    vi.useRealTimers();
+    sessionStorage.clear();
+  }
+});
+
+test("scan on a comment past page 1 finds it again via mode=refresh after dropping cached data", async () => {
+  const page1 = { id: "a".repeat(64), parentId: null, authorId, handle: "one", createdAt: 1800000000000,
+    body: "Page one comment", score: 1, viewerVote: null, voteVersion: 0, moderation: null };
+  const page2 = { id: "b".repeat(64), parentId: null, authorId, handle: "two", createdAt: 1800000000001,
+    body: "Page two comment", score: 4, viewerVote: null, voteVersion: 2, moderation: null };
+  let access: "verify" | "verified" = "verify", voted = false;
+  const writes: Record<string, unknown>[] = [];
+  vi.stubGlobal("fetch", async (path: string, options: RequestInit) => {
+    if (options.method === "POST") {
+      const body = JSON.parse(String(options.body));
+      writes.push(body);
+      voted = true;
+      return Response.json({ requestId: body.requestId, targetId: page2.id });
+    }
+    const cursor = new URL(path, "http://local").searchParams.get("cursor");
+    return Response.json({
+      communityId, postId, viewer: { authorId, access }, score: 0, viewerVote: null, voteVersion: 0,
+      comments: cursor === page1.id
+        ? [{ ...page2, score: voted ? 5 : 4, viewerVote: voted ? "up" : null, voteVersion: voted ? 3 : 2 }]
+        : [page1],
+      commentCount: 2, nextCursor: cursor === page1.id ? null : page1.id,
+    });
+  });
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => (
+    <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+      feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+      study karaoke publisher={false} canSignIn rewards={false} offers={null}
+      session={{ authorId, csrf: "csrf-1" } as CommunitySessionView}
+      integrations={{ version: 1, verifySongEngagement: async () => { access = "verified"; return true; } }}
+      context={() => { throw new Error("unexpected feature"); }}
+      onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+  ), host);
+  const more = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === "More comments");
+  await vi.waitFor(() => expect(more()?.disabled).toBe(false));
+  more()!.click();
+  await vi.waitFor(() => expect(host.textContent).toContain("Page two comment"));
+  const page2Up = () => host.querySelector<HTMLButtonElement>('[aria-label="Votes on comment by two"] button[aria-label="Upvote"]');
+  await vi.waitFor(() => expect(page2Up()?.disabled).toBe(false));
+  page2Up()!.click();
+  await vi.waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ kind: "vote", commentId: page2.id, vote: "up", version: 2 });
+  await vi.waitFor(() => expect(page2Up()?.getAttribute("aria-pressed")).toBe("true"));
+  expect(host.textContent).not.toContain("The original comment is no longer available.");
+});
+
+test("second scan started while .eth marker is rotated still attaches retained lease and aborts on logout", async () => {
+  const page = "https://site.eth.limo", canonicalOrigin = "https://community.example", service = "https://192.0.2.1";
+  const html = document.documentElement;
+  vi.stubGlobal("location", new URL(page));
+  html.setAttribute("data-community-id", communityId);
+  html.setAttribute("data-member-generation", "2");
+  html.setAttribute("data-community-origin", canonicalOrigin);
+  html.setAttribute("data-community-service", service);
+  window.pirateAddressGuard = (transport, url, init) => transport(url, init);
+  sessionStorage.setItem("pirate.named-member.scope", JSON.stringify({
+    scope: JSON.stringify([page, communityId, canonicalOrigin, 2, communityId]), until: Date.now() + 600_000,
+  }));
+  sessionStorage.setItem("pirate.named-member.token", "a".repeat(64));
+  vi.resetModules();
+  try {
+    const memberService = await import("../src/live/member-service.ts");
+    const sessionRecheck = await import("../src/live/session-recheck.ts");
+    const { CommunityPages: NamedPages } = await import("../src/shell/community-pages.tsx");
+    const boot = {
+      schema: "pirate.community-client-config/1" as const, communityId, canonicalOrigin, apiBase: "/api" as const,
+      protocolVersions: [1], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+      memberAccess: { authority: communityId, generation: 2, origins: [page] },
+    };
+    expect(memberService.configureNamedMember(boot, () => import("../src/live/member-actions.ts"))).toBe(true);
+    let sessionStatus = 200;
+    vi.stubGlobal("fetch", async (url: RequestInfo | URL) => {
+      if (String(url).endsWith("/api/named/session")) {
+        if (sessionStatus !== 200) return new Response(null, { status: sessionStatus });
+        return Response.json({ communityId, generation: 2, expiresInMs: 600_000 });
+      }
+      return Response.json({
+        communityId, postId, viewer: { authorId, access: "verify" },
+        score: 3, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null,
+      });
+    });
+    const firstReply = await memberService.memberFetch("/api/session");
+    const { csrf: firstCsrf } = (await firstReply.json()) as { csrf: string };
+    const [viewer, setViewer] = createSignal<CommunitySessionView | null>({
+      authorId, communityId, csrf: firstCsrf,
+    } as CommunitySessionView);
+    sessionRecheck.setSessionRecheck(async () => {
+      const reply = await memberService.memberFetch("/api/session");
+      if (reply.ok) {
+        const next = (await reply.json()) as { csrf: string };
+        setViewer({ authorId, communityId, csrf: next.csrf } as CommunitySessionView);
+      }
+    });
+    const signals: AbortSignal[] = [];
+    const verify = vi.fn((scope: { signal: AbortSignal }) => {
+      signals.push(scope.signal);
+      return new Promise<boolean>(() => {});
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => (
+      <NamedPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+        feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+        study karaoke publisher={false} canSignIn rewards={false} offers={null}
+        session={viewer()} integrations={{ version: 1, verifySongEngagement: verify }}
+        context={() => { throw new Error("unexpected feature"); }}
+        onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+    ), host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    // Rotate marker while session refresh succeeds only when the second scan asks for it.
+    memberService.resumeNamedSession();
+    expect(memberService.namedChatLease(firstCsrf)).toBeUndefined();
+    up()!.click();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]!.aborted).toBe(false);
+    // Logging out aborts the retained lease signal and ends the scan at once.
+    memberService.forgetNamedSession();
+    expect(signals[0]!.aborted).toBe(true);
+  } finally {
+    delete window.pirateAddressGuard;
+    sessionStorage.clear();
+    vi.unstubAllGlobals();
+    for (const field of ["data-community-id", "data-member-generation", "data-community-origin", "data-community-service"])
+      html.removeAttribute(field);
+    vi.resetModules();
+  }
 });

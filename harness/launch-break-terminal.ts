@@ -6,6 +6,7 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { authenticateInstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { observeApproval } from "./managed-install-host.ts";
 import { buildRegistrationFromInput } from "./managed-registration-cli.ts";
+import { verifyStockPackage } from "./enrollment-origin-package.ts";
 import { loadManagedWeb2Package, type ManagedWeb2PackageProfile } from "./managed-web2-operations.ts";
 import { MANAGED_WEB2_WORKER_ENTRIES, reviewedWorkerKind } from "./managed-package.ts";
 import { collectorEntry, loadWorkerBuild, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
@@ -205,6 +206,7 @@ export const terminal: Ports = {
     await checkLaunchWorkers(plan.pins.workers);
     return digest;
   },
+  async registrar(directory, digest) { await verifyStockPackage(directory, bytes32(digest), false); },
   async activation(config, packet, sealDigest) {
     const { r } = authenticateInstalledWeb2ManagedServiceInputs(
       packet.record as Parameters<typeof authenticateInstalledWeb2ManagedServiceInputs>[0],

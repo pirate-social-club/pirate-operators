@@ -6,7 +6,7 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
 
-The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
+The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Do not take this route with a Handshake main address: in this version such a site can post songs only after approval 4, which this route does not have. Nobody has finished this route on a server yet.
 
 Collect everything in this table before you rent a server. Each item has a role, because one person can hold several roles. Where nobody is named for an item in version 1, the table says so. An item without a provider stops you at the step shown.
 
@@ -208,7 +208,7 @@ Most names in the commands are explained where they first appear. These are not,
 | `OPERATOR_TOOLS_JSON`, `RELEASE_BUILD_MANIFEST` | The received `operator-tools.json` and `release-build-manifest.json` |
 | `SITE`, `SITE_HOSTNAME`, `PUBLISHING_PREFIX`, `SIGNING_ORIGIN` | The values you chose or received, from the tables above |
 | `PUBLISHING_ORIGIN`, `RECOGNITION_ORIGIN` | The two Worker addresses, without a slash at the end |
-| `WORKERS`, `WORKERS_SHA256` | The Worker file and the digest that came by another route |
+| `WORKERS`, `WORKERS_SHA256` | The Worker file and the digest that came by another route. A Handshake main address needs [another file](#a-handshake-main-address-needs-the-handoff-program) than an ordinary one |
 | `ACCOUNT_ID` | The 32-character ID of the Cloudflare account |
 | `BOOTSTRAP_TOKEN_ID`, `CLOUD_TOKEN_ID` | The 32-character IDs of the creation token and the automation token |
 | `ADMIN_DESTINATION` | The administrator’s SSH destination, `<user>@<server>` |
@@ -1055,6 +1055,8 @@ node harness/enrollment-bootstrap.ts create "$BOOTSTRAP_REQUEST" "$BOOTSTRAP_REV
 
 Go on from the first line only after `prompt_allowed`. `plan` prints `review`, which the reviewer approves as `BOOTSTRAP_REVIEW` after reading `plan.json`. It must name `owned-committed-lock`, the intended account and prefix, and the policy above. Require `disarmed` from `create`. No time was recorded. After an error or 10 minutes without output, assume that something may have changed, and repeat only the same `create` command. Keep `complete.json`. Its `deployment` and `target` are used in step 8.
 
+For a site with a Handshake main address, make this service with the operator tools of the release that you install, and keep that tools folder where it is. The [handoff program](#a-handshake-main-address-needs-the-handoff-program) can only close a service that was made from the same folder. Do this before step 5, because `services.json` names the service.
+
 #### If create fails halfway
 
 The first `create` ends with `bootstrap_unconfirmed_preserve_operation`, and the repeat, which only reads, with `bootstrap_state_unconfirmed`. The command hides Cloudflare’s own message. On 28 December 2026 the cause was the missing `Connectivity Directory Bind`, which Cloudflare refuses with error `10196`. The database already existed, the Worker did not. A third `create` in the same folder cannot succeed. The reviewer approves each of these steps.
@@ -1410,6 +1412,27 @@ Do not reload the tab or send a request twice. From “Connect wallet” the own
 
 [Setup with one start](self-hosting/launch-setup.md) does the operator’s work from here to approval 4 with one command, and is the recommended way. It has completed two installs on a test server. The second took 8 minutes from pairing to the open site, with a program that answered for the owner. The commands below do the same by hand. Do not mix the two.
 
+#### A Handshake main address needs the handoff program
+
+If `hostnameMode` is `hns-primary`, [setup with one start](self-hosting/launch-setup.md) cannot open registration, and the commands of step 9 cannot finish it. The package of such a site must carry a signed posting source, and those commands have no field for it. They would fail only after approval 2, when the registration is used up. Open registration by hand as described below, and let [the publishing handoff](self-hosting/launch-break.md), `harness/launch-break.ts`, do step 9.
+
+Do two things before approval 1, while nothing is used up.
+
+1. Make the Worker file with `prebundle-collector`. The file from `prebundle` is for an ordinary web address and is refused here. The reviewer records its digest.
+
+   ```sh
+   node harness/managed-install-cli.ts --action prebundle-collector --workers "$WORKERS"
+   ```
+
+2. Ask the registration service from the tools folder of the release that you install. `READY_REQUEST` is a new private file.
+
+   ```sh
+   jq '{deployment, target}' "$COMPLETE" > "$READY_REQUEST"
+   node harness/enrollment-origin-cli.ts ready "$READY_REQUEST"
+   ```
+
+   If this service has approved a site before, take `target` from the last `site-apply` and not from `complete.json`. Go on to approval 1 only after `disarmed`. After `armed`, close the service first. `stock_dependencies_changed` or `stock_stack_changed` means that other tools made the service. Then stop: the handoff could not close registration after approval 2. Make a new service with these tools, as in [step 4](#registration-service), and repeat what names it from step 5 on.
+
 The administrator exports two public files before the owner connects, and sends them to the operator.
 
 ```sh
@@ -1445,6 +1468,8 @@ Before approving, the owner reads the row “Votes and comments”. It shows “
 The operator runs `setup`. Then the owner reviews and approves. Until then “Use another wallet” on this page changes the wallet. Once the plan is ready, the server requests the certificate for the public address, so that it can arrive before approval 2. Until the installation the address answers with an error. The recorded approval took 4 seconds. Registration stays closed until this is done.
 
 ### Approval 2, “Install on this server”
+
+With a Handshake main address, arm only after `launch-break.ts --check` has said “Inputs checked”. Step 2 below has the command.
 
 Plan and arm only now, when the owner is present for approval 2. The owner may take a break of days before this. Never leave registration open over a pause. The service refuses to register 15 minutes after `arm-service`. If the owner stops after `armed`, or the 15 minutes have passed, run `disarm` and require `contained` or `closed`. After `disarm_outcome_unknown_do_not_retry`, do not repeat it, and call the reviewer. Closing removes the key from the service. It does not cancel a request that the service already accepted, or a registration that is already signed. Keep `REQUEST`, `REVIEW` and the whole `ORIGIN_JOURNAL`. The old journal cannot arm again.
 
@@ -1487,6 +1512,12 @@ The next step depends on the main address.
 
    Run `plan` only after `setup_allowed`. On `586a9e81` use `prompt` and wait for `prompt_allowed`, because that release needs a fresh safe block. It took 51 seconds in the recorded run. The reviewer compares `preview.json` in `ORIGIN_JOURNAL` with the launch record and approves the printed `review` as `REVIEW`.
 
+   With a Handshake main address, now write the [handoff plan](self-hosting/launch-break.md#prepare-the-plan) with this `REQUEST` and `REVIEW`, and the administrator’s statement about it. Then run the check. Arm only after “Inputs checked”. A wrong Worker file or a registration service from other tools stops it here, while registration is still closed.
+
+   ```sh
+   clean_env node harness/launch-break.ts --check "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256"
+   ```
+
 3. The operator arms once. As in step 4, `arm-service` and `disarm` need `TMPDIR` only on `fead22cc`, where they refuse with `operator_environment_required` without it.
 
    ```sh
@@ -1500,6 +1531,8 @@ The next step depends on the main address.
    ```sh
    node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"
    ```
+
+   With a Handshake main address, start [the handoff](self-hosting/launch-break.md#before-you-start) after `prepared` and before approval 2. It closes registration itself once the registration is sent, and does the work of step 7 below and of step 9. If the owner does not approve, it does not close the service: run `disarm` within the 15 minutes.
 5. The operator runs `setup`. The owner reviews the installation and approves. The page starts the service, for up to 5½ minutes. The recorded run needed up to 115 seconds.
 6. The page then sends the registration and shows “Registering your community”. It checks every 3 seconds for up to 15 minutes. In this release it moves on when the transaction is included, normally within seconds. On `586a9e81` it waited 8:52 for a safe block. If it shows “Setup stopped”, choose “Try again” once. That follows the same registration for another 15 minutes.
 7. When the page shows “Waiting for publishing”, the owner’s first part is done. The operator closes registration at once.
@@ -1516,6 +1549,8 @@ An error from these commands has exit code 2 and can follow a real change. Repea
 The owner now waits while step 9 is done. With the one command this takes about 3 minutes, so the owner stays. By hand, expect 1 to 2 hours, which is an estimate. Once the page shows “Waiting for publishing”, the owner may close the tab, the tunnel and the computer. Until then all three stay on. Before the owner leaves, agree how to reach them, and tell them to come back in the same browser, not in a private window, and not to clear its cookies. The browser stays connected for 30 days. A restart of the setup service ends that at once. Setup stays saved, but the owner then needs a new code from the administrator, and the page says so. If the tunnel closed, they run the same `ssh` command with the same port again and open the same address.
 
 ## Step 9. Deliver publishing in the same session
+
+With a Handshake main address, do not use the commands of this step. [The handoff program](#a-handshake-main-address-needs-the-handoff-program) does this work.
 
 This is work for the operator, service issuer, reviewer and administrator. Nothing on the server stops or restarts. Never send output into `STATE_DIR` below.
 
@@ -1546,7 +1581,7 @@ The output is a new `.json` file. Run this export before approval 4 changes the 
 
 ### Sign the registration
 
-Build the input from the records. `ADMISSION` is a free text of up to 200 characters that names this admission, for example `pirate-community-example:original:1`. `PERIOD` is a name of up to 64 characters for the moderation budget, for example `pirate-community-example-1`. The service issuer chooses both.
+Build the input from the records. `ADMISSION` names this admission, for example `pirate-community-example:original:1`. It has up to 200 characters, only letters without accents, digits and `:`, `_`, `.`, `/`, `-`, and no space. `PERIOD` names the moderation budget, for example `pirate-community-example-1`. It has 2 to 64 characters, only small letters without accents, digits, `_` and `-`, and begins with a letter or digit. The signer refuses anything else. The service issuer chooses both.
 
 ```sh
 node --input-type=module - "$REGISTRATION_INPUT" "$REGISTRATION_ORIGINAL" "$TERMS" "$CREDENTIAL" \
@@ -1617,7 +1652,7 @@ node harness/launch-recognition-check.ts --record "$SIGNED_RECOGNITION" --record
 
 ### Build the package
 
-If you did not receive a Worker file, make one from the operator tools. It works offline and is good for every site of this release. The reviewer records its digest.
+If you did not receive a Worker file, make one from the operator tools. It works offline and is good for every site of this release with an ordinary main address. The reviewer records its digest.
 
 ```sh
 node harness/managed-install-cli.ts --action prebundle --workers "$WORKERS"
@@ -2161,7 +2196,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 3. The quote lasts 10 minutes, so everyone should be present. A payer who closed the page opens the same link again and signs in. The host’s page also has “Copy payment link”, which leads straight to the price.
 4. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
 5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
-6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again. If the price expired and the host sends a new link, the payer first cancels the old request in the wallet if it is still open, or looks in the wallet’s history to see that nothing was sent. An old request that is confirmed later still pays.
 7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses “End live”, confirms with “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 

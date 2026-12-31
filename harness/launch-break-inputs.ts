@@ -31,6 +31,8 @@ export interface Ports {
   notice(message: string): void;
   paste(plan: BreakPlan, values: Record<string, string>, digest: string): void;
   release(plan: BreakPlan): Promise<string>;
+  /** Refuses a registrar's package that `disarm` would refuse. Reads files only. */
+  registrar(directory: string, digest: string): Promise<void>;
   activation(config: Row, packet: Row, sealDigest: string): Promise<void>;
   registration(input: Row, trust: Row): unknown;
   hostPlan(signed: Row, trust: Row): Row;

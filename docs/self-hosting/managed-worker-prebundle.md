@@ -17,6 +17,15 @@ name should use letters, digits and hyphens. Run this from the repository root.
 node harness/managed-install-cli.ts --action prebundle --workers "$WORKERS"
 ```
 
+This file is for sites with an ordinary web address. A site with a Handshake
+main address needs a second file with its own digest. Make it with another
+`WORKERS` path. Each kind of site refuses the file of the other with
+`install_prebundle_entry_changed`.
+
+```sh
+node harness/managed-install-cli.ts --action prebundle-collector --workers "$WORKERS"
+```
+
 The output reports the file name and its SHA-256 digest. Include that digest
 in the reviewed release manifest. The file holds the original application
 code and hashes of the release sources. It contains no installation record,
@@ -24,6 +33,10 @@ provider credential, deployment approval or signing material. Rebuild on
 release changes. The command refuses to overwrite an existing file.
 
 ## Installation operator
+
+The `package` command below is for an ordinary web address. With a Handshake
+main address, [the publishing handoff](launch-break.md) makes the package and
+takes the second file as `workers` in its plan.
 
 Use the same release and a private copy of its Worker file. Use a canonical
 absolute path with a directory owned by the operator at mode 0700 and a
