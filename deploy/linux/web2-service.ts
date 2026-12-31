@@ -6,7 +6,7 @@ import { CommunityError, insist } from "../../packages/community/common.ts";
 import { listenCollectorAuthority } from "./web2-collector-authority.ts";
 import { CollectorClosed } from "./web2-collector-installation.ts";
 import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
-import type { CollectorEvidencePorts } from "./web2-collector-source.ts";
+import { installedCollectorSource, type CollectorEvidencePorts } from "./web2-collector-source.ts";
 import { foregroundCollector, type CollectorSource } from "./web2-foreground-collector.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
@@ -835,6 +835,35 @@ export function serviceCollector(lease: OperationLease, signal?: AbortSignal,
   }));
 }
 
+/** The service's collector, its revocation and, only when connected, its
+ * installed source. Unconnected it reads nothing and never collects. */
+export function installedCollection(
+  { binding, collector: evidence }: Pick<Web2BootstrapInputs, "binding" | "collector">,
+  signal: AbortSignal | undefined,
+  connected: boolean,
+  options?: Parameters<typeof installedCollectorSource>[3],
+) {
+  let installation: CollectorEvidencePorts["installation"] | undefined;
+  const attached = () => {
+    if (!installation) throw new CollectorClosed("installation_not_attached");
+    return installation;
+  };
+  const revocation = collectorRevocation(() => collector);
+  const source = connected && evidence ? installedCollectorSource({
+    policy: binding.policy.body, bootstrap: binding.bootstrap.body, trust: binding.trust, chain: binding.chain, ...evidence,
+    installation: { read: async () => attached().read(), inspect: async stop => attached().inspect(stop) },
+  }, revocation, () => collector.run(), options) : undefined;
+  const collector = serviceCollector(binding.lease, signal, source?.lookup);
+  return {
+    collector, revocation,
+    attach(value: CollectorEvidencePorts["installation"]) { installation = value; },
+    async close() {
+      source?.stop();
+      await collector.close();
+    },
+  };
+}
+
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
@@ -875,11 +904,9 @@ export async function launchWeb2LocalInstallation(
   const closeRenderer = async () => {
     await (await danceRenderer?.catch(() => undefined))?.close();
   };
-  // No installed source provider until spawn handoff, transition coverage and
-  // authenticated per-operation verification are available. Never substitute
-  // the readback key, a Wizard observation or a launcher decision here.
-  const collector = serviceCollector(inputs.binding.lease, signal);
-  const revocation = collectorRevocation(() => collector);
+  // This `false` keeps installed collection off. `true` connects its source.
+  const collection = installedCollection(inputs, signal, false);
+  const { collector, revocation } = collection;
   const installation = await openForegroundInstallation(
       {
         ...inputs,
@@ -896,6 +923,7 @@ export async function launchWeb2LocalInstallation(
       revocation,
     ),
     secret = randomBytes(32);
+  collection.attach(installation.collector);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
@@ -1031,7 +1059,7 @@ export async function launchWeb2LocalInstallation(
             finally { steps[name] = Math.round(performance.now() - began); }
           };
           try {
-            await collector.close();
+            await collection.close();
             await telegram?.stop();
             // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
             await step("renewal", () => ensMirror?.close());
@@ -1054,7 +1082,7 @@ export async function launchWeb2LocalInstallation(
   } catch (error) {
     secret.fill(0);
     const cleanup = async () => {
-      await collector.close();
+      await collection.close();
       await telegram?.stop();
       await ensMirror?.close();
       await installation.shutdownService();

@@ -50,7 +50,8 @@ export interface CollectorEvidencePorts {
 }
 type Lookup = { source: Omit<CollectorSource, "bind">; target: Parameters<typeof listenCollectorAuthority>[1]; readbackKeyFile: string };
 
-const RETRY_MS = 30_000;
+/** The chain view is read again on every tenth watch, so about each ten seconds. */
+const CHAIN_ROUNDS = 10;
 
 /** A plan that was signed before its registration keeps no receipt. The signed
  * managed registration names the transaction, and the receipt comes from the
@@ -109,32 +110,40 @@ async function bootSocket(runtime: string, startedAt: string, original: string) 
   return found[0]!;
 }
 
+/** `run` starts the holder, which refuses a second session by itself. Nothing
+ * else would start a closed collector once setup has ended. */
 export function installedCollectorSource(
   ports: CollectorEvidencePorts,
   revocation: ReturnType<typeof collectorRevocation>,
-  again: () => void,
-  report = (reason: string) => { process.stderr.write(JSON.stringify({ event: "web2_collector_closed", reason }) + "\n"); },
+  run: () => Promise<unknown>,
+  { retryMs = 30_000, watchMs = 1000, report = (reason: string) => {
+    process.stderr.write(JSON.stringify({ event: "web2_collector_closed", reason }) + "\n");
+  } } = {},
 ) {
   const { policy, trust, chain } = ports;
   let reported: string | undefined, head: { number: bigint; hash: string } | undefined;
-  let retry: ReturnType<typeof setTimeout> | undefined, ageing: ReturnType<typeof setTimeout> | undefined;
-  /** Nothing else starts a closed collector once setup has ended. */
-  function later() {
-    clearTimeout(retry);
-    retry = setTimeout(again, RETRY_MS);
-    retry.unref();
-  }
+  let parsed: { files: string; value: ReturnType<typeof launchedWith> } | undefined;
+  let retry: ReturnType<typeof setInterval> | undefined, retrying = false, stopped = false;
   function close(error: unknown) {
     const reason = error instanceof CollectorClosed ? error.message
       : error instanceof CommunityError ? error.code : appFailureReason(error);
     if (reason !== reported) report(reason);
     reported = reason;
   }
+  async function again() {
+    if (retrying) return;
+    retrying = true;
+    try { await run(); }
+    catch (error) { close(error); }
+    finally { retrying = false; }
+  }
 
-  /** Everything except the container and the loaded texts, read once. */
-  async function evidence() {
-    const files = await ports.installation.read();
-    const launched = launchedWith(ports, files), { plan, practice } = launched;
+  /** This server's own records. Cheap enough for every operation. */
+  async function local() {
+    const files = await ports.installation.read(), key = canonicalDigest(files);
+    // The same bytes give the same answer. Only a change is verified again.
+    if (parsed?.files !== key) parsed = { files: key, value: launchedWith(ports, files) };
+    const launched = parsed.value, { plan, practice } = launched;
     const managed = await ports.managed();
     const { registrationOriginal, configurationSha256 } = managed.registration.body;
     const pins = await ports.confirmedPins([
@@ -143,40 +152,40 @@ export function installedCollectorSource(
         communityId: plan.draft.enrollment.communityId, sha256: practice.configurationSha256 }), sha256: practice.configurationSha256 },
     ]);
     if (pins.length !== 2) throw new CollectorClosed("storage_configuration_unconfirmed");
+    return { files, launched, managed, pins };
+  }
+  type Local = Awaited<ReturnType<typeof local>>;
+  /** Several chain calls and a document. Read apart, and used only until its own age ends it. */
+  async function settled({ launched: { plan, practice }, managed }: Local) {
     const view = await authenticateWeb2CollectorSafeView({ ...chain, initialSetup: false, registrationMayMove: false,
       privatePracticeRevision: web2PrivatePracticeRevisionBinding(practice.privatePractice),
       activationTransaction: practice.activationTransactionHash,
-    }, await registeredDraft(chain, plan.draft, registrationOriginal.transactionHash));
+    }, await registeredDraft(chain, plan.draft, managed.registration.body.registrationOriginal.transactionHash));
     const safe = { number: BigInt(view.safe.safeBlock), hash: view.safe.safeBlockHash };
     if (head && (safe.number < head.number || (safe.number === head.number && safe.hash !== head.hash)))
       throw new CollectorClosed("chain_head_went_back");
     head = safe;
-    return { files, launched, managed, pins, view };
+    return view;
   }
-  type Evidence = Awaited<ReturnType<typeof evidence>>;
-  const fixed = ({ files, managed, pins, view }: Evidence) =>
+  type View = Awaited<ReturnType<typeof settled>>;
+  const fixed = ({ files, managed, pins }: Local, view: View) =>
     canonicalDigest([files, managed, pins, view.configuration, view.transaction]);
 
   async function lookup(signal: AbortSignal): Promise<Lookup | undefined> {
+    if (!retry && !stopped) {
+      retry = setInterval(() => { void again(); }, retryMs);
+      retry.unref();
+    }
     // Before the first read, so that a change during the reads ends this too.
     const lost = revocation.current();
-    const end = (reason: string) => { if (!lost.aborted && revocation.current() === lost) revocation.revoke(reason); };
     function current() {
       signal.throwIfAborted();
       if (lost.aborted) throw new CollectorClosed("changed_while_reading");
     }
-    /** The chain view may be used no longer than its own age allows. */
-    function age({ view }: Evidence) {
-      clearTimeout(ageing);
-      const left = Number(view.validThrough) * 1000 - Date.now();
-      if (left <= 0) throw new CollectorClosed("chain_view_expired");
-      ageing = setTimeout(end, left, "chain_view_expired");
-      ageing.unref();
-    }
     try {
       const choice = collectorForPolicy(policy);
       if (!choice?.expectedLearningRecords) throw new CollectorClosed("installation_not_supported");
-      const first = await evidence();
+      const first = await local(), firstView = await settled(first);
       current();
       const { plan, original, host } = first.launched;
       const target = { policy, plan: { installationId: plan.installationId, generation: plan.generation, targetDigest: plan.targetDigest },
@@ -189,18 +198,53 @@ export function installedCollectorSource(
       // a digest of the host's own texts, twice the same, from this container.
       const loaded = await readWeb2CollectorLoaded({ ...target, host }, signal);
       current();
-      const second = await evidence();
+      const second = await local();
+      let view = await settled(second);
       const same = await ports.installation.inspect(signal);
       const repeated = await readWeb2CollectorLoaded({ ...target, host }, signal);
       current();
-      if (fixed(first) !== fixed(second) || recordedLifetime(running, same.running) !== "same" || !application.alive() ||
+      const identity = fixed(second, view);
+      if (fixed(first, firstView) !== identity || recordedLifetime(running, same.running) !== "same" || !application.alive() ||
           canonical(loaded) !== canonical(repeated) || await bootSocket(policy.nativeRuntimeDirectory, app.startedAt, original) !== socketPath)
         throw new CollectorClosed("changed_while_reading");
-      age(second);
-      const settled = fixed(second), { bootId, digest } = loaded, { managed } = second;
-      lost.addEventListener("abort", () => { clearTimeout(ageing); later(); }, { once: true });
+
+      async function check() {
+        const now = await local();
+        if (!application.alive()) throw new CollectorClosed("application_ended");
+        if (fixed(now, view) !== identity) throw new CollectorClosed("installation_changed");
+        if (Date.now() >= Number(view.validThrough) * 1000) throw new CollectorClosed("chain_view_expired");
+        return now;
+      }
+      // Ending the session drains it. A refusal alone could leave the exchange
+      // broken, and then nothing may replace it.
+      function refuse(error: unknown) {
+        if (lost.aborted || signal.aborted) return;
+        close(error);
+        if (revocation.current() === lost) revocation.revoke("collector_evidence_refused");
+      }
+      // Another process cannot revoke first. This finds its change soon after.
+      let rounds = 0, busy = false;
+      const watch = setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const now = await check();
+          if (++rounds % CHAIN_ROUNDS === 0) {
+            const next = await settled(now);
+            if (fixed(now, next) !== identity) throw new CollectorClosed("installation_changed");
+            view = next;
+          }
+        } catch (error) { refuse(error); }
+        finally { busy = false; }
+      }, watchMs);
+      watch.unref();
+      // The holder aborts `signal` when this session ends in any way.
+      for (const ended of [lost, signal]) ended.addEventListener("abort", () => clearInterval(watch), { once: true });
+      if (lost.aborted || signal.aborted) clearInterval(watch);
+      await check();
       current();
       reported = undefined;
+      const { bootId, digest } = loaded, { managed } = second;
       return {
         target: policy.target, readbackKeyFile: policy.graph.readbackKeyFile,
         source: {
@@ -209,37 +253,21 @@ export function installedCollectorSource(
           managedProfileGeneration: managed.managedProfileGeneration,
           observe: (expected, stop) => readWeb2CollectorLoaded({ ...target, bootId, expectedLoaded: expected }, stop),
           async read(stop) {
-            try {
-              lost.throwIfAborted();
-              const now = await evidence();
-              stop.throwIfAborted();
-              if (!application.alive()) throw new CollectorClosed("application_ended");
-              if (fixed(now) !== settled) throw new CollectorClosed("installation_changed");
-              age(now);
-              const { files, managed: { registration, slots }, pins, view } = now;
-              return { lost, bootId, running, primary: true, retired: true, holds: [], storagePins: pins,
-                admission: files.admission, activation: files.activation, applied: files.applied,
-                practice: { record: JSON.parse(files.practice.text), applied: files.practice.applied },
-                registration, slots, configuration: view.configuration, transaction: view.transaction, safe: view.safe };
-            } catch (error) {
-              // Ending the session drains it. A refusal alone could leave the
-              // exchange broken, and then nothing may replace it.
-              if (!lost.aborted) {
-                close(error);
-                end("collector_evidence_refused");
-              }
-              throw error;
-            }
+            stop.throwIfAborted();
+            lost.throwIfAborted();
+            const now = await check().catch(error => { refuse(error); throw error; });
+            const { files, managed: { registration, slots }, pins } = now;
+            return { lost, bootId, running, primary: true, retired: true, holds: [], storagePins: pins,
+              admission: files.admission, activation: files.activation, applied: files.applied,
+              practice: { record: JSON.parse(files.practice.text), applied: files.practice.applied },
+              registration, slots, configuration: view.configuration, transaction: view.transaction, safe: view.safe };
           },
         },
       };
     } catch (error) {
-      clearTimeout(ageing);
-      if (signal.aborted) return;
-      close(error);
-      later();
+      if (!signal.aborted) close(error);
       return;
     }
   }
-  return { lookup, stop() { clearTimeout(retry); clearTimeout(ageing); } };
+  return { lookup, stop() { stopped = true; clearInterval(retry); } };
 }
