@@ -139,24 +139,25 @@ export function linuxCollectorSession(input: {
 }
 
 /** In-process only. A fresh grant must supply the pins for this boot. */
-export function linuxSiteCollectorSession({ pinnedSend, ...installation }: SiteInstallation & {
+export function linuxSiteCollectorSession({ pinnedSend, dispatched, ...installation }: SiteInstallation & {
   pinnedSend: CollectorSend;
+  dispatched?: Map<string, number>;
 }): Run {
   return async session => {
     session.check();
     const { activatedEnv, target, selection } = await session.enter(() => linuxCollectorChoice(installation));
     session.check();
-    return serve(session, activatedEnv, target, selection.configurationSha256, pinnedSend, linuxSiteConfirmation);
+    return serve(session, activatedEnv, target, selection.configurationSha256, pinnedSend, linuxSiteConfirmation, dispatched);
   };
 }
 
 async function serve(session: Session, env: CommunityEnv, target: CommunityConfig, configurationSha256: string,
-  send: CollectorSend, confirm: typeof linuxSiteConfirmation) {
+  send: CollectorSend, confirm: typeof linuxSiteConfirmation, dispatched?: Map<string, number>) {
   const catalog = settledCollectorCatalog(env, target, configurationSha256, session.enter);
   const refused = Promise.withResolvers<never>();
   const owner = confirm({
     onRefusal: refused.reject, configurationSha256,
-    ports: enteredCatalog(session, catalog),
+    ports: { ...enteredCatalog(session, catalog), dispatched },
     send: enteredSend(session, send),
   });
   // A refusal starts the peer's drain deadline even if a later stop

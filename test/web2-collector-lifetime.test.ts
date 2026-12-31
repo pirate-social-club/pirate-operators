@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { web2CollectorLifetime } from "../deploy/linux/web2-collector-lifetime.ts";
+import { priorExchangeDrained, web2CollectorLifetime } from "../deploy/linux/web2-collector-lifetime.ts";
+import { collectorEnded } from "../services/linux-collector-start.ts";
 
 // A pending restart, stale grant or late read can open on the wrong boot.
 // A dropped reply, stalled reader, early EOF or wrong receipt can look like
@@ -130,6 +131,67 @@ test("authority loss fences replacement through prior drain, then requires fresh
   assert.equal(await owner.run(), "pending");
   assert.equal(reads, 2);
   assert.equal(count(), 1);
+});
+
+test("an end that the application reports is asked to confirm like any other", async t => {
+  const ended = collectorEnded("poll_refused_403");
+  for (const pieces of [1, 2]) for (const crossed of [false, true]) {
+    const loss = new AbortController(), { owner, next } = await endpoint(t, async () => applied(loss));
+    const opening = next(), running = owner.run(), peer = await opening;
+    peer.accept();
+    if (crossed) loss.abort();
+    const receipt = peer.stopped();
+    if (crossed) await receipt;
+    const cut = pieces === 1 ? ended.length : 13;
+    peer.res.write(ended.slice(0, cut));
+    if (cut < ended.length) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+      peer.res.write(ended.slice(cut));
+    }
+    peer.res.end(await receipt);
+    assert.equal(await running, crossed ? "drained" : "ended:poll_refused_403");
+  }
+  // The report without the receipt, or twice, leaves the end unproven.
+  for (const tail of ["", ended]) {
+    const { owner, next } = await endpoint(t, async () => applied());
+    const opening = next(), running = owner.run(), peer = await opening;
+    peer.accept();
+    peer.res.write(ended);
+    const receipt = await peer.stopped();
+    peer.res.end(tail && tail + receipt);
+    await assert.rejects(running, /drain_unconfirmed/);
+    await assert.rejects(owner.run(), /drain_unconfirmed/);
+  }
+});
+
+test("only a receipt from the same boot proves the end of an earlier exchange", async t => {
+  for (const answer of ["receipt", "refused", "another boot", "no receipt", "silence", "gone"]) {
+    const root = await mkdtemp(join(tmpdir(), "prior-")), directory = await mkdtemp(join(root, "boot-"));
+    const socketPath = join(directory, "serve.sock"), sent: string[] = [];
+    const server = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      sent.push(body);
+      const [opening, stop] = body.trimEnd().split("\n");
+      assert.equal(opening, JSON.stringify({ action: "start", appBootId: bootId }));
+      if (answer === "silence") return;
+      res.writeHead(answer === "refused" ? 503 : 200, { "content-type": mime, "x-pirate-boot": answer === "another boot" ? "b".repeat(64) : bootId });
+      res.end(answer === "no receipt" ? "" : JSON.stringify({ status: "drained", stopId: JSON.parse(stop!).stopId }) + "\n");
+    });
+    t.after(async () => { server.closeAllConnections(); server.close(); await rm(root, { recursive: true, force: true }); });
+    if (answer !== "gone") {
+      server.listen(socketPath);
+      await once(server, "listening");
+    }
+    if (answer === "silence") t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+    const proof = priorExchangeDrained(socketPath, bootId, new AbortController().signal);
+    if (answer === "silence") {
+      while (!sent.length) await turn();
+      t.mock.timers.tick(15_001);
+    }
+    assert.equal(await proof, answer === "receipt", answer);
+    if (answer === "silence") t.mock.timers.reset();
+  }
 });
 
 test("expired authority stops even a silent open stream", async t => {

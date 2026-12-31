@@ -1,12 +1,14 @@
 /** The installed source for the service's collector session. It supports one
  * state: a first installation on a primary Handshake name with its first
- * practice activation, set up by this same service run. Everything else, and
- * anything missing or unfinished, returns nothing and logs one plain reason.
+ * practice activation, set up by this service run or an earlier one. Everything
+ * else, and anything missing or unfinished, returns nothing and logs one plain
+ * reason. While the site runs it keeps asking, so posting returns by itself.
  * It reads everything twice and never repairs, signs or writes. */
 import assert from "node:assert/strict";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { Hex } from "viem";
+import { setTimeout as delay } from "node:timers/promises";
+import { BaseError, HttpRequestError, TimeoutError, type Hex } from "viem";
 import { canonical, CommunityError, hashJson } from "../../packages/community/common.ts";
 import { parsePlan } from "../../packages/community/hosted-enrollment.ts";
 import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
@@ -14,7 +16,7 @@ import { web2PrivatePracticeActivationBody } from "../../packages/community/web2
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { CollectorRevisions } from "../../packages/recognition/collector-selection.ts";
 import type { ManagedPublishingRegistration } from "../../packages/release/managed-publishing-admission.ts";
-import { recordedLifetime } from "./container-lifetime.ts";
+import { recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import { collectorInputs } from "./full-native-config.ts";
 import { canonicalDigest, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { appFailureReason } from "./web2-app-watch.ts";
@@ -51,10 +53,12 @@ export interface CollectorEvidencePorts {
     bytes(): Buffer[];
     read(): Promise<CollectorInstallationReading>;
     inspect(signal: AbortSignal): Promise<CollectorApplication>;
+    ended(application: ContainerInstance, signal: AbortSignal): Promise<boolean>;
   };
   managed: { bytes(): Buffer; read(): Promise<CollectorManagedReading> };
-  /** The given files, in order, as far as active storage has confirmed them now. */
-  confirmedPins(expected: CollectorConfigurationPin[]): string[];
+  /** The given files, in order, as far as active storage has confirmed them now.
+   * In one turn, unless the journal is not open yet or a file is unfinished. */
+  confirmedPins(expected: CollectorConfigurationPin[]): string[] | Promise<string[]>;
 }
 type Lookup = { source: Omit<CollectorSource, "bind">; target: Parameters<typeof listenCollectorAuthority>[1]; readbackKeyFile: string };
 
@@ -131,32 +135,49 @@ async function bootSocket(runtime: string, startedAt: string, original: string) 
   return found[0]!;
 }
 
+/** Only names the reason. A chain that does not answer closes like any refusal. */
+function unanswered(error: unknown): never {
+  const silent = error instanceof BaseError && error.walk(e => e instanceof TimeoutError || e instanceof HttpRequestError);
+  throw silent ? new CollectorClosed("chain_not_answering", { cause: error }) : error;
+}
+
 /** `run` starts the holder, which refuses a second session by itself. Nothing
- * else would start a closed collector once setup has ended. */
+ * else would start a closed or ended collector once setup has ended. */
 export function installedCollectorSource(
   ports: CollectorEvidencePorts,
   revocation: ReturnType<typeof collectorRevocation>,
-  run: () => Promise<unknown>,
-  { retryMs = 30_000, watchMs = 1000, chainMs = 10_000, viewMs = 30_000, report = (reason: string) => {
+  run: () => Promise<string>,
+  { firstRetryMs = 1000, retryMs = 30_000, reasonMs = 30_000, watchMs = 1000, chainMs = 10_000, viewMs = 30_000, report = (reason: string) => {
     process.stderr.write(JSON.stringify({ event: "web2_collector_closed", reason }) + "\n");
   } } = {},
 ) {
   const { policy, trust, chain } = ports;
   let reported: string | undefined, head: { number: bigint; hash: string } | undefined;
   let kept: { bytes: Buffer[]; value: Verified } | undefined;
-  let retry: ReturnType<typeof setInterval> | undefined, retrying = false, stopped = false;
+  let retrying = false;
+  const stopped = new AbortController();
   function close(error: unknown) {
     const reason = error instanceof CollectorClosed ? error.message
       : error instanceof CommunityError ? error.code : appFailureReason(error);
     if (reason !== reported) report(reason);
     reported = reason;
   }
-  async function again() {
-    if (retrying) return;
-    retrying = true;
-    try { await run(); }
-    catch (error) { close(error); }
-    finally { retrying = false; }
+  /** Runs from the first lookup to the stop. It joins a session that is open,
+   * and after any end it starts the next one. The pauses grow up to `retryMs`,
+   * and begin again after a session that lasted longer than that. */
+  async function keep() {
+    let pause = Math.min(firstRetryMs, retryMs);
+    for (;;) {
+      await delay(pause, undefined, { ref: false, signal: stopped.signal });
+      const since = performance.now();
+      let open = false;
+      try {
+        const result = await run();
+        open = result === "drained" || result.startsWith("ended:");
+        if (result.startsWith("ended:")) close(new CollectorClosed("application_" + result.replace(":", "_")));
+      } catch (error) { close(error); }
+      pause = open && performance.now() - since > retryMs ? Math.min(firstRetryMs, retryMs) : Math.min(retryMs, pause * 2);
+    }
   }
 
   type Verified = Awaited<ReturnType<typeof verified>>;
@@ -186,8 +207,8 @@ export function installedCollectorSource(
     }
     const { files, launched, managed } = value, { plan, practice } = launched;
     const { registrationOriginal, configurationSha256 } = managed.registration.body;
-    // Still in the same turn as the files, unless they were verified again.
-    const pins = ports.confirmedPins([
+    // Asked in the same turn as the files, unless they were verified again.
+    const pins = await ports.confirmedPins([
       { operationId: parsePlan(registrationOriginal.plan).commitment, sha256: configurationSha256 },
       { operationId: hashJson({ schema: "pirate.web2-activation-rev2-pin/1",
         communityId: plan.draft.enrollment.communityId, sha256: practice.configurationSha256 }), sha256: practice.configurationSha256 },
@@ -201,11 +222,13 @@ export function installedCollectorSource(
    * most, counted from before its first call. It changes nothing by itself. */
   async function settled({ launched: { plan, practice }, managed }: Local) {
     const takenAt = performance.now();
-    const view = await authenticateWeb2CollectorSafeView({ ...chain, initialSetup: false, registrationMayMove: false,
-      privatePracticeRevision: web2PrivatePracticeRevisionBinding(practice.privatePractice),
-      activationTransaction: practice.activationTransactionHash,
-    }, await registeredDraft(chain, plan.draft, managed.registration.body.registrationOriginal.transactionHash));
-    return { ...view, takenAt };
+    try {
+      const registered = await registeredDraft(chain, plan.draft, managed.registration.body.registrationOriginal.transactionHash);
+      const view = await authenticateWeb2CollectorSafeView({ ...chain, initialSetup: false, registrationMayMove: false,
+        privatePracticeRevision: web2PrivatePracticeRevisionBinding(practice.privatePractice),
+        activationTransaction: practice.activationTransactionHash }, registered);
+      return { ...view, takenAt };
+    } catch (error) { return unanswered(error); }
   }
   /** Only for a view whose session or lookup still runs. */
   function accept(view: View) {
@@ -220,9 +243,9 @@ export function installedCollectorSource(
     canonicalDigest([files.bytes, managed, pins, view.configuration, view.transaction]);
 
   async function lookup(signal: AbortSignal): Promise<Lookup | undefined> {
-    if (!retry && !stopped) {
-      retry = setInterval(() => { void again(); }, retryMs);
-      retry.unref();
+    if (!retrying && !stopped.signal.aborted) {
+      retrying = true;
+      void keep().catch(() => {}); // Only the stop ends it.
     }
     // Before the first read, so that a change during the reads ends this too.
     const lost = revocation.current();
@@ -296,7 +319,8 @@ export function installedCollectorSource(
         finally { refreshing = false; }
       }
       // Another process cannot revoke first. This finds its change soon after.
-      let reads = 0, busy = false;
+      const since = performance.now();
+      let busy = false;
       const watch = setInterval(async () => {
         if (busy) return;
         busy = true;
@@ -324,9 +348,9 @@ export function installedCollectorSource(
             stop.throwIfAborted();
             lost.throwIfAborted();
             const now = await until(check().catch(error => { refuse(error); throw error; }), AbortSignal.any([stop, lost]));
-            // The holder's own inspection reads once. A later read belongs to an
-            // open exchange, and only then is the last reason out of date.
-            if (++reads > 1) reported = undefined;
+            // The last reason is out of date once an exchange has lasted. A
+            // refusal that comes back on every retry is one reason, not many.
+            if (performance.now() - since > reasonMs) reported = undefined;
             const { files, managed: { registration, slots }, pins } = now;
             return { lost, bootId, running, primary: true, retired: true, holds: [], storagePins: pins,
               admission: files.admission, activation: files.activation, applied: files.applied,
@@ -340,5 +364,5 @@ export function installedCollectorSource(
       return;
     }
   }
-  return { lookup, stop() { stopped = true; clearInterval(retry); } };
+  return { lookup, stop() { stopped.abort(); } };
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { setImmediate as turn } from "node:timers/promises";
 import test from "node:test";
 import { linuxCollectorPeer, type CollectorAdmission } from "../services/linux-collector-peer.ts";
+import { collectorEnded, readCollectorEnded } from "../services/linux-collector-start.ts";
 
 const boot = "a".repeat(64), mime = "application/x-ndjson";
 const start = JSON.stringify({ action: "start", appBootId: boot }) + "\n";
@@ -229,6 +230,43 @@ test("a bad local grant, failed run or malformed stop never produces a receipt",
     assert.equal(await result, "");
     await c.drained();
     assert.equal(runs, ["boot", "expired", "denied"].includes(fault) ? 0 : 1);
+  }
+});
+
+test("a site says that it ended by itself once every entered call has settled, and still needs a stop", async () => {
+  for (const refused of ["run", "admission", "opening"]) {
+    const peer = linuxCollectorPeer(true), c = channel(peer), transport = gate(), left = gate();
+    c.send(start);
+    const reply = await c.open(async () => {
+      if (refused === "admission") throw Error("refused");
+      return { ...grant(async ({ enter }) => {
+        void enter(() => transport.promise);
+        left.resolve();
+        throw Error("poll_refused");
+      }), expectedStart: refused === "opening" ? "another" : start };
+    });
+    const reader = reply.body!.getReader(), read = async () => new TextDecoder().decode((await reader.read()).value);
+    const first = read();
+    if (refused === "run") {
+      await left.promise;
+      // The refusal alone ends nothing here. That call is still under way.
+      assert.equal(await Promise.race([first, turn().then(() => "pending")]), "pending");
+      transport.resolve();
+    }
+    assert.equal(readCollectorEnded(await first).rest, "", refused);
+    if (refused === "run") assert.equal(await first, collectorEnded("poll_refused"));
+    const next = channel(peer);
+    next.send(start);
+    const waiting = next.open(async () => { throw Error("refused"); });
+    assert.equal(await Promise.race([waiting, turn().then(() => "pending")]), "pending", refused);
+    c.send(stop);
+    c.input.close();
+    assert.equal(await read(), receipt, refused);
+    assert.equal((await reader.read()).done, true);
+    await c.drained();
+    assert.equal((await waiting).status, 200);
+    next.connection.abort();
+    await next.drained();
   }
 });
 

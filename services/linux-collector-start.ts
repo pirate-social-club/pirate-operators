@@ -64,3 +64,14 @@ export function siteStart(appBootId: string, input: SitePins) {
   if (line.length > 4096 || !/^[ -~]+\n$/.test(line)) throw Error("collector_start_invalid");
   return line;
 }
+
+/** A site's own end and its reason, after every entered call has settled. The
+ * other side then stops the stream as usual, and only the receipt for that stop
+ * is the proof. */
+export const collectorEnded = (reason: string) => JSON.stringify({ status: "ended", reason }) + "\n";
+/** Splits that record off a reply. What follows has to be the receipt. */
+export function readCollectorEnded(text: string) {
+  const found = /^\{"status":"ended","reason":"([a-z0-9_]{1,80})"\}\n/.exec(text);
+  return found ? { reason: found[1]!, rest: text.slice(found[0].length) } : { reason: undefined, rest: text };
+}
+export const collectorReplyLimit = 256;

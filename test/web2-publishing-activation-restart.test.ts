@@ -3806,6 +3806,11 @@ test("primary Handshake service recovers its listener after registration", { tim
   const state = await h.docker.readState(), seen = await service.collector.inspect(t.signal);
   assert.deepEqual(seen.running, [{ key: "application", id: state.containerId, startedAt: state.startedAt }]);
   assert.equal(seen.alive(), true);
+  // Only this very start counts, whatever else has changed since.
+  const [now] = seen.running, ended = (change: object) => service.collector.ended({ ...now!, ...change }, t.signal);
+  assert.deepEqual([await ended({}), await ended({ id: "9".repeat(64) }), await ended({ key: "another" }),
+    await ended({ startedAt: "2020-01-01T00:00:00Z" })], [false, false, false, true]);
+  await assert.rejects(service.collector.ended(now!, AbortSignal.abort()));
   const gone = once(later, "exit");
   later.kill();
   await gone;

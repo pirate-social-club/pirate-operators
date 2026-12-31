@@ -54,3 +54,13 @@ export function recordedLifetime(
   }
   return earlier ? "earlier" : "same";
 }
+
+/** Whether exactly this start of a container is over, from Docker's own row.
+ * Another container, or a row that cannot be read, says nothing about it. */
+export function containerStartEnded(started: ContainerInstance, actual: unknown): boolean {
+  const { Id, State: state } = (actual ?? {}) as { Id?: unknown; State?: Record<string, unknown> };
+  if (Id !== started.id || !state) return false;
+  const lifetime = recordedLifetime([started], [{ ...started, startedAt: String(state.StartedAt) }]);
+  return lifetime === "earlier" || (lifetime === "same" && state.Running === false && state.Paused === false &&
+    state.Restarting === false && state.Pid === 0);
+}
