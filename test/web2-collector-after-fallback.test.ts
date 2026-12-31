@@ -12,64 +12,15 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises
 import { join } from "node:path";
 import test from "node:test";
 import { hash } from "../deploy/linux/backend-state.ts";
-import { canonicalDigest, readPrivateJSON, type SignedRecord } from "../deploy/linux/installed-records.ts";
-import {
-  CollectorClosed, collectorInstallationBytes, readCollectorInstallation, type CollectorInstallationFiles,
-} from "../deploy/linux/web2-collector-installation.ts";
-import { compareSettledCollectorReceipts } from "../deploy/linux/web2-collector-receipts.ts";
-import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
-import {
-  executeWeb2StatePreservingUpgrade, restoreWeb2PreMigrationBackup, type Web2RestoreCompletedReceipt, type Web2UpgradeJournal,
-} from "../deploy/linux/web2-state-preserving-upgrade.ts";
-import type { Web2PublishingActivation } from "../packages/community/web2-publishing-activation.ts";
-import { FIXTURE_RENDERER_TRANSPORT, setupDualActivePostG4Gen1 } from "./fixtures/web2-post-g4-activation.ts";
-import { createDisposableInstallationFixture } from "./fixtures/web2-upgrade-installation.ts";
-import { openFixtureUpgradeSigner } from "./fixtures/web2-upgrade-signer.ts";
+import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
+import { CollectorClosed, collectorInstallationBytes, readCollectorInstallation } from "../deploy/linux/web2-collector-installation.ts";
+import type { Web2RestoreCompletedReceipt, Web2UpgradeJournal } from "../deploy/linux/web2-state-preserving-upgrade.ts";
+import { collectorUpdater } from "./fixtures/web2-collector-updater.ts";
 
 const unfinished = "operation_unfinished_or_unsupported", unverified = "restore_not_verified", opened = "new_version_may_have_opened";
 
 test("a site can post after an update that nobody could open, and only then", { timeout: 300_000 }, async t => {
-  const f = await createDisposableInstallationFixture(t, { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
-  const site = await setupDualActivePostG4Gen1(f), { priorPolicy, successorPolicy, containerKey } = site;
-  const plan = f.gen1OriginalPlanBody, at = (name: string) => join(f.dirs.plan, name);
-  const save = (path: string, value: unknown) => writeFile(path,
-    typeof value === "string" ? value : JSON.stringify(value) + "\n", { mode: 0o600 });
-  // The service writes this one. The updater's fixture starts the container itself.
-  await save(at("web2-start-intent.json"), { planId: plan.planId, planDigest: canonicalDigest(plan),
-    targetDigest: plan.targetDigest, installationId: plan.installationId });
-  const files: CollectorInstallationFiles = { planDirectory: f.dirs.plan, wizardDirectory: site.wizardDir,
-    maintenanceDirectory: f.dirs.maintenance, currentAdmissionFile: priorPolicy.body.currentAdmissionFile, trust: f.trust };
-  const held = async <T>(run: (lease: Awaited<ReturnType<typeof acquireWeb2ServiceControl>>["lease"]) => Promise<T>) => {
-    const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
-    try { return await run(control.lease); } finally { await control.closeControl(); }
-  };
-  const upgrade = () => held(async lease => {
-    const approval = { successorBootstrap: site.gen2Bootstrap, controllerApproval: site.gen2Approval };
-    const signer = await openFixtureUpgradeSigner(f, { lease, priorPolicy, successorPolicy, ...approval }, []);
-    try {
-      return await executeWeb2StatePreservingUpgrade({
-        lease, trust: f.trust, chain: f.chain, now: Date.now, priorPolicy, successorPolicy, ...approval,
-        allowHeadlessWithoutServiceBoot: true, wizardDirectory: site.wizardDir,
-        readback: { expectedPostId: f.postId, timeoutMs: 25_000 }, ...signer.callbacks,
-      });
-    } finally { await signer.close(); }
-  });
-  const restore = (successorNeverOpened: boolean) => held(lease => restoreWeb2PreMigrationBackup({
-    lease, trust: f.trust, priorPolicy, successorPolicy, now: Date.now, ...(successorNeverOpened ? { successorNeverOpened } : {}) }));
-  const closed = async (reason: string, what: string) => assert.rejects(readCollectorInstallation(files), (error: unknown) => {
-    assert(error instanceof CollectorClosed, what + ": " + error);
-    assert.equal(error.message, reason, what);
-    return true;
-  }, what);
-  /** What the holder itself compares next: both receipts name what runs now. */
-  async function answers() {
-    const reading = await readCollectorInstallation(files);
-    const row = (await f.docker.readState()).containers[0]!;
-    compareSettledCollectorReceipts({ originalPlan: plan, running: [{ key: containerKey, id: row.Id, startedAt: row.State.StartedAt }],
-      publishing: { verified: (JSON.parse(reading.activation) as SignedRecord<Web2PublishingActivation>).body, applied: reading.applied },
-      practice: { verified: site.ppBody, applied: reading.practice.applied } });
-    return { reading, container: row.Id };
-  }
+  const { f, files, at, save, upgrade, restore, closed, answers, present } = await collectorUpdater(t);
   async function failAndFallBack() {
     await f.docker.writeState({ ...await f.docker.readState(), injectRefusalNoEffect: "start" });
     await assert.rejects(upgrade());
@@ -124,7 +75,7 @@ test("a site can post after an update that nobody could open, and only then", { 
     ["no archive of the new version", unverified, () => rm(join(archive, "web2-preserved-successor.json"))],
     ["a changed journal in that archive", unverified, () => save(join(archive, "control-files/web2-upgrade-journal.json"), {})],
     ["the receipt alone", unfinished, () => rm(nativePath)],
-    ["the original record alone, as after a rollback", unfinished, () => rm(receiptPath)],
+    ["a receipt that is gone, as after a rollback", unverified, () => rm(receiptPath)],
     ["a restore journal", unfinished, () => save(at("web2-restore-journal.json"), "")],
     ["an update journal", unfinished, () => save(at("web2-upgrade-journal.json"), "")],
     ["a staged update", unfinished, () => save(at("web2-upgrade-staged.json"), "")],
@@ -134,7 +85,6 @@ test("a site can post after an update that nobody could open, and only then", { 
   const kept = [receiptPath, nativePath, pinPath, receipt.backupManifestPath, join(archive, "web2-preserved-successor.json"),
     join(archive, "control-files/web2-upgrade-journal.json")];
   const texts = await Promise.all(kept.map(path => readFile(path)));
-  const present = () => { try { return JSON.stringify(collectorInstallationBytes(files).map(b => b.toString("hex"))); } catch { return; } };
   for (const [what, reason, change] of refusals) {
     const seen = present();
     assert(seen, what);
