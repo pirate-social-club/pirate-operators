@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { canonical, hashJson } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
@@ -53,14 +54,12 @@ type Listener = Awaited<ReturnType<typeof listenCollectorAuthority>>;
 type Source = (CollectorSource & { listen?: never }) |
   (Omit<CollectorSource, "bind"> & { listen(): Promise<Listener>; bind?: never });
 
-async function inspect(lease: OperationLease, source: Source, signal: AbortSignal, observe: boolean) {
-  signal.throwIfAborted();
-  await lease.assertHeld();
-  const { lost, ...snapshot } = await source.read(signal);
-  lost.throwIfAborted();
-  const state = structuredClone(snapshot);
-  const { bootId, original, expectedLoaded, policy, trust, managedTrust, managedProfileHash, managedProfileGeneration } = source;
-  const { activeUpgrade } = source;
+type State = Omit<Awaited<ReturnType<CollectorSource["read"]>>, "lost" | "safe">;
+
+// Signatures, receipts and policy. The result depends on these bytes alone,
+// apart from the time bounds and safe head that inspect checks on every entry.
+async function prove(lease: OperationLease, source: Source, state: State) {
+  const { original, policy, trust, managedTrust, managedProfileHash, managedProfileGeneration, activeUpgrade } = source;
   const verified = activeUpgrade === undefined ? undefined : await web2NativeUpgrade(canonical(activeUpgrade.upgrade), original);
   const native = verified?.original ?? await web2NativeOriginal(original);
   const originalPlan = native.record.body, active = verified?.upgrade.record.body ?? originalPlan;
@@ -71,11 +70,8 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
       "collector_upgrade_changed");
   }
   const { installationId, generation, targetDigest, releaseArtifactDigest, hostFingerprint, planId } = active;
-  assert(lease.installationId === installationId && state.bootId === bootId &&
-    generation === policy.generation && targetDigest === policy.targetDigest &&
-    recordedLifetime(source.running, state.running) === "same", "collector_spawn_changed");
-  assert(state.primary === true && state.retired === true && Array.isArray(state.holds) && !state.holds.length,
-    "collector_held");
+  assert(lease.installationId === installationId && generation === policy.generation && targetDigest === policy.targetDigest,
+    "collector_spawn_changed");
   const current = verifyWeb2HostAdmission({ trust, now: Date.now, installationId, draft: active.draft,
     releaseArtifactDigest, targetDigest, hostFingerprint, minimumGeneration: generation, planId }, state.admission);
   assert(current.generation === generation, "collector_generation_changed");
@@ -86,7 +82,7 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
   compareSettledCollectorReceipts({ originalPlan, running: state.running,
     publishing: { verified: publishing, applied: state.applied },
     practice: practice ? { verified: practice, applied: state.practice!.applied } : "unselected" });
-  const { configuration, safe, registration, slots } = state;
+  const { configuration, registration, slots } = state;
   const first = draft.configuration, originalSha256 = hashJson(first);
   const select = collectorSelector({ selected: true, registration, trust: managedTrust,
     collector: slots, expectedLearningRecords: policy.expectedLearningRecords });
@@ -101,35 +97,18 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
     publishing.attachment.selection.selectionDigest === selectionDigest &&
     (publishingAttachmentDigest === undefined || publishingAttachmentDigest === publishing.attachmentDigest),
     "collector_activation_changed");
-  assert(slot && safe.schema === "pirate.linux-web2-enrollment-evidence/1" &&
-    "safeBlock" in safe && !("includedBlock" in safe) && safe.transactionHash === registrationTransaction &&
-    /^0x[0-9a-f]{64}$/.test(safe.safeBlockHash) && /^0x[0-9a-f]{64}$/.test(safe.registrationBlockHash) &&
-    /^\d+$/.test(safe.registrationBlock) && /^\d+$/.test(safe.safeBlock) &&
-    BigInt(safe.registrationBlock) <= BigInt(safe.safeBlock) &&
-    /^\d+$/.test(safe.observedAt) && BigInt(safe.observedAt) <= BigInt(Math.floor(Date.now() / 1000)) &&
-    BigInt(safe.observedAt) + BigInt(active.registrationAuthority.maxSafeBlockAgeSeconds) >= BigInt(Math.floor(Date.now() / 1000)) &&
-    safe.configurationRevision === (practice ? 2 : 1) && configuration.configurationRevision === safe.configurationRevision &&
-    "0x" + safe.configurationSha256 === slot.body.configurationSha256, "collector_unsettled");
-  if (verified) {
-    const { enrollment } = active;
-    // Practice may have been activated after this upgrade.
-    assert(enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" &&
-      enrollment.transactionHash === registrationTransaction && enrollment.registrationBlock === safe.registrationBlock &&
-      enrollment.registrationBlockHash === safe.registrationBlockHash &&
-      (enrollment.configurationRevision === 1 ? "0x" + enrollment.configurationSha256 === originalSha256 :
-        enrollment.configurationRevision === 2 && practice && enrollment.configurationSha256 === safe.configurationSha256),
-      "collector_registration_changed");
-  }
+  assert(slot, "collector_unsettled");
+  const { configurationSha256 } = slot.body;
   assert.deepEqual(state.storagePins, practice ? [originalSha256, practice.configurationSha256] : [originalSha256]);
-  const pins: SitePins = { choice: policy, installationId, planDigest: canonicalDigest(active),
-    originalSha256, registrationTransaction, safe, managedProfileHash, managedProfileGeneration,
+  const pins: Omit<SitePins, "safe"> = { choice: policy, installationId, planDigest: canonicalDigest(active),
+    originalSha256, registrationTransaction, managedProfileHash, managedProfileGeneration,
     attachmentDigest: publishing.attachmentDigest, custodyBindingDigest: custody.custodyBindingDigest, selectionDigest };
   let expiresAt = Math.min(current.expiresAt, grant.expiresAt * 1000);
   if (practice) {
     assert(practice.learningRecords === policy.expectedLearningRecords &&
       practice.privatePracticeDigest === policy.privatePracticeDigest &&
       practice.activationTransactionHash === state.transaction &&
-      practice.configurationSha256 === slot.body.configurationSha256, "collector_practice_changed");
+      practice.configurationSha256 === configurationSha256, "collector_practice_changed");
     const built = buildWeb2PrivatePracticeFromPolicy(draft.deployment, native.durableScope, practice.privatePractice);
     pins.active = { configurationRevision: 2, learningRecords: practice.learningRecords,
       digest: practice.privatePracticeDigest, configurationSha256: practice.configurationSha256,
@@ -140,6 +119,49 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
     assert(state.transaction === registrationTransaction, "collector_registration_changed");
     assert(!("expectedLearningRecords" in policy) && !("privatePracticeDigest" in policy), "collector_practice_required");
   }
+  const identity = canonicalDigest([state.admission, registration, slots, state.activation, state.applied,
+    state.practice ?? null, state.transaction]);
+  return { state, pins, expiresAt, identity, configurationSha256, startsAt: Math.max(current.issuedAt, grant.validFrom * 1000),
+    maxSafeBlockAge: BigInt(active.registrationAuthority.maxSafeBlockAgeSeconds), upgraded: verified && active.enrollment };
+}
+
+type Proof = Awaited<ReturnType<typeof prove>>;
+
+function checkSafe({ pins, state, configurationSha256, maxSafeBlockAge, upgraded }: Proof, safe: Web2EnrollmentEvidence) {
+  const { registrationTransaction, originalSha256 } = pins, revision = pins.active ? 2 : 1;
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  assert(safe.schema === "pirate.linux-web2-enrollment-evidence/1" &&
+    "safeBlock" in safe && !("includedBlock" in safe) && safe.transactionHash === registrationTransaction &&
+    /^0x[0-9a-f]{64}$/.test(safe.safeBlockHash) && /^0x[0-9a-f]{64}$/.test(safe.registrationBlockHash) &&
+    /^\d+$/.test(safe.registrationBlock) && /^\d+$/.test(safe.safeBlock) &&
+    BigInt(safe.registrationBlock) <= BigInt(safe.safeBlock) &&
+    /^\d+$/.test(safe.observedAt) && BigInt(safe.observedAt) <= now && BigInt(safe.observedAt) + maxSafeBlockAge >= now &&
+    safe.configurationRevision === revision && state.configuration.configurationRevision === revision &&
+    "0x" + safe.configurationSha256 === configurationSha256, "collector_unsettled");
+  // Practice may have been activated after this upgrade.
+  if (upgraded) assert(upgraded.schema === "pirate.linux-web2-enrollment-evidence/1" &&
+    upgraded.transactionHash === registrationTransaction && upgraded.registrationBlock === safe.registrationBlock &&
+    upgraded.registrationBlockHash === safe.registrationBlockHash &&
+    (upgraded.configurationRevision === 1 ? "0x" + upgraded.configurationSha256 === originalSha256 :
+      upgraded.configurationRevision === 2 && pins.active && upgraded.configurationSha256 === safe.configurationSha256),
+    "collector_registration_changed");
+  return safe;
+}
+
+// Every entry reads the host again and decides again. A proof kept from this
+// exchange's first inspection only spares verifying the very same bytes twice.
+async function inspect(lease: OperationLease, source: Source, signal: AbortSignal, observe: boolean, kept?: Proof) {
+  signal.throwIfAborted();
+  await lease.assertHeld();
+  const { lost, ...snapshot } = await source.read(signal);
+  lost.throwIfAborted();
+  const { safe: observed, ...state } = structuredClone(snapshot);
+  const { bootId, expectedLoaded } = source;
+  assert(state.bootId === bootId && recordedLifetime(source.running, state.running) === "same", "collector_spawn_changed");
+  assert(state.primary === true && state.retired === true && Array.isArray(state.holds) && !state.holds.length,
+    "collector_held");
+  const proof = kept && isDeepStrictEqual(state, kept.state) ? kept : await prove(lease, source, state);
+  const safe = checkSafe(proof, observed);
   if (observe) {
     const loaded = await source.observe(expectedLoaded, signal);
     assert(loaded.bootId === bootId && /^[0-9a-f]{64}$/.test(loaded.digest) &&
@@ -148,11 +170,10 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
   await lease.assertHeld();
   lost.throwIfAborted();
   signal.throwIfAborted();
-  assert(Number.isSafeInteger(expiresAt) && grant.validFrom * 1000 <= Date.now() && Date.now() < expiresAt,
-    "collector_expired");
-  const identity = canonicalDigest([state.admission, registration, slots, state.activation, state.applied,
-    state.practice ?? null, state.transaction]);
-  return { pins, lost, expiresAt, identity };
+  const { startsAt, expiresAt, identity } = proof;
+  assert(Number.isSafeInteger(expiresAt) && startsAt <= Date.now() && Date.now() < expiresAt, "collector_expired");
+  const pins: SitePins = { ...proof.pins, safe };
+  return { pins, lost, expiresAt, identity, proof };
 }
 
 type Result = Awaited<ReturnType<ReturnType<typeof web2CollectorLifetime>["run"]>> | "disabled";
@@ -187,7 +208,7 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       if (!stop.aborted || (!provider && error !== stop.reason)) throw error;
     });
     if (!first || stop.aborted) return "cancelled";
-    const { pins, expiresAt, identity, lost: authority } = first;
+    const { pins, expiresAt, identity, lost: authority, proof } = first;
     const opening = siteStart(bootId, pins);
     const lost = AbortSignal.any([stop, authority]);
     const check = () => {
@@ -202,7 +223,7 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       async function refresh(observe: boolean) {
         check();
         const guard = AbortSignal.any([lost, signal, AbortSignal.timeout(5000)]);
-        const current = await inspect(lease, source, guard, observe);
+        const current = await inspect(lease, source, guard, observe, proof);
         guard.throwIfAborted();
         check();
         // A fresh safe head may advance. The original registration and
