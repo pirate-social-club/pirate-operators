@@ -2124,7 +2124,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       const action = publishing.pending ? "publishing-reconcile" : "publishing-attach";
       return { page: "wait", kind: "activating", auto: [action, () => send(action)] };
     }
-    if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
+    // Attached. Its window can end later: that stops posts, not this site or its Settings.
     if (!installRunning()) return installStage();
     const activation = v.activation;
     if (activation && !activation.live) {

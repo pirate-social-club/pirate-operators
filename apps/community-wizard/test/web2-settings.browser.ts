@@ -5,6 +5,7 @@
 // 3. Something waits for the owner, and setup hides it behind the button.
 // 4. Settings opens for what the owner cannot settle, or closes by itself.
 // 5. Setup that finishes on this page does not show the finished page.
+// 6. The first publishing grant ends, and the owner is sent back to Approval 3.
 import { test, expect, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { createWizardServer } from "../server/http.ts";
@@ -303,6 +304,20 @@ test("setup that finishes here shows the finished page, also with a .eth name st
     await finished(page);
     await page.reload();
     await settings(page);
+  } finally {
+    await w.close();
+  }
+});
+
+test("the finished page and Settings stay after the first publishing grant has ended", async ({ page }) => {
+  const live = settled();
+  const w = await wizard(page, { ...live, publishing: { ...live.publishing!, live: false } });
+  try {
+    await openSettings(page);
+    await settingsRow(page, "Telegram").click();
+    await expect(button(page, "Replace")).toBeEnabled();
+    await expect(button(page, "Approve")).toHaveCount(0);
+    expect(w.actions).toEqual([]);
   } finally {
     await w.close();
   }
