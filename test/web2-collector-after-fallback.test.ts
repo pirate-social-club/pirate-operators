@@ -128,7 +128,7 @@ test("a site can post after an update that nobody could open, and only then", { 
 
   // The same way back after the new version was open to everybody.
   assert.equal((await upgrade()).generation, 2);
-  await closed(unfinished, "a finished update");
+  assert((await answers()).reading.upgrade, "a finished update");
   await restore(false);
   await closed(opened, "a restore by hand");
 });

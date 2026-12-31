@@ -125,7 +125,7 @@ test("a site can post after an update that was rolled back, and only then", { ti
   assert.notEqual((await answers()).container, after.container);
 
   assert.equal((await upgrade()).generation, 2);
-  await closed(unfinished, "a finished update");
+  assert((await answers()).reading.upgrade, "a finished update");
 });
 
 test("a site can post after a fallback and then a rollback", { timeout: 300_000 }, async t => {

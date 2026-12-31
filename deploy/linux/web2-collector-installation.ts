@@ -1,4 +1,4 @@
-/** What this server's own files say about a first installation, for the
+/** What this server's own files say about its installation, for the
  * collector. It reads only. A missing, changed or unfinished record is a plain
  * reason to stay closed, and never something to repair here. */
 import { readdirSync } from "node:fs";
@@ -9,8 +9,10 @@ import { canonicalDigest, readPrivateText, verifyRecord, type SignedRecord, type
 import type { ContainerInstance } from "./container-lifetime.ts";
 import { fallbackBytes, fallbackRecords, verifyFallback } from "./web2-collector-fallback.ts";
 import { readFileNow } from "./private-files-now.ts";
+import { upgradedBytes, upgradedRecords, verifyUpgraded, type CollectorUpgrade } from "./web2-collector-upgraded.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
+import type { VerifiedCompletedWeb2Upgrade } from "./web2-state-preserving-upgrade.ts";
 
 /** A state in which collection stays closed. The message is the whole report. */
 export class CollectorClosed extends Error {}
@@ -21,6 +23,9 @@ export interface CollectorInstallationFiles {
   maintenanceDirectory: string;
   currentAdmissionFile: string;
   trust: TrustAnchor;
+  /** The updater's own check, with this service's policy and release. It reads
+   * again on each call. Without it every updated installation stays closed. */
+  completedUpgrade?(): Promise<VerifiedCompletedWeb2Upgrade | null>;
 }
 
 export interface CollectorInstallationReading {
@@ -31,6 +36,9 @@ export interface CollectorInstallationReading {
   activation: string;
   applied: string;
   practice: { text: string; applied: string };
+  /** After a finished update. `record` stays the first plan, which both
+   * activations name. What runs now is the plan in here. */
+  upgrade?: CollectorUpgrade;
   /** Names the raw text of every file above, key order and spacing included. */
   bytes: string;
 }
@@ -43,9 +51,9 @@ export interface CollectorApplication {
 }
 
 // By name, so that an unreadable or empty journal still counts. Upgrade, return
-// and restore records stay behind after a finished one, and those installations
-// are not supported here either. The one exception is an update that went back
-// before anybody could open it. What it left is verified instead.
+// and restore records stay behind after a finished one. Two exact sets of them
+// are verified instead: what finished updates leave, and what an update leaves
+// that went back before anybody could open it. Every other set stays closed.
 const PLAN_HOLDS = [
   "web2-upgrade", "web2-original-native", "web2-restore", "web2-return", "web2-renewal-",
   "web2-publishing-activation-restart", "web2-private-practice-activation-restart",
@@ -54,8 +62,14 @@ const PLAN_HOLDS = [
 const folders = ({ planDirectory, wizardDirectory, maintenanceDirectory }: CollectorInstallationFiles) =>
   [planDirectory, wizardDirectory, maintenanceDirectory, dirname(maintenanceDirectory)];
 
-function holdsAmong([plans = [], wizard = [], maintenance = [], state = []]: string[][]) {
-  const verified = fallbackRecords(plans);
+/** Which of the three states the names in the plan directory stand for. */
+function recordsOf(files: CollectorInstallationFiles, plans: string[]) {
+  const upgraded = files.completedUpgrade ? upgradedRecords(plans) : [];
+  return { upgraded, fallback: upgraded.length ? [] : fallbackRecords(plans) };
+}
+
+function holdsAmong(files: CollectorInstallationFiles, [plans = [], wizard = [], maintenance = [], state = []]: string[][]) {
+  const { upgraded, fallback } = recordsOf(files, plans), verified = [...upgraded, ...fallback];
   return [
     ...plans.filter(name => !verified.includes(name) &&
       (PLAN_HOLDS.some(prefix => name.startsWith(prefix)) || /^\.web2-.*\.tmp/.test(name))),
@@ -68,7 +82,7 @@ function holdsAmong([plans = [], wizard = [], maintenance = [], state = []]: str
 const listed = (files: CollectorInstallationFiles) => Promise.all(folders(files).map(path => path ? readdir(path) : []));
 
 export async function collectorHolds(files: CollectorInstallationFiles): Promise<string[]> {
-  return holdsAmong(await listed(files));
+  return holdsAmong(files, await listed(files));
 }
 
 function recordFiles({ planDirectory, currentAdmissionFile }: CollectorInstallationFiles) {
@@ -88,8 +102,9 @@ function recordFiles({ planDirectory, currentAdmissionFile }: CollectorInstallat
 /** All that `readCollectorInstallation` looks at, in one turn. Equal bytes give
  * the same answer there: it asks no clock and nothing outside these files. */
 export function collectorInstallationBytes(files: CollectorInstallationFiles): Buffer[] {
-  const names = folders(files).map(path => path ? readdirSync(path) : []), records = fallbackRecords(names[0]!);
-  return [Buffer.from(JSON.stringify([holdsAmong(names), records])), ...(records.length ? fallbackBytes(files, records) : []),
+  const names = folders(files).map(path => path ? readdirSync(path) : []), { upgraded, fallback } = recordsOf(files, names[0]!);
+  return [Buffer.from(JSON.stringify([holdsAmong(files, names), upgraded, fallback])),
+    ...(fallback.length ? fallbackBytes(files, fallback) : []), ...(upgraded.length ? upgradedBytes(files, upgraded) : []),
     ...Object.values(recordFiles(files)).map(([path, maxBytes]: [string, number?]) => readFileNow(path, maxBytes))];
 }
 
@@ -105,7 +120,7 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
   const { trust } = files, at = recordFiles(files);
   // One listing decides both. A record that is gone after it is a refusal.
   const names = await listed(files);
-  if (holdsAmong(names).length) throw new CollectorClosed("operation_unfinished_or_unsupported");
+  if (holdsAmong(files, names).length) throw new CollectorClosed("operation_unfinished_or_unsupported");
   const texts: string[] = [];
   async function text(reason: string, [path, maxBytes]: [string, number?]) {
     const value = await required(reason, readPrivateText(path, maxBytes));
@@ -122,14 +137,14 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
     targetDigest: plan.targetDigest, installationId: plan.installationId }))
     throw new CollectorClosed("start_intent_changed");
   const launch = await json<Web2LaunchConfiguration>("installation_not_launched", at.launch);
-  const records = fallbackRecords(names[0]!);
-  if (records.length) {
-    const fallback = await verifyFallback(files, record, launch, records)
+  const { upgraded, fallback } = recordsOf(files, names[0]!);
+  if (fallback.length) {
+    const verified = await verifyFallback(files, record, launch, fallback)
       .catch(cause => { throw new CollectorClosed("restore_not_verified", { cause }); });
-    if (!fallback) throw new CollectorClosed("new_version_may_have_opened");
-    texts.push(...fallback);
+    if (!verified) throw new CollectorClosed("new_version_may_have_opened");
+    texts.push(...verified);
   }
-  const reading = {
+  const reading: Omit<CollectorInstallationReading, "bytes"> = {
     record,
     launch,
     admission: await json<SignedRecord<Web2HostAdmission>>("admission_missing", at.admission),
@@ -140,5 +155,12 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
       applied: await text("practice_not_applied", at.practiceApplied),
     },
   };
+  if (upgraded.length) {
+    const verified = await verifyUpgraded(files, files.completedUpgrade!, record, launch, [reading.applied, reading.practice.applied], upgraded)
+      .catch(cause => { throw new CollectorClosed("upgrade_not_verified", { cause }); });
+    if (!verified) throw new CollectorClosed("new_version_may_have_opened");
+    texts.push(verified.texts);
+    reading.upgrade = verified.upgrade;
+  }
   return { ...reading, bytes: hash(JSON.stringify(texts)) };
 }

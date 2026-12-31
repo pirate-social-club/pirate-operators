@@ -3,21 +3,30 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { canonicalDigest, type SignedRecord } from "../../deploy/linux/installed-records.ts";
+import type { Hex } from "viem";
+import { hash } from "../../deploy/linux/backend-state.ts";
+import { canonicalDigest, signRecord, type SignedRecord } from "../../deploy/linux/installed-records.ts";
 import {
   CollectorClosed, collectorInstallationBytes, readCollectorInstallation, type CollectorInstallationFiles,
 } from "../../deploy/linux/web2-collector-installation.ts";
+import { createInstalledArtifactVerificationScope } from "../../deploy/linux/installed-release.ts";
 import { compareSettledCollectorReceipts } from "../../deploy/linux/web2-collector-receipts.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import {
-  executeWeb2StatePreservingUpgrade, restoreWeb2PreMigrationBackup, rollbackStoppedWeb2Upgrade, type Web2UpgradePhase,
+  executeWeb2StatePreservingUpgrade, readVerifiedCompletedWeb2Upgrade, restoreWeb2PreMigrationBackup, rollbackStoppedWeb2Upgrade, type Web2UpgradePhase,
 } from "../../deploy/linux/web2-state-preserving-upgrade.ts";
+import { web2TargetDigest } from "../../deploy/linux/web2-runtime-binding.ts";
 import type { Web2PublishingActivation } from "../../packages/community/web2-publishing-activation.ts";
 import { FIXTURE_RENDERER_TRANSPORT, setupDualActivePostG4Gen1 } from "./web2-post-g4-activation.ts";
-import { createDisposableInstallationFixture } from "./web2-upgrade-installation.ts";
+import {
+  createDisposableInstallationFixture, createImmutableReleaseTree, loadMigrationAndSchemaPlan, makeContainerSpec, restoreWritable,
+} from "./web2-upgrade-installation.ts";
 import { openFixtureUpgradeSigner } from "./web2-upgrade-signer.ts";
 
 export async function collectorUpdater(t: TestContext) {
+  // Before the installation's own cleanup, which removes the whole folder.
+  let thirdRelease: string | undefined;
+  t.after(() => thirdRelease && restoreWritable(thirdRelease));
   const f = await createDisposableInstallationFixture(t, { fixtureTransport: FIXTURE_RENDERER_TRANSPORT });
   const site = await setupDualActivePostG4Gen1(f), { priorPolicy, successorPolicy, containerKey } = site;
   const plan = f.gen1OriginalPlanBody, at = (name: string) => join(f.dirs.plan, name);
@@ -26,26 +35,54 @@ export async function collectorUpdater(t: TestContext) {
   // The service writes this one. The updater's fixture starts the container itself.
   await save(at("web2-start-intent.json"), { planId: plan.planId, planDigest: canonicalDigest(plan),
     targetDigest: plan.targetDigest, installationId: plan.installationId });
+  // The policy and release that the service on this server was started with.
+  const service: Array<{ policy: typeof priorPolicy; bootstrap: typeof f.gen1Bootstrap }> = [{ policy: priorPolicy, bootstrap: f.gen1Bootstrap }];
+  const verificationScope = createInstalledArtifactVerificationScope();
   const files: CollectorInstallationFiles = { planDirectory: f.dirs.plan, wizardDirectory: site.wizardDir,
-    maintenanceDirectory: f.dirs.maintenance, currentAdmissionFile: priorPolicy.body.currentAdmissionFile, trust: f.trust };
+    maintenanceDirectory: f.dirs.maintenance, currentAdmissionFile: priorPolicy.body.currentAdmissionFile, trust: f.trust,
+    completedUpgrade: () => readVerifiedCompletedWeb2Upgrade({ ...service.at(-1)!, trust: f.trust, verificationScope }) };
   const held = async <T>(run: (lease: Awaited<ReturnType<typeof acquireWeb2ServiceControl>>["lease"]) => Promise<T>) => {
     const control = await acquireWeb2ServiceControl(f.dirs.control, f.installationId);
     try { return await run(control.lease); } finally { await control.closeControl(); }
   };
-  const upgrade = (onPhasePersisted?: (phase: Web2UpgradePhase) => Promise<void>) => held(async lease => {
-    const approval = { successorBootstrap: site.gen2Bootstrap, controllerApproval: site.gen2Approval };
-    const signer = await openFixtureUpgradeSigner(f, { lease, priorPolicy, successorPolicy, ...approval }, []);
+  const first = { priorPolicy, successorPolicy, successorBootstrap: site.gen2Bootstrap, controllerApproval: site.gen2Approval };
+  const upgrade = (onPhasePersisted?: (phase: Web2UpgradePhase) => Promise<void>, hop = first) => held(async lease => {
+    const signer = await openFixtureUpgradeSigner(f, { lease, ...hop }, []);
     try {
-      return await executeWeb2StatePreservingUpgrade({
-        lease, trust: f.trust, chain: f.chain, now: Date.now, priorPolicy, successorPolicy, ...approval,
+      const outcome = await executeWeb2StatePreservingUpgrade({
+        lease, trust: f.trust, chain: f.chain, now: Date.now, ...hop,
         allowHeadlessWithoutServiceBoot: true, wizardDirectory: site.wizardDir,
         readback: { expectedPostId: f.postId, timeoutMs: 25_000 }, ...signer.callbacks, onPhasePersisted,
       });
+      service.push({ policy: hop.successorPolicy, bootstrap: hop.successorBootstrap });
+      return outcome;
     } finally { await signer.close(); }
   });
-  const restore = (successorNeverOpened: boolean) => held(lease => restoreWeb2PreMigrationBackup({
-    lease, trust: f.trust, priorPolicy, successorPolicy, now: Date.now, ...(successorNeverOpened ? { successorNeverOpened } : {}) }));
-  const rollback = () => held(lease => rollbackStoppedWeb2Upgrade({ lease, trust: f.trust, priorPolicy, successorPolicy, now: Date.now }));
+  const policies = ({ priorPolicy, successorPolicy }: typeof first) => ({ trust: f.trust, priorPolicy, successorPolicy, now: Date.now });
+  const restore = async (successorNeverOpened: boolean, hop = first) => {
+    const outcome = await held(lease => restoreWeb2PreMigrationBackup({
+      lease, ...policies(hop), ...(successorNeverOpened ? { successorNeverOpened } : {}) }));
+    if (service.at(-1)!.policy === hop.successorPolicy) service.pop();
+    return outcome;
+  };
+  const rollback = (hop = first) => held(lease => rollbackStoppedWeb2Upgrade({ lease, ...policies(hop) }));
+  /** A third release, for the update after the first one. */
+  async function third(): Promise<typeof first> {
+    const root = thirdRelease = join(f.root, "release-gen3"), image = "sha256:" + hash("image:gen3"), state = await f.docker.readState();
+    state.availableImages.push(image);
+    await f.docker.writeState(state);
+    const bootstrap = await createImmutableReleaseTree(root, "3".repeat(40), "4".repeat(40), image,
+      await loadMigrationAndSchemaPlan(hash("release-tree:gen3")), "gen3", f.trust, f.signingKey, undefined,
+      { "operator.mjs": "// fixture operator\n", "dance-renderer.mjs": "// fixture renderer\n" });
+    const body = structuredClone(site.successorPolicyBody), { artifactDigest, sourceDigest } = bootstrap.body;
+    Object.assign(body, { generation: 3, bootstrapArtifactDigest: artifactDigest, bootstrapSourceDigest: sourceDigest });
+    Object.assign(body.graph, { releaseRoot: root, schemaPath: join(root, "workerd.capnp"), migrationPlanFile: join(root, "migration-plan.json") });
+    body.target.containers = [makeContainerSpec(f.installationId, root, image, f.dirs.plan, state.networkId,
+      body.graph.stateRoots, f.dirs.runtime, "pirate-web2-gen3", f.upstreamPort)];
+    return { priorPolicy: successorPolicy, successorPolicy: signRecord(body, f.trust, f.signingKey), successorBootstrap: bootstrap,
+      controllerApproval: await f.signControllerApproval(3, artifactDigest as Hex, sourceDigest as Hex,
+        web2TargetDigest(body.target, f.ingress, f.dirs.runtime)) };
+  }
   const closed = async (reason: string, what: string) => assert.rejects(readCollectorInstallation(files), (error: unknown) => {
     assert(error instanceof CollectorClosed, what + ": " + error);
     assert.equal(error.message, reason, what);
@@ -62,5 +99,5 @@ export async function collectorUpdater(t: TestContext) {
   }
   /** What an open session compares at every check. Nothing if it fails. */
   const present = () => { try { return JSON.stringify(collectorInstallationBytes(files).map(b => b.toString("hex"))); } catch { return; } };
-  return { f, files, at, save, upgrade, restore, rollback, closed, answers, present };
+  return { f, site, files, at, save, upgrade, restore, rollback, third, closed, answers, present };
 }
