@@ -12,7 +12,7 @@ During the switch the site is usually away for 1–2 minutes (up to 10 minutes m
 
 Before the new version opens, a failed check automatically returns the old version with all its data. Once the new version opens, there is no way back in place on a site with paid Live or comments and votes—only forward to a repaired release, keeping all data. Returning on a fresh server from an older encrypted copy pulled before the upgrade can lose what was created since that copy, and the old server must be destroyed first; read [What is lost](community-return.md#what-is-lost) before you decide.
 
-If the main address of the site is a Handshake name, no new songs are posted after a finished upgrade with this version. Read [what happens to new songs](#new-songs-on-a-handshake-main-address) before you begin.
+If the main address of the site is a Handshake name, read [what happens to new songs](#new-songs-on-a-handshake-main-address) before you begin.
 
 Right before each upgrade, [pull a copy](community-copy.md#every-day-pull-a-copy) of the community to your own computer, and keep the release that belongs to it outside the server until a copy of the upgraded site has been pulled and opened ([what to keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server)). While an upgrade is open, no copy can be made.
 
@@ -173,12 +173,12 @@ This applies only if the main address of the site is a Handshake name, not if su
 | How the upgrade ended | New songs with this version |
 | --- | --- |
 | It was refused before the site stopped | They go on as before |
-| It is finished | They stay off until you install a version that supports posting after an upgrade |
+| It is finished | They go on with the new version |
 | It failed before the new version opened, and the old one is back | They are posted again |
 
-The table is for a site that has not finished an upgrade before. Once one is finished, new songs stay off, however a later upgrade with this version ends.
+There are two exceptions. If the site has finished an upgrade before and a later one goes back, new songs can stay off until the next upgrade is finished. If somebody brought an older version back by hand after members could open the newer one, new songs stay off for good, also after later upgrades.
 
-Members can read, play, comment and vote as before in all three cases.
+Members can read, play, comment and vote as before in all of these cases.
 
 ## What is deleted afterwards
 
