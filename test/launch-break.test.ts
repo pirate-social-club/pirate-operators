@@ -631,11 +631,13 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     // [the changed fields, the changed file, what must be named]
     const { catalog, identities, serviceTrust, values, terms } = files, { recognition: _recognition, ...half } = values, { quotas: _quotas, ...open } = terms;
     const late: [object, Record<string, unknown>, RegExp][] = [
-      [{ prefix: "pirate-other", publishingOrigin: "https://pirate-other.example" }, {}, /^pins\.rolePlan names another prefix, .* than the plan\.$/],
+      [{ prefix: "pirate-other", publishingOrigin: "https://pirate-other.example" }, { services: { ...files.services, deployment: { managedOrigin: "https://pirate-other.example" } } }, /^pins\.rolePlan names another prefix, .* than the plan\.$/],
       [{ projectId: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
       [{ automationProject: "33333333-3333-4333-8333-333333333333" }, {}, /^pins\.rolePlan names another/],
       [{ name: "Another community" }, {}, /^name is not the community name in pins\.request\.$/],
       [{ rpcOrigin: "https://other.example" }, {}, /^rpcOrigin is not the origin of chainRpcUrl in pins\.services\.$/],
+      [{ publishingOrigin: "https://" + prefix + ".other.example" }, {}, /^publishingOrigin is not deployment\.managedOrigin in pins\.services\.$/],
+      [{}, { policy: { ...files.policy, noticeSha256: h("9") } }, /^pins\.policy is not the policy of the registration plan/],
       [{}, { identities: { ...identities, approval: h("9") } }, /^pins\.identities was not made from this rolePlan\.$/],
       [{}, { serviceTrust: files.inputsTrust }, /^pins\.serviceTrust is not the public key of serviceIssuer/],
       [{}, { inputsTrust: serviceTrust }, /^pins\.inputsTrust is not the public key of managedInputs/],

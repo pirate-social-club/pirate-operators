@@ -71,7 +71,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   if (checkOnly) {
     const look = validateLook(await pinnedJSON(lookFile, lookPin), rightsPin, 1, null, 0);
     freshLook(look, true);
-    await checkPlan(plan, source, io);
+    await checkPlan(plan, source, binding, io);
     await verifySelection({ plan, io, source }, binding, selection, comparisons());
     windowOpen(await source("terms"));
     // Every registrar command makes this check first. After approval 2 a refusal would leave registration open.

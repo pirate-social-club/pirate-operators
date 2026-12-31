@@ -63,10 +63,11 @@ export async function launchSelection<T extends { namespace: string }>(site: str
       configurationSha256: hashJson(config), registrar: policy.registrar, registrarRevision: policy.registrarRevision,
       policyHash: policyHash(policy), noticeSha256: policy.noticeSha256, commitment, enrollmentId },
     pending: null, nonce: 1, originalHash: null };
-  const services = { chainRpcUrl: "https://rpc.example/chain", recognition: config.policies.recognition!, communityId: config.communityId,
+  const managedOrigin = "https://" + site + "-publish.example";
+  const services = { chainRpcUrl: "https://rpc.example/chain", deployment: { managedOrigin }, recognition: config.policies.recognition!, communityId: config.communityId,
     ...(songs ? {} : primary ? { dance: { source: dance!.source } } : { learning: { contract: learning!.contract } }) };
   return { request, preview, services, catalog, policy: policyDocument(policy), registrationOriginal, deployment: { ...f.draft.deployment,
-    rpcUrl: "https://rpc.example/chain", managedOrigin: "https://" + site + "-publish.example" } };
+    rpcUrl: "https://rpc.example/chain", managedOrigin } };
 }
 
 type Worker = { name: string; deployed_on: string | null };

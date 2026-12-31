@@ -4,6 +4,7 @@
 import { isAbsolute } from "node:path";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { bytes32, canonical, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { parsePolicyDocument, policyHash } from "../packages/community/hosted-enrollment.ts";
 import { parseRolePlan } from "./create-install-roles.ts";
 import { freshLook, validateLook } from "./launch-break-approvals.ts";
 import { parsePlan, pinProblems, planFields, planProblems, sha, sources, type BreakPlan, type Ports, type Problem, type Source } from "./launch-break-inputs.ts";
@@ -107,7 +108,7 @@ async function compareFiles(v: Row, pins: Row, got: Record<string, Row | undefin
 
 /** What the handoff would otherwise compare only after approval 2, when a changed
  * plan is refused. For its check before registration is opened by hand. */
-export async function checkPlan(plan: BreakPlan, source: (key: Source) => Promise<Row>, io: Pick<Ports, "notice">) {
+export async function checkPlan(plan: BreakPlan, source: (key: Source) => Promise<Row>, binding: Row, io: Pick<Ports, "notice">) {
   const problems: Problem[] = [], got: Record<string, Row> = {}, step = stepsInto(problems);
   for (const key of sources) if (key !== "workers") got[key] = await source(key);
   await compareFiles(plan as unknown as Row, plan.pins, got, problems, io, "plan");
@@ -115,6 +116,10 @@ export async function checkPlan(plan: BreakPlan, source: (key: Source) => Promis
     insist(object(object(object(object(got.request!.selection).preparation).config).app).label === plan.name, "different"));
   await step("rpcOrigin", "is not the origin of chainRpcUrl in pins.services", () =>
     insist(new URL(String(got.services!.chainRpcUrl)).origin === plan.rpcOrigin, "different"));
+  await step("publishingOrigin", "is not deployment.managedOrigin in pins.services", () =>
+    insist(object(got.services!.deployment).managedOrigin === plan.publishingOrigin, "different"));
+  await step("pins.policy", "is not the policy of the registration plan that was reviewed", () =>
+    insist(policyHash(parsePolicyDocument(got.policy)) === binding.policyHash, "different"));
   for (const { what, reason } of problems) io.notice(what + " " + reason + ".");
   insist(!problems.length, "break_inputs_refused");
 }
