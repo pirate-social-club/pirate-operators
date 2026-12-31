@@ -231,6 +231,30 @@ export function readCollectorPins(
   return expected.filter(({ operationId, sha256 }) => pins.confirmedNow(operationId, generation) === sha256).map(e => e.sha256);
 }
 
+/** The same for a running service, which opens the journal only when it needs
+ * it: a service that did no setup has not. An existing one is opened and never
+ * created. A file caught between its two names is read the ordinary way, which
+ * finishes it. Any other refusal comes back from there. */
+export function collectorPins(
+  directory: string,
+  opened: () => Pick<Web2ConfigurationPins, "confirmedNow"> | undefined,
+  open: () => Promise<Pick<Web2ConfigurationPins, "confirmedNow">>,
+  storage: { activeGenerationNow(): number | null; activeGeneration(): Promise<number | null> },
+) {
+  return (expected: CollectorConfigurationPin[]): string[] | Promise<string[]> => {
+    const pins = opened();
+    try { if (pins) return readCollectorPins(pins, storage, expected); }
+    catch { /* Read again below. */ }
+    return (async () => {
+      if (!existsSync(join(directory, "web2-configuration-pins", "configuration-pins.sqlite")))
+        throw new CollectorClosed("storage_not_opened");
+      const own = await open();
+      await storage.activeGeneration();
+      return readCollectorPins(own, storage, expected);
+    })();
+  };
+}
+
 // Preview and staging can check the host choice before any registration is
 // consumed. Admission still requires the exact original and the agent proof.
 function checkDelivery(record: SignedRecord<InstalledWeb2ManagedServiceInputs>, host: ManagedHost) {
@@ -853,7 +877,7 @@ export async function createProductionWeb2BootstrapInputs(
     };
     // Known once the service opens the Wizard, the only caller of what uses it.
     let collectorChange: CollectorChange = (_reason, action) => action();
-    let confirmedPins: ((expected: CollectorConfigurationPin[]) => string[]) | undefined;
+    let confirmedPins: ((expected: CollectorConfigurationPin[]) => string[] | Promise<string[]>) | undefined;
     async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
       const exactOriginal = policyCustody ? await requireExactOriginal(draft, attachment) : null;
       const plan = exactOriginal ? exactOriginal.plan : await readOriginalPlan();
@@ -1190,21 +1214,15 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined;
         const ensMirrorDown = !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined;
         const redirect = bindingPolicy.ingress?.hnsRedirect;
-        let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const getPins = async () => {
-          if (!pins) {
-            pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
-              installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
-            const owned = pins;
-            closeCallbacks.push(() => owned.close());
-          }
-          return pins;
-        };
-        confirmedPins = (expected) => {
-          // Opening the store would create it. The setup of this run has.
-          if (!pins) throw new CollectorClosed("storage_not_opened");
-          return readCollectorPins(pins, mediaStorage, expected);
-        };
+        let pins: Web2ConfigurationPins | undefined, openingPins: Promise<Web2ConfigurationPins> | undefined;
+        // The Wizard and the collector may both ask first.
+        const getPins = async () => pins ?? (openingPins ??= (async () => {
+          const owned = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
+            installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
+          closeCallbacks.push(() => owned.close());
+          return pins = owned;
+        })().finally(() => { openingPins = undefined; }));
+        confirmedPins = collectorPins(input.directory, () => pins, getPins, mediaStorage);
         const speechService =
           input.speechService ??
           ((request: Request) =>
