@@ -3788,7 +3788,7 @@ test("primary Handshake service recovers its listener after registration", { tim
   // The collector's source reads this same installation and changes nothing.
   await assert.rejects(service.collector.read(), { message: "practice_not_activated" });
   const practice = ["web2-private-practice-activation.json", "web2-private-practice-activation-applied.json"];
-  await writeFile(join(dirname(h.admissionFile), practice[0]!), "{}\n", { mode: 0o600 });
+  await writeFile(join(dirname(h.activationFile), practice[0]!), "{}\n", { mode: 0o600 });
   await writeFile(join(h.planDir, practice[1]!), "{}\n", { mode: 0o600 });
   const reading = await service.collector.read();
   assert.equal(reading.record.body.planId, h.selection.planId);
