@@ -120,7 +120,7 @@ const deepCheck = `import { createRequire } from "node:module";
 import { mkdir, mkdtemp, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-const [lazyModules, lazyPackages, resolved] = JSON.parse(process.argv[1]);
+const [lazyModules, lazyPackages, resolved] = JSON.parse(process.argv[2]);
 const tools = process.cwd(), modules = await realpath("apps/community-wizard/node_modules"), failed = [];
 let loaded = 0;
 async function take(label, url, names) {
@@ -262,8 +262,9 @@ test("every packaged command starts from the unpacked archive with no checkout, 
   };
   await succeed("inline script modules", "node", "--input-type=module", "-e",
     `for (const path of ${JSON.stringify(inlineModules)}) await import("/opt/operator-tools/" + path); await import("viem");`);
+  // A command has its own file as the first argument, and some modules resolve it on loading.
   const deep = JSON.parse(await succeed("late deployment modules and activation artifacts", "node", "--input-type=module", "-e", deepCheck,
-    JSON.stringify([lazyModules, lazyPackages, resolvedPackages])));
+    "SHA256SUMS", JSON.stringify([lazyModules, lazyPackages, resolvedPackages])));
   t.diagnostic(JSON.stringify(deep));
   assert.deepEqual(deep.failed, []);
   const named = [lazyModules, lazyPackages].flatMap(table => Object.values(table)).flatMap(rows => Object.keys(rows)).length;
