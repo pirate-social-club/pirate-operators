@@ -19,6 +19,9 @@ export function privateCollectorRequest(request: Request, stage: "startup" | "ap
     verify: collectorVerifier(send, stage, id) };
 }
 
+/** The other side answered, and not as the peer does. Its slot proves nothing. */
+class BadReply extends Error {}
+
 // The outer connection can disappear. Keep the binding alive, send a separate
 // stop and require the matching inner receipt through EOF before freeing it.
 async function forward(send: Binding, path: string, bootId: string, opening: string, signal: AbortSignal) {
@@ -42,7 +45,7 @@ async function forward(send: Binding, path: string, bootId: string, opening: str
   const reply = await send(new Request("http://private" + path, init));
   if (reply.status !== 200 || !reply.body || reply.headers.get("x-pirate-boot") !== bootId ||
       reply.headers.get("content-type") !== mime || reply.headers.has("content-encoding"))
-    throw Error("collector_binding_failed");
+    throw new BadReply("collector_binding_failed");
   const reader = reply.body.getReader();
   let text = "";
   for (;;) {
@@ -53,26 +56,33 @@ async function forward(send: Binding, path: string, bootId: string, opening: str
     if (readCollectorEnded(text).reason) stop();
     else if (text.length > collectorReplyLimit || (!stopId && text.includes("\n"))) {
       void reader.cancel().catch(() => {});
-      throw Error("collector_binding_failed");
+      throw new BadReply("collector_binding_failed");
     }
   }
   const { reason, rest } = readCollectorEnded(text);
   if (cancelled || !stopId || rest !== JSON.stringify({ status: "drained", stopId }) + "\n")
-    throw Error("collector_binding_unconfirmed");
+    throw new BadReply("collector_binding_unconfirmed");
   return reason;
 }
 
 export function startupCollector() {
   const peer = linuxCollectorPeer(true);
-  let uncertain = false;
+  let uncertain: "broken" | "bad" | undefined;
   return (request: Request, id: string, initialized: Parameters<typeof peer>[2], send: Binding,
     fixed: SiteVerifier | undefined, wait: Parameters<typeof peer>[4], authority?: Binding) => {
     const route = authority && privateCollectorRequest(request, "startup", authority);
     const verify = authority ? route?.verify : fixed;
     // Asked inside the slot, after any predecessor finished waiting. So headers
     // from here also say that the application confirmed the end of the last one.
+    // After a stream that only broke, an exchange that starts nothing asks again:
+    // the application's slot admits it once every earlier call has settled.
     const confirmed = async () => {
       const current = await initialized();
+      if (uncertain === "broken" && current?.bootId === id) {
+        const opening = JSON.stringify({ action: "start", appBootId: id }) + "\n";
+        await forward(send, route?.path ?? "/collector", id, opening, AbortSignal.abort());
+        uncertain = undefined;
+      }
       return uncertain ? undefined : current;
     };
     return peer(route?.request ?? request, id, confirmed, verify && (async (bootId, signal) => {
@@ -82,7 +92,7 @@ export function startupCollector() {
         let reason: string | undefined;
         try { reason = await forward(send, route?.path ?? "/collector", bootId, expectedStart, session.signal); }
         catch (error) {
-          uncertain = true;
+          uncertain = error instanceof BadReply ? "bad" : "broken";
           throw new CollectorUnproven("collector_binding_unconfirmed", { cause: error });
         }
         // Confirmed, so the service may hear why.

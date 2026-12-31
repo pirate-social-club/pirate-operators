@@ -201,7 +201,7 @@ export async function runRecognitionCollector(ports: CollectorPorts, selection: 
   }
   // One question can return to another loop while the first is answering.
   // Remember dispatches through signed expiry, including ambiguous replies.
-  const dispatched = new Map<string, number>();
+  const dispatched = ports.dispatched ?? new Map<string, number>();
   async function loop() {
     let backoff = 0;
     while (!signal.aborted) {

@@ -82,7 +82,7 @@ export const collectorLoaded = {
 // This entry receives the application's bindings, never a caller's env.
 // The installed export has neither an authenticated verifier nor a pinned sender.
 export function createCollectorSession(fixed?: SiteVerifier, pinnedSend?: CollectorSend) {
-  const peer = linuxCollectorPeer(true);
+  const peer = linuxCollectorPeer(true), dispatched = new Map<string, number>();
   return {
     async fetch(request: Request, env: SessionEnv, ctx: Pick<ExecutionContext, "waitUntil">) {
       if (!pinnedSend) return new Response(null, { status: 404 });
@@ -109,7 +109,7 @@ export function createCollectorSession(fixed?: SiteVerifier, pinnedSend?: Collec
             if (reply.status !== 404 || await returnHold(clean)) throw Error("collector_held");
             await grant.beforeEnter();
           },
-          run: linuxSiteCollectorSession({ ...grant.pins, env: clean, pinnedSend }),
+          run: linuxSiteCollectorSession({ ...grant.pins, env: clean, pinnedSend, dispatched }),
         };
       }, job => ctx.waitUntil(job));
     },

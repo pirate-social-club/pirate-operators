@@ -20,6 +20,11 @@ const pins: SitePins = { choice: { generation: 1, targetDigest: digest }, instal
 const verify: SiteVerifier = async () => ({ bootId, pins, expectedLoaded: "", expiresAt: Date.now() + 60_000,
   lost: new AbortController().signal, check() {}, async beforeEnter() {} });
 
+const stopped = (signal: AbortSignal) => new Promise<void>(resolve => {
+  if (signal.aborted) resolve();
+  signal.addEventListener("abort", () => resolve(), { once: true });
+});
+
 function site(run: Awaited<ReturnType<CollectorAdmission>>["run"], change = (reply: Response) => reply) {
   const startup = startupCollector(), peer = linuxCollectorPeer(true), jobs: Promise<void>[] = [];
   const wait = (job: Promise<void>) => { jobs.push(job); };
@@ -44,7 +49,7 @@ test("a refusal inside the application ends both peers and leaves room for the n
   let runs = 0;
   const { open, jobs } = site(async ({ signal, enter }) => {
     if (++runs === 1) await enter(async () => { throw Error("poll_refused_403"); });
-    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve()));
+    await stopped(signal);
   });
   const first = open(), reader = (await first.reply).body!.getReader();
   assert.equal(new TextDecoder().decode((await reader.read()).value), collectorEnded("poll_refused_403"));
@@ -72,4 +77,23 @@ for (const [name, change] of Object.entries<(reply: Response) => Response>({
   const before = runs;
   assert.equal((await open().reply).status, 503);
   assert.equal(runs, before);
+});
+
+test("a stream that only broke is asked again, and opens nothing until the old call has settled", async () => {
+  const held = Promise.withResolvers<void>();
+  let runs = 0, broken = true;
+  const { open } = site(async ({ signal, enter }) => {
+    if (++runs === 1) await enter(() => held.promise);
+    await stopped(signal);
+  }, reply => broken ? new Response(new ReadableStream({ start(c) { c.error(Error("connection lost")); } }), reply) : reply);
+  await assert.rejects((await open().reply).text());
+  broken = false;
+  // Its old run still holds the slot of the application.
+  const second = open(), early = await Promise.race([second.reply, new Promise(resolve => setTimeout(resolve, 300, "waiting"))]);
+  assert.deepEqual([early, runs], ["waiting", 1]);
+  held.resolve();
+  assert.equal((await second.reply).status, 200);
+  while (runs < 2) await turn();
+  second.stop();
+  assert.equal(await (await second.reply).text(), receipt);
 });

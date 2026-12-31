@@ -107,6 +107,7 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       clearTimeout(timer);
       clearTimeout(expiry);
       signal.removeEventListener("abort", stop);
+      signal.removeEventListener("abort", fail);
       call.destroy();
       if (result) resolve(result);
       else reject(Error("web2_collector_drain_unconfirmed"));
@@ -172,8 +173,10 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
       });
     });
     timer = setTimeout(fail, openingMs);
-    signal.addEventListener("abort", stop, { once: true });
-    if (signal.aborted) stop();
+    // An abandoned proof is none, so nobody has to wait for it.
+    const abort = stopAtOnce ? fail : stop;
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
     else checkExpiry();
   });
 }

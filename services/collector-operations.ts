@@ -8,6 +8,9 @@ export type CollectorCheck = (() => void) & { readonly signal?: AbortSignal };
 export interface CollectorPorts extends CatalogPublicationPorts {
   enter?<T>(work: () => Promise<T>): Promise<T>;
   currentConfiguration(check?: CollectorCheck): Promise<CommunityConfig>;
+  /** Signed requests already dispatched, each until it expires. Kept by the
+   * application, so that a later session never dispatches one again. */
+  dispatched?: Map<string, number>;
 }
 
 // Guard calls, not just property access. A caller may have saved a method,
