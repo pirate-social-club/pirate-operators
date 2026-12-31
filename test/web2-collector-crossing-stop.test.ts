@@ -57,7 +57,7 @@ async function site(t: TestContext) {
         for await (const part of req) { if (!first) await stopArrives.promise; first = false; yield part as Uint8Array; }
         await stopArrives.promise;
       };
-      const outer = new Request("http://private" + req.url, { ...init, signal: loss.signal, body: ReadableStream.from(frames()) } as RequestInit);
+      const outer = new Request("http://private" + req.url, { ...init, signal: loss.signal, body: Readable.toWeb(Readable.from(frames())) } as RequestInit);
       void startup(outer, boot, ready, inner => application(new Request("http://private/collector", { ...init, body: inner.body } as RequestInit),
         boot, ready, async (bootId, signal) => {
           const grant = await collectorVerifier(send, "application", callback.id)("application", bootId, signal);
