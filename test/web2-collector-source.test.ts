@@ -174,3 +174,65 @@ test("the slow retry opens collection once the safe head arrives, and a lower he
   await until("the drain", () => !app.open && !existsSync(site.socket), site.reasons);
   await close();
 });
+
+test("a chain that never answers ends the session at its limit", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot();
+  const { collector, close } = site.collect(true, { chainMs: 50, viewMs: 1200 });
+  const running = collector.run();
+  await until("a session", () => app.entries > 2, site.reasons);
+  const silence = Promise.withResolvers<void>(), since = performance.now();
+  site.chain.silence = silence.promise;
+  assert.equal(await running, "drained");
+  const lasted = performance.now() - since;
+  assert(lasted > 600 && lasted < 1700, "ended after " + lasted);
+  assert.deepEqual(site.reasons, ["chain_not_answering"]);
+  assert(site.chain.pending > 0, "the request still hangs");
+  // The same silence ends a lookup, so that nothing waits behind it.
+  assert.equal(await collector.run(), "disabled");
+  silence.resolve();
+  await close();
+});
+
+test("a silent chain hides no local change, and its late answer changes nothing", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot(), { directoryState } = site, { safe } = directoryState;
+  // The application asks for nothing here, so only the real watch can see it.
+  app.pauseMs = 60_000;
+  const { collector, close } = site.collect(true, { watchMs: 1000, chainMs: 50 });
+  const running = collector.run();
+  await until("a session", () => app.open, site.reasons);
+  const silence = Promise.withResolvers<void>();
+  site.chain.silence = silence.promise;
+  await until("a hanging refresh", () => site.chain.pending > 0, site.reasons);
+  const back = await changes["an admission for another draft"]!(site, app), since = performance.now();
+  assert.equal(await running, "drained");
+  assert(performance.now() - since < 2000, "drained after " + (performance.now() - since));
+  assert.deepEqual(site.reasons, ["installation_changed"]);
+  await back();
+  // Had the late, higher head counted, the present one would seem to go back.
+  directoryState.safe = safe + 1n;
+  site.chain.silence = undefined;
+  silence.resolve();
+  await until("the late answer", () => site.chain.pending === 0);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(site.chain.pending, 0);
+  directoryState.safe = safe;
+  void collector.run().catch(() => {});
+  await until("a new session", () => app.sessions === 2 && app.open, site.reasons);
+  assert.deepEqual(site.reasons, ["installation_changed"]);
+  await close();
+});
+
+test("a change does not wait for a lookup that the chain keeps waiting", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t);
+  await site.boot();
+  const silence = Promise.withResolvers<void>();
+  site.chain.silence = silence.promise;
+  const { collector, revocation, close } = site.collect(true);
+  collector.start();
+  await until("a hanging lookup", () => site.chain.pending > 0);
+  const since = performance.now();
+  assert.equal(await revocation.before("storage_changed", async () => 7), 7);
+  assert(performance.now() - since < 1000);
+  await close();
+  silence.resolve();
+});

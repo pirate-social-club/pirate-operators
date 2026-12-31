@@ -10,6 +10,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { keccak256, stringToHex } from "viem";
 import type { NativeGraph } from "../../deploy/linux/full-native-config.ts";
@@ -206,7 +207,7 @@ export async function collectorHost(t: TestContext) {
     const startup = startupCollector(), peer = linuxCollectorPeer(true), jobs = new Set<Promise<void>>();
     const wait = (job: Promise<void>) => { jobs.add(job); void job.finally(() => jobs.delete(job)); };
     // Each entry passes the service's listener, as each step of a real poll does.
-    const state = { env, bootId, directory, sessions: 0, entries: 0, open: false };
+    const state = { env, bootId, directory, sessions: 0, entries: 0, open: false, pauseMs: 20 };
     const application = async (request: Request) => {
       const route = privateCollectorRequest(request, "application", authorityCall);
       assert(route);
@@ -222,7 +223,7 @@ export async function collectorHost(t: TestContext) {
                 const reply = await collectorPost(slots.practice.body, web2Publisher, managedSite, "/collect", { signal: session.signal });
                 assert.equal(reply.status, 204);
               });
-              await new Promise(resolve => setTimeout(resolve, 20));
+              await delay(state.pauseMs, undefined, { signal: session.signal }).catch(() => {});
             }
           } catch (error) {
             // The product's poll loop also ends quietly once it was revoked.
@@ -265,19 +266,31 @@ export async function collectorHost(t: TestContext) {
       return { running: structuredClone(evidence.containers), alive: () => evidence.alive };
     },
   };
+  // Every chain call waits here while the chain is told not to answer.
+  const chain = { pending: 0, silence: undefined as Promise<void> | undefined };
+  const client = new Proxy(authority.client, { get(target, name) {
+    const call = Reflect.get(target, name) as unknown;
+    return typeof call !== "function" ? call : async (...input: unknown[]) => {
+      chain.pending++;
+      try {
+        await chain.silence;
+        return await call.apply(target, input);
+      } finally { chain.pending--; }
+    };
+  } });
   const binding = { policy, bootstrap: host.sign({ artifactDigest, sourceDigest }), trust, lease: held.lease,
-    chain: { ...authority, initialSetup: true } } as unknown as Web2RuntimeBindingInputs;
+    chain: { ...authority, client, initialSetup: true } } as unknown as Web2RuntimeBindingInputs;
   const reasons: string[] = [];
   /** The service's own wiring, as the launch calls it. */
-  function collect(connected: boolean, times: { retryMs?: number; watchMs?: number } = {}) {
+  function collect(connected: boolean, times: { retryMs?: number; watchMs?: number; chainMs?: number; viewMs?: number } = {}) {
     const collection = installedCollection({ binding, collector: {
       managed: async () => structuredClone(evidence.managed),
       confirmedPins: async expected => expected.map(e => e.sha256).filter(sha256 => evidence.pins.has(sha256)),
-    } }, t.signal, connected, { retryMs: 3600_000, watchMs: 25, report: reason => { reasons.push(reason); }, ...times });
+    } }, t.signal, connected, { retryMs: 3600_000, watchMs: 25, chainMs: 250, report: reason => { reasons.push(reason); }, ...times });
     collection.attach(installation);
     cleanup.unshift(() => collection.close().catch(() => {}));
     return collection;
   }
-  return { at, save, files, boot, collect, evidence, reasons, readbacks, polls, host, service, site, slots, admission, container,
+  return { at, save, files, boot, collect, evidence, reasons, readbacks, polls, chain, host, service, site, slots, admission, container,
     activation, launch, managedB: verifyRecord(site.f.installed(site.B), trust), directoryState, socket: at("inputs/collector.sock") };
 }

@@ -50,8 +50,15 @@ export interface CollectorEvidencePorts {
 }
 type Lookup = { source: Omit<CollectorSource, "bind">; target: Parameters<typeof listenCollectorAuthority>[1]; readbackKeyFile: string };
 
-/** The chain view is read again on every tenth watch, so about each ten seconds. */
-const CHAIN_ROUNDS = 10;
+/** Ends the wait and not the work: a chain request takes no signal of ours. */
+function until<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
 
 /** A plan that was signed before its registration keeps no receipt. The signed
  * managed registration names the transaction, and the receipt comes from the
@@ -116,7 +123,7 @@ export function installedCollectorSource(
   ports: CollectorEvidencePorts,
   revocation: ReturnType<typeof collectorRevocation>,
   run: () => Promise<unknown>,
-  { retryMs = 30_000, watchMs = 1000, report = (reason: string) => {
+  { retryMs = 30_000, watchMs = 1000, chainMs = 10_000, viewMs = 30_000, report = (reason: string) => {
     process.stderr.write(JSON.stringify({ event: "web2_collector_closed", reason }) + "\n");
   } } = {},
 ) {
@@ -155,12 +162,18 @@ export function installedCollectorSource(
     return { files, launched, managed, pins };
   }
   type Local = Awaited<ReturnType<typeof local>>;
-  /** Several chain calls and a document. Read apart, and used only until its own age ends it. */
+  /** Several chain calls and a document. Read apart and used for `viewMs` at the
+   * most, counted from before its first call. It changes nothing by itself. */
   async function settled({ launched: { plan, practice }, managed }: Local) {
+    const takenAt = performance.now();
     const view = await authenticateWeb2CollectorSafeView({ ...chain, initialSetup: false, registrationMayMove: false,
       privatePracticeRevision: web2PrivatePracticeRevisionBinding(practice.privatePractice),
       activationTransaction: practice.activationTransactionHash,
     }, await registeredDraft(chain, plan.draft, managed.registration.body.registrationOriginal.transactionHash));
+    return { ...view, takenAt };
+  }
+  /** Only for a view whose session or lookup still runs. */
+  function accept(view: View) {
     const safe = { number: BigInt(view.safe.safeBlock), hash: view.safe.safeBlockHash };
     if (head && (safe.number < head.number || (safe.number === head.number && safe.hash !== head.hash)))
       throw new CollectorClosed("chain_head_went_back");
@@ -185,8 +198,17 @@ export function installedCollectorSource(
     try {
       const choice = collectorForPolicy(policy);
       if (!choice?.expectedLearningRecords) throw new CollectorClosed("installation_not_supported");
-      const first = await local(), firstView = await settled(first);
-      current();
+      // A change waits for this lookup, so a silent chain must not hold it.
+      const chainView = async (from: Local) => {
+        const limit = AbortSignal.timeout(viewMs);
+        const view = await until(settled(from), AbortSignal.any([signal, lost, limit])).catch(error => {
+          current();
+          throw limit.aborted ? new CollectorClosed("chain_not_answering") : error;
+        });
+        current();
+        return accept(view);
+      };
+      const first = await local(), firstView = await chainView(first);
       const { plan, original, host } = first.launched;
       const target = { policy, plan: { installationId: plan.installationId, generation: plan.generation, targetDigest: plan.targetDigest },
         ca: await readFile(policy.ingress.upstreamCaFile), readbackKey: await readPrivateText(policy.graph.readbackKeyFile) };
@@ -199,7 +221,7 @@ export function installedCollectorSource(
       const loaded = await readWeb2CollectorLoaded({ ...target, host }, signal);
       current();
       const second = await local();
-      let view = await settled(second);
+      let view = await chainView(second);
       const same = await ports.installation.inspect(signal);
       const repeated = await readWeb2CollectorLoaded({ ...target, host }, signal);
       current();
@@ -212,6 +234,7 @@ export function installedCollectorSource(
         const now = await local();
         if (!application.alive()) throw new CollectorClosed("application_ended");
         if (fixed(now, view) !== identity) throw new CollectorClosed("installation_changed");
+        if (performance.now() - view.takenAt >= viewMs) throw new CollectorClosed("chain_not_answering");
         if (Date.now() >= Number(view.validThrough) * 1000) throw new CollectorClosed("chain_view_expired");
         return now;
       }
@@ -222,18 +245,27 @@ export function installedCollectorSource(
         close(error);
         if (revocation.current() === lost) revocation.revoke("collector_evidence_refused");
       }
+      // Beside the watch, and never two at once. One that answers after the
+      // session has ended changes nothing.
+      let refreshing = false;
+      async function refresh(from: Local) {
+        refreshing = true;
+        try {
+          const next = await settled(from);
+          if (lost.aborted || signal.aborted) return;
+          if (fixed(from, next) !== identity) throw new CollectorClosed("installation_changed");
+          view = accept(next);
+        } catch (error) { refuse(error); }
+        finally { refreshing = false; }
+      }
       // Another process cannot revoke first. This finds its change soon after.
-      let rounds = 0, reads = 0, busy = false;
+      let reads = 0, busy = false;
       const watch = setInterval(async () => {
         if (busy) return;
         busy = true;
         try {
           const now = await check();
-          if (++rounds % CHAIN_ROUNDS === 0) {
-            const next = await settled(now);
-            if (fixed(now, next) !== identity) throw new CollectorClosed("installation_changed");
-            view = next;
-          }
+          if (!refreshing && performance.now() - view.takenAt >= chainMs) void refresh(now);
         } catch (error) { refuse(error); }
         finally { busy = false; }
       }, watchMs);
