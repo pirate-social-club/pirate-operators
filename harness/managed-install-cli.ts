@@ -16,12 +16,14 @@ async function main() {
   }});
   const {action, config} = args;
   const workers = args.workers, sha256 = args["workers-sha256"];
-  if (action === "prebundle") {
+  if (action === "prebundle" || action === "prebundle-collector") {
+    // Static release artifact only. Package creation independently authenticates the installed route.
+    const collector = action === "prebundle-collector";
     insist(workers && Object.keys(args).length === 2, "install_arguments_required");
     // The delivery builder also checks both reviewed static bundle digests.
-    const { bundles } = await buildManagedWeb2DeliveryModules({}, {});
+    const { bundles } = await buildManagedWeb2DeliveryModules({}, {}, collector);
     const [publishing, recognition] = bundles.map(bundle => bundle.outputFiles![0]!.text);
-    return { action, ...await saveWorkerBuild(workers, { publishing, recognition }, await workerSources(bundles)) };
+    return { action, ...await saveWorkerBuild(workers, { publishing, recognition }, await workerSources(bundles), collector) };
   }
   insist(action && config && ((workers === undefined && sha256 === undefined) ||
     (action === "package" && workers && sha256)), "install_arguments_required");

@@ -2,6 +2,8 @@
 
 The operator starts one program before the setup page is opened. It does the operator’s part of steps 8 and 9 of the [bare server guide](../BARE-SERVER-GUIDE.md) and ends when publishing is healthy. No second person has to compare digests: the program compares every record itself, and the owner sees the address, the wallet and the limits in the approvals. It has completed two installs on a test server, the second on 24 December 2026 in 470 seconds from pairing to the first healthy answer, with a program that answered for the owner. [Timed install](timed-install.md) has every command from an empty server to the open site.
 
+This program cannot open registration for a site with a Handshake main address. Open it by hand and use [the publishing handoff](launch-break.md), as [the guide](../BARE-SERVER-GUIDE.md#a-handshake-main-address-needs-the-handoff-program) describes.
+
 | While the owner | The program |
 | --- | --- |
 | is not there yet | checks the operator tools, the files in the settings, the login and the registration service, and says when the page can be opened |

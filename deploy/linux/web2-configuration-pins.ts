@@ -336,6 +336,13 @@ export async function openWeb2ConfigurationPins(input: {
       const row = await load(bytes32(operationId));
       return Boolean(row && row.state === "confirmed" && row.result_json && row.generation === generation);
     },
+    /** The digest of a confirmed file, on this thread. The caller holds the
+     * lease. In WAL mode no writer makes this query wait. */
+    confirmedNow(operationId: Hex, generation: number): string | null {
+      assert(!closed, "web2_configuration_pin_closed");
+      const [row] = db.prepare("SELECT * FROM setup_pins WHERE operation_id=?").bind(bytes32(operationId)).allSync<SetupPinRow>().results;
+      return row?.state === "confirmed" && row.result_json && row.generation === generation ? row.sha256 : null;
+    },
     async journal(operationId: Hex) {
       await input.lease.assertHeld();
       const row = await load(bytes32(operationId));

@@ -3,6 +3,14 @@
  * separate from stopping this service. No detach, systemd mutation or adoption. */
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
+import { appFailureReason } from "./web2-app-watch.ts";
+import type { ContainerInstance } from "./container-lifetime.ts";
+import { listenCollectorAuthority } from "./web2-collector-authority.ts";
+import { collectorCustody, type CollectorCustody } from "./web2-collector-custody.ts";
+import { CollectorClosed } from "./web2-collector-installation.ts";
+import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
+import { installedCollectorSource, type CollectorEvidencePorts } from "./web2-collector-source.ts";
+import { foregroundCollector, type CollectorSource } from "./web2-foreground-collector.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
 import { fstatSync, writeFileSync } from "node:fs";
@@ -26,7 +34,7 @@ import { parseInstallationPlanCommitment } from "../../packages/community/web2-i
 import { readConsumedWeb2Original, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import type { HostedOriginPorts } from "../../apps/community-wizard/server/web2-hosted-origin.ts";
 import { checkSavedWeb2Selection, type Journal, type PrimaryChoice } from "../../apps/community-wizard/server/web2-journal.ts";
-import { privateDirectory } from "./backend-state.ts";
+import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories, manualEntrance, policyPrimary } from "./shared-ingress.ts";
@@ -120,6 +128,8 @@ export interface Web2BootstrapStart {
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
+  /** Read-only evidence for the collector's source. */
+  collector?: Pick<CollectorEvidencePorts, "managed" | "confirmedPins">;
   resumeRenewalCutover?(wizardDirectory: string): Promise<void>;
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
@@ -140,6 +150,7 @@ export interface Web2BootstrapInputs {
     telegram?: Web2TelegramSetup;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
+    collectorChange?: CollectorChange;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -292,6 +303,8 @@ export async function createWeb2BootstrapInstallation(
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
+  collector?: ReturnType<typeof foregroundCollector>,
+  revocation?: ReturnType<typeof collectorRevocation>,
 ) {
   const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
   const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
@@ -328,6 +341,13 @@ export async function createWeb2BootstrapInstallation(
       finish();
     }
   }
+  function changing<T>(action: () => Promise<T>) {
+    return exclusive(() => {
+      // A failed change of the installation keeps the holder closed.
+      revocation?.revoke("installation_changed");
+      return collector ? collector.change(action) : action();
+    });
+  }
   // The page repeats the reads that only observe every few seconds. They compare
   // every release path with the check of the service start and read all bytes
   // only if one moved. Everything that writes, starts or activates reads all
@@ -358,17 +378,17 @@ export async function createWeb2BootstrapInstallation(
         return binder.checkReselection(draft, prior, commitment);
       }),
     prepare: (value, reselection) =>
-      exclusive(async () => {
+      changing(async () => {
         const scope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
-        installation ??= await createWeb2Installation(host, signal, scope);
+        installation ??= await createWeb2Installation(host, signal, scope, revocation?.revoke);
         const plan = await installation.prepare(draft, undefined, scope);
         await installation.openPublicAddress({ planId: plan.planId, planDigest: plan.planDigest }, scope);
         return plan;
       }),
     apply: (selection) =>
-      exclusive(async () => {
+      changing(async () => {
         insist(installation, "original_web2_runtime_unavailable", 503);
         const scope = createInstalledArtifactVerificationScope();
         insist(
@@ -397,7 +417,7 @@ export async function createWeb2BootstrapInstallation(
       const key = `${selection.planId}:${selection.planDigest}:${activationDigest}`;
       if (inFlightActivation && inFlightActivation.key === key)
         return inFlightActivation.promise;
-      const run = exclusive(async () => {
+      const run = changing(async () => {
         insist(
           installation?.activatePublishing,
           "original_web2_runtime_unavailable",
@@ -448,7 +468,7 @@ export async function createWeb2BootstrapInstallation(
         inFlightPrivatePracticeActivation.key === key
       )
         return inFlightPrivatePracticeActivation.promise;
-      const run = exclusive(async () => {
+      const run = changing(async () => {
         insist(
           installation?.activatePrivatePractice,
           "original_web2_runtime_unavailable",
@@ -497,8 +517,21 @@ export async function createWeb2BootstrapInstallation(
       await installation?.close();
     },
   };
+  // Not `exclusive`: a lookup must neither refuse nor hold up a Wizard action.
+  // Any change revokes what these reads would admit.
+  const attached = () => {
+    if (closed || !installation) throw new CollectorClosed("installation_not_attached");
+    return installation.collector;
+  };
   return {
     port,
+    collector: {
+      live: async () => attached().live(),
+      bytes: () => attached().bytes(),
+      read: async () => attached().read(),
+      inspect: async (stop: AbortSignal) => attached().inspect(stop),
+      ended: async (application: ContainerInstance, stop: AbortSignal) => attached().ended(application, stop),
+    },
     resumeOriginal: (resumeVerificationScope?: InstalledArtifactVerificationScope) => {
       const waitSignal =
         signal && staleSafeWait?.signal
@@ -517,7 +550,7 @@ export async function createWeb2BootstrapInstallation(
               scope,
             );
             if (host) {
-              installation ??= await createWeb2Installation(host, signal, scope);
+              installation ??= await createWeb2Installation(host, signal, scope, revocation?.revoke);
               if (fence) {
                 // A completed prepare or interrupted binding does not approve a start.
                 // If an intent exists the Wizard must retain approval for this exact successor.
@@ -704,6 +737,8 @@ export async function openForegroundInstallation(
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
+  collector?: ReturnType<typeof foregroundCollector>,
+  revocation?: ReturnType<typeof collectorRevocation>,
 ) {
   try {
     signal?.throwIfAborted();
@@ -719,6 +754,8 @@ export async function openForegroundInstallation(
       signal,
       bindingScope,
       staleSafeWait,
+      collector,
+      revocation,
     );
   } catch (error) {
     const cleanup = () => inputs.closeControl();
@@ -786,6 +823,72 @@ async function assertServiceDockerAccess(
   };
 }
 
+// In-process only. The service owns the listener, never the source or
+// the child. Open it lazily after startup and the holder's first inspection.
+export function serviceCollector(lease: OperationLease, signal?: AbortSignal,
+  lookup?: (signal: AbortSignal) => Promise<{
+    source: Omit<CollectorSource, "bind">;
+    target: Parameters<typeof listenCollectorAuthority>[1];
+    readbackKeyFile: string;
+  } | undefined>, custody?: CollectorCustody) {
+  return foregroundCollector(lease, signal, lookup && (async stop => {
+    const current = await lookup(stop);
+    if (!current || stop.aborted) return;
+    const { source, readbackKeyFile } = current, target = structuredClone(current.target);
+    assert(!("bind" in source), "collector_private_source_required");
+    return { ...source, read: source.read.bind(source), observe: source.observe.bind(source),
+      listen: () => listenCollectorAuthority(lease, target, readbackKeyFile) };
+  }), custody);
+}
+
+/** The service's collector, its revocation and, only when connected, its
+ * installed source. Unconnected it reads nothing and never collects. */
+export function installedCollection(
+  { binding, collector: evidence }: Pick<Web2BootstrapInputs, "binding" | "collector">,
+  signal: AbortSignal | undefined,
+  connected: boolean,
+  options?: Parameters<typeof installedCollectorSource>[3],
+) {
+  let installation: CollectorEvidencePorts["installation"] | undefined;
+  const attached = () => {
+    if (!installation) throw new CollectorClosed("installation_not_attached");
+    return installation;
+  };
+  const revocation = collectorRevocation(() => collector);
+  const source = connected && evidence ? installedCollectorSource({
+    policy: binding.policy.body, bootstrap: binding.bootstrap.body, trust: binding.trust, chain: binding.chain, ...evidence,
+    installation: { live: async () => attached().live(), bytes: () => attached().bytes(),
+      read: async () => attached().read(), inspect: async stop => attached().inspect(stop),
+      ended: async (application, stop) => attached().ended(application, stop) },
+  }, revocation, () => collector.run(), options) : undefined;
+  const collector = serviceCollector(binding.lease, signal, source?.lookup,
+    source && collectorCustody(binding.lease, (application, stop) => attached().ended(application, stop)));
+  return {
+    collector, revocation,
+    attach(value: CollectorEvidencePorts["installation"]) { installation = value; },
+    async close() {
+      source?.stop();
+      await collector.close();
+    },
+  };
+}
+
+/** Collection ends first. If its end stays unconfirmed, as after a crash of the
+ * application, the ingress, the storage and the lease still have to close. The
+ * next service proves it before it collects or changes anything, so this only
+ * reports it last and goes on. */
+export async function closeAfterCollection(
+  collection: { close(): Promise<void> },
+  rest: () => Promise<void>,
+  report = (reason: string) => { process.stderr.write(JSON.stringify({ event: "web2_collector_stop_failed", reason }) + "\n"); },
+) {
+  let failure: { error: unknown } | undefined;
+  try { await collection.close(); }
+  catch (error) { failure = { error }; }
+  try { await rest(); }
+  finally { if (failure) report(appFailureReason(failure.error)); }
+}
+
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
@@ -826,6 +929,9 @@ export async function launchWeb2LocalInstallation(
   const closeRenderer = async () => {
     await (await danceRenderer?.catch(() => undefined))?.close();
   };
+  // `true` connects the installed source. With `false` new songs would wait.
+  const collection = installedCollection(inputs, signal, true);
+  const { collector, revocation } = collection;
   const installation = await openForegroundInstallation(
       {
         ...inputs,
@@ -837,8 +943,12 @@ export async function launchWeb2LocalInstallation(
       runtime.wizardDirectory,
       signal,
       hadRenewalCutover ? undefined : startupScope,
+      undefined,
+      collector,
+      revocation,
     ),
     secret = randomBytes(32);
+  collection.attach(installation.collector);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
@@ -938,10 +1048,12 @@ export async function launchWeb2LocalInstallation(
             : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
+          collectorChange: revocation.before,
         }),
     });
     // Start unattended IPNS renewal only after paired operator + runtime resume succeed.
     ensMirror?.start();
+    collector.start();
     const pairingCode = secret.toString("base64url");
     secret.fill(0);
     let setupClose: Promise<void> | undefined,
@@ -972,17 +1084,19 @@ export async function launchWeb2LocalInstallation(
             finally { steps[name] = Math.round(performance.now() - began); }
           };
           try {
-            await telegram?.stop();
-            // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
-            await step("renewal", () => ensMirror?.close());
-            // Stop explicit service ingress first; closing only setup never does so.
-            await step("ingress", () => installation.shutdownService());
-            await step("setup", closeSetup);
-            await step("renderer", closeRenderer);
-            await step("telegram", () => telegram?.close());
-            await step("speech", () => speech?.close());
-            await step("storage", () => storage?.close());
-            await step("control", () => inputs.closeControl());
+            await closeAfterCollection(collection, async () => {
+              await telegram?.stop();
+              // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
+              await step("renewal", () => ensMirror?.close());
+              // Stop explicit service ingress first; closing only setup never does so.
+              await step("ingress", () => installation.shutdownService());
+              await step("setup", closeSetup);
+              await step("renderer", closeRenderer);
+              await step("telegram", () => telegram?.close());
+              await step("speech", () => speech?.close());
+              await step("storage", () => storage?.close());
+              await step("control", () => inputs.closeControl());
+            });
           } finally {
             process.stderr.write(JSON.stringify({ event: "web2-service-stop", ms: steps }) + "\n");
           }
@@ -993,7 +1107,7 @@ export async function launchWeb2LocalInstallation(
     };
   } catch (error) {
     secret.fill(0);
-    const cleanup = async () => {
+    const cleanup = () => closeAfterCollection(collection, async () => {
       await telegram?.stop();
       await ensMirror?.close();
       await installation.shutdownService();
@@ -1003,7 +1117,7 @@ export async function launchWeb2LocalInstallation(
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();
-    };
+    });
     try {
       await cleanup();
     } catch (failure) {

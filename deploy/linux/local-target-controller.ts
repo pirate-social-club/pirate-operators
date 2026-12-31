@@ -6,6 +6,7 @@ import {join} from "node:path";
 import {runOwnedCommand,runCurrentAuthorityCommand} from "./backend-command.ts";
 import {privateFile,privateDirectory,syncDirectory,hash,createJSON,processIdentity,sameProcess,type OperationLease} from "./backend-state.ts";
 import {assertStartAllowed,createMaintenanceGuard} from "./maintenance-guard.ts";
+import {containerStartEnded,type ContainerInstance} from "./container-lifetime.ts";
 import {containerProcessEvidence,requireObserverHostFrame,requireLifetimeAbsent} from "./writer-evidence.ts";
 import {readPrivateJSON,canonicalDigest,evidenceId} from "./installed-records.ts";
 import type {StateWriterConflict} from "../../packages/community-setup/state-writer-conflicts.ts";
@@ -212,6 +213,17 @@ export async function createLocalController(config:InstalledTarget,lease:Operati
     return (await inspectWithEngine(signal)).result;
   }
   return {
+    /** Whether exactly this start of a container is over. A container that Docker
+     * no longer lists in any state runs nothing and never returns: ids are not
+     * given twice. An updater removes one like that. No answer proves nothing. */
+    async startEnded(started:ContainerInstance,signal:AbortSignal):Promise<boolean> {
+      // Any other text would be missing from every list.
+      assert(/^[a-f0-9]{64}$/.test(started.id),"container_id_invalid");
+      const {ids}=await askEngineAndIds(signal);
+      if(!ids.includes(started.id))return true;
+      const {resources}=await inspect(signal);
+      return containerStartEnded(started,resources.find(row=>row.spec.key===started.key)?.actual);
+    },
     /** False once Docker listens on another socket file than at the beginning. */
     async socketUnchanged() {
       const now=await lstat(config.socket);return now.dev===socket.dev && now.ino===socket.ino;

@@ -14,6 +14,46 @@ from web2_host_setup_room import GIB, RESERVE
 FILES = {"release-primary.tar", "image.tar", "release-build-manifest.json", "bootstrap-body.json", RECEIVER}
 
 
+# The full return check needs site.json, which is written after placed.json.
+# Ask the release as the service user whether the bytes are already in place.
+# This answer only sizes the next write. It never completes a step.
+PLACED = rb"""
+import assert from "node:assert/strict";
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [linux, opened, state, keys, setup, copySha256, hostname, serviceHash] = process.argv.slice(2);
+const load = file => import(pathToFileURL(join(linux, file)));
+const { privateDirectory, hash } = await load("backend-state.ts");
+const { readPrivateBytes, readPrivateText, readPrivateJSON } = await load("installed-records.ts");
+const { RETURN_GUARD } = await load("maintenance-guard.ts");
+const { returnMaterial, returnedPinsHash } = await load("community-return-files.ts");
+const { verifyHostIdentities } = await load("web2-host-keys.ts");
+for (const dir of [opened, state, keys, join(setup, "public"), join(state, "maintenance"), join(state, "returned")])
+  await privateDirectory(dir);
+// Reject links before the private reader can recover an unfinished write.
+const sent = join(opened, "copy-sha256");
+assert((await lstat(sent)).nlink === 1);
+const marker = await readPrivateText(sent, 65);
+assert(marker === copySha256 || marker === copySha256 + "\n");
+assert.deepEqual(await readPrivateJSON(join(state, "maintenance/maintenance-guard.json")), { schema: RETURN_GUARD, copySha256 });
+const receipt = await readPrivateJSON(join(state, "returned/placed.json"), 16 * 1024 ** 2);
+assert(receipt.copySha256 === copySha256 && Number.isSafeInteger(receipt.placed) && receipt.placed > 0 &&
+  Array.isArray(receipt.kept) && receipt.kept.includes("state/service/service-secrets/backend.json") &&
+  receipt.kept.includes("state/service/web2-local-installation.json"));
+const identities = await readPrivateBytes(join(setup, "public/identities.json"));
+assert(receipt.identitiesSha256 === hash(identities) && receipt.pinsSha256 === await returnedPinsHash(state));
+assert(receipt.materialSha256 === await returnMaterial({
+  state: join(opened, "state"), keys: join(opened, "keys"), setup: join(opened, "setup")
+}, true));
+assert(receipt.materialSha256 === await returnMaterial({ state, keys, setup }, false));
+await verifyHostIdentities(JSON.parse(identities.toString()), {
+  inputs: join(state, "inputs"), roles: join(keys, "roles"), hostname, serviceHash: serviceHash || undefined
+});
+console.log("placed");
+"""
+
+
 def shipment_index(raw):
     index = json.loads(raw)
     require(index.get("schema") == "pirate.web2-release-shipment/1" and set(index["files"]) == FILES, "shipment_kind_unsupported")
@@ -126,11 +166,25 @@ class SpaceSteps(Record):
         # The containerd store keeps images outside Docker's own folder.
         return (folder,) if row.get("Driver") == "overlay2" else (folder, self.h.containerd_data)
 
-    def opened_size(self):
-        """What an opened copy adds: it stays until its content is in place."""
-        if "returning" not in self.c:
+    def return_space(self, state):
+        """Charge the full opened tree until the journal or the material proves placement."""
+        if "returning" not in self.c or "returned" in self.done:
             return 0
-        return sum((Path(folder) / name).lstat().st_size for folder, _, names in os.walk(self.c["returning"]["directory"]) for name in names)
+        opened = self.c["returning"]
+        size = sum((Path(folder) / name).lstat().st_size for folder, _, names in os.walk(opened["directory"]) for name in names)
+        if (self.c.get("hostnameMode") != "hns-primary" or not {"verify", "tools", "folders"} <= self.done.keys()
+                or self.done.get("choices", {}).get("returning") != opened["copySha256"]
+                or self.done.get("shipment") != self.c["shipment"]["sha256"] or state != self.state
+                or not os.path.lexists(state / "returned/placed.json")):
+            return size
+        from web2_host_setup_compose import SLOWEST_DISK
+        prefix, linux = self.h.tools(Path(self.done["tools"]))
+        status, reply = self.h.run([*prefix, "--input-type=module", "-", str(linux), opened["directory"], str(state),
+                                    str(self.keys), str(self.root), opened["copySha256"], self.c["hostname"],
+                                    self.done.get("playback_pair", {}).get("serviceHash", "")],
+                                   user=True, feed=PLACED, allow=(0, 1), seconds=900 + 2 * size // SLOWEST_DISK)
+        # The account baseline (at most 64 KiB) and directory metadata can still be missing.
+        return MIB if status == 0 and reply.strip() == "placed" else size
 
     def space(self):
         """Print free and required space for each filesystem, then refuse if one
@@ -142,13 +196,14 @@ class SpaceSteps(Record):
         def read(name):
             return json.loads(self.document(name, files[name]["sha256"], files[name]["size"]))
         release, plans = read("bootstrap-body.json")["root"], read("release-build-manifest.json")["oci"]["planDirectory"]
+        state = Path(plans).parent
         archive, image = files["release-primary.tar"]["size"], files["image.tar"]["size"]
         def left(step, size):
             return 0 if step in self.done else size
         needs = [
             ((self.root,), self.shipment_space(raw, files) + left("tools", archive)),
             ((release,), archive),
-            ((Path(plans).parent,), left("returned", self.opened_size())), ((self.keys,), 0), ((self.library,), 0),
+            ((state,), self.return_space(state)), ((self.keys,), 0), ((self.library,), 0),
             # Docker can hold the image packed and unpacked.
             (self.docker_folders(), left("image", 2 * image)),
         ]

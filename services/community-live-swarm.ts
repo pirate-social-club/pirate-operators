@@ -1,3 +1,5 @@
+import { heldAfterReturn } from "./return-hold.ts";
+import type { UpgradeHold } from "./upgrade-hold.ts";
 import { closeLiveChat } from "./community-live-chat.ts";
 // Durable asynchronous Swarm publication for browser-produced live HLS. D1 is
 // the cross-instance journal and lease; R2 stores versioned bytes. Immutable
@@ -11,7 +13,11 @@ import { CommunityError } from "../packages/community/common.ts";
 import { LIVE_BROADCAST_VERSION, type LiveBroadcastView, type LivePublicationView } from "../packages/community/live.ts";
 import { relativeLivePlaylist, type LiveMediaTransport, type LivePublicationJournalEvent, type LiveTransportUpload } from "./community-live-transport.ts";
 
+// Carry the plans binding through request and recovery configuration without
+// serializing it into the transport cache key. Never cache a release decision.
+const returnPlans = Symbol("returnPlans");
 export interface SwarmLiveConfig {
+  readonly [returnPlans]?: UpgradeHold["UPGRADE_HOLD"];
   readonly nodeUrl: string;
   readonly gatewayUrl: string;
   readonly postageBatchId: string;
@@ -386,7 +392,7 @@ export interface SwarmConfigEnvironment {
   LIVE_SWARM_FEED_PRIVATE_KEY?: string;
   LIVE_SWARM_NODE_AUTH_TOKEN?: string;
 }
-export interface LiveConfigEnvironment extends SwarmConfigEnvironment {
+export interface LiveConfigEnvironment extends SwarmConfigEnvironment, UpgradeHold {
   LIVE_PRIVATE_WRITER?: PrivateLiveWriter;
   LIVE_HOST_WALLET?: string;
   LIVE_PAID_OWNER?: string;
@@ -559,7 +565,7 @@ export function swarmConfiguration(
     reportIncompleteLiveConfiguration(env, state);
     return null;
   }
-  return state.swarm;
+  return env.UPGRADE_HOLD ? { ...state.swarm, [returnPlans]: env.UPGRADE_HOLD } : state.swarm;
 }
 
 /** Writer configuration alone does not establish a purchase or advertise a host. */
@@ -574,7 +580,8 @@ export function publicationConfiguration(env: LiveConfigEnvironment): Publicatio
   if (state.status !== "incomplete" || state.invalid.length || state.missing.length !== 1 ||
       state.missing[0] !== "LIVE_SWARM_POSTAGE_BATCH_ID") return null;
   const token = env.LIVE_SWARM_NODE_AUTH_TOKEN?.trim();
-  const config = { paidOwner, hostWallet, nodeUrl: env.LIVE_SWARM_NODE_URL!.trim(),
+  const config = { ...(env.UPGRADE_HOLD && { [returnPlans]: env.UPGRADE_HOLD }),
+    paidOwner, hostWallet, nodeUrl: env.LIVE_SWARM_NODE_URL!.trim(),
     gatewayUrl: env.LIVE_SWARM_GATEWAY_URL!.trim(), feedPrivateKey: env.LIVE_SWARM_FEED_PRIVATE_KEY!.trim(),
     ...(token ? { nodeAuthToken: token } : {}) };
   if (!("LIVE_PRIVATE_WRITER" in env)) return config;
@@ -1947,6 +1954,10 @@ export function createSwarmLiveTransport(
     if (!(await admissionAuthorityPreparing(broadcast))) return;
     if (!(await playlistAdmissionReady(broadcast))) return;
     await checkPublication(broadcast);
+    // A confirmed playlist may outlive the return evidence, even within one PUT.
+    if (await boundLocal(() => heldAfterReturn({ DB: rawDb, UPGRADE_HOLD: config[returnPlans] }, "broadcasts"))) return;
+    if (closed || scheduledExhausted()) return;
+    checkSite(broadcast);
     const now = Date.now();
     await db.prepare(
       `UPDATE live_broadcasts SET admission_state='live', admitted_at_ms=?, revision=revision+1, updated_at_ms=?
@@ -3193,7 +3204,7 @@ type SwarmEnvironment = LiveConfigEnvironment & {
   /** Worker ExecutionContext.waitUntil hook for request-scoped background Swarm publication. */
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
 };
-const transports = new WeakMap<D1Database, { key: string; transport: LiveMediaTransport }>();
+const transports = new WeakMap<D1Database, { key: string; plans?: UpgradeHold["UPGRADE_HOLD"]; transport: LiveMediaTransport }>();
 /** Select the configured Swarm transport once per service isolate. Missing
  * settings intentionally preserve the local service-object regression mode. */
 export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
@@ -3207,7 +3218,7 @@ export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
   }
   const key = JSON.stringify(config);
   const existing = transports.get(env.DB);
-  if (existing?.key === key) return existing.transport;
+  if (existing?.key === key && existing.plans === config[returnPlans]) return existing.transport;
   existing?.transport.close();
   const transport = createSwarmLiveTransport(env.DB, env.MEDIA, config);
   const close = transport.close.bind(transport);
@@ -3215,6 +3226,6 @@ export function configuredSwarmLiveTransport(env: SwarmEnvironment) {
     if (transports.get(env.DB)?.transport === transport) transports.delete(env.DB);
     close();
   };
-  transports.set(env.DB, { key, transport });
+  transports.set(env.DB, { key, plans: config[returnPlans], transport });
   return transport;
 }

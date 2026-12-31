@@ -31,6 +31,7 @@ import { permitHostReturn, placeHostReturn } from "../deploy/linux/web2-host-ret
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import { returnedDatabase, type ReturnedSite } from "../deploy/linux/community-return-finish.ts";
 import { createKey, openCopy } from "../harness/community-copy.ts";
 import { OLD_LARGEST_LIMITS } from "./fixtures/old-publishing-limits.ts";
@@ -372,9 +373,41 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   })).sort();
   assert.deepEqual(settled.community_profiles, rows.community_profiles);
   assert.equal(settled.karaoke_state!.filter(row => String(row).includes("launchDay")).length, 3, "counted days were lost");
-  assert.deepEqual(settled.karaoke_state, [...(rows.karaoke_state ?? []), ...expectedTextHolds].sort());
+  const permit = JSON.parse(await readFile(join(dirs.plan, "web2-return.json"), "utf8"));
+  const marker = { key: "communityReturn:current", value: JSON.stringify({
+    returnId: committedHoldBody.returnId, copySha256: sha("a"), permitSha256: canonicalDigest(permit),
+  }) };
+  assert.deepEqual(settled.karaoke_state, [...(rows.karaoke_state ?? []), ...expectedTextHolds, JSON.stringify(marker)].sort());
   assert.equal(await readFile(join(root, "returned/plan.json"), "utf8"), keptPlan);
   t.diagnostic("replacement committed with the original guard intact and no start");
+
+  if (!scenario && !destroyed) {
+    // Already committed. No retry may create another ID or settle on incomplete evidence.
+    let settlements = 0;
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === "DELETE FROM community_sessions") settlements++;
+      return realExec.call(this, sql);
+    };
+    try {
+      await rm(hold);
+      await assert.rejects(port.apply(selection), { code: "ENOENT" });
+      await assert.rejects(lstat(hold), { code: "ENOENT" });
+      await stillStopped();
+      await put(hold, { ...committedHoldBody, returnId: sha("b") });
+      await assert.rejects(port.apply(selection), /community_return_hold_changed/);
+      await stillStopped();
+      await put(hold, committedHold);
+      const db = new DatabaseSync(file);
+      try {
+        db.prepare("DELETE FROM karaoke_state WHERE key=?").run(marker.key);
+        await assert.rejects(port.apply(selection), /community_return_hold_changed/);
+        await stillStopped();
+        db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)").run(marker.key, marker.value);
+      } finally { db.close(); }
+      assert.equal(settlements, 0);
+      assert.deepEqual(await f.storedRows(), settled);
+    } finally { DatabaseSync.prototype.exec = realExec; }
+  }
 
   // The first discovery must finish before the account reads. Never count UDP
   // packets as checks. Refuse the next lookup only after all real counts match.
@@ -706,8 +739,31 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
   const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));
   t.after(() => copied.close());
-  const held = (returnId: string) => heldAfterReturn({ DB: copied as unknown as D1Database, UPGRADE_HOLD: plansFolder(
-    returnFiles({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId })) }, "payouts");
+  const db = copied as unknown as D1Database;
+  const held = (returnId: string, signed = permit) => heldAfterReturn({ DB: db, UPGRADE_HOLD: plansFolder(
+    returnFiles({ schema: "pirate.community-return-hold/1", copySha256: sha("a"), returnId }, signed)) }, "payouts");
   assert.deepEqual([await held(returnId), await held(sha("b"))], [false, true]);
+  assert.equal(await heldAfterReturn({ DB: db, UPGRADE_HOLD: plansFolder(returnFiles(undefined)) }, "payouts"), true);
+  if (!scenario && !destroyed) {
+    // Replace the plan in this copy. Reuse neither the current ID nor any earlier release.
+    const prior = await readReturnedPlan(db), original = JSON.parse(prior.original), hostFingerprint = sha("f");
+    const record = signRecord({ ...original.record.body, hostFingerprint }, f.trust, f.signingKey);
+    const signed = signRecord<CommunityReturn>({ ...permit.body, hostFingerprint, originalDigest: prior.digest }, f.trust, f.signingKey);
+    const migrationPlan = await copyReleaseFrom(f.gen5PolicyBody.graph.migrationPlanFile).migrationPlan();
+    const replace = (id: string) => replaceReturnedPlan({ db, permit: signed, kept: prior, hostFingerprint,
+      migrationPlan, plan: JSON.stringify({ ...original, record }), returnId: id,
+      assertStopped: async () => {}, assertApproved: async () => {} });
+    await assert.rejects(replace(returnId), /community_return_hold_changed/);
+    await db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)").bind(`communityReturn:${sha("d")}:comments`, "{}").run();
+    await assert.rejects(replace(sha("d")), /community_return_hold_changed/);
+    assert.deepEqual(await readReturnedPlan(db), prior);
+    assert.equal((await replace(sha("b"))).replaced, true);
+    assert.equal((await replace(sha("b"))).replaced, false);
+    await assert.rejects(replace(returnId), /community_return_hold_changed/);
+    assert.equal(await held(returnId), true);
+    assert.equal(await held(sha("b"), signed), true);
+    const row = await db.prepare("SELECT value FROM karaoke_state WHERE key=?").bind(marker.key).first<string>("value");
+    assert.deepEqual(JSON.parse(row!), { returnId: sha("b"), copySha256: sha("a"), permitSha256: canonicalDigest(signed) });
+  }
   await service.close();
 });

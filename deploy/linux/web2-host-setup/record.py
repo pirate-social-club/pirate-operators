@@ -89,16 +89,19 @@ class Record:
             if owned:
                 self.h.own(temporary)
             os.replace(temporary, path)
-            if path == self.root / "steps.json" and self.done.keys() & {"playback_intent", "member", "member_input"}:
+            if path == self.root / "steps.json" and self.done.keys() & {"playback_intent", "member", "member_input", "returned"}:
                 # The next command can publish its own durable evidence.
-                directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
+                self.sync_steps()
         except BaseException:
             Path(temporary).unlink(missing_ok=True)
             raise
+
+    def sync_steps(self):
+        directory = os.open(self.root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def request(self, name, value):
         path = self.root / "requests" / (name + ".json")

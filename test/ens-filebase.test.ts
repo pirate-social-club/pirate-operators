@@ -662,10 +662,14 @@ test("republishEnsListener verifies key identity, recursive pin, and target, rep
 });
 
 test("republishEnsListener allows catch-up republish when IPNS record expired, but rejects changed targets, missing pin, or missing/mismatched key", async () => {
-  // 1. Expired IPNS record (explicit unresolved error before publish) -> republish succeeds and verifies readback.
-  let published = false;
-  const caughtUp = await republishEnsListener(
+  // 1. Each renewal must distinguish a timeout from an explicit unresolved reply.
+  let resolutions = 0;
+  let reservations = 0;
+  let writes = 0;
+  let readbacks = 0;
+  const renew = (unresolved: Response) => republishEnsListener(
     baseRepublishInput({
+      beforePublish: async () => { reservations += 1; },
       fetcher: async (input) => {
         const url = new URL(reqUrl(input));
         if (url.pathname === "/api/v0/key/list") {
@@ -675,23 +679,42 @@ test("republishEnsListener allows catch-up republish when IPNS record expired, b
           return json({ Keys: { [ROOT_CID]: { Type: "recursive" } } });
         }
         if (url.pathname === "/api/v0/name/resolve") {
-          if (!published) {
-            return filebaseUnresolved();
+          if (writes === 0) {
+            resolutions += 1;
+            return unresolved;
           }
+          readbacks += 1;
           return json({ Path: `/ipfs/${ROOT_CID}` });
         }
+        writes += 1;
         if (url.pathname === "/api/v0/name/publish") {
           assert.equal(url.searchParams.get("validity"), "168h");
           assert.equal(url.searchParams.has("lifetime"), false);
           assert.equal(url.searchParams.has("ttl"), false);
-          published = true;
           return json({ Name: KEY_A.ipns, Value: `/ipfs/${ROOT_CID}` });
         }
         throw new Error(`unexpected ${url.pathname}`);
       },
     }),
   );
+
+  const timeout = () => json({ Message: "could not resolve name: timeout", Type: "error" }, 500);
+  const failures = [
+    timeout(),
+    timeout(),
+    json({ Message: "Could not resolve name: upstream timed out", Type: "error" }, 404),
+  ];
+  for (const failure of failures) {
+    await assert.rejects(renew(failure), /ens_filebase_unavailable/);
+    assert.equal(reservations, 0);
+    assert.equal(writes, 0);
+  }
+  assert.equal(resolutions, failures.length);
+
+  const caughtUp = await renew(filebaseUnresolved());
   assert.deepEqual(caughtUp, { ipns: KEY_A.ipns, rootCid: ROOT_CID });
+  assert.equal(writes, 1);
+  assert.equal(readbacks, 1);
 
   // 2. Rejects changed IPNS target, missing/non-recursive pin, and missing/mismatched key without calling name/publish.
   const cases: Array<{

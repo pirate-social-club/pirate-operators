@@ -7,16 +7,16 @@ import { savedEnsMirror, settledEnsPage } from "../../apps/community-wizard/serv
 import { receiptMember, type Web2EnsMirrorConfig } from "../../apps/community-wizard/server/web2-ens-mirror-admission.ts";
 import { canonical, object } from "../../packages/community/common.ts";
 import { hash } from "./backend-state.ts";
-import { primaryFolder } from "./community-copy-files.ts";
+import { PAGE_ARCHIVE, PAGE_RECORD, primaryFolder } from "./community-copy-files.ts";
 import type { CommunityReturn } from "./community-return-plan.ts";
 import { policyPrimary, verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { spkiSha256OfCertificate, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
-import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { canonicalDigest, readPrivateBytes, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
-import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
+import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission, validateWeb2EnsMirrorAdmission, type Web2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { siteKeyLabel } from "./web2-host-ens-name.ts";
 import { hostEnsFolder, isHostEnsFolder, nextMember } from "./web2-host-ens-setup.ts";
-import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
+import { readWeb2HostIssuerPublic, web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import { policySpeechUnits } from "./web2-maintenance-transition.ts";
@@ -125,6 +125,207 @@ export async function copiedEnsAdmission(opened: string, { trust, policy, config
     return { ensConfig: admission?.ensConfig, ...(member && { member }) };
   }
   return {};
+}
+
+/** Backups check page bytes separately from recovering a name and key.
+ * Only a policy pin selects a page. Never open the paths in an admission.
+ * A returned site keeps the earlier backend and its pages below state/returned. */
+export async function copiedPageProblems(
+  records: ReadonlyMap<string | undefined, Buffer>,
+  check: (name: string, receipt: Web2EnsMirrorAdmission["receipt"]) => Promise<void>,
+) {
+  const backend = "state/service/service-secrets/backend.json", saved = "state/wizard/ens-mirror/web2-ens-mirror-original.json";
+  const problems: { object: string; reason: string }[] = [];
+  const problem = (object: string) => problems.push({ object, reason: "the .eth page cannot be verified against its signed admission in this copy" });
+  const read = (name: string) => JSON.parse(records.get(name)!.toString("utf8"));
+  let object = backend;
+  try {
+    // Ordinary copies have their own installation check. No legacy record
+    // without a policy pin creates a new archive requirement.
+    let service;
+    try { service = read(backend); } catch { return problems; }
+    if (service?.bindingPolicy?.body?.ensMirrorAdmissionSha256 === undefined) return problems;
+    object = "keys/issuer/issuer-public.json";
+    assert(records.get(object)!.length <= 65_536);
+    const { trust } = web2HostIssuerPublic(read(object));
+    object = backend;
+    const current = verifyRecord<Web2RuntimeBindingPolicy>(service.bindingPolicy, trust);
+    const { installationId, origin, publisherCustody } = current;
+    const digest = current.ensMirrorAdmissionSha256;
+    assert(current.schema === "pirate.web2-runtime-binding-policy/1" && digest);
+    const pin = (sha256: string, ipns: string) => {
+      assert(publisherCustody?.keyReference && publisherCustody.publisher && Number.isSafeInteger(publisherCustody.generation) && publisherCustody.generation > 0);
+      const identity = canonicalDigest({ trust, installationId, origin, publisherCustody });
+      return canonicalDigest({ identity, ensMirrorAdmissionSha256: sha256, ipns });
+    };
+
+    object = saved;
+    const state = records.get(saved);
+    assert(!state || state.length <= 65_536);
+    const journal = state ? savedEnsMirror(read(saved)) : undefined;
+
+    // A signed destination identifies the installed file independently of
+    // the admission digest. In particular a cancelled proposal keeps it.
+    function installedFile(prefix: string, policy: Web2RuntimeBindingPolicy, configured?: string) {
+      object = prefix + backend;
+      const change = policy.target?.ensPageChange;
+      if (change) assert(configured && change.to.file === configured);
+      return configured;
+    }
+
+    async function page(prefix: string, sha256: string, configured?: string) {
+      const match = configured?.match(/^(.*\/ens)\/([a-f0-9]{16}\/)?admission\.json$/);
+      const name = match ? prefix + "keys/ens/" + (match[2] ?? "") + "admission.json"
+        : "state/wizard/web2-ens-mirror-admission.json";
+      object = name;
+      if (configured !== undefined) {
+        assert(configured.startsWith("/") && join(configured) === configured);
+        assert(match || configured.endsWith("/wizard/web2-ens-mirror-admission.json"));
+      }
+      if (prefix) assert(match?.[2]);
+      const bytes = records.get(name);
+      assert(bytes && bytes.length <= 131_072 && hash(bytes) === sha256);
+      const admission = validateWeb2EnsMirrorAdmission(verifyRecord(read(name), trust), { installationId, canonicalOrigin: origin });
+      const { receipt, carFile, ensConfig } = admission;
+      // Older admissions leave name selection to the Wizard. The policy
+      // still pins the signed receipt, even without a publication pin.
+      if (ensConfig.ens || journal?.ens || journal?.published) {
+        // A flat admission can retain the generated archive. Compare the
+        // original root when known, but open only the copied signed suffix.
+        const archive = carFile.match(/^(.*\/ens)\/(([a-f0-9]{16}\/)page\/car\/)?site\.car$/);
+        assert(archive && join(carFile) === carFile);
+        if (match) {
+          assert(archive[1] === match[1]);
+          if (match[2]) assert(archive[3] === match[2]);
+        }
+        const car = prefix + "keys/ens/" + (archive[2] ?? "") + "site.car";
+        try { await check(car, receipt); } catch { problem(car); }
+      }
+      return admission;
+    }
+
+    let file = installedFile("", current, service.ensMirrorAdmissionFile);
+    const installed = await page("", digest, file);
+    object = saved;
+    const change = current.target?.ensPageChange;
+    const published = journal?.published;
+    if (!journal || !published) {
+      assert(!change);
+      return problems;
+    }
+    const { ipns } = published, { transition, publicationPin } = journal;
+    const { expectedCommunityId, rootCid } = installed.receipt;
+    assert(journal.ens && journal.communityId === expectedCommunityId && journal.canonicalOrigin === origin);
+    const same = (admission: Web2EnsMirrorAdmission) => {
+      const { expectedIpns, allowCreate } = admission.ensConfig;
+      assert(expectedIpns === ipns || !expectedIpns && allowCreate && journal.createdIpns === ipns);
+      assert(admission.ensConfig.ens === installed.ensConfig.ens && admission.ensConfig.keyLabel === installed.ensConfig.keyLabel &&
+        admission.receipt.expectedCommunityId === expectedCommunityId);
+    };
+    same(installed);
+    const shown = ({ receipt }: Web2EnsMirrorAdmission, sha256: string) => {
+      assert(receipt.rootCid === published.rootCid && receipt.carSha256 === published.carSha256 &&
+        receipt.sourceCommit === published.sourceCommit);
+      if (publicationPin) assert(pin(sha256, ipns) === publicationPin);
+    };
+    if (installed.ensConfig.ens) assert(journal.ens === installed.ensConfig.ens);
+    else assert(!publicationPin);
+    if (!publicationPin) {
+      assert(!change);
+      shown(installed, digest);
+      return problems;
+    }
+    const switching = transition?.to === rootCid ? transition : undefined;
+    // Match the Wizard's repair rule. A lost renewal can need both pages
+    // even when the last switch completed.
+    const repair = switching && !switching.pending && (!journal.pendingWrite || journal.pendingWrite.refreshed);
+    if (published.rootCid === rootCid) {
+      shown(installed, digest);
+      if (!switching || repair) return problems;
+    }
+    if (switching) assert(pin(digest, ipns) === switching.toPin);
+    const from = switching?.from ?? published.rootCid, fromPin = switching?.fromPin ?? publicationPin;
+
+    // Follow only the immediate predecessor until reaching the pinned source.
+    // Another copy of the same admission elsewhere cannot replace these bytes.
+    let prefix = "", policy = current, selected = installed;
+    for (;;) {
+      const upgrade = policy.target?.ensPageChange;
+      if (upgrade && (!prefix || upgrade.from.rootCid === from)) {
+        const { from: prior, to } = upgrade;
+        assert(to.sha256 === policy.ensMirrorAdmissionSha256 && to.rootCid === selected.receipt.rootCid &&
+          upgrade.communityId === expectedCommunityId && upgrade.ens === journal.ens && upgrade.ipns === ipns);
+        assert(to.carSha256 === selected.receipt.carSha256 && to.sourceCommit === selected.receipt.sourceCommit &&
+          to.releaseManifestSha256 === selected.receipt.releaseManifestSha256);
+        assert(prior.file);
+        const source = await page(prefix, prior.sha256, prior.file);
+        same(source);
+        const receipt = source.receipt;
+        assert(receipt.rootCid === prior.rootCid && receipt.carSha256 === prior.carSha256 &&
+          receipt.sourceCommit === prior.sourceCommit && receipt.releaseManifestSha256 === prior.releaseManifestSha256);
+        if (!upgrade.keepPublished) {
+          assert(prior.rootCid === from && upgrade.publicationPin === fromPin && pin(prior.sha256, ipns) === fromPin);
+          if (published.rootCid === from) shown(source, prior.sha256);
+        } else assert(upgrade.action === "previous" && upgrade.publicationPin === publicationPin &&
+          switching && published.rootCid === rootCid);
+        // A cancellation can displace the original source. A matching root
+        // alone cannot substitute for the admission that the journal pinned.
+        if (transition && transition.to === published.rootCid &&
+          (upgrade.keepPublished || !switching && transition.pending)) {
+          object = saved;
+          if (transition.from === prior.rootCid) assert(pin(prior.sha256, ipns) === transition.fromPin);
+          else if (transition.from === rootCid) assert(pin(digest, ipns) === transition.fromPin);
+          else {
+            const folder = prefix + "keys/ens/";
+            const entry = [...records].find(([name, body]) => name?.startsWith(folder) &&
+              /^([a-f0-9]{16}\/)?admission\.json$/.test(name.slice(folder.length)) && pin(hash(body), ipns) === transition.fromPin);
+            // With no saved locator the Wizard looks beside the installed
+            // generated folder, including the flat admission in that root.
+            assert(entry && entry[0] && file && /\/ens\/[a-f0-9]{16}\/admission\.json$/.test(file));
+            const location = join(dirname(dirname(file)), entry[0].slice(folder.length));
+            const retained = await page(prefix, hash(entry[1]), location);
+            same(retained);
+            assert(retained.receipt.rootCid === transition.from);
+          }
+        }
+        break;
+      }
+      prefix += "state/returned/";
+      object = prefix + backend;
+      const old = read(object);
+      policy = verifyRecord<Web2RuntimeBindingPolicy>(old.bindingPolicy, trust);
+      const sha256 = policy.ensMirrorAdmissionSha256;
+      assert(sha256 && policy.schema === current.schema && policy.installationId === installationId && policy.origin === origin &&
+        isDeepStrictEqual(policy.publisherCustody, publisherCustody));
+      file = installedFile(prefix, policy, old.ensMirrorAdmissionFile);
+      selected = await page(prefix, sha256, file);
+      same(selected);
+      if (selected.receipt.rootCid === from) {
+        assert(pin(sha256, ipns) === fromPin);
+        if (published.rootCid === from) shown(selected, sha256);
+        break;
+      }
+    }
+  } catch { problem(object); }
+  return problems;
+}
+
+/** The caller extracted these names exclusively into a new private folder.
+ * Recheck the selected archives even if an earlier writer reported success. */
+export async function openedPageProblems(folder: string, names: string[]) {
+  const records = new Map<string, Buffer>();
+  for (const name of names) {
+    if (!PAGE_RECORD.test(name) && name !== "keys/issuer/issuer-public.json") continue;
+    const limit = name.endsWith("/backend.json") ? 16 * 1024 ** 2 : name.endsWith("admission.json") ? 131_072 : 65_536;
+    const body = await readPrivateBytes(join(folder, name), limit).catch(() => undefined);
+    if (body) records.set(name, body);
+    else if (name === "state/service/service-secrets/backend.json" || name.endsWith("web2-ens-mirror-original.json"))
+      return [{ object: name, reason: "the copied .eth page selection could not be read" }];
+  }
+  return copiedPageProblems(records, async (name, receipt) => {
+    assert(PAGE_ARCHIVE.test(name));
+    await readAdmittedCar({ carFile: join(folder, name), receipt });
+  });
 }
 
 async function copiedEns(opened: string, policy: Web2RuntimeBindingPolicy, trust: TrustAnchor, configured?: string): Promise<CopiedNames["ens"]> {

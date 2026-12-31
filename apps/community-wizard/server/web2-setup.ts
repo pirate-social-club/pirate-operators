@@ -1,6 +1,6 @@
 import { openPrimaryRecheck, readPrimaryRecheck, type PrimaryRecheckView } from "./web2-primary-recheck.ts";
 import {
-  acceptPrimaryApproval, primaryAdmission, primaryIdentity, primaryRecheckFile, primarySequence,
+  acceptPrimaryApproval, primaryAdmission, primaryApprovalSaved, primaryIdentity, primaryRecheckFile, primarySequence,
   requireCanonicalTrust, type PrimaryIdentity, type PrimaryRefusal,
 } from "../../../deploy/linux/primary-admission.ts";
 import { inspectCommunityIngress, type PublicIngress } from "../../../deploy/linux/public-ingress.ts";
@@ -86,6 +86,7 @@ import {
   type HandshakeDnsResolver,
 } from "./web2-handshake-check.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
+import type { CollectorChange } from "../../../deploy/linux/web2-collector-revocation.ts";
 import type { Web2ConfigurationPins } from "../../../deploy/linux/web2-configuration-pins.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
@@ -401,6 +402,8 @@ export interface Web2SetupInputs {
     "stageWithToken" | "commitGeneration" | "isConfirmedAt" | "journal"
   >;
   installation?: LinuxWeb2Installation;
+  /** Ends the collector's session before something it relies on changes. */
+  collectorChange?: CollectorChange;
   /** Community-owned media credential custody, constructed by the bootstrap
    * with the real key channel. Absent only where no vault exists. */
   mediaStorage?: CommunityMediaStorage;
@@ -662,7 +665,12 @@ export async function createWeb2Setup(
       // accepting either a fresh status or a deferred reply, without creating a file.
       const minimum = recheck?.minimum() ?? (await readPrimaryRecheck(ingress, journal, ids)).minimum;
       insist(sequence >= minimum, "hns_primary_approval_older");
-      await acceptPrimaryApproval(ingress, ids, approval);
+      // Decide before the change starts. It waits for the collector, whose own
+      // reads share the queue in which the approval is taken in.
+      const accept = () => acceptPrimaryApproval(ingress, ids, approval);
+      if (input.collectorChange && !await primaryApprovalSaved(ingress, approval))
+        await input.collectorChange("primary_approval_changed", accept);
+      else await accept();
     } catch (error) {
       const reason = error instanceof Error ? error.message : "";
       if (reason === "hns_primary_approval_mismatch") {
@@ -2524,55 +2532,63 @@ export async function createWeb2Setup(
     busy = true;
     let outcome: Web2StorageOutcome;
     try {
-      // A pending prepare can outlive the review that allowed its save.
-      // Check the vault call itself, then every delayed upload or commit.
-      const reviewStorage = journal.primaryDraft !== undefined ? requirePinAccess : undefined;
-      if (action === "storage-save" && input.configurationPins) {
-        const docs = await configurationDocuments();
-        const staged: Array<{
-          operationId: Hex;
-          uri: string;
-          bytes: Uint8Array;
-          sha256: Hex;
-          result: Awaited<ReturnType<NonNullable<Web2SetupInputs["configurationPins"]>["stageWithToken"]>>;
-        }> = [];
-        let stagedGeneration = 0;
-        if (reviewStorage) await reviewStorage();
-        outcome = await storage.act(action, body, {
-          beforeCommit: docs.length
-            ? async ({ token, generation }) => {
-                staged.length = 0;
-                for (const doc of docs) {
+      const act = async () => {
+        let outcome: Web2StorageOutcome;
+        // A pending prepare can outlive the review that allowed its save.
+        // Check the vault call itself, then every delayed upload or commit.
+        const reviewStorage = journal.primaryDraft !== undefined ? requirePinAccess : undefined;
+        if (action === "storage-save" && input.configurationPins) {
+          const docs = await configurationDocuments();
+          const staged: Array<{
+            operationId: Hex;
+            uri: string;
+            bytes: Uint8Array;
+            sha256: Hex;
+            result: Awaited<ReturnType<NonNullable<Web2SetupInputs["configurationPins"]>["stageWithToken"]>>;
+          }> = [];
+          let stagedGeneration = 0;
+          if (reviewStorage) await reviewStorage();
+          outcome = await storage.act(action, body, {
+            beforeCommit: docs.length
+              ? async ({ token, generation }) => {
+                  staged.length = 0;
+                  for (const doc of docs) {
+                    if (reviewStorage) await reviewStorage();
+                    const result = await input.configurationPins!.stageWithToken(doc, token);
+                    staged.push({ ...doc, result });
+                  }
+                  stagedGeneration = generation;
                   if (reviewStorage) await reviewStorage();
-                  const result = await input.configurationPins!.stageWithToken(doc, token);
-                  staged.push({ ...doc, result });
                 }
-                stagedGeneration = generation;
-                if (reviewStorage) await reviewStorage();
-              }
-            : reviewStorage,
-        });
-        if (outcome.state === "saved") {
-          if (staged.length && stagedGeneration === outcome.generation) {
-            if (reviewStorage) await reviewStorage();
-            await input.configurationPins.commitGeneration(staged, outcome.generation);
-          } else {
+              : reviewStorage,
+          });
+          if (outcome.state === "saved") {
+            if (staged.length && stagedGeneration === outcome.generation) {
+              if (reviewStorage) await reviewStorage();
+              await input.configurationPins.commitGeneration(staged, outcome.generation);
+            } else {
+              await pinConfigurationsAgain(outcome.generation);
+            }
+          }
+          storageCache = await readStorage();
+        } else {
+          if (reviewStorage) await reviewStorage();
+          outcome = await storage.act(action, body, reviewStorage ? { beforeCommit: reviewStorage } : undefined);
+          storageCache = await readStorage();
+          if (outcome.state === "saved") {
             await pinConfigurationsAgain(outcome.generation);
+            storageCache = await readStorage();
+          } else if (action === "storage-check" && outcome.state === "ok" && storageCache?.configurationMissing) {
+            await pinConfigurationsAgain(storageCache.generation);
+            storageCache = await readStorage();
           }
         }
-        storageCache = await readStorage();
-      } else {
-        if (reviewStorage) await reviewStorage();
-        outcome = await storage.act(action, body, reviewStorage ? { beforeCommit: reviewStorage } : undefined);
-        storageCache = await readStorage();
-        if (outcome.state === "saved") {
-          await pinConfigurationsAgain(outcome.generation);
-          storageCache = await readStorage();
-        } else if (action === "storage-check" && outcome.state === "ok" && storageCache?.configurationMissing) {
-          await pinConfigurationsAgain(storageCache.generation);
-          storageCache = await readStorage();
-        }
-      }
+        return outcome;
+      };
+      // A check only reads. If it uploads a missing file, the pin store's own
+      // port ends the collector's session for that.
+      outcome = input.collectorChange && action !== "storage-check"
+        ? await input.collectorChange("storage_changed", act) : await act();
       await refreshEnsMirror();
       if (needsRegistrar()) await registrarOpen();
     } finally {

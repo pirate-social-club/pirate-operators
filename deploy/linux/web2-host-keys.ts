@@ -125,6 +125,36 @@ async function certificate(inputs: string, hostname: string) {
   }
 }
 
+async function verifyWriter(inputs: string, serviceHash?: string) {
+  if (serviceHash !== undefined) {
+    assert(typeof serviceHash === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(serviceHash));
+    assert(!await present(join(inputs, "swarm-auth.txt")), "private_live_direct_token");
+  }
+}
+
+/** Check only an existing set. Return verification must never enter key creation. */
+export async function verifyHostIdentities(saved: HostIdentities, input: {
+  inputs: string; roles: string; hostname: string; communityKey?: string; serviceHash?: string;
+}) {
+  const { inputs, roles, hostname, serviceHash } = input;
+  await verifyWriter(inputs, serviceHash);
+  requireHostIdentities(saved, hostname);
+  assert(input.communityKey === undefined || input.communityKey === saved.communityKey, "host_setup_community_key_changed");
+  for (const name of ACCOUNTS)
+    assert(await keyAddress(join(inputs, name + ".hex")) === saved.addresses[name], "host_setup_identities_changed");
+  for (const name of ["channel", "media", "speech", "publisher"]) (await secret(join(roles, name + ".bin"), 32)).fill(0);
+  (await secret(join(inputs, "readback.key"), 64)).fill(0);
+  const token = serviceHash === undefined ? await secret(join(inputs, "swarm-auth.txt"), 64) : undefined;
+  const tokenHash = token ? hash(token) : serviceHash;
+  token?.fill(0);
+  const authority = await readFile(join(inputs, "upstream-ca.crt"));
+  assert(tokenHash === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
+  const served = await readFile(join(inputs, "server.crt"));
+  requireServerCertificate(served, authority, hostname);
+  // Without this the site itself would stop at its first start.
+  assert(certificateFits(await readFile(join(inputs, "server.key")), served), "host_setup_identities_changed");
+}
+
 /** Run once. A completed set is checked and reported again. A partial set is
  * refused, because replacing one key would break whatever already uses it. */
 export async function createHostIdentities(input: {
@@ -134,10 +164,6 @@ export async function createHostIdentities(input: {
   for (const directory of [input.record, inputs, roles]) await privateDirectory(directory);
   const record = join(input.record, RECORD);
   const { serviceHash } = input;
-  if (serviceHash !== undefined) {
-    assert(typeof serviceHash === "string" && /^(?!0{64}$)[a-f0-9]{64}$/.test(serviceHash));
-    assert(!await present(join(inputs, "swarm-auth.txt")), "private_live_direct_token");
-  }
   const files = [
     ...["channel", "media", "speech", "publisher"].map(name => join(roles, name + ".bin")),
     ...ACCOUNTS.map(name => join(inputs, name + ".hex")),
@@ -145,22 +171,10 @@ export async function createHostIdentities(input: {
   ];
   if (await present(record)) {
     const saved = await readPrivateJSON<HostIdentities>(record);
-    requireHostIdentities(saved, hostname);
-    assert(input.communityKey === undefined || input.communityKey === saved.communityKey, "host_setup_community_key_changed");
-    for (const name of ACCOUNTS)
-      assert(await keyAddress(join(inputs, name + ".hex")) === saved.addresses[name], "host_setup_identities_changed");
-    for (const name of ["channel", "media", "speech", "publisher"]) (await secret(join(roles, name + ".bin"), 32)).fill(0);
-    (await secret(join(inputs, "readback.key"), 64)).fill(0);
-    const token = serviceHash === undefined ? await secret(join(inputs, "swarm-auth.txt"), 64) : undefined;
-    const authority = await readFile(join(inputs, "upstream-ca.crt"));
-    assert((token ? hash(token) : serviceHash) === saved.swarmTokenSha256 && hash(authority) === saved.upstreamCaSha256, "host_setup_identities_changed");
-    token?.fill(0);
-    const served = await readFile(join(inputs, "server.crt"));
-    requireServerCertificate(served, authority, hostname);
-    // Without this the site itself would stop at its first start.
-    assert(certificateFits(await readFile(join(inputs, "server.key")), served), "host_setup_identities_changed");
+    await verifyHostIdentities(saved, input);
     return saved;
   }
+  await verifyWriter(inputs, serviceHash);
   for (const file of files) assert(!(await present(file)), "host_setup_identities_incomplete");
   const communityKey = bytes32(input.communityKey ?? "0x" + randomBytes(32).toString("hex"));
   assert(!/^0x0+$/.test(communityKey), "host_setup_community_key_invalid");

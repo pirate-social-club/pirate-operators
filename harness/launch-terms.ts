@@ -89,7 +89,13 @@ async function recognition(argv: string[]) {
   const { terms, digest } = await acceptedTerms(args);
   const body = await pinnedJSON(args.configuration, args["configuration-sha256"]);
   // The daily number of songs is the service's own setting, not a signed term.
-  exact(body, ["schema", "profile", "binding", "journal", "quotas", "communities", ...(Object.hasOwn(body, "dailySongs") ? ["dailySongs"] : [])]);
+  exact(body, ["schema", "profile", "binding", "journal", "quotas", "communities",
+    ...["dailySongs", "collector"].filter(key => Object.hasOwn(body, key))]);
+  if (Object.hasOwn(body, "collector")) {
+    const slots = object(body.collector);
+    exact(slots, Object.hasOwn(slots, "practice") ? ["original", "practice"] : ["original"]);
+    for (const record of Object.values(slots)) exact(object(record), ["schema", "keyId", "body", "signature"]);
+  }
   insist(body.schema === "pirate.shared-recognition-service/1" && Array.isArray(body.communities) &&
     body.communities.length === 1, "terms_configuration_invalid");
   insist(canonical(quotasFrom(body.quotas)) === canonical(terms.quotas), "terms_quotas_mismatch", 409);

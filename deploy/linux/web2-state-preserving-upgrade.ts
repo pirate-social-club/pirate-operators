@@ -36,7 +36,9 @@ import {
   type Web2NativeOriginal,
   type Web2NativeUpgrade,
 } from "../../packages/community/web2-native-business-binding.ts";
-import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
+import { web2PublishingActivationBody, type Web2PublishingActivation } from "../../packages/community/web2-publishing-activation.ts";
+import { collectorSelector } from "../../packages/recognition/collector-selection.ts";
+import { selectionFor } from "../../packages/release/managed-publishing-admission.ts";
 import {
   web2PrivatePracticeActivationBody,
   type Web2PrivatePracticeActivation,
@@ -173,6 +175,7 @@ import {
   ownWeb2ChainAuthority,
   waitForSafeBlock,
   type Web2ChainAuthority,
+  type Web2EnrollmentEvidence,
   type Web2HostAdmission,
   type Web2InstallPlan,
 } from "./web2-profile-authority.ts";
@@ -182,6 +185,7 @@ import {
   optionalWeb2RestoreRecord,
   retainWeb2Record,
   requireLiveLedger,
+  requireWeb2CollectorGraph,
   validateWeb2SuccessorFeatures,
   web2TargetDigest,
   type Web2RuntimeBindingPolicy,
@@ -1064,6 +1068,112 @@ export async function verifyHostRestoreEvidenceOnHost(options: {
   );
 }
 
+/** Compare independently verified records. The reduced application release
+ * intentionally has no collector field and cannot stand in for the full one. */
+export function requireUpgradeCollectorSelection(
+  policy: Web2RuntimeBindingPolicy,
+  plan: Web2InstallPlan,
+  release: FullRelease,
+  generation: number,
+) {
+  requireWeb2CollectorGraph(policy, release.graph, plan, release);
+  if (policy.ingress?.tls?.kind !== "hns-primary") return;
+  insist(
+    generation === policy.generation &&
+      plan.schema === "pirate.linux-web2-install-plan/1" &&
+      plan.installationId === policy.installationId && plan.draft.origin === policy.origin &&
+      plan.releaseArtifactDigest === release.artifactDigest &&
+      plan.releaseSourceDigest === release.sourceDigest &&
+      release.schema === "pirate.complete-linux-web2-release/1" &&
+      release.root === policy.graph.releaseRoot && release.graph.releaseRoot === release.root,
+    "web2_upgrade_collector_release_changed", 409,
+  );
+}
+
+function upgradeAdmission(plan: Web2InstallPlan, policy: Web2RuntimeBindingPolicy, issuedAt: number): Web2HostAdmission {
+  return {
+    schema: "pirate.linux-web2-host-admission/1",
+    installationId: plan.installationId,
+    directoryInstallationId: plan.draft.enrollment.installationId,
+    communityId: plan.draft.enrollment.communityId,
+    generation: policy.generation,
+    issuedAt,
+    expiresAt: policy.expiresAt,
+    hostFingerprint: plan.hostFingerprint,
+    releaseArtifactDigest: plan.releaseArtifactDigest,
+    targetDigest: plan.targetDigest,
+    draftDigest: canonicalDigest(plan.draft),
+    revokedPlanIds: [],
+  };
+}
+
+interface StagedAdmissionInputs {
+  policy: Web2RuntimeBindingPolicy;
+  plan: Web2InstallPlan;
+  admission: Web2HostAdmission | undefined;
+  now: () => number;
+}
+
+interface UpgradeStopInputs extends StagedAdmissionInputs {
+  phase: Web2UpgradePhase;
+  advance: (phase: "stopping" | "stopped") => Promise<void>;
+  reclaim: () => Promise<void>;
+  stop: () => Promise<void>;
+}
+
+// A new policy can authorize the same target. The native upgrade digest does
+// not cover the separate admission. Require exactly what we would issue now,
+// allowing only the original issuance time within this policy's window.
+function requireStagedAdmission({ policy, plan, admission, now }: StagedAdmissionInputs) {
+  if (policy.ingress.tls.kind !== "hns-primary") return;
+  const at = now();
+  insist(admission && Number.isSafeInteger(at) && Number.isSafeInteger(policy.issuedAt) &&
+    Number.isSafeInteger(admission.issuedAt) && Number.isSafeInteger(admission.expiresAt) &&
+    policy.issuedAt <= admission.issuedAt && admission.issuedAt <= at && at < admission.expiresAt &&
+    Number.isSafeInteger(plan.generation) && plan.generation > 0 && plan.generation === policy.generation &&
+    canonicalDigest(admission) === canonicalDigest(upgradeAdmission(plan, policy, admission.issuedAt)),
+    "web2_upgrade_collector_admission_changed", 409);
+}
+
+export async function stopForStagedUpgrade(input: UpgradeStopInputs) {
+  if (PHASE_ORDER[input.phase] >= PHASE_ORDER.stopped) return;
+  // Preflight may have taken time. Recheck before changing even the journal.
+  requireStagedAdmission(input);
+  if (input.phase === "stopping") await input.reclaim();
+  else await input.advance("stopping");
+  await input.stop();
+  await input.advance("stopped");
+}
+
+function requireCollectorLaunch(
+  policy: Web2RuntimeBindingPolicy,
+  launch: Web2LaunchConfiguration,
+  original: Web2InstallPlan | undefined,
+  upgrade: Web2NativeUpgrade | null | undefined,
+  trust: TrustAnchor,
+  release = verifyRecord(launch.release, trust),
+) {
+  if (policy.ingress?.tls?.kind !== "hns-primary") {
+    requireWeb2CollectorGraph(policy, release.graph, undefined, release);
+    return;
+  }
+  let plan: Web2InstallPlan;
+  if (!original || policy.generation !== original.generation) {
+    insist(upgrade && launch.upgradeDigest === nativeDigest(upgrade) &&
+      canonicalDigest(upgrade.release) === canonicalDigest(launch.applicationRelease),
+      "web2_upgrade_collector_launch_changed", 409);
+    plan = verifyRecord(upgrade.record, trust);
+  } else {
+    insist(!Object.hasOwn(launch, "upgradeDigest"), "web2_upgrade_collector_launch_changed", 409);
+    plan = original;
+  }
+  requireUpgradeCollectorSelection(policy, plan, release, launch.minimumGeneration);
+  insist(canonicalDigest(launch.trust) === canonicalDigest(trust) &&
+    canonicalDigest(verifyRecord(launch.applicationRelease, trust)) ===
+      canonicalDigest(web2ApplicationReleaseBody(release)),
+    "web2_upgrade_collector_launch_changed", 409);
+}
+
 function verifyPriorLaunchConfigurationForRestore(options: {
   launch: Web2LaunchConfiguration;
   priorPolicy: Web2RuntimeBindingPolicy;
@@ -1113,6 +1223,8 @@ function verifyPriorLaunchConfigurationForRestore(options: {
   requireLiveGraph(priorPolicy, verifiedRelease.graph);
   requireDiscussionContinuity(priorPolicy.graph, verifiedRelease.graph);
   if (priorPolicy.generation === 1) {
+    requireUpgradeCollectorSelection(priorPolicy, verifyRecord(originalNative.record, trust),
+      verifiedRelease, launch.minimumGeneration);
     insist(
       !Object.hasOwn(launch, "upgradeDigest") &&
         canonicalDigest(launch.applicationRelease) === canonicalDigest(originalNative.release),
@@ -1462,6 +1574,7 @@ async function validatePolicyContinuity(
   );
   insist(
     successor.origin === prior.origin &&
+      (successor.ingress.tls.kind === "hns-primary") === (prior.ingress.tls.kind === "hns-primary") &&
       successor.hostFingerprint === prior.hostFingerprint &&
       successor.graph.durableScope === prior.graph.durableScope &&
       successor.bindingDirectory === prior.bindingDirectory &&
@@ -2148,6 +2261,7 @@ interface ServiceBootPromotionPlan {
   wizardDirectory?: string;
   media?: Web2ServiceSpeechKeyReference;
   effectiveServiceSpeech?: Web2ServiceSpeechKeyReference;
+  checkCollector?: ReturnType<typeof preservedCollector>;
   promote(lease: OperationLease): Promise<void>;
 }
 
@@ -2230,12 +2344,51 @@ async function runningProductionBootstrapSha256(): Promise<string> {
   return cachedRunningProductionBootstrapSha256;
 }
 
+/** Compare authenticated records only. The serving lease still needs
+ * current admission after a promotion or return. */
+export function preservedCollector(
+  configuration: Web2InstallPlan["draft"]["configuration"],
+  policy: Pick<Web2RuntimeBindingPolicy, "origin" | "installationId" | "publisherCustody"> &
+    { ingress: { tls: Pick<PublicIngress["tls"], "kind"> } },
+  installed: ReturnType<typeof authenticateInstalledWeb2ManagedServiceInputs> | undefined,
+  activation: Pick<InstalledWeb2ManagedServiceInputs, "managedProfileHash" | "managedProfileGeneration"> &
+    { attachment: Pick<Web2PublishingActivation["attachment"], "selection" | "custodyBindingDigest"> } | undefined,
+  expectedLearningRecords?: Parameters<typeof collectorSelector>[0]["expectedLearningRecords"],
+) {
+  const selected = policy.ingress.tls.kind === "hns-primary";
+  if (!installed) {
+    insist(!selected, "web2_upgrade_managed_inputs_unavailable", 409);
+    return;
+  }
+  const { body, r } = installed;
+  const { collector, registration, serviceTrust } = body;
+  const collectorFor = collectorSelector({ selected, collector, registration, trust: serviceTrust, expectedLearningRecords });
+  if (!selected) return;
+  const custody = policy.publisherCustody;
+  insist(collector && custody && activation && body.installationId === policy.installationId &&
+    r.scope.origin === policy.origin && r.custody.keyReference === custody.keyReference &&
+    r.custody.generation === custody.generation && r.scope.publisher === custody.publisher.toLowerCase() &&
+    activation.attachment.custodyBindingDigest === r.custody.custodyBindingDigest &&
+    canonical(activation.attachment.selection) === canonical(selectionFor(r)) &&
+    body.managedProfileHash && activation.managedProfileHash === body.managedProfileHash &&
+    body.managedProfileGeneration && activation.managedProfileGeneration === body.managedProfileGeneration,
+    "collector_attachment_changed", 409);
+  const original = collectorFor(configuration)?.body.configurationSha256;
+  const practice = collector.practice?.body.configurationSha256;
+  const transaction = r.registrationOriginal.transactionHash;
+  return (evidence: Pick<Web2EnrollmentEvidence, "transactionHash" | "configurationRevision" | "configurationSha256">) => {
+    const expected = evidence.configurationRevision === 1 ? original : evidence.configurationRevision === 2 ? practice : undefined;
+    insist(evidence.transactionHash === transaction && expected === "0x" + evidence.configurationSha256,
+      "collector_registration_changed", 409);
+  };
+}
+
 async function collectReservedNonSpeechKeyRefs(input: {
   backendConfig: Record<string, unknown>;
   installationId: string;
   priorPolicyBody: Web2RuntimeBindingPolicy;
   successorPolicyBody: Web2RuntimeBindingPolicy;
-}): Promise<Set<string>> {
+}) {
   const { backendConfig, installationId, priorPolicyBody, successorPolicyBody } = input;
   const reserved = new Set<string>();
   const media = backendConfig.media;
@@ -2280,45 +2433,27 @@ async function collectReservedNonSpeechKeyRefs(input: {
     "web2_upgrade_managed_inputs_invalid",
     409,
   );
-  // Mirror successor startup (web2-production-bootstrap.ts): managedInputsFile
-  // may be ENOENT only when the successor policy carries publisherCustody.
+  // Only ordinary installations may still be waiting for managed delivery.
   const successorHasPolicyCustody = Object.hasOwn(
     successorPolicyBody,
     "publisherCustody",
   );
-  let managedRecordPresent = false;
-  let managedRecord: unknown = undefined;
+  let managedRecord: SignedRecord<InstalledWeb2ManagedServiceInputs>;
   try {
-    managedRecord = await readPrivateJSON<unknown>(
-      managedInputsFile,
-      16 * 1024 ** 2,
-    );
-    managedRecordPresent = true;
+    managedRecord = await readPrivateJSON(managedInputsFile, 16 * 1024 ** 2);
   } catch (error) {
-    if (
-      (error as NodeJS.ErrnoException)?.code === "ENOENT" &&
-      successorHasPolicyCustody
-    ) {
-      managedRecordPresent = false;
-    } else if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      insist(false, "web2_upgrade_managed_inputs_unavailable", 409);
-    } else {
-      throw error;
-    }
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+    insist(successorHasPolicyCustody, "web2_upgrade_managed_inputs_unavailable", 409);
+    return { reserved, verified: undefined, managedInputsFile, managedInputsTrust };
   }
-  if (managedRecordPresent) {
-    const verified = authenticateInstalledWeb2ManagedServiceInputs(
-      managedRecord as SignedRecord<InstalledWeb2ManagedServiceInputs>,
-      managedInputsTrust,
-      installationId,
-    );
-    reserved.add(verified.r.custody.keyReference);
-    reserved.add(verified.r.credential.keyReference);
-  }
-  return reserved;
+  const verified = authenticateInstalledWeb2ManagedServiceInputs(managedRecord, managedInputsTrust, installationId);
+  reserved.add(verified.r.custody.keyReference);
+  reserved.add(verified.r.credential.keyReference);
+  return { reserved, verified, managedInputsFile, managedInputsTrust };
 }
 
 async function validateAndPlanServiceBootPromotion(input: {
+  originalPlan: Web2InstallPlan;
   serviceConfigurationFile: string;
   lease: OperationLease;
   trust: TrustAnchor;
@@ -2482,6 +2617,7 @@ async function validateAndPlanServiceBootPromotion(input: {
   const backendPolicyMatchesSuccessor =
     canonicalDigest(backendPolicyRec) === canonicalDigest(input.successorPolicy);
   if (
+    successorPolicyBody.ingress.tls.kind !== "hns-primary" &&
     input.allowCompletedLegacy17KeyReplay === true &&
     successorIsKnownLegacy17KeyCompatible &&
     localMatchesSuccessor &&
@@ -2559,14 +2695,29 @@ async function validateAndPlanServiceBootPromotion(input: {
   if (!plannedSpeech) {
     insist(false, "web2_upgrade_service_speech_required", 400);
   }
-  const reservedRefs = await collectReservedNonSpeechKeyRefs({
+  const { reserved, verified, managedInputsFile, managedInputsTrust } = await collectReservedNonSpeechKeyRefs({
     backendConfig,
     installationId,
     priorPolicyBody,
     successorPolicyBody,
   });
+  const selected = priorPolicyBody.ingress.tls.kind === "hns-primary";
+  const activationFile = join(dirname(priorPolicyBody.currentAdmissionFile), "web2-publishing-activation.json");
+  const activation = selected && verified ? web2PublishingActivationBody(
+    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(activationFile), trust), input.originalPlan,
+  ) : undefined;
+  const practice = successorPolicyBody.privatePractice ?? successorPolicyBody.privatePracticeTemplate;
+  const checkCollector = preservedCollector(input.originalPlan.draft.configuration, successorPolicyBody, verified, activation,
+    selected && practice ? web2PrivatePracticeRevisionBinding(practice).learningContract : undefined);
+  if (checkCollector) {
+    insist(priorPolicyBody.publisherCustody && canonical(priorPolicyBody.publisherCustody) === canonical(successorPolicyBody.publisherCustody) &&
+      (!input.originalPlan.publishingAttachmentDigest || input.originalPlan.publishingAttachmentDigest === activation?.attachment.digest),
+      "collector_attachment_changed", 409);
+    if (input.originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1")
+      checkCollector(input.originalPlan.enrollment);
+  }
   insist(
-    !reservedRefs.has(plannedSpeech.keyRef),
+    !reserved.has(plannedSpeech.keyRef),
     "web2_upgrade_service_speech_key_ref_reused",
     400,
   );
@@ -2674,8 +2825,15 @@ async function validateAndPlanServiceBootPromotion(input: {
       : {}),
     ...(mediaRef ? { media: mediaRef } : {}),
     effectiveServiceSpeech: structuredClone(plannedSpeech),
+    checkCollector,
     async promote(lease: OperationLease) {
       await lease.assertHeld();
+      if (checkCollector && verified) {
+        const current = await readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(managedInputsFile, 16 * 1024 ** 2);
+        insist(canonical(verifyRecord(current, managedInputsTrust)) === canonical(verified.body) &&
+          canonical(verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(activationFile), trust)) === canonical(activation),
+          "collector_attachment_changed", 409);
+      }
       await privateDirectory(serviceDir);
       await privateDirectory(dirname(runtimeProfileFile));
       await privateDirectory(dirname(backendConfigurationFile));
@@ -3313,11 +3471,13 @@ async function verifyPredecessor(
   trust: TrustAnchor,
   launch: Web2LaunchConfiguration,
 ) {
-  const prior = policy.body;
+  const prior = verifyRecord(policy, trust);
   const verified = await web2NativeUpgrade(nativeCanonical(saved.upgrade), nativeCanonical(original));
-  requireMaintenanceGraph(prior, verifyRecord(launch.release, trust).graph);
-  requireLiveGraph(prior, verifyRecord(launch.release, trust).graph);
+  const release = verifyRecord(launch.release, trust);
+  requireMaintenanceGraph(prior, release.graph);
+  requireLiveGraph(prior, release.graph);
   const plan = verified.upgrade.record.body;
+  requireUpgradeCollectorSelection(prior, plan, release, launch.minimumGeneration);
   const receipt = saved.receipt;
   const target = web2TargetDigest(prior.target, publicIngressFrom(prior.ingress), prior.nativeRuntimeDirectory);
   insist(
@@ -3332,7 +3492,7 @@ async function verifyPredecessor(
       launch.minimumGeneration === prior.generation &&
       launch.upgradeDigest === verified.upgradeDigest &&
       canonicalDigest(launch.applicationRelease) === canonicalDigest(saved.upgrade.release) &&
-      canonicalDigest(web2ApplicationReleaseBody(verifyRecord(launch.release, trust))) ===
+      canonicalDigest(web2ApplicationReleaseBody(release)) ===
         canonicalDigest(saved.upgrade.release.body) &&
       plan.generation === prior.generation && plan.targetDigest === target &&
       plan.releaseArtifactDigest === prior.bootstrapArtifactDigest &&
@@ -3962,10 +4122,10 @@ async function runWeb2StatePreservingUpgrade(
     16 * 1024 ** 2,
   );
   const existingRelease = verifyRecord(existingLaunch.release, captured.trust);
-  requireMaintenanceGraph(existingLaunch.minimumGeneration === successorPolicy.generation
-    ? successorPolicy : priorPolicy, existingRelease.graph);
-  requireLiveGraph(existingLaunch.minimumGeneration === successorPolicy.generation
-    ? successorPolicy : priorPolicy, existingRelease.graph);
+  const successorLaunch = existingLaunch.minimumGeneration === successorPolicy.generation;
+  const launchPolicy = successorLaunch ? successorPolicy : priorPolicy;
+  requireMaintenanceGraph(launchPolicy, existingRelease.graph);
+  requireLiveGraph(launchPolicy, existingRelease.graph);
   // Refuse policy loss, a new grant, an unsupported successor or a recovery
   // before preparing the transition. Success would otherwise clear the restore receipt.
   const planFiles = await readdir(planDirectory);
@@ -4202,7 +4362,7 @@ async function runWeb2StatePreservingUpgrade(
   if (
     bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
     !captured.serviceConfigurationFile &&
-    captured.allowHeadlessWithoutServiceBoot !== true
+    (captured.allowHeadlessWithoutServiceBoot !== true || priorPolicy.ingress.tls.kind === "hns-primary")
   ) {
     insist(false, "web2_upgrade_service_boot_entry_required", 409);
   }
@@ -4223,6 +4383,7 @@ async function runWeb2StatePreservingUpgrade(
     await optionalWeb2Record<CompletedWeb2UpgradeReceipt>(completedPath);
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
+        originalPlan,
         serviceConfigurationFile: captured.serviceConfigurationFile,
         lease,
         trust: captured.trust,
@@ -4337,6 +4498,21 @@ async function runWeb2StatePreservingUpgrade(
   // or fresh remote chain authority so lost replies and cleanup-tail retries
   // recover offline without repeating any signing or container effects.
   let journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
+  // Stage 4 writes the upgrade slot before the launch. During that window
+  // the predecessor archive still identifies the plan for the old launch.
+  const phase = journal?.phase === "rolling_back" ? journal.rollbackFromPhase : journal?.phase;
+  if (priorPolicy.ingress?.tls?.kind === "hns-primary" || successorPolicy.ingress?.tls?.kind === "hns-primary") {
+    const completed = existingCompleted?.generation === successorPolicy.generation;
+    insist(successorLaunch
+      ? completed || (phase && PHASE_ORDER[phase] >= PHASE_ORDER.retired_prior)
+      : !completed && (!phase || PHASE_ORDER[phase] < PHASE_ORDER.committed),
+      "web2_upgrade_collector_launch_changed", 409);
+  }
+  const launchUpgrade = !successorLaunch && phase === "retired_prior" &&
+    priorPolicy.ingress?.tls?.kind === "hns-primary" && priorPolicy.generation !== originalPlan.generation
+    ? (await readPredecessor(planDirectory, journal?.predecessorDigest)).upgrade : committedUpgrade;
+  requireCollectorLaunch(launchPolicy, existingLaunch, successorLaunch ? undefined : originalPlan,
+    launchUpgrade, captured.trust, existingRelease);
   if (existingCompleted && (priorPolicy.generation === originalPlan.generation ||
       currentOperationReceipt(captured, journal, existingCompleted))) {
     if (
@@ -4361,6 +4537,8 @@ async function runWeb2StatePreservingUpgrade(
         409,
       );
       await verifyCompletedPredecessor(planDirectory, existingCompleted, committedUpgrade, originalNative);
+      const enrollment = verifiedCommitted.upgrade.record.body.enrollment;
+      if (enrollment.schema === "pirate.linux-web2-enrollment-evidence/1") serviceBootPromotion?.checkCollector?.(enrollment);
       if (journal) {
         const {
           phase: _p,
@@ -4568,6 +4746,7 @@ async function runWeb2StatePreservingUpgrade(
       409,
     );
     const freshEvidence = freshInstallEnrollment;
+    serviceBootPromotion?.checkCollector?.(freshEvidence);
     if (activePrivatePractice) {
       insist(
         freshEvidence.configurationRevision ===
@@ -4647,6 +4826,10 @@ async function runWeb2StatePreservingUpgrade(
   let previousPlanDigest: string;
   let previousUpgradeDigest: string | undefined;
   if (priorPolicy.generation === originalPlan.generation) {
+    if (priorPolicy.ingress?.tls?.kind === "hns-primary" && phase && PHASE_ORDER[phase] >= PHASE_ORDER.staged) {
+      const priorLaunch = await readPrivateJSON<Web2LaunchConfiguration>(priorLaunchBackupPath, 16 * 1024 ** 2);
+      requireCollectorLaunch(priorPolicy, priorLaunch, originalPlan, undefined, captured.trust);
+    }
     previousPlanDigest = nativeDigest(originalPlan);
   } else {
     insist(committedUpgrade && existingCompleted, "web2_upgrade_prior_record_missing", 409);
@@ -4663,7 +4846,6 @@ async function runWeb2StatePreservingUpgrade(
           successorPolicyDigest: successorDigest,
           ...(wizardDirectory ? { wizardDirectory } : {}),
         };
-    const phase = journal?.phase === "rolling_back" ? journal.rollbackFromPhase : journal?.phase;
     const priorLaunch = phase && PHASE_ORDER[phase] >= PHASE_ORDER.staged
       ? await readPrivateJSON<Web2LaunchConfiguration>(priorLaunchBackupPath, 16 * 1024 ** 2)
       : existingLaunch;
@@ -5062,20 +5244,8 @@ async function runWeb2StatePreservingUpgrade(
       graph,
       requiredRoles: graph.requiredRoles,
     };
-    const admissionBody: Web2HostAdmission = {
-      schema: "pirate.linux-web2-host-admission/1",
-      installationId: lease.installationId,
-      directoryInstallationId: originalPlan.draft.enrollment.installationId,
-      communityId: originalPlan.draft.enrollment.communityId,
-      generation: successorPolicy.generation,
-      issuedAt: now(),
-      expiresAt: successorPolicy.expiresAt,
-      hostFingerprint: successorPolicy.hostFingerprint,
-      releaseArtifactDigest: bootstrap.artifactDigest,
-      targetDigest,
-      draftDigest: canonicalDigest(originalPlan.draft),
-      revokedPlanIds: [],
-    };
+    requireUpgradeCollectorSelection(successorPolicy, successorPlanBody, releaseBody, successorPolicy.generation);
+    const admissionBody = upgradeAdmission(successorPlanBody, successorPolicy, now());
     // Sign sequentially so the managed key agent's full-release and
     // application-release 28k+ file verifications do not contend on disk I/O.
     const signedRelease = await signRelease(structuredClone(releaseBody));
@@ -5173,6 +5343,17 @@ async function runWeb2StatePreservingUpgrade(
       409,
     );
     const verifiedRelease = await verifyInstalledRelease(staged.release, captured.trust);
+    const stagedPlan = verifiedStaged.upgrade.record.body;
+    requireUpgradeCollectorSelection(successorPolicy, stagedPlan, verifiedRelease, successorPolicy.generation);
+    if (successorPolicy.ingress.tls.kind === "hns-primary") {
+      insist(canonicalDigest(staged.plan) === canonicalDigest(verifiedStaged.upgrade.record) &&
+        canonicalDigest(stagedPlan.draft) === canonicalDigest(originalPlan.draft) &&
+        canonicalDigest(staged.applicationRelease) === canonicalDigest(verifiedStaged.upgrade.release) &&
+        canonicalDigest(verifiedStaged.original.trust) === canonicalDigest(captured.trust) &&
+        canonicalDigest(verifiedStaged.original.record) === canonicalDigest(signedOriginalPlan) &&
+        canonicalDigest(web2ApplicationReleaseBody(verifiedRelease)) === canonicalDigest(staged.applicationRelease.body),
+        "web2_upgrade_collector_staged_changed", 409);
+    }
     requireDiscussionContinuity(successorPolicy.graph, verifiedRelease.graph);
     if (requested) insist(verifiedRelease.artifactDigest === bootstrap.artifactDigest &&
       verifiedRelease.sourceDigest === bootstrap.sourceDigest &&
@@ -5186,9 +5367,18 @@ async function runWeb2StatePreservingUpgrade(
     requireLiveGraph(successorPolicy, verifiedRelease.graph);
   }
 
+  let stagedInputs: StagedAdmissionInputs | undefined;
   let upgradeDigest: string;
   if (PHASE_ORDER[journal.phase] < PHASE_ORDER.committed) {
     assert(staged, "web2_upgrade_staged_artifacts_missing");
+    stagedInputs = {
+      policy: successorPolicy,
+      plan: staged.upgrade.record.body,
+      admission: successorPolicy.ingress.tls.kind === "hns-primary"
+        ? verifyRecord(staged.admission, captured.trust) : undefined,
+      now,
+    };
+    requireStagedAdmission(stagedInputs);
     upgradeDigest = nativeDigest(staged.upgrade);
   } else {
     // Recovery in committed/creating/created/starting/completed: verify committed
@@ -5264,27 +5454,25 @@ async function runWeb2StatePreservingUpgrade(
   // --- Stage 2: Whole-writer stop barrier (maintenance guard + 2 consecutive clean scans) ---
   if (PHASE_ORDER[journal.phase] < PHASE_ORDER.stopped) {
     await checkLive();
-    const resumingStop = journal.phase === "stopping";
-    if (!resumingStop) await advance("stopping", upgradeDigest);
-    else
-      await reclaimMaintenanceGuardForRetry(
-        priorPolicy.target.maintenanceDirectory,
-        lease,
-      );
-    const priorController = await createLocalController(
-      priorTarget,
-      lease,
-    );
-    try {
-      await priorController.stop(
-        signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
-        checkLive,
-        { acceptKilled: true },
-      );
-    } finally {
-      await priorController.dispose();
-    }
-    await advance("stopped", upgradeDigest);
+    assert(stagedInputs, "web2_upgrade_staged_artifacts_missing");
+    await stopForStagedUpgrade({
+      ...stagedInputs,
+      phase: journal.phase,
+      advance: (phase) => advance(phase, upgradeDigest),
+      reclaim: () => reclaimMaintenanceGuardForRetry(priorPolicy.target.maintenanceDirectory, lease),
+      stop: async () => {
+        const priorController = await createLocalController(priorTarget, lease);
+        try {
+          await priorController.stop(
+            signal ?? AbortSignal.timeout(CONTAINER_STOP_BUDGET_MS * 2),
+            checkLive,
+            { acceptKilled: true },
+          );
+        } finally {
+          await priorController.dispose();
+        }
+      },
+    });
   }
 
   // --- Stage 2.5: quiesced SQLite backup inside the writer stop barrier,
@@ -6092,13 +6280,24 @@ async function runStoppedWeb2Rollback(
     "web2_upgrade_rollback_past_start_boundary", 409);
   let saved: UpgradePredecessor | undefined;
   let recovery: Awaited<ReturnType<typeof predecessorRecovery>>;
-  if (priorPolicy.generation !== original.generation) {
+  // Check the exact launch we will restore before the first rollback effect.
+  const priorLaunchBackup = await optionalWeb2Record<Web2LaunchConfiguration>(priorLaunchBackupPath);
+  const priorLaunch = priorLaunchBackup ?? await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2);
+  if (!pastRetirement && priorLaunchBackup) {
+    const current = await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2);
+    if (priorPolicy.ingress?.tls?.kind === "hns-primary") {
+      insist(canonicalDigest(current) === canonicalDigest(priorLaunchBackup), "web2_upgrade_collector_launch_changed", 409);
+    } else {
+      requireCollectorLaunch(priorPolicy, current, original, undefined, inputs.trust);
+    }
+  }
+  if (priorPolicy.generation === original.generation) {
+    requireCollectorLaunch(priorPolicy, priorLaunch, original, undefined, inputs.trust);
+  } else {
     saved = await readPredecessor(planDirectory, journal.predecessorDigest);
     const native = await readPrivateJSON<Web2NativeOriginal>(
       join(planDirectory, "web2-original-native.json"),
     );
-    const priorLaunch = (await optionalWeb2Record<Web2LaunchConfiguration>(priorLaunchBackupPath))
-      ?? await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2);
     await verifyPredecessor(
       saved, native, inputs.priorPolicy, journal.successorPolicyDigest,
       journal.previousReleaseSha256, inputs.trust, priorLaunch,
@@ -6300,8 +6499,6 @@ async function runStoppedWeb2Rollback(
         priorAdmissionBackup,
       );
     }
-    const priorLaunchBackup =
-      await optionalWeb2Record<Web2LaunchConfiguration>(priorLaunchBackupPath);
     if (priorLaunchBackup) {
       verifyRecord(priorLaunchBackup.release, inputs.trust);
       insist(
@@ -6613,7 +6810,7 @@ async function recoverCompletedWeb2Upgrade(
   if (
     bootstrap.schema === "pirate.linux-web2-bootstrap-release/1" &&
     !captured.serviceConfigurationFile &&
-    captured.allowHeadlessWithoutServiceBoot !== true
+    (captured.allowHeadlessWithoutServiceBoot !== true || priorPolicy.ingress.tls.kind === "hns-primary")
   ) {
     insist(false, "web2_upgrade_service_boot_entry_required", 409);
   }
@@ -6632,6 +6829,7 @@ async function recoverCompletedWeb2Upgrade(
       : undefined;
   const serviceBootPromotion = captured.serviceConfigurationFile
     ? await validateAndPlanServiceBootPromotion({
+        originalPlan,
         serviceConfigurationFile: captured.serviceConfigurationFile,
         lease,
         trust: captured.trust,
@@ -6703,6 +6901,7 @@ async function recoverCompletedWeb2Upgrade(
     nativeCanonical(committedUpgrade),
     nativeCanonical(originalNative),
   );
+  requireCollectorLaunch(successorPolicy, existingLaunch, undefined, verifiedCommitted.upgrade, captured.trust, running);
   insist(
     verifiedCommitted.upgradeDigest === existingCompleted.upgradeDigest,
     "web2_upgrade_completed_digest_mismatch",
@@ -6710,6 +6909,8 @@ async function recoverCompletedWeb2Upgrade(
   );
 
   await verifyCompletedPredecessor(planDirectory, existingCompleted, committedUpgrade, originalNative);
+  const enrollment = verifiedCommitted.upgrade.record.body.enrollment;
+  if (enrollment.schema === "pirate.linux-web2-enrollment-evidence/1") serviceBootPromotion?.checkCollector?.(enrollment);
   const journal = await optionalWeb2Record<Web2UpgradeJournal>(journalPath);
   if (priorPolicy.generation !== originalPlan.generation)
     currentOperationReceipt(captured, journal, existingCompleted);
@@ -7777,7 +7978,13 @@ async function runWeb2BackupRestore(
         409,
       );
     }
+    const ctrl = m.preservedControlFiles.find((entry) => entry.key === "web2Launch");
+    insist(ctrl?.originalPath === launchPath, "web2_restore_backup_binding_mismatch", 409);
+    const launch = await readPrivateJSON<Web2LaunchConfiguration>(
+      join(archive.backupDir, ctrl.backupRelPath), 16 * 1024 ** 2,
+    );
     if (!saved) {
+      requireCollectorLaunch(priorPolicy, launch, originalPlan, undefined, inputs.trust);
       const requireGen1UpgradeBinding =
         activeDiscussion || inputs.successorNeverOpened === true || restore?.successorNeverOpened === true;
       if (requireGen1UpgradeBinding) {
@@ -7811,13 +8018,8 @@ async function runWeb2BackupRestore(
       (!upgradeJournal || m.upgradeDigest === upgradeJournal.upgradeDigest) &&
       (!upgradeCompleted || m.upgradeDigest === upgradeCompleted.upgradeDigest),
       "web2_restore_backup_binding_mismatch", 409);
-    const ctrl = m.preservedControlFiles.find((entry) => entry.key === "web2Launch");
-    insist(originalNative && ctrl?.originalPath === launchPath &&
-      canonicalDigest(originalPlan) === saved.receipt.originalPlanDigest,
+    insist(originalNative && canonicalDigest(originalPlan) === saved.receipt.originalPlanDigest,
       "web2_restore_backup_binding_mismatch", 409);
-    const launch = await readPrivateJSON<Web2LaunchConfiguration>(
-      join(archive.backupDir, ctrl.backupRelPath), 16 * 1024 ** 2,
-    );
     await verifyPredecessor(
       saved, originalNative, inputs.priorPolicy, m.successorPolicyDigest,
       m.previousReleaseSha256, inputs.trust, launch,
@@ -7838,9 +8040,9 @@ async function runWeb2BackupRestore(
       "web2_restore_successor_was_opened",
       409,
     );
-    const replayedLaunchDigest = canonicalDigest(
-      await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2),
-    );
+    const replayedLaunch = await readPrivateJSON<Web2LaunchConfiguration>(launchPath, 16 * 1024 ** 2);
+    requireCollectorLaunch(priorPolicy, replayedLaunch, originalPlan, saved?.upgrade, inputs.trust);
+    const replayedLaunchDigest = canonicalDigest(replayedLaunch);
     const strictUnopenedReplay =
       activeDiscussion ||
       inputs.successorNeverOpened === true ||
@@ -8849,6 +9051,10 @@ async function runWeb2BackupRestore(
     await advanceRestore("starting_predecessor");
   }
 
+  requireCollectorLaunch(priorPolicy, await readPrivateJSON<Web2LaunchConfiguration>(
+    launchPath, 16 * 1024 ** 2,
+  ), originalPlan, saved?.upgrade, inputs.trust);
+
   // Phase 6: revalidate writer exclusion, queue safety, and restored control
   // files, then release maintenance guard and recreate/start the predecessor container.
   if (RESTORE_PHASE_ORDER[restoreJournal.phase] < RESTORE_PHASE_ORDER.verifying_predecessor) {
@@ -9394,6 +9600,8 @@ async function runPreSwapWeb2RestoreAbort(
     409,
   );
 
+  const currentUpgrade = priorPolicy.generation !== originalPlan.generation || successorPolicy.ingress?.tls?.kind === "hns-primary"
+    ? await readPrivateJSON<Web2NativeUpgrade>(join(planDirectory, "web2-upgrade.json")) : undefined;
   if (priorPolicy.generation !== originalPlan.generation) {
     const { predecessorDigest, upgradeDigest } = restoreJournal;
     insist(predecessorDigest && restoreJournal.targetGeneration === manifest.targetGeneration &&
@@ -9401,7 +9609,8 @@ async function runPreSwapWeb2RestoreAbort(
       "web2_restore_journal_conflict", 409);
     verifyHopArchive(manifest, predecessorDigest, upgradeDigest);
     const saved = await readPredecessor(planDirectory, predecessorDigest);
-    const slot = await readPrivateJSON<Web2NativeUpgrade>(join(planDirectory, "web2-upgrade.json"));
+    const slot = currentUpgrade;
+    insist(slot, "web2_restore_backup_binding_mismatch", 409);
     const current = await web2NativeUpgrade(nativeCanonical(slot), nativeCanonical(originalNative));
     insist(current.upgradeDigest === upgradeDigest &&
       current.originalDigest === originalDigest &&
@@ -9434,7 +9643,8 @@ async function runPreSwapWeb2RestoreAbort(
     launchPath,
     16 * 1024 ** 2,
   );
-  verifyRecord(currentLaunch.release, inputs.trust);
+  const currentRelease = verifyRecord(currentLaunch.release, inputs.trust);
+  requireCollectorLaunch(successorPolicy, currentLaunch, undefined, currentUpgrade, inputs.trust, currentRelease);
   const currentAdmission = verifyRecord(
     await readPrivateJSON<SignedRecord<Web2HostAdmission>>(
       successorPolicy.currentAdmissionFile,

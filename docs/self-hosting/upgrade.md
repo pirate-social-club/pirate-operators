@@ -12,6 +12,8 @@ During the switch the site is usually away for 1–2 minutes (up to 10 minutes m
 
 Before the new version opens, a failed check automatically returns the old version with all its data. Once the new version opens, there is no way back in place on a site with paid Live or comments and votes—only forward to a repaired release, keeping all data. Returning on a fresh server from an older encrypted copy pulled before the upgrade can lose what was created since that copy, and the old server must be destroyed first; read [What is lost](community-return.md#what-is-lost) before you decide.
 
+If the main address of the site is a Handshake name, no new songs are posted after a finished upgrade with this version. Read [what happens to new songs](#new-songs-on-a-handshake-main-address) before you begin.
+
 Right before each upgrade, [pull a copy](community-copy.md#every-day-pull-a-copy) of the community to your own computer, and keep the release that belongs to it outside the server until a copy of the upgraded site has been pulled and opened ([what to keep outside the server](../BARE-SERVER-GUIDE.md#what-to-keep-outside-the-server)). While an upgrade is open, no copy can be made.
 
 If the main address of the site is a Handshake name, do not update its storage writer: the site keeps the writer that it was set up with, see [Private Live](../../deploy/linux/README-private-live.md#upgrade-of-a-prepared-primary).
@@ -163,6 +165,20 @@ The command does not stop the site while a live runs or is being prepared, becau
 After the approval the command stops the site, backs up its database, starts the new version and checks it. The site opens only after that check, so going back loses nothing that a visitor did. Do not upgrade while a drawing is open, because Karaoke takes being sung when the site stops are lost.
 
 The restart ends the owner's session in the Wizard. `sudo community-open` gives a new link whenever the owner needs that page, see [the guide](../BARE-SERVER-GUIDE.md#open-the-setup-page-again). The upgrade installs that command.
+
+### New songs on a Handshake main address
+
+This applies only if the main address of the site is a Handshake name, not if such a name only leads to an ordinary domain.
+
+| How the upgrade ended | New songs with this version |
+| --- | --- |
+| It was refused before the site stopped | They go on as before |
+| It is finished | They stay off until you install a version that supports posting after an upgrade |
+| It failed before the new version opened, and the old one is back | They are posted again |
+
+The table is for a site that has not finished an upgrade before. Once one is finished, new songs stay off, however a later upgrade with this version ends.
+
+Members can read, play, comment and vote as before in all three cases.
 
 ## What is deleted afterwards
 

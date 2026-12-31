@@ -90,9 +90,11 @@ export async function memberDiscussion(
     if (!reply) await expect(input).toBeEditable();
     release();
     await expect(page.locator("body")).toHaveAttribute("data-resumed", "yes");
+    // Giving up a scan reads the thread once by itself, before anybody asks.
+    if (cancel) await expect.poll(() => steps).toEqual(["open", "read"]);
     await button("Refresh comments").tap();
     await expect(retry).toBeEnabled();
-    expect(steps).toEqual(["open", ...(!vote && !cancel ? ["read"] : []), ...(reply ? ["write"] : []), "read"]);
+    expect(steps).toEqual(["open", ...(!vote ? ["read"] : []), ...(reply ? ["write"] : []), "read"]);
     if (cancel) return;
     await retry.tap();
     if (vote) await expect(up).toHaveAttribute("aria-pressed", "true");

@@ -21,7 +21,8 @@ import {
 } from "../services/shared-recognition-configuration.ts";
 import { privateDirectory } from "../deploy/linux/backend-state.ts";
 import { readPrivateJSON, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
-import { managedFreshStackIdentity } from "./managed-package.ts";
+import { checkRecognitionPolicy, managedFreshStackIdentity, reviewedWorkerKind, type RecognitionPolicy } from "./managed-package.ts";
+import { collectorEntry } from "./managed-worker-prebundle.ts";
 import { isVerifiedUpdate, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 import {
   provisionManagedWeb2Journals as provision,
@@ -56,6 +57,7 @@ export interface ManagedWeb2PackageProfile {
   };
   publishing: ManagedPublishingConfiguration;
   recognition: SignedRecord<SharedRecognitionConfiguration>;
+  recognitionPolicy?: RecognitionPolicy;
   trust: TrustAnchor;
   admissionMigrationName: string;
   admissionWindowRotationMigrationName: string;
@@ -115,6 +117,14 @@ export interface ManagedWeb2DeploymentReadback {
     readonly bindings: readonly string[];
   };
   readonly recognitionWorker: {
+    /** Verified deployment evidence, retained with the original receipt across updates. */
+    readonly mailbox?: {
+      readonly scriptName: string;
+      readonly className: string;
+      readonly storage: string;
+      readonly namespaceId: string;
+      readonly migrationTag: string;
+    };
     readonly name: string;
     readonly versionId: string;
     readonly bundleSha256: Hex;
@@ -261,6 +271,9 @@ export async function loadManagedWeb2Package(
   if (expectedProfileHash) insist(profileHash === expectedProfileHash, "managed_web2_package_changed", 409);
   const publishing = managedPublishingConfiguration(parsed.publishing, parsed.trust);
   const recognition = trustedRecognitionConfiguration(parsed.recognition, parsed.trust);
+  if (parsed.recognitionPolicy !== undefined)
+    insist(expectedProfileHash === profileHash, "managed_collector_profile_pin_required", 409);
+  checkRecognitionPolicy(parsed.recognitionPolicy, publishing, recognition, parsed.trust);
   const pubBundle = await readRegularFileBounded(join(packageDir, "worker/worker.mjs"), MAX_BUNDLE_BYTES);
   const recBundle = await readRegularFileBounded(join(packageDir, "worker/recognition.mjs"), MAX_BUNDLE_BYTES);
   insist(
@@ -268,6 +281,15 @@ export async function loadManagedWeb2Package(
     "managed_web2_bundle_digest_mismatch",
     409,
   );
+  if (parsed.recognitionPolicy) {
+    reviewedWorkerKind(collectorEntry);
+    const configuration = { MANAGED_PUBLISHING_CONFIGURATION_JSON: canonical(publishing),
+      RECOGNITION_CONFIGURATION_JSON: canonical(parsed.recognition) };
+    insist(hashJson(configuration) === parsed.configurationDelivery.recognition, "managed_collector_delivery_changed", 409);
+    const program = await readRegularFileBounded(join(packageDir, "alchemy.run.ts"), MAX_JSON_BYTES);
+    insist(hashText(program) === parsed.sourceHashes["apps/managed-moderation/alchemy.run.ts"],
+      "install_stack_source_changed", 409);
+  }
   const migrations: Array<[string, string]> = [
     [join(packageDir, "migrations", parsed.admissionMigrationName), "packages/release/schema/managed-publishing-admission.sql"],
     [join(packageDir, "migrations", parsed.admissionWindowRotationMigrationName), "packages/release/schema/managed-publishing-admission-window-rotation.sql"],
@@ -346,6 +368,17 @@ export function verifyManagedWeb2DeploymentReadback(
     "managed_web2_deployment_readback_mismatch",
     409,
   );
+  const mailbox = "RECOGNITION_MAILBOX";
+  insist(!pubBindings.includes(mailbox) && pubW.mailbox === undefined &&
+    recBindings.filter(name => name === mailbox).length === Number(profile.recognitionPolicy !== undefined),
+    "managed_mailbox_binding_changed", 409);
+  if (profile.recognitionPolicy) {
+    const proof = rawReadback.recognitionWorker.mailbox;
+    insist(proof && proof.scriptName === recW.name && proof.className === "Mailbox" && proof.storage === "sqlite" &&
+      typeof proof.namespaceId === "string" && proof.namespaceId.trim().length > 0 &&
+      typeof proof.migrationTag === "string" && proof.migrationTag.trim().length > 0,
+      "managed_mailbox_readback_required", 409);
+  } else insist(recW.mailbox === undefined, "managed_mailbox_binding_changed", 409);
   if (rb.queues !== undefined) {
     const q = object(rb.queues);
     insist(

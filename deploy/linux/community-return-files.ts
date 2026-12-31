@@ -5,7 +5,7 @@ import { isIPv4 } from "node:net";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
-import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
+import { hash, privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { REPORT } from "./community-copy-format.ts";
 import { saveReturnedPins, PIN_JOURNAL } from "./community-copy-video.ts";
@@ -278,9 +278,10 @@ export async function copiedRelease(opened: string) {
   return (await copiedReleaseNote(opened)).commit;
 }
 
-async function files(root: string, folder = root): Promise<string[]> {
+async function files(root: string, folder = root, top?: ReadonlySet<string>): Promise<string[]> {
   const found: string[] = [];
   for (const entry of await readdir(folder, { withFileTypes: true })) {
+    if (top && !top.has(entry.name)) continue;
     const path = join(folder, entry.name);
     if (entry.isDirectory()) found.push(...await files(root, path));
     else {
@@ -290,6 +291,63 @@ async function files(root: string, folder = root): Promise<string[]> {
   }
   return found.sort();
 }
+// Use bounded reads even for a database or media object. Reject linked files
+// before opening them: verification has no unfinished writes to recover.
+async function fileHash(path: string) {
+  assert((await lstat(path)).nlink === 1, "community_return_file_invalid");
+  const file = await privateFile(path, Infinity);
+  try {
+    const before = await file.stat({ bigint: true }), digest = createHash("sha256");
+    for await (const chunk of file.createReadStream({ autoClose: false })) {
+      assert(Buffer.isBuffer(chunk), "community_return_file_invalid");
+      digest.update(chunk);
+      chunk.fill(0);
+    }
+    const after = await file.stat({ bigint: true });
+    assert(before.ctimeNs === after.ctimeNs && before.size === after.size, "community_return_file_invalid");
+    return digest.digest("hex");
+  } finally { await file.close(); }
+}
+
+// Compare the opened copy in its expected layout with the actual files, even
+// when resuming from a receipt. Only the pin inventory is rebuilt in place.
+// Catalog delivery always has an approved packet, so its request comes back.
+export async function returnMaterial(roots: Record<CopyRoot, string>, opened: boolean) {
+  const rows: string[] = [];
+  for (const root of ["state", "keys", "setup"] as const) {
+    const dir = roots[root];
+    const paths = opened ? await files(dir) : root === "setup" ? [IDENTITIES] : await files(dir, dir,
+      root === "state" ? new Set(["data", "inputs", "phone", "service", "wizard", "returned"]) : undefined);
+    for (const path of paths) {
+      if (root === "state" && path === PIN_JOURNAL) continue;
+      const active = comesBack(root, path);
+      if (!opened && !active && !(root === "state" && /^returned\/(state|keys|setup)\//.test(path))) continue;
+      const target = opened && !active ? `state/returned/${root}/${path}` : `${root}/${path}`;
+      const file = join(dir, path);
+      let digest: string;
+      if (root === "setup" && path === IDENTITIES) {
+        // The credential is new. Its actual hash is verified against the
+        // placed identities and the receipt separately.
+        const saved = JSON.parse(await readFile(file, "utf8")) as HostIdentities;
+        digest = hash(JSON.stringify({ ...saved, swarmTokenSha256: null }));
+      } else if (opened && root === "state" && Object.hasOwn(CHANGED, path)) {
+        digest = hash(JSON.stringify(CHANGED[path]!(await readFile(file, "utf8"))));
+      } else digest = await fileHash(file);
+      rows.push(JSON.stringify([target, digest]));
+    }
+  }
+  return hash(rows.sort().join("\n"));
+}
+
+export async function returnedPinsHash(state: string) {
+  const tokens = await fileHash(join(state, "wizard/community-media-vault", RETURNED_TOKENS))
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  return hash(JSON.stringify([await fileHash(join(state, PIN_JOURNAL)), tokens]));
+}
+
 async function write(target: string, from: { file: string } | { text: string }) {
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   const part = target + ".returning";
@@ -336,6 +394,7 @@ export async function placeCommunityReturn(input: {
   opened: string; copySha256: string; state: string; keys: string; setup: string;
   /** With private Live, the right that was reserved at the new writer. */
   writer?: { serviceHash: string };
+  materialSha256?: string;
 }) {
   const { opened, copySha256 } = input, maintenance = join(input.state, "maintenance");
   assert(/^[a-f0-9]{64}$/.test(copySha256), "community_return_copy_invalid");
@@ -415,7 +474,9 @@ export async function placeCommunityReturn(input: {
   await write(join(input.setup, IDENTITIES), { text: JSON.stringify({ ...identities, swarmTokenSha256 }) + "\n" });
   await syncNames(input.setup, [join(input.setup, IDENTITIES)]);
   const copiedAt = await copyTime(opened);
-  const result = { copySha256, ...(copiedAt && { copiedAt }), ...warning, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
+  const result = { copySha256,
+    ...(input.materialSha256 && { materialSha256: input.materialSha256, pinsSha256: await returnedPinsHash(input.state) }),
+    ...(copiedAt && { copiedAt }), ...warning, placed: count + 1, kept, identitiesSha256: hash(await readFile(join(input.setup, IDENTITIES))) };
   await write(placed, { text: JSON.stringify(result) });
   await syncNames(input.state, [placed]);
   return result;

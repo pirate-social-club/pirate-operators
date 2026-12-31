@@ -21,22 +21,24 @@ const PRACTICE = ["COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON", "STUDY_PRIVATE_V5_P
  * 2. Approval 4 drops a phone origin, or changes more than the revision and the learning contract.
  * 3. Two features claim one binding, service, folder or key, so the site does not start after approval 4.
  * 4. Comments start before the prize profile is there, or never.
+ * 5. The primary loses its prepared enrollment or selects a different practice contract.
  */
 export async function everyStart(policy: Web2RuntimeBindingPolicy, base: object, config: Web2CommunityConfig,
-  directoryProfile: Web2CommunityDeploymentProfile["directoryProfile"]) {
+  enrollment: LinuxWeb2Draft["enrollment"]) {
   const template = policy.privatePracticeTemplate;
   assert(template?.learning?.study && template.learning.karaoke && template.dance && template.rewards &&
     policy.telegram?.enabled && policy.live?.enabled);
   const deployment = { ...base as Web2CommunityDeploymentProfile, schema: "pirate.community-deployment/2" as const,
-    name: config.app.label, origin: policy.origin, planId: "a".repeat(64), directoryProfile };
-  const draft = { schema: "pirate.linux-web2-draft/1", name: config.app.label, origin: policy.origin,
-    deployment, configuration: config } as unknown as LinuxWeb2Draft;
+    name: config.app.label, origin: policy.origin, planId: "a".repeat(64), directoryProfile: enrollment.profile };
+  const draft: LinuxWeb2Draft = { schema: "pirate.linux-web2-draft/1", name: config.app.label, origin: policy.origin,
+    deployment, enrollment, configuration: config };
 
   const installed = applyWeb2PolicyFeatures({ ...structuredClone(policy.graph),
     directoryRuntimeBinding: JSON.stringify(deployment),
     applicationBindings: [...policy.graph.applicationBindings, { name: "COMMUNITY_NAME", text: draft.name },
       { name: "PLAN_ID", text: deployment.planId }] }, policy, draft);
   requireLiveGraph(policy, installed);
+  assert.equal(installed.recognitionCollector?.expectedLearningRecords, template.learning.contract.toLowerCase());
   const named = (graph: typeof installed, name: string) => graph.applicationBindings.filter(b => b.name === name);
   assert(PRACTICE.every(name => named(installed, name).length === 0));
   const request = discussionRequest(installed);

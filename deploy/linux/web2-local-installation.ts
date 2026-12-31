@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
-import { recordedLifetime } from "./container-lifetime.ts";
+import { recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { finishCommunityReturn, hasCommunityReturn, recheckCommunityReturn } from "./community-return-finish.ts";
 import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -103,9 +103,13 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
-import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
+import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent, startTicks } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
+import { primaryAdmission, primaryAdmissionBytes } from "./primary-admission.ts";
+import {
+  CollectorClosed, collectorInstallationBytes, readCollectorInstallation, type CollectorApplication, type CollectorInstallationReading,
+} from "./web2-collector-installation.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
   assertNoInProgressWeb2Upgrade,
@@ -262,6 +266,17 @@ export interface Web2InstallationHostInputs {
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 export interface Web2InstalledService extends LinuxWeb2Installation {
+  /** Reads only, for the collector's source. Refused while members are shut out. */
+  collector: {
+    /** The lease and the open gate. Nothing about these is ever reused. */
+    live(): Promise<void>;
+    /** Every file behind `read`, in one turn. Throws if one is missing. */
+    bytes(): Buffer[];
+    read(): Promise<CollectorInstallationReading>;
+    inspect(signal: AbortSignal): Promise<CollectorApplication>;
+    /** Whether exactly this start of the application's container is over. */
+    ended(application: ContainerInstance, signal: AbortSignal): Promise<boolean>;
+  };
   checkRegisteredApproval?(
     selection: LinuxWeb2PlanSelection,
     commitment: Parameters<
@@ -316,6 +331,8 @@ export async function createWeb2Installation(
   input: Web2InstallationHostInputs,
   signal?: AbortSignal,
   verificationScope?: InstalledArtifactVerificationScope,
+  /** Ends what the collector was admitted on. Called without waiting. */
+  revoke?: (reason: string) => void,
 ): Promise<Web2InstalledService> {
   const { lease, signProfile, now, checkVacancy } = input;
   const selected = structuredClone({
@@ -797,6 +814,7 @@ export async function createWeb2Installation(
   const appWatch = createWeb2AppWatch({
     busy: () => busy || closed || signal?.aborted === true,
     ingressMissing: () => !edge || edge.exited(),
+    ended: () => revoke?.("application_ended"),
     repair: () => exclusive(repairStoppedApp, true),
     answers: () => new Promise<boolean>((resolve) => {
       const { hostname, port } = new URL(ingress.upstream);
@@ -1404,7 +1422,8 @@ export async function createWeb2Installation(
       };
       const proof = primary ? await currentProof() : undefined;
       if (edge && proof) await edge.recheckPrimary(communityId, proof);
-      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined);
+      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof, primary ? currentProof : undefined,
+        () => revoke?.("member_gate_closed"));
     } catch (error) {
       if (error instanceof IngressStartupFailure) ingressFailure = error;
       throw error;
@@ -1513,7 +1532,70 @@ export async function createWeb2Installation(
     }
     await lease.record("community-return-finished", finished);
   }
+  // Each inspection leaves files behind. Only the latest rounds are kept.
+  const collectorRounds = createAppRounds(lease);
+  function requireMembers() {
+    if (!primary) throw new CollectorClosed("primary_name_required");
+    if (ingressFailure || !edge?.membersOpen()) throw new CollectorClosed("member_gate_closed");
+  }
+  let compared: string | undefined;
+  /** The launch file is only a copy of what this service itself has verified. */
+  function requireOwnRelease({ bytes, launch }: CollectorInstallationReading) {
+    if (compared === bytes) return;
+    if (canonicalDigest([launch.release, launch.applicationRelease]) !== canonicalDigest([selected.release, selected.applicationRelease]))
+      throw new CollectorClosed("launch_release_changed");
+    compared = bytes;
+  }
+  const collectorFiles = { planDirectory: selected.planDirectory, wizardDirectory: selected.wizardDirectory,
+    maintenanceDirectory: selected.target.maintenanceDirectory,
+    currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust };
+  const collector: Web2InstalledService["collector"] = {
+    async live() {
+      await open();
+      if (selected.activeUpgrade || selected.minimumGeneration !== 1)
+        throw new CollectorClosed("installation_upgraded");
+      requireMembers();
+    },
+    bytes: () => [...collectorInstallationBytes(collectorFiles), ...primaryAdmissionBytes(ingress)],
+    async read() {
+      await collector.live();
+      const reading = await readCollectorInstallation(collectorFiles);
+      requireOwnRelease(reading);
+      const plan = verifyRecord(reading.record, selected.trust);
+      await load(selectionFor(plan));
+      const { configuration, enrollment } = plan.draft;
+      if (await primaryAdmission(ingress, { communityId: enrollment.communityId,
+        installationId: configuration.installationId, enrollmentId: enrollment.enrollmentId }, true))
+        throw new CollectorClosed("primary_approval_refused");
+      await collector.live();
+      return reading;
+    },
+    async inspect(stop) {
+      const own = await createLocalController(selected.target, await collectorRounds.begin());
+      try {
+        const { resources } = await own.inspect(AbortSignal.any([serviceStop, stop]));
+        const processes = resources.map(({ actual }) => {
+          const state = actual?.State, pid = Number(state?.Pid);
+          if (state?.Running !== true || state.Paused || state.Restarting) throw new CollectorClosed("application_not_running");
+          const ticks = startTicks(pid);
+          if (ticks === null) throw new CollectorClosed("application_process_not_visible");
+          return { pid, ticks };
+        });
+        return {
+          running: resources.map(({ spec, actual }) => ({ key: spec.key, id: String(actual.Id), startedAt: String(actual.State.StartedAt) })),
+          alive: () => processes.every(({ pid, ticks }) => startTicks(pid) === ticks),
+        };
+      } finally { await own.dispose(); }
+    },
+    async ended(application, stop) {
+      const own = await createLocalController(selected.target, await collectorRounds.begin());
+      try {
+        return await own.startEnded(application, AbortSignal.any([serviceStop, stop]));
+      } finally { await own.dispose(); }
+    },
+  };
   const service: Web2InstalledService = {
+    collector,
     handshakeRedirectServed: () => edge?.servesRedirect(),
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
       exclusive(async () => {

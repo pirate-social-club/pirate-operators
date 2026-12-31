@@ -11,6 +11,7 @@ import { publicIngressFrom } from "../../deploy/linux/public-ingress.ts";
 import { openProductionWeb2EnsMirror, readSignedWeb2EnsMirrorAdmission } from "../../deploy/linux/web2-ens-mirror.ts";
 import type { HostIdentities } from "../../deploy/linux/web2-host-keys.ts";
 import type { Web2HostProvisionConfig } from "../../deploy/linux/web2-host-provision.ts";
+import { hostedEnrollmentStatusFrom } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 import { rewardProgramScope, web2RewardProfile } from "../../packages/rewards/validation.ts";
@@ -162,7 +163,8 @@ async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixt
   assert.deepEqual([setup.pins.length, setup.preparations.length, setup.attempts.length], [1, 1, 0]);
   await wizard.settled();
   const config: Web2CommunityConfig = JSON.parse(JSON.parse(setup.pins[0])[2]);
-  assert.deepEqual(config, JSON.parse(setup.preparations[0]).config);
+  const preparation = JSON.parse(setup.preparations[0]);
+  assert.deepEqual(config, preparation.config);
   assert.equal(config.configurationRevision, 1);
   assert.equal(config.communityKey, preassignedCommunityKey);
   assert.equal(config.communityId, communityId);
@@ -180,8 +182,13 @@ async function register(t: TestContext, f: Awaited<ReturnType<typeof ingressFixt
     assert(body.graph.allowedOrigins.includes(allowed));
   for (const prizeOnly of ["https://api.drand.sh", "https://api2.drand.sh", "https://api3.drand.sh"])
     assert.equal(body.graph.allowedOrigins.includes(prizeOnly), everything);
+  // The Wizard has prepared this enrollment but has dispatched no operations.
   const start = everything ? await everyStart({ ...body, issuedAt, expiresAt },
-    cfg.wizard.deployment as object, config, JSON.parse(setup.preparations[0]).profile) : undefined;
+    cfg.wizard.deployment as object, config, hostedEnrollmentStatusFrom({
+      schema: "pirate.hosted-enrollment-status/1", enrollmentId: (await setup.read()).prepared.enrollmentId,
+      communityId: config.communityId, installationId: config.installationId,
+      profile: preparation.profile, configurationUri: preparation.uri, operations: [],
+    })) : undefined;
   const migrationSha256 = cfg.bootstrapBody.files["sql/0033_song_engagement.sql"];
   assert(migrationSha256);
   for (const pin of ["toolchain/node", "source/deploy/bee-writer/private-live-author.ts"])

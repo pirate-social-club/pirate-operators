@@ -4,10 +4,13 @@
  * release that came in a copy frees the next return; drawings are released
  * unseen while Rewards is still off; a hold that is lost, or is not the one of
  * this return, frees everything while the permit still says that the site came
- * back, and the owner is told that nothing is held. */
+ * back, and the owner is told that nothing is held. Losing both files or the
+ * binding can look like a fresh install. Replaying a pair for the same copy can
+ * revive old releases. A failed release must leave all evidence unchanged. */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { HELD_WORK, heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
+import { HELD_WORK, heldAfterReturn, returnHold, returnReleaseApi } from "../services/return-hold.ts";
+import { canonicalDigest } from "../deploy/linux/installed-records.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { plansFolder, returnPermit } from "./fixtures/return-files.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -31,7 +34,10 @@ test("only the owner releases held work, each by itself, and only for this retur
   };
   const held = async () => (await Promise.all(HELD_WORK.map((work) => heldAfterReturn(env, work)))).map(Number).join("");
 
+  const saved = () => db.prepare("SELECT key,value FROM karaoke_state WHERE key LIKE 'communityReturn:%' ORDER BY key").all();
   // A site that never came back.
+  assert.equal(await returnHold(env), null);
+  assert.equal(await held(), "0000");
   assert.deepEqual(await read(owner.cookie), [200, { held: [], drawings: [] }]);
   assert.deepEqual(await release(owner, { work: "payouts" }), [409, { error: "community_return_not_held" }]);
 
@@ -41,6 +47,20 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.deepEqual(await read(owner.cookie), [200, { held: [], drawings: [] }]);
   assert.deepEqual(await release(owner, { work: "payouts" }), [409, { error: "community_return_not_held" }]);
 
+  assert.deepEqual((await saved()).results, []);
+  const mark = (id: string) => db.prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES('communityReturn:current',?)")
+    .bind(JSON.stringify({ returnId: file(id).returnId, copySha256: file(id).copySha256,
+      permitSha256: canonicalDigest(returnPermit(file(id))) })).run();
+  const blocked = async (error = "community_return_hold_unconfirmed", status = 409) => {
+    const before = (await saved()).results;
+    assert.equal(await held(), "1111");
+    await assert.rejects(returnHold(env), { code: error, status });
+    assert.deepEqual(await read(owner.cookie), [status, { error }]);
+    assert.deepEqual(await release(owner, { work: "payouts" }), [status, { error }]);
+    assert.deepEqual((await saved()).results, before);
+  };
+  await mark("a");
+  await blocked();
   answer = () => file("a");
   permit = () => returnPermit(file("a"));
   assert.equal(await held(), "1111");
@@ -73,11 +93,27 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.deepEqual(await read(owner.cookie), [200, { held: ["comments"], drawings: [], copiedAt: "2026-12-28T03:00:00.000Z" }]);
   answer = () => file("a");
   assert.deepEqual(await release(owner, { work: "comments" }), [200, { held: [], drawings: [] }]);
-  const saved = () => db.prepare("SELECT key,value FROM karaoke_state WHERE key LIKE 'communityReturn:%' ORDER BY key").all();
   const first = (await saved()).results;
   assert.equal((await release(owner, { work: "broadcasts" }))[0], 200, "again");
   assert.deepEqual((await saved()).results, first);
   assert.equal(await held(), "0000");
+
+  // Even a fully released site cannot lose the pair or its binding.
+  const folder = env.UPGRADE_HOLD;
+  delete env.UPGRADE_HOLD;
+  await blocked();
+  env.UPGRADE_HOLD = folder;
+  permit = () => undefined;
+  await blocked();
+  answer = () => undefined;
+  await blocked();
+  answer = () => file("a");
+  permit = () => ({ ...returnPermit(file("a")), signature: "changed" });
+  await blocked();
+  permit = () => returnPermit(file("a"));
+  await db.prepare("UPDATE karaoke_state SET value='{}' WHERE key='communityReturn:current'").run();
+  await blocked("community_return_unread", 503);
+  await mark("a");
 
   // Nothing that cannot be read is free.
   for (const unread of [() => new Response("{"), () => new Response(null, { status: 500 }), () => Response.json({}),
@@ -117,7 +153,12 @@ test("only the owner releases held work, each by itself, and only for this retur
   assert.equal(await heldAfterReturn(broken, "payouts"), true);
 
   // The database with these releases came back once more, and setup was given the old digest.
+  await mark("b");
+  await blocked(); // The old pair still names the fully released return.
   answer = () => file("b");
+  permit = () => undefined;
+  await blocked();
+  permit = () => returnPermit(file("b"));
   assert.equal(await held(), "1111");
 
   // Without the chain nobody is known to be the owner.

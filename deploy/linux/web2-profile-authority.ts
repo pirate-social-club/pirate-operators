@@ -446,8 +446,63 @@ export async function authenticateWeb2Enrollment(
   value: unknown,
   onRegistration?: (raw: Hex) => void,
 ): Promise<Web2EnrollmentEvidence> {
-  const authority = ownWeb2ChainAuthority(input),
-    draft = linuxWeb2DraftFrom(value);
+  const authority = ownWeb2ChainAuthority(input);
+  return (await verifyEnrollment(authority, value, "installation", onRegistration)).evidence;
+}
+
+export interface Web2CollectorSafeView {
+  readonly safe: Extract<Web2EnrollmentEvidence, { safeBlock: string }>;
+  readonly configuration: LinuxWeb2Draft["configuration"];
+  readonly transaction: Hex;
+  readonly safeBlockTimestamp: bigint;
+  /** Last eligible Unix second under chain freshness alone. */
+  readonly validThrough: bigint;
+}
+
+/** Host-only chain facts. The holder must independently verify the signed
+ * activation and selection and guard their lifetime under the same lease. */
+export async function authenticateWeb2CollectorSafeView(
+  input: Web2ChainAuthority,
+  value: unknown,
+): Promise<Web2CollectorSafeView> {
+  const authority = ownWeb2ChainAuthority(input);
+  insist(
+    !authority.initialSetup && !authority.registrationMayMove && !authority.unsignedActivation &&
+      (authority.privatePracticeRevision
+        ? Boolean(authority.activationTransaction)
+        : authority.activationTransaction === undefined),
+    "collector_unsettled", 503,
+  );
+  const { evidence, current, safe } = await verifyEnrollment(authority, value, "collector");
+  const { transactionHash } = current.configurationEvidence.log;
+  const { blockTimestamp } = current.verificationSnapshot;
+  insist(
+    "safeBlock" in evidence &&
+      (current.config.configurationRevision === 1
+        ? transactionHash === evidence.transactionHash
+        : current.config.configurationRevision === 2 &&
+          transactionHash === authority.activationTransaction &&
+          transactionHash !== evidence.transactionHash),
+    "collector_unsettled", 503,
+  );
+  insist(safe.number === current.blockNumber && safe.timestamp === blockTimestamp,
+    "install_chain_reorganized", 503);
+  return {
+    safe: evidence,
+    configuration: current.config,
+    transaction: transactionHash,
+    safeBlockTimestamp: blockTimestamp,
+    validThrough: blockTimestamp + authority.maxSafeBlockAgeSeconds,
+  };
+}
+
+async function verifyEnrollment(
+  authority: Readonly<Web2ChainAuthority>,
+  value: unknown,
+  mode: "installation" | "collector",
+  onRegistration?: (raw: Hex) => void,
+) {
+  const draft = linuxWeb2DraftFrom(value);
   const p = admittedProfile(authority, draft);
   const original = draft.enrollment.operations.find(
     (op) => op.kind === "registration",
@@ -572,6 +627,7 @@ export async function authenticateWeb2Enrollment(
   const activationPending = Boolean(activation &&
     await pendingWeb2Activation(authority.client, activation));
   const included = authority.initialSetup || activationPending;
+  if (mode === "collector") insist(!included, "collector_unsettled", 503);
   const history = included ? undefined : historyFor(authority.client);
   const { blockNumber, blockHash } = observed.receipt;
   if (history && !history.load(p)) {
@@ -707,7 +763,7 @@ export async function authenticateWeb2Enrollment(
     throw error;
   }
   onRegistration?.(raw);
-  return {
+  const evidence: Web2EnrollmentEvidence = {
     schema: "pirate.linux-web2-enrollment-evidence/1",
     transactionHash: expectedHash,
     registrationBlock: String(observed.receipt.blockNumber),
@@ -719,6 +775,7 @@ export async function authenticateWeb2Enrollment(
     configurationRevision: c.configurationRevision,
     configurationSha256: canonicalDigest(c),
   };
+  return { evidence, current, safe };
 }
 
 async function installBlock(

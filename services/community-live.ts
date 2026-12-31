@@ -7,7 +7,6 @@ import { asPayer, livePayerApi, payerSession, payerWrite } from "./live-payer.ts
 import { heldAfterReturn, requireReleased, returnHold } from "./return-hold.ts";
 import { LOST_LIVE, REVIEW_LIVE } from "./return-hold-file.ts";
 import { heldAfter, openedPayments, recordPaymentStep, reportedStep, requireNoneOnItsWay, secondStorage, type PaymentStep } from "./live-payment-hold.ts";
-import type { UpgradeHold } from "./upgrade-hold.ts";
 import { LIVE_LINK_RECORD, paymentPointer, payerLiveReview, reserveLiveOrder, type LiveOrderQuote, publicLivePayment, reservedPaymentLink } from "./community-live-evidence.ts";
 // Host start and private purchase binding adapted from the v26 live service.
 import { minRemainingSeconds, OtherPurchase, replayHours as REPLAY_HOURS } from "./community-live-receipt.ts";
@@ -57,7 +56,7 @@ export interface PrivateFileRelease {
   refresh?: () => Promise<() => void>;
   share?: (database: object, waitUntil: (promise: Promise<unknown>) => void) => SharePiece;
 }
-interface LiveEnv extends LiveConfigEnvironment, UpgradeHold {
+interface LiveEnv extends LiveConfigEnvironment {
   [privateFileRelease]?: PrivateFileRelease;
   PUBLIC_REPORT_URL?: string;
   DB: D1Database;
@@ -677,8 +676,11 @@ function playlistHasFirstPlayableMedia(playlist: string) {
   const firstSegment = playlist.split(/\r?\n/).some((line) => line.trim() === "segment-1.m4s");
   return init && firstSegment;
 }
-async function admitAuthority(db: D1Database, broadcast: StoredLiveBroadcast) {
+async function admitAuthority(env: LiveEnv, broadcast: StoredLiveBroadcast) {
+  const db = env.DB;
   if (!(await liveBroadcastTableExists(db))) return false;
+  // A hold leaves this start private. End can still retire it as unpublished.
+  if (await heldAfterReturn(env, "broadcasts")) return false;
   const now = Date.now();
   const result = await db.prepare(
     `UPDATE live_broadcasts SET admission_state='live', admitted_at_ms=?, revision=revision+1, updated_at_ms=?
@@ -687,11 +689,11 @@ async function admitAuthority(db: D1Database, broadcast: StoredLiveBroadcast) {
   return result.meta.changes === 1;
 }
 async function admitIfPlayable(
-  db: D1Database,
-  bucket: R2Bucket,
+  env: LiveEnv,
   configuredTransport: LiveMediaTransport | undefined,
   broadcast: StoredLiveBroadcast,
 ) {
+  const { DB: db, MEDIA: bucket } = env;
   const authority = await broadcastAuthority(db, broadcast.communityId, broadcast.id);
   if (!authority || authority.admissionState !== "preparing") return false;
   let ready = false;
@@ -710,7 +712,7 @@ async function admitIfPlayable(
       ready = !!init && !!segment;
     }
   }
-  return ready ? await admitAuthority(db, broadcast) : false;
+  return ready ? await admitAuthority(env, broadcast) : false;
 }
 function validFileName(value: string | undefined): value is string {
   return !!value && FILE_NAME.test(value) && value !== "." && value !== ".." && !value.includes("%");
@@ -1953,12 +1955,12 @@ export async function communityLiveApi(
     // this PUT. The publisher checks admission after playlist confirmation.
     // Keep synchronous admission for local storage and legacy uploads.
     if (!uploadTransport || !broadcastOwnerAuthority || !capture)
-      await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+      await admitIfPlayable(env, configuredTransport, stored);
     return reply({ stored: true }, 201);
   }
   if (!broadcastItem![2]) {
     insist(read, "method_not_allowed", 405);
-    await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+    await admitIfPlayable(env, configuredTransport, stored);
     const readTransport = broadcastTransport(stored, configuredTransport);
     const publication = readTransport ? await readTransport.status(stored) : localPublication();
     return reply({ broadcast: { ...hostView(stored), publication } });
@@ -1984,7 +1986,7 @@ export async function communityLiveApi(
       finalizationError = error;
     }
   }
-  await admitIfPlayable(env.DB, env.MEDIA, configuredTransport, stored);
+  await admitIfPlayable(env, configuredTransport, stored);
   // Resume can replace the capture while End is waiting on Swarm or the terminal write.
   const readEndAuthority = async () => {
     const current = await broadcastAuthority(env.DB, context.communityId, id);

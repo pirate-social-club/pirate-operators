@@ -1,5 +1,5 @@
 import { ownedManagedPackageDependencies } from "./managed-install-dependencies.ts";
-import { hashWorkerSources, loadWorkerBuild, workerSources, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
+import { collectorEntry, hashWorkerSources, loadWorkerBuild, workerSources, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
@@ -307,9 +307,75 @@ async function freshWriterDependencies(selected: ManagedPackageDependencyInput, 
   await selected.verify(); return selected;
 }
 
-import { managedPublishingConfiguration, type ManagedPublishingConfiguration } from "../packages/release/managed-publishing-admission.ts";
+import { managedDigest, managedPrivatePracticeTarget, managedPublishingConfiguration, type ManagedPublishingConfiguration } from "../packages/release/managed-publishing-admission.ts";
 import { trustedRecognitionConfiguration, type SharedRecognitionConfiguration } from "../services/shared-recognition-configuration.ts";
-import type { SignedRecord, TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
+import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { parsePlan } from "../packages/community/hosted-enrollment.ts";
+import { collectorSelector, type CollectorRevisions } from "../packages/recognition/collector-selection.ts";
+
+// The launch review supplies the two independent preview pins. Never ship the host's policy or paths.
+interface Installation {
+  hostPolicy: SignedRecord<unknown>;
+  trust: TrustAnchor;
+  hostPolicyHash: Hex;
+  issuerHash: Hex;
+}
+export interface RecognitionPolicy {
+  kind: "hns-primary";
+  hostPolicyHash: Hex;
+  issuerHash: Hex;
+  registrationDigest: Hex;
+}
+
+function installedPolicy(input: Installation | undefined, publishing: ManagedPublishingConfiguration): RecognitionPolicy | undefined {
+  if (input === undefined) return;
+  exact(object(input), ["hostPolicy", "trust", "hostPolicyHash", "issuerHash"]);
+  const { hostPolicy, trust, hostPolicyHash, issuerHash } = input;
+  exact(object(trust), ["keyId", "spki"]);
+  exact(object(hostPolicy), ["schema", "keyId", "body", "signature"]);
+  insist(hashJson(hostPolicy) === hostPolicyHash && hashJson(trust) === issuerHash &&
+    publishing.registrations.length === 1, "managed_host_policy_changed", 409);
+  const policy = object(verifyRecord(hostPolicy, trust)), ingress = publicIngressFrom(policy.ingress);
+  const registration = publishing.registrations[0]!, { scope, deployment } = registration.body;
+  const id = scope.hostInstallationId, now = Date.now();
+  insist(policy.schema === "pirate.web2-runtime-binding-policy/1" && policy.installationId === id &&
+    object(policy.graph).installationId === id && object(policy.target).installationId === id &&
+    policy.origin === scope.origin && ingress.origin === scope.origin &&
+    (policy.preassignedCommunityKey === undefined || policy.preassignedCommunityKey === deployment.directoryProfile.communityKey) &&
+    (policy.publisherCustody === undefined || object(policy.publisherCustody).publisher === scope.publisher) &&
+    typeof policy.issuedAt === "number" && Number.isSafeInteger(policy.issuedAt) && policy.issuedAt <= now &&
+    typeof policy.expiresAt === "number" && Number.isSafeInteger(policy.expiresAt) && policy.expiresAt > now,
+    "managed_host_policy_changed", 409);
+  if (ingress.tls.kind === "hns-primary")
+    return { kind: ingress.tls.kind, hostPolicyHash, issuerHash, registrationDigest: hashJson(registration) };
+}
+
+// Called after both configurations have been authenticated, on build and on pinned reload.
+export function checkRecognitionPolicy(policy: RecognitionPolicy | undefined, publishing: ManagedPublishingConfiguration,
+  recognition: SharedRecognitionConfiguration & { collector?: CollectorRevisions }, trust: TrustAnchor) {
+  if (policy === undefined) {
+    insist(!Object.hasOwn(recognition, "collector"), "collector_selection_unexpected", 409);
+    return;
+  }
+  exact(object(policy), ["kind", "hostPolicyHash", "issuerHash", "registrationDigest"]);
+  managedDigest(policy.hostPolicyHash);
+  managedDigest(policy.issuerHash);
+  const registration = publishing.registrations[0];
+  insist(policy.kind === "hns-primary" && publishing.registrations.length === 1 && recognition.communities.length === 1 &&
+    hashJson(registration) === policy.registrationDigest && hashJson(recognition.communities[0]) === policy.registrationDigest &&
+    publishing.disabledAdmissionReferences.length === 0,
+    "managed_recognition_admission_changed", 409);
+  const { scope, registrationOriginal } = registration.body;
+  const expectedLearningRecords = managedPrivatePracticeTarget(publishing, scope.communityId);
+  insist(Object.keys(publishing.privatePracticeTargets ?? {}).length === Number(expectedLearningRecords !== undefined),
+    "managed_recognition_target_changed", 409);
+  const original = parsePlan(registrationOriginal.plan).config;
+  insist(canonical(original.policies.recognition) === canonical(recognition.profile) &&
+    recognition.binding.namespace === recognition.profile.namespace &&
+    hashJson(recognition.binding) === recognition.profile.providerBindingSha256, "managed_recognition_profile_changed", 409);
+  collectorSelector({ selected: true, collector: recognition.collector, registration, trust, expectedLearningRecords })(original);
+}
 
 export const MANAGED_WEB2_WORKER_ENTRIES = [
   { kind: "publishing", entry: "services/managed-publishing-worker.ts" },
@@ -319,8 +385,22 @@ export const MANAGED_WEB2_WORKER_ENTRIES = [
 export type ManagedWeb2WorkerKind =
   (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["kind"];
 
+// The two recognition applications share a service role but have distinct reviewed bytes.
+export function reviewedWorkerKind(entry: string) {
+  if (entry === collectorEntry) return "selected-recognition" as const;
+  const application = MANAGED_WEB2_WORKER_ENTRIES.find(worker => worker.entry === entry);
+  insist(application, "collector_bundle_review_required", 409);
+  return application.kind;
+}
+
+function workerEntries(collector: boolean) {
+  return MANAGED_WEB2_WORKER_ENTRIES.map(({ kind, entry }) => ({
+    kind, entry: collector && kind === "recognition" ? collectorEntry : entry,
+  } as const));
+}
+
 export async function buildManagedWeb2WorkerBundle(
-  entry: (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["entry"],
+  entry: (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["entry"] | typeof collectorEntry,
 ) {
   return build({
     entryPoints: [entry],
@@ -329,7 +409,7 @@ export async function buildManagedWeb2WorkerBundle(
     platform: "browser",
     format: "esm",
     target: "es2024",
-    external: ["node:*"],
+    external: entry === collectorEntry ? ["node:*", "cloudflare:workers"] : ["node:*"],
     minify: true,
     metafile: true,
     logLevel: "silent",
@@ -340,16 +420,14 @@ export async function buildManagedWeb2WorkerBundle(
 export async function buildManagedWeb2DeliveryModules(
   publishing: unknown,
   recognition: unknown,
+  collector = false,
 ) {
-  const bundles = await Promise.all(
-    MANAGED_WEB2_WORKER_ENTRIES.map(({ entry }) =>
-      buildManagedWeb2WorkerBundle(entry),
-    ),
-  );
+  const entries = workerEntries(collector);
+  const bundles = await Promise.all(entries.map(({ entry }) => buildManagedWeb2WorkerBundle(entry)));
   const deliveryModules = bundles.map((bundle, index) =>
     preparedDeliveryModule(
       bundle.outputFiles![0]!.text,
-      MANAGED_WEB2_WORKER_ENTRIES[index]!.kind,
+      reviewedWorkerKind(entries[index]!.entry),
       publishing,
       recognition,
     ),
@@ -362,6 +440,7 @@ export async function buildManagedWeb2DeliveryModules(
 export async function managedWeb2ServicesPackage(input: {
   prefix: string; planId: Hex; operatorSigning?: OperatorSigningBuildInputs; publishing: ManagedPublishingConfiguration;
   recognition: SignedRecord<SharedRecognitionConfiguration>; trust: TrustAnchor;
+  installation?: Installation;
   admissionMigrationName: string; admissionWindowRotationMigrationName: string; recognitionMigrationName: string;
   /** Integration may select another ordinal. It must follow the schema it extends. */
   recognitionOperationsMigrationName?: string;
@@ -402,11 +481,14 @@ export async function managedWeb2ServicesPackage(input: {
   );
   insist(recognition.communities.every(r => publishing.registrations.some(p => hashJson(p) === hashJson(r))),
     "managed_recognition_admission_changed");
-  const prepared = workerBuild && await loadWorkerBuild(workerBuild);
-  const fresh = prepared ? undefined : await buildManagedWeb2DeliveryModules(publishing, selected.recognition);
+  const recognitionPolicy = installedPolicy(selected.installation, publishing);
+  checkRecognitionPolicy(recognitionPolicy, publishing, recognition, selected.trust);
+  const collector = recognitionPolicy !== undefined;
+  const prepared = workerBuild && await loadWorkerBuild(workerBuild, collector);
+  const fresh = prepared ? undefined : await buildManagedWeb2DeliveryModules(publishing, selected.recognition, collector);
   const deliveryModules = prepared
-    ? MANAGED_WEB2_WORKER_ENTRIES.map(({kind}) => preparedDeliveryModule(
-        prepared[kind], kind, publishing, selected.recognition))
+    ? workerEntries(collector).map(({ kind, entry }) => preparedDeliveryModule(
+        prepared[kind], reviewedWorkerKind(entry), publishing, selected.recognition))
     : fresh!.deliveryModules;
   const deliveredBytes = deliveryModules.map(item=>new TextEncoder().encode(item.text));
   const helper = selected.operatorSigning ? await pinnedOperatorSigningAssets(selected.operatorSigning) : null;
@@ -429,6 +511,7 @@ export async function managedWeb2ServicesPackage(input: {
   const profile = { schema: "pirate.managed-web2-services-package/1", packageProfile: "managed-web2" as const, prefix: selected.prefix, identity,
     operatorSigning: helper?.closure ?? null, operatorSigningSources: helper?.sourceHashes ?? {},
     publishing, recognition: selected.recognition, trust: selected.trust,
+    ...(recognitionPolicy ? { recognitionPolicy } : {}),
     admissionMigrationName: selected.admissionMigrationName,
     admissionWindowRotationMigrationName: selected.admissionWindowRotationMigrationName,
     recognitionMigrationName: selected.recognitionMigrationName,

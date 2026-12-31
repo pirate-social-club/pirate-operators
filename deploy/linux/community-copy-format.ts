@@ -160,13 +160,18 @@ export async function* wholeCopy(source: AsyncIterable<Buffer>, header: (value: 
   yield tail;
 }
 
+export interface CopyReceipt { sha256: string; bytes: number }
+
 /** Decrypts a copy and gives its files in order. Nothing is given that was not
  * authenticated, and it fails unless the last frame, the end mark and the digest
- * are there and nothing follows. `about` runs before the first file. */
-export async function* copyFiles(file: string, privateKeyPem: Buffer, about: (header: CopyHeader) => void): AsyncGenerator<{ path: string; size: number; content: AsyncGenerator<Buffer> }> {
+ * are there and nothing follows. `about` runs before the first file.
+ * `verified` runs only after the trailer and EOF, counting the trailer too. */
+export async function* copyFiles(
+  file: string, privateKeyPem: Buffer, about: (header: CopyHeader) => void, verified?: (receipt: CopyReceipt) => void,
+): AsyncGenerator<{ path: string; size: number; content: AsyncGenerator<Buffer> }> {
   const privateKey = rsa(createPrivateKey(privateKeyPem));
   const source = wholeCopy(createReadStream(file), about);
-  let have: Buffer = Buffer.alloc(0);
+  let have: Buffer = Buffer.alloc(0), bytes = 0;
   async function need(size: number) {
     if (have.length < size) {
       const parts = [have];
@@ -180,6 +185,7 @@ export async function* copyFiles(file: string, privateKeyPem: Buffer, about: (he
     }
     const part = have.subarray(0, size);
     have = have.subarray(size);
+    bytes += part.length;
     return part;
   }
   let key: Buffer | undefined;
@@ -237,8 +243,9 @@ export async function* copyFiles(file: string, privateKeyPem: Buffer, about: (he
     }
     assert(ended && !plain.length, "copy_format_invalid");
     // `wholeCopy` compares the digest when the source ends.
-    await need(DIGEST);
+    const trailer = await need(DIGEST);
     assert(!have.length && (await source.next()).done, "copy_incomplete");
+    verified?.({ sha256: trailer.toString("hex"), bytes });
   } finally {
     key?.fill(0);
     await source.return(undefined);

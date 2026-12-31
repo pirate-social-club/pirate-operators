@@ -34,8 +34,8 @@ function configureWorker(env: WorkerEnv, purpose: "read" | "effect", records: Co
   return runtime;
 }
 
-// A deployment has no selected installations. Admission requires signed
-// records, a namespace and the independent current service registry.
+// Fixed records use the single-revision transport. The managed entry supplies
+// its own configuration factory for all three events.
 export function recognitionWorker(records: CollectorRecords, configure = configureWorker) {
   return {
     async fetch(request, env: WorkerEnv) {
@@ -53,6 +53,7 @@ export function recognitionWorker(records: CollectorRecords, configure = configu
         }
         // The existing handler still authenticates the signed publisher request.
         runtime = configure(env, ["/v1/reservations/status", "/v1/catalog/publications/status"].includes(path) ? "read" : "effect", records);
+        if (runtime.collect && path.startsWith("/v1/collector/")) return await runtime.collect(request);
       } catch (error) {
         // Construction failed before any handler could log: report it once here.
         reportRecognitionFailure(undefined, () => recognitionFailureEvent({ event: "recognition_request_failure",

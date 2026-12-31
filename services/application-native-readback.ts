@@ -61,6 +61,22 @@ const provedUpgrade = provedOnce(async (raw, originalRaw) => {
 export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
   return (await web2ApplicationRelease(env)).original;
 }
+/** The owner's account as this installation knows it. Requests, the queue and the
+ * collecting session of the installed application all check with this one. */
+export function web2AccountFence(db: D1Database, original: Web2ApplicationOriginal,
+  { directoryProfile: { communityId }, origin }: Web2ApplicationOriginal["record"]["body"]["draft"]["deployment"]) {
+  const digest=nativeDigest(original);
+  return async (accountId:string,wallet:string,authorId:string)=>{
+    const row=await db.withSession("first-primary").prepare(`SELECT a.account_id
+      FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id
+      JOIN application_identity i ON i.id=1 AND i.community_id=? AND i.community_origin=?
+      JOIN native_application_original o ON o.singleton=1 AND o.original_digest=?
+      WHERE a.account_id=? AND a.author_id=? AND b.namespace='moss' AND b.network=6343 AND b.subject=?`)
+      .bind(communityId,origin,digest,accountId,authorId,wallet).first();
+    insist(row,"owner_account_fence_changed",403);
+  };
+}
+type Web2ApplicationOriginal=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 /** Keep the immutable original separate from the generation proved by the
  * installed release and its matching active row in this same read. */
 export async function web2ApplicationRelease(env: ApplicationNativeEnv) {

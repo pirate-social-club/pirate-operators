@@ -1,4 +1,4 @@
-// Runs one of four stock signing commands with a temporary key file. The key
+// Runs one of the stock signing commands with a temporary key file. The key
 // exists as a file only in one fixed folder under /dev/shm, and only while that
 // command runs. Output is one fixed receipt or code. Nothing the command prints
 // is passed on.
@@ -37,7 +37,7 @@ const MACHINE_ENV = ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET"];
 
 const PINS = ["role-plan", "role-plan-digest", "identities", "identities-sha256"] as const;
 const PATHS = ["role-plan", "identities", "input", "trust", "output", "registration", "body", "config"];
-type Command = "registration" | "recognition" | "seal" | "init-seal";
+type Command = "registration" | "collector" | "recognition" | "seal" | "init-seal";
 interface Stock {
   role: "serviceIssuer" | "managedInputs";
   script: string;
@@ -51,6 +51,9 @@ interface Stock {
 const COMMANDS: Record<Command, Stock> = {
   registration: { role: "serviceIssuer", script: "managed-registration-cli.ts", first: ["generate"], key: "--key",
     options: ["input", "trust", "output"], digest: "recordDigest", limitMs: LOCAL_SIGN_MS },
+  collector: { role: "serviceIssuer", script: "launch-break-rules.ts", first: ["collector"], key: "--key",
+    options: ["trust", "trust-digest", "registration", "registration-digest", "input", "input-sha256", "output"],
+    digest: "recordDigest", limitMs: LOCAL_SIGN_MS },
   recognition: { role: "serviceIssuer", script: "managed-recognition-signer-cli.ts", first: [], key: "--key",
     options: ["trust", "trust-digest", "registration", "registration-digest", "body", "body-digest",
       "binding-digest", "community", "project-id", "bucket-id", "output"], digest: "recordDigest", limitMs: LOCAL_SIGN_MS },
@@ -161,7 +164,7 @@ async function reviewed(argv: readonly string[], env: NodeJS.ProcessEnv, folder:
       return typeof config.stateDir === "string" ? config.stateDir + "/sealed.json" : "";
     }
     same(await readPrivateJSON<unknown>(args.trust!));
-    insist(command !== "recognition" || args["trust-digest"] === hashJson(run.trust), codes.trust);
+    if (command === "recognition" || command === "collector") insist(args["trust-digest"] === hashJson(run.trust), codes.trust);
     return args.output!;
   });
   // Registration checks its output only after it signs. With an existing sealed

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** Installed Web2 process owner. No default profile, HNS adapter or shell. */
 import assert from "node:assert/strict";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, get, type IncomingMessage, type ServerResponse } from "node:http";
 import { spawn } from "node:child_process";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { chmod, lstat, open, readdir, readFile, realpath, rename } from "node:fs/promises";
@@ -58,6 +58,7 @@ import {
   RESTORE_JOURNAL,
   classifyUpgradeJournal,
   discussionBlockingRecovery,
+  discussionRenewalFiles,
   discussionUpgradeStaging,
   mergeRenewalExpectation,
   renewalCutoverPinFromBytes,
@@ -71,7 +72,9 @@ import {
   verifyUnopenedRestoreReceipt,
   type RenewalExpectation,
 } from "../../services/linux-discussion-policy.ts";
-import { discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch } from "./full-native-config.ts";
+import { loadedProof, loadedTexts } from "../../services/linux-collector-loaded.ts";
+import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
+import { collectorCallbackSocket, collectorInputs, discussionBinding, discussionRequest, renderFullNativeConfig, type DiscussionLaunch, type NativeGraph } from "./full-native-config.ts";
 import {
   verifyWeb2TelegramSecretCustody,
   web2TelegramIsWizardManaged,
@@ -86,7 +89,7 @@ import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.
 import { assertStartAllowed } from "./maintenance-guard.ts";
 import { READ_RETRY_DELAYS_MS, RETRYABLE_READ_METHODS, readBatchingFetch } from "../../packages/community/chain.ts";
 import { normalizeBatchRpcResponse } from "../../packages/community/chain-batch-limits.ts";
-import { CommunityError, object } from "../../packages/community/common.ts";
+import { CommunityError, exact, object } from "../../packages/community/common.ts";
 import { readBounded } from "../../packages/community/ipfs.ts";
 import {
   approvalAcceptedAt,
@@ -843,9 +846,16 @@ export interface DiscussionLaunchHandlerOptions {
   admission: () => Promise<{ generation: number; expiresAt: number }>;
 }
 
-export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOptions) {
+type LaunchDecision =
+  | { status: "unready" }
+  | { status: 425 }
+  | { status: 423 | 200; expiresAt: number; entries: string[] };
+
+// Each consumer owns its queue and renewal history. Keep the final independent
+// check inside that queue and mark the boot opened only after it succeeds.
+function createLaunchTransition(options: Omit<DiscussionLaunchHandlerOptions, "digest">) {
   const {
-    digest, planDirectory, maintenanceDirectory, generation, original, originalPlan,
+    planDirectory, maintenanceDirectory, generation, original, originalPlan,
     originalPlanDigest, originalDigest, durableScope, trust, launchCanonicalDigest,
     originalReleaseDigest, upgradeDigest, upgradeReleaseSha256, previousUpgradeDigest,
     bootActivationBytes, ready, stopped, admission,
@@ -853,22 +863,18 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
   const readTransient = (name: string, limit = 2 ** 20) =>
     readOptionalTransientPlan(join(planDirectory, name), limit);
   let pendingRenewal: RenewalExpectation | undefined;
-  let discussionOpened = false;
+  let opened = false;
   let queue: Promise<void> = Promise.resolve();
   const serialize = <T>(work: () => Promise<T>): Promise<T> => {
     const next = queue.then(work, work);
     queue = next.then(() => undefined, () => undefined);
     return next;
   };
-  return async (req: IncomingMessage, res: ServerResponse) => {
-    res.setHeader("cache-control", "no-store");
-    try {
-      const match = req.method === "GET" ? /^\/current\?nonce=([0-9a-f]{64})$/.exec(req.url ?? "") : null;
-      assert(match && !stopped());
-      const nonce = match[1]!;
-      const outcome = await serialize(async () => {
+  return function decide<T>(consume: (decision: LaunchDecision, opened: boolean) => Promise<T>, signal?: AbortSignal) {
+    return serialize(async () => {
+      async function inspect(): Promise<LaunchDecision> {
         assert(!stopped());
-        if (!ready()) return { status: 425 as const };
+        if (!ready()) return { status: "unready" };
         const live = await admission();
         assert(ready() && !stopped() && live.generation === generation);
         await privateDirectory(planDirectory);
@@ -881,7 +887,7 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
         const practiceRestartRaw = await readTransient("web2-private-practice-activation-restart.json");
         if (restoreJournalRaw !== null) {
           assert(
-            !discussionOpened &&
+            !opened &&
               cutoverRaw === null && promotionRaw === null &&
               restartRaw === null && practiceRestartRaw === null &&
               pendingRenewal === undefined,
@@ -902,7 +908,7 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
             restoreJournalRaw,
             upgradeJournalRaw: journalRaw,
           });
-          assert(!discussionOpened && ready() && !stopped());
+          assert(!opened && ready() && !stopped());
           return { status: 425 as const };
         }
         if (journalRaw === null) {
@@ -953,7 +959,7 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
                 allowStartupRemoval: kind === "startup",
               });
             }
-            assert(!discussionOpened && ready() && !stopped());
+            assert(!opened && ready() && !stopped());
             return { status: 425 as const };
           }
           assert(kind === "pre_stop");
@@ -1056,19 +1062,152 @@ export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOp
         }
         assert(ready() && !stopped());
         pendingRenewal = nextPendingRenewal;
-        if (hold) {
-          return { status: 423 as const, body: { status: "cutover", digest, expiresAt: live.expiresAt, nonce } };
-        }
-        discussionOpened = true;
-        return { status: 200 as const, body: { digest, expiresAt: live.expiresAt, nonce } };
-      });
+        return { status: hold ? 423 : 200, expiresAt: live.expiresAt, entries: finalEntries };
+      }
+      const decision = await inspect();
+      const result = await consume(decision, opened);
+      if (decision.status === 200 && !signal?.aborted) opened = true;
+      return result;
+    });
+  };
+}
+
+export function createDiscussionLaunchHandler(options: DiscussionLaunchHandlerOptions) {
+  const { digest, stopped } = options;
+  const decide = createLaunchTransition(options);
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    res.setHeader("cache-control", "no-store");
+    try {
+      const match = req.method === "GET" ? /^\/current\?nonce=([0-9a-f]{64})$/.exec(req.url ?? "") : null;
+      assert(match && !stopped());
+      const nonce = match[1]!;
+      const outcome = await decide(async decision => decision);
       if (res.destroyed || res.headersSent) return;
-      if (outcome.status === 425) return void res.writeHead(425).end();
-      res.writeHead(outcome.status, { "content-type": "application/json" }).end(JSON.stringify(outcome.body));
+      if (outcome.status === "unready" || outcome.status === 425) return void res.writeHead(425).end();
+      const body = { digest, expiresAt: outcome.expiresAt, nonce };
+      res.writeHead(outcome.status, { "content-type": "application/json" }).end(JSON.stringify(
+        outcome.status === 423 ? { status: "cutover", ...body } : body,
+      ));
     } catch {
       if (!res.destroyed && !res.headersSent) res.writeHead(503).end();
     }
   };
+}
+
+// Private, selected serve boot only. Supply the launcher's verified snapshot,
+// including the pre-spawn expectedCollectorLoaded result, independently of
+// comments. Readiness includes the matching child reply and post-ready checks.
+interface CollectorLaunchOptions extends Pick<DiscussionLaunchHandlerOptions,
+  "planDirectory" | "generation" | "upgradeDigest" | "upgradeReleaseSha256" | "previousUpgradeDigest" |
+  "ready" | "stopped" | "admission"> {
+  bootId: string;
+  original: Web2NativeOriginal;
+  launchCanonicalDigest: string;
+  maintenanceDirectory: string;
+  bootActivationBytes: string;
+  practiceActivationDigest: string | null;
+  expectedLoaded: string;
+
+  // Mandatory independent reconciliation on EVERY attempt, including cold
+  // start. Authenticate the actual child and active storage, current signed
+  // selection and grant, settled target and recovery, former writer retirement
+  // on return and applied bytes against live instances under the host guard.
+  // Bound expiry by all authorizations. Revoke on any change through drain.
+  // Never derive this result from launch inputs or historical container IDs.
+  verifyCurrent(signal: AbortSignal): Promise<{
+    bootId: string;
+    generation: number;
+    launchCanonicalDigest: string;
+    loaded: string;
+    currentGrantSha256: string;
+    activationDigest: string;
+    settled: true;
+    returnClear: true;
+    publishingReceiptSha256: string;
+    practice: "unselected" | { activationDigest: string; receiptSha256: string };
+    expiresAt: number;
+    lost: AbortSignal;
+  }>;
+}
+
+export function createCollectorLaunchAdmission(options: CollectorLaunchOptions) {
+  const { original, bootId, generation, launchCanonicalDigest, expectedLoaded, bootActivationBytes,
+    practiceActivationDigest, planDirectory, maintenanceDirectory, ready, stopped, admission, verifyCurrent } = options;
+  const originalPlan = original.record.body, trust = original.trust;
+  const originalPlanDigest = canonicalDigest(originalPlan);
+  const snapshot = { ...options, originalPlan, trust, originalPlanDigest, durableScope: original.durableScope,
+    originalDigest: nativeDigest(original), originalReleaseDigest: nativeDigest(original.release) };
+  const decide = createLaunchTransition(snapshot);
+  const digest = (value: unknown) => typeof value === "string" && DISCUSSION_HEX64.test(value);
+  assert(digest(bootId) && digest(launchCanonicalDigest) && Number.isSafeInteger(generation) && generation > 0 &&
+    (options.upgradeDigest === undefined ? generation === originalPlan.generation :
+      digest(options.upgradeDigest) && generation > originalPlan.generation) &&
+    (practiceActivationDigest === null || digest(practiceActivationDigest)));
+  const expected = object(JSON.parse(expectedLoaded));
+  exact(expected, ["bootId", "digest"]);
+  assert(expected.bootId === bootId && digest(expected.digest));
+
+  return (signal: AbortSignal) => decide(async (decision, opened) => {
+    // Fulfill without a grant on local shutdown. The lifetime checks this
+    // same signal before interpreting the result and latches any rejection.
+    const live = () => ready() && !stopped();
+    if (signal.aborted) return "pending" as const;
+    assert(live() && decision.status !== "unready");
+    await assertStartAllowed(maintenanceDirectory);
+    if (signal.aborted) return "pending" as const;
+    if (decision.status !== 200) {
+      assert(!opened && live());
+      return "pending" as const;
+    }
+    assert(live() && Number.isSafeInteger(decision.expiresAt) && decision.expiresAt > Date.now());
+    const { loaded, currentGrantSha256, settled, returnClear, activationDigest, publishingReceiptSha256,
+      practice, lost, expiresAt, ...identity } = await verifyCurrent(signal);
+    assert(identity.bootId === bootId && identity.generation === generation &&
+      identity.launchCanonicalDigest === launchCanonicalDigest && loaded === expectedLoaded &&
+      settled === true && returnClear === true && digest(activationDigest) &&
+      lost instanceof AbortSignal && !lost.aborted);
+    if (signal.aborted) return "pending" as const;
+    assert(live());
+    verifyBootActivationDigest(bootActivationBytes, [activationDigest]);
+    const activation = web2PublishingActivationBody(
+      verifyRecord(JSON.parse(bootActivationBytes) as SignedRecord<unknown>, trust), originalPlan);
+    const grant = activation.attachment.selection.grant;
+    assert(currentGrantSha256 === grant.sha256);
+    // Compare the exact bytes reconciled independently. A readable or
+    // self-consistent row alone says nothing about the current writer.
+    const receipt = async (kind: string, pin: string, applied: string) => {
+      const bytes = await readPrivateBytes(join(planDirectory, `web2-${kind}-activation-applied.json`));
+      assert(hash(bytes) === pin);
+      const row = object(JSON.parse(bytes.toString("utf8")));
+      assert(row.schema === `pirate.web2-${kind}-activation-applied/1` && row.planId === originalPlan.planId &&
+        row.planDigest === originalPlanDigest && row.activationDigest === applied &&
+        Array.isArray(row.containers) && row.containers.length > 0);
+    };
+    await receipt("publishing", publishingReceiptSha256, activationDigest);
+    if (practiceActivationDigest === null) assert(practice === "unselected");
+    else {
+      assert(practice !== "unselected" && practice.activationDigest === practiceActivationDigest);
+      await receipt("private-practice", practice.receiptSha256, practiceActivationDigest);
+    }
+
+    const { entries } = decision;
+    assert(await verifyDiscussionServeRecovery({ ...snapshot, entries }));
+    const current = await admission();
+    await assertStartAllowed(maintenanceDirectory);
+    const final = await readdir(planDirectory);
+    const holds = [...discussionBlockingRecovery, ...discussionUpgradeStaging, ...discussionRenewalFiles,
+      "web2-upgrade-journal.json"];
+    if (practice === "unselected") holds.push("web2-private-practice-activation-applied.json");
+    assert(!holds.some(name => entries.includes(name) || final.includes(name)) &&
+      entries.includes(RESTORE_COMPLETED) === final.includes(RESTORE_COMPLETED));
+    const now = Date.now();
+    const bounds = [expiresAt, decision.expiresAt, current.expiresAt, grant.expiresAt * 1000];
+    assert(current.generation === generation && grant.validFrom * 1000 <= now &&
+      bounds.every(value => Number.isSafeInteger(value) && value > now) && !lost.aborted);
+    if (signal.aborted) return "pending" as const;
+    assert(live());
+    return { applied: true as const, bootId, generation, expiresAt: Math.min(...bounds), lost };
+  }, signal);
 }
 
 export interface Web2LaunchConfiguration {
@@ -1426,6 +1565,80 @@ async function publishingRestartApproved(planDirectory: string) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   return false;
+}
+
+// Snapshot before spawn. The installed release and native records were
+// verified above the render call. Never take inputs from the child's reply.
+export async function expectedCollectorLoaded(
+  graph: NativeGraph, mode: "initialize" | "serve", bootId: string,
+  release: { original: string; upgrade: string | null; generation: number; upgradeDigest: string | undefined },
+  practiceActivationDigest: string | null, admissionFile: string,
+) {
+  try {
+    const inputs = collectorInputs(graph, mode, practiceActivationDigest);
+    if (!inputs) return;
+    const { original, upgrade, generation, upgradeDigest } = release;
+    const { file, ...profile } = inputs;
+    if (file !== join(dirname(admissionFile), "web2-publishing-activation.json")) throw Error();
+    const activation = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await readPrivateBytes(file));
+    const texts = loadedTexts({ original, upgrade, deployment: graph.directoryRuntimeBinding, activation, ...profile });
+    const upgraded = upgrade === null ? undefined : await web2NativeUpgrade(upgrade, original);
+    const installed = upgraded?.original ?? await web2NativeOriginal(original);
+    if (upgradeDigest !== upgraded?.upgradeDigest || generation !== (upgraded?.upgrade ?? installed).record.body.generation)
+      throw Error();
+    const signed = object(JSON.parse(activation));
+    exact(signed, ["schema", "keyId", "body", "signature"]);
+    web2PublishingActivationBody(verifyRecord(signed as unknown as SignedRecord<unknown>, installed.trust), installed.record.body);
+    return await loadedProof(bootId, installed.record.body.generation, generation, texts);
+  } catch { throw Error("collector_loaded_invalid"); }
+}
+
+export async function checkCollectorLoaded(socketPath: string, expected: string, exited: Promise<unknown>) {
+  const ended = new AbortController();
+  const abort = () => ended.abort();
+  void exited.then(abort, abort);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const req = get({ socketPath, path: "/loaded", agent: false, maxHeaderSize: 4096,
+        signal: AbortSignal.any([ended.signal, AbortSignal.timeout(5000)]) }, res => {
+        res.once("error", reject);
+        if (res.statusCode !== 200) { res.destroy(); reject(); return; }
+        let body = "";
+        res.on("data", (chunk: Buffer) => {
+          if (body.length + chunk.length > 192) { res.destroy(); reject(); return; }
+          body += chunk.toString("latin1");
+        });
+        res.once("end", () => res.complete && body === expected && !ended.signal.aborted ? resolve() : reject());
+      });
+      req.once("error", reject);
+      req.once("upgrade", (_response, socket) => { socket.destroy(); reject(); });
+    });
+  } catch { throw Error("collector_loaded_mismatch"); }
+}
+
+/** The configuration of one boot. `practiceDigest` stands only for a boot whose
+ * expected state was read. Only then may the application ask this server's
+ * service about collection. */
+export function renderWeb2Boot(graph: NativeGraph, { mode, bootId, socket, nativeOriginalFile, nativeUpgradeFile,
+  privateLive, discussion, practiceDigest }: {
+  mode: "initialize" | "serve"; bootId: string; socket: string; nativeOriginalFile: string; nativeUpgradeFile?: string;
+  privateLive?: { generation: number; originalDigest: string; feedOwner: string };
+  discussion?: DiscussionLaunch; practiceDigest?: string | null;
+}) {
+  const speech = graph.applicationBindings.some(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON") ||
+    web2TelegramUsesSpeechService(graph) ||
+    (!graph.secretBindings.some(b => b.name === "ALIGNMENT_ELEVENLABS_API_KEY") &&
+      existsSync(communitySpeechSocket(graph.readbackKeyFile)));
+  const danceRenderer = graph.actors.some(a => a.bindings.some(b => b.service === "community-dance-renderer"));
+  return renderFullNativeConfig(graph, mode, bootId, nativeOriginalFile, socket, true, speech,
+    web2TelegramIsWizardManaged(graph), danceRenderer, nativeUpgradeFile, graph.stateRoots.configuration!,
+    privateLive && { ...privateLive, bootLocal: true, author: true }, discussion, practiceDigest,
+    practiceDigest === undefined ? undefined : collectorCallbackSocket(graph, socket));
+}
+
+// This comparison has no authority over site availability or collection.
+function collectorUnavailable() {
+  try { console.warn("collector_loaded_unavailable"); } catch { /* keep serving */ }
 }
 
 async function launch(
@@ -1815,11 +2028,12 @@ async function launch(
   progress.step = "boot-directory";
   const scratch = await createBootDirectory(config.privateRuntimeDirectory);
   const nativeOriginalFile = join(scratch, "web2-original.json");
-  await writeExclusive(nativeOriginalFile, JSON.stringify(original) + "\n");
+  const originalText = JSON.stringify(original) + "\n", upgradeText = upgradeRaw ? upgradeRaw + "\n" : null;
+  await writeExclusive(nativeOriginalFile, originalText);
   let nativeUpgradeFile: string | undefined;
-  if (upgradeRaw) {
+  if (upgradeText) {
     nativeUpgradeFile = join(scratch, "web2-upgrade.json");
-    await writeExclusive(nativeUpgradeFile, upgradeRaw + "\n");
+    await writeExclusive(nativeUpgradeFile, upgradeText);
   }
   await syncDirectory(scratch);
   progress.step = "native-binary";
@@ -1909,33 +2123,21 @@ async function launch(
       await author.listen(scratch, playback);
     }
     const file = join(scratch, mode + ".capnp");
-    const communitySpeech =
-      graph.applicationBindings.some(
-        (entry) => entry.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON",
-      ) ||
-      web2TelegramUsesSpeechService(graph) ||
-      (!graph.secretBindings.some(
-        (entry) => entry.name === "ALIGNMENT_ELEVENLABS_API_KEY",
-      ) &&
-        existsSync(communitySpeechSocket(graph.readbackKeyFile)));
-    const communityTelegram = web2TelegramIsWizardManaged(graph);
+    let loaded: { expected: string; practiceDigest: string | null } | undefined;
+    if (mode === "serve" && Object.hasOwn(graph, "recognitionCollector") &&
+        graph.applicationBindings.some(b => b.name === "WEB2_PUBLISHING_ACTIVATION_JSON")) {
+      try {
+        const practiceDigest = activePrivatePractice ? nativeDigest(activePrivatePractice) : null;
+        const expected = await expectedCollectorLoaded(graph, mode, bootId, {
+          original: originalText, upgrade: upgradeText, generation: plan.generation, upgradeDigest: config.upgradeDigest,
+        }, practiceDigest, config.currentAdmissionFile);
+        if (expected !== undefined) loaded = { expected, practiceDigest };
+      } catch { collectorUnavailable(); }
+    }
     await writeExclusive(
       file,
-      renderFullNativeConfig(
-        graph,
-        mode,
-        bootId,
-        nativeOriginalFile,
-        socket,
-        true,
-        communitySpeech,
-        communityTelegram,
-        communityDanceRenderer,
-        nativeUpgradeFile,
-        graph.stateRoots.configuration!,
-        privateLive && { ...privateLive, bootLocal: true, author: true },
-        discussion,
-      ),
+      renderWeb2Boot(graph, { mode, bootId, socket, nativeOriginalFile, nativeUpgradeFile,
+        privateLive, discussion, practiceDigest: loaded?.practiceDigest }),
     );
     await syncDirectory(scratch);
     await current("pre-spawn");
@@ -2138,6 +2340,9 @@ async function launch(
       await current("post-ready", mode === "serve"
         ? (authenticate, wait) => waitBesideWeb2App(authenticate, terminal, wait)
         : undefined);
+      // Do not delay readback or stop an otherwise healthy site on a failed
+      // comparison. Child exit cancels this one bounded private request.
+      if (loaded) void checkCollectorLoaded(socket, loaded.expected, terminal).catch(collectorUnavailable);
       // The site's own records decide its start, never an absent author.
       await liveCustody?.();
       progress.step = "readback";

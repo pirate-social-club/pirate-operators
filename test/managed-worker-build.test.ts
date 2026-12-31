@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { checkLaunchWorkers } from "../harness/launch-break-terminal.ts";
 import { packageInputs } from "../harness/workers-update.ts";
 import { hashText } from "../packages/community/common.ts";
 import {
@@ -174,6 +175,15 @@ test("a pinned release prebundle produces the same community package without a c
     assert.equal(built.status, 0, built.stderr);
     const artifact = await readFile(path, "utf8");
     assert.equal(JSON.parse(built.stdout).sha256, pin(artifact));
+    await checkLaunchWorkers({ path, sha256: pin(artifact) });
+    for (const source of ["package-lock.json", "packages/community/common.ts"]) {
+      const changed = JSON.parse(artifact), copy = join(dir, "changed.json");
+      assert(Object.hasOwn(changed.sourceHashes, source));
+      changed.sourceHashes[source] = hashText("stale");
+      await write(copy, changed);
+      await assert.rejects(checkLaunchWorkers({ path: copy, sha256: pin(await readFile(copy, "utf8")) }),
+        /install_prebundle_source_changed/, source);
+    }
     assert.notEqual(cli(prepare).status, 0);
     const config = join(dir, "input.json");
     const service = await managedServicesFixture();

@@ -1,6 +1,6 @@
 import { recoverTypedDataAddress, type Hex } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
-import { bytes32, canonical, hashJson, insist, integer, object } from "../community/common.ts";
+import { bytes32, canonical, CommunityError, hashJson, insist, integer, object } from "../community/common.ts";
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import { httpsOrigin } from "../community/manifest-core.ts";
 import { canonicalAuthority, canonicalPath, canonicalRequestBody, readCanonicalBytes } from "./canonical-protocol.ts";
@@ -75,16 +75,26 @@ export async function verifyCollectorProof(selection: CollectorSelection, path: 
 
 export async function collectorPost(selection: CollectorSelection, signer: Signer, send: CollectorSend,
   path: string, init: RequestInit) {
-  const request = new Request(collectorUrl(selection, path), { ...init, method: "POST", redirect: "error" });
-  const response = await send(new Request(collectorUrl(selection, "/challenge" + path), {
-    method: "POST", signal: request.signal, redirect: "error",
+  // workerd supports manual mode. Refuse redirects before using the challenge
+  // or returning the signed request's response to the caller.
+  async function post(request: Request) {
+    const response = await send(request);
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      void response.body?.cancel().catch(() => {});
+      throw new CommunityError("collector_redirect_refused", 502);
+    }
+    return response;
+  }
+  const request = new Request(collectorUrl(selection, path), { ...init, method: "POST", redirect: "manual" });
+  const response = await post(new Request(collectorUrl(selection, "/challenge" + path), {
+    method: "POST", signal: request.signal, redirect: "manual",
   }));
   if (!response.ok) return response;
   const bytes = await readCanonicalBytes(response, 512, request.signal);
   request.headers.set(proofHeader, await collectorProof(selection, signer, path, request.headers,
     JSON.parse(new TextDecoder().decode(bytes))));
   request.signal.throwIfAborted();
-  return send(request);
+  return post(request);
 }
 
 /** Install only on the canonical client for this one selected registration. */

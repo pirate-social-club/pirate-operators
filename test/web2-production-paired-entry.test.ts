@@ -15,7 +15,10 @@ import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequ
 import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
-import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
+import { attendedCommand, type AttendedReceiver } from "../deploy/linux/web2-attended-import.ts";
+import { registrationIngress } from "./fixtures/origin-signer.ts";
+import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";
+import { createProductionWeb2BootstrapInputs, hostPublishingDelivery } from "../deploy/linux/web2-production-bootstrap.ts";
 import { createWeb2TelegramSetup } from "../apps/community-wizard/server/web2-telegram-setup.ts";
 import { communityTelegramService } from "../deploy/linux/community-telegram-service.ts";
 import { communityTelegramSocket } from "../deploy/linux/community-release-path.ts";
@@ -446,6 +449,7 @@ test("paired prepare succeeds with managed record absent and late grant transpor
   assert.equal(prepared.phase, "prepared");
   assert.equal(await f.preparationCount(), 1);
 
+  assert.equal((await f.state()).publishingDelivery, "waiting");
   assert(capturedFactory);
   const grants = capturedFactory.binding.publishing!.grants;
   const scope = structuredClone(services.registration.scope);
@@ -748,6 +752,71 @@ test("production paired wizard drives consumed registration through managed atta
     credential: derived.credential, planDigest: wizardOriginal.installPlan!.planDigest,
     registrationHash: expectedHash, sealDigest,
   };
+  // A valid signature can omit practice or select another contract. Use the
+  // consumed registration and the Wizard's delivery callback on separate host
+  // directories, including requests retained by an earlier staging command.
+  assert(configPath);
+  const backend = await readPrivateJSON<Record<string, unknown>>(configPath);
+  const site = verifyRecord(factory.binding.policy, installed.trust);
+  const template = renewalPractice(wizardOriginal.installDraft, evidence, false);
+  const primaryIngress = registrationIngress(origin, true);
+  const placement = { ipv4, ipv6: null, hostFingerprint: "1".repeat(64) };
+  const bindingPolicy = installed.provisionSigner({ ...site, hostFingerprint: placement.hostFingerprint,
+    ingress: publicIngressFrom({ ...primaryIngress, tls: { ...primaryIngress.tls, placement } }),
+    privatePracticeTemplate: template, preassignedCommunityKey: configuration.communityKey });
+  const host = { bindingPolicy: verifyRecord(bindingPolicy, installed.trust), managedInputsTrust: installed.trust, policy };
+  const recognition = configuration.policies.recognition!;
+  const slot = installed.provisionSigner({
+    schema: "pirate.recognition-collector/1" as const, communityId: configuration.communityId,
+    installationId: configuration.installationId, configurationSha256: derived.configurationSha256,
+    publisher: configuration.publisher, siteOrigin: origin, serviceOrigin: recognition.origin, signer: recognition.signer,
+  });
+  const routed = (learningRecords?: Hex) => installed.provisionSigner({ ...derivedInputsBody, collector: { original: slot,
+    ...(learningRecords ? { practice: installed.provisionSigner({ ...slot.body,
+      configurationSha256: hashJson({ ...configuration, configurationRevision: 2, learningRecords }) }) } : {}),
+  } });
+  const matched = routed(template.learning!.contract);
+  for (const [label, record, refusal] of [
+    ["absent", derivedInputs, /collector_selection_required/],
+    ["single", routed(), /invalid_fields/],
+    ["different", routed("0x9999999999999999999999999999999999999999"), /collector_installation_changed/],
+    ["matched", matched, null],
+  ] as const) {
+    const dir = join(evidence, "primary-" + label), managedInputsFile = join(dir, "managed-inputs.json");
+    await mkdir(dir, { mode: 0o700 });
+    await writeFile(join(dir, "backend.json"), canonical({ ...backend, bindingPolicy, managedInputsFile }), { mode: 0o600 });
+    const preview = hostPublishingDelivery(managedInputsFile, host);
+    assert.equal(await preview(), "waiting");
+    const delivery = { ...packet, record }, sealedFile = join(dir, "sealed.json");
+    await writeFile(sealedFile, canonical(delivery), { mode: 0o600 });
+    const target: AttendedReceiver = { ...receiver, schema: "pirate.attended-managed-import/1",
+      managedInputsFile, sealDigest: hashJson(delivery) };
+    const approval = hashJson(target), stage = () => attendedCommand("stage-attended", target, approval, sealedFile, target.sealDigest);
+    const path = managedInputsFile + ".attended-request";
+    if (refusal) {
+      await assert.rejects(stage(), refusal);
+      await assert.rejects(lstat(path), { code: "ENOENT" });
+      await writeFile(path, canonical({ receiver: target, packet: delivery, approval }) + "\n", { flag: "wx", mode: 0o600 });
+    } else {
+      assert.deepEqual(await stage(), { sealDigest: target.sealDigest, admitted: false });
+    }
+    const retained = await readFile(path);
+    if (refusal) await assert.rejects(preview(), refusal);
+    else assert.deepEqual(await preview(), derived.grant);
+    await assert.rejects(lstat(managedInputsFile), { code: "ENOENT" });
+    await assert.rejects(lstat(managedInputsFile + ".attended-proof"), { code: "ENOENT" });
+    assert.deepEqual(await readFile(path), retained);
+    // The installed file takes precedence even when a valid request remains.
+    const current = refusal ? record : routed();
+    await writeFile(managedInputsFile, canonical(current), { flag: "wx", mode: 0o600 });
+    await assert.rejects(preview(), refusal ?? /invalid_fields/);
+    assert.deepEqual(await readFile(path), retained);
+    assert.equal(await readFile(managedInputsFile, "utf8"), canonical(current));
+  }
+  const active = join(evidence, "primary-installed.json");
+  await writeFile(active, canonical(matched), { flag: "wx", mode: 0o600 });
+  assert.deepEqual(await hostPublishingDelivery(active, host)(), derived.grant);
+  assert.equal(grantRequests, requestsBeforeRefusal);
   await writeFile(pending, canonical(receiver), { flag: "wx", mode: 0o600 });
   await writeFile(sealed, canonical(packet), { flag: "wx", mode: 0o600 });
   const deliver = async (action = "stage-attended", approval = hashJson(receiver)) => JSON.parse((await promisify(execFile)(
@@ -766,6 +835,10 @@ test("production paired wizard drives consumed registration through managed atta
   };
   assert.equal(await deliveryShown(), "waiting");
   const request = installed.installedInputsFile + ".attended-request";
+  // The actual ordinary Wizard must not show terms for a selected route.
+  await writeFile(installed.installedInputsFile, canonical(matched), { flag: "wx", mode: 0o600 });
+  assert.equal(await deliveryShown(), "waiting");
+  await unlink(installed.installedInputsFile);
   await writeFile(request, "{}\n", { flag: "wx", mode: 0o600 });
   assert.equal(await deliveryShown(), "waiting");
   await unlink(request);

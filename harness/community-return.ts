@@ -6,14 +6,11 @@
  *
  * See docs/self-hosting/community-return.md. */
 import { spawn, type ChildProcess } from "node:child_process";
-import { rmSync } from "node:fs";
-import { lstat, open, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { SITE } from "../deploy/linux/community-copy-format.ts";
 import { copiedRelease } from "../deploy/linux/community-return-files.ts";
-import { check, openCopy, Refused, SIGNALS } from "./community-copy.ts";
+import { check, Refused, withOpenedCopy } from "./community-copy.ts";
 
 /** Root takes the files into a folder that only root can enter. It gets its name
  * when everything arrived, so setup never finds half of a copy. */
@@ -48,27 +45,14 @@ trap - EXIT
 printf '{"status":"received","directory":"%s","copySha256":"%s"}\n' "$target" "$digest"
 `;
 
-/** The digest at the end of a copy. Opening the copy proved it. */
-async function digestOf(copy: string) {
-  const file = await open(copy, "r");
-  try {
-    const { size } = await file.stat(), end = Buffer.alloc(32);
-    check(size > 32 && (await file.read(end, 0, 32, size - 32)).bytesRead === 32, "copy_incomplete");
-    return { digest: end.toString("hex"), size };
-  } finally { await file.close(); }
-}
-
 export async function sendReturn(input: { copy: string; privateKeyFile: string; work: string; server: string; site: string; ssh?: string }) {
-  const { server, site } = input, work = resolve(input.work);
+  const { server, site } = input;
   check(SITE.test(site) && /^[A-Za-z0-9._@:-]+$/.test(server) && !server.startsWith("-"), "return_arguments_invalid");
-  // It is removed at the end, so it must not hold anything of yours.
-  check(!(await lstat(work).catch(() => undefined)), "return_work_folder_exists");
-  const stopped = () => { rmSync(work, { recursive: true, force: true }); process.exit(1); };
-  for (const signal of SIGNALS) process.once(signal, stopped);
-  try {
-    const opened = await openCopy({ copy: input.copy, privateKeyFile: input.privateKeyFile, folder: work });
+  const source = { copy: input.copy, privateKeyFile: input.privateKeyFile, folder: input.work };
+  return withOpenedCopy(source, "return", async ({ opened, receipt }) => {
+    const work = opened.folder;
     check(opened.site === site, "return_other_site", { site: opened.site });
-    const { digest, size } = await digestOf(input.copy), release = await copiedRelease(work);
+    const { sha256: digest, bytes: size } = receipt, release = await copiedRelease(work);
     const tar = spawn("tar", ["--create", "--file", "-", "--directory", work, "."], { stdio: ["ignore", "pipe", "inherit"] });
     // The script goes in the command, because the files are the standard input.
     const command = `sudo -n bash -c "$(printf %s ${Buffer.from(RECEIVE_SCRIPT).toString("base64")} | base64 -d)" -- ${site} ${digest} ${size} ${opened.files}`;
@@ -92,10 +76,7 @@ export async function sendReturn(input: { copy: string; privateKeyFile: string; 
     return { status: "sent", site, createdAt: opened.createdAt, release, notComplete: opened.notComplete, leftOut: opened.leftOut,
       returning: { directory: answer.directory, copySha256: digest },
       next: "Add `returning` to the choices file of setup, with the same choices as before and the release of the commit in `release`, and run setup at a terminal. It takes the Handshake and .eth names from the copy, with their keys." };
-  } finally {
-    for (const signal of SIGNALS) process.off(signal, stopped);
-    await rm(work, { recursive: true, force: true }); // It holds every key in the clear.
-  }
+  });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

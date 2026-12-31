@@ -16,6 +16,10 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
 import { recognitionProfile, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { validateProviderBinding, type ManagedCatalogBinding } from "../packages/recognition/provider-binding.ts";
+import type { CollectorSelection } from "../packages/recognition/collector-channel.ts";
+import type { CollectorRevisions } from "../packages/recognition/collector-selection.ts";
+import { recognitionRevisionRoute } from "./recognition-revision-route.ts";
+import type { Mailbox } from "./recognition-mailbox.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { sharedRecognitionRuntime } from "./shared-recognition-runtime.ts";
 import type { RecognitionWake } from "../packages/recognition/wake.ts";
@@ -156,6 +160,7 @@ export interface SharedRecognitionConfiguration {
   /** New songs each community may have looked up in 24 hours. Without it 300.
    * It is not saved anywhere, so the next deployment can change it. */
   dailySongs?: number;
+  collector?: CollectorRevisions;
   communities: SignedRecord<ManagedPublishingRegistration>[];
 }
 export interface SharedRecognitionEnv {
@@ -171,10 +176,34 @@ export interface SharedRecognitionEnv {
   ACRCLOUD_ACCESS_SECRET: string;
   ACRCLOUD_CATALOG_TOKEN: string;
 }
+// Check the signed envelopes against the original registration before signing
+// or loading the service record. Only the publishing configuration can pin
+// the successor digest, so the route verifies both slots again at dispatch.
+export function checkRecognitionRecords(c: SharedRecognitionConfiguration, trust: TrustAnchor) {
+  exact(object(c), ["schema", "profile", "binding", "journal", "quotas", "communities",
+    ...["dailySongs", "collector"].filter(key => Object.hasOwn(c, key))]);
+  if (!Object.hasOwn(c, "collector")) return;
+  const slots = c.collector;
+  insist(slots && Array.isArray(c.communities) && c.communities.length === 1, "collector_selection_required", 409);
+  exact(object(slots), Object.hasOwn(slots, "practice") ? ["original", "practice"] : ["original"]);
+  const { scope, configurationSha256, registrationOriginal } = c.communities[0]!.body;
+  insist(canonical(parsePlan(registrationOriginal.plan).config.policies.recognition) === canonical(c.profile),
+    "recognition_profile_changed", 403);
+  for (const [slot, record] of Object.entries(slots)) {
+    exact(object(record), ["schema", "keyId", "body", "signature"]);
+    const body = verifyRecord<CollectorSelection>(record, trust);
+    const digest = managedDigest(body.configurationSha256);
+    insist((slot === "original") === (digest === configurationSha256) && canonical(body) === canonical({
+      schema: "pirate.recognition-collector/1", communityId: scope.communityId, installationId: scope.installationId,
+      configurationSha256: digest, publisher: scope.publisher, siteOrigin: scope.origin,
+      serviceOrigin: c.profile.origin, signer: c.profile.signer,
+    }), "collector_installation_changed", 409);
+  }
+}
 export function trustedRecognitionConfiguration(record: SignedRecord<SharedRecognitionConfiguration>, trust: TrustAnchor) {
   exact(object(record), ["schema", "keyId", "body", "signature"]);
   const c = structuredClone(verifyRecord(record, trust));
-  exact(object(c), ["schema", "profile", "binding", "journal", "quotas", "communities", ...(Object.hasOwn(c, "dailySongs") ? ["dailySongs"] : [])]);
+  checkRecognitionRecords(c, trust);
   exact(object(c.journal), ["epoch", "restoreAnchorSha256"]); exact(object(c.quotas), ["service", "community"]);
   insist(c.schema === "pirate.shared-recognition-service/1" && Array.isArray(c.communities) && c.communities.length > 0 &&
     c.communities.length <= 100, "recognition_configuration_unavailable", 503);
@@ -198,7 +227,8 @@ export async function provisionSharedRecognitionInputs(db: D1Database, record: S
 }
 /** Every event captures its own registry and credentials. No shared authority Map. */
 export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose: "read" | "effect" = "effect",
-  transports?: import("./shared-recognition-collector.ts").CollectorTransports) {
+  transports?: import("./shared-recognition-collector.ts").CollectorTransports | { mailbox: DurableObjectNamespace<Mailbox> },
+): ReturnType<typeof sharedRecognitionRuntime> & { collect?(request: Request): Promise<Response> } {
   insist(typeof env.RECOGNITION_CONFIGURATION_JSON === "string" && env.RECOGNITION_CONFIGURATION_JSON.length <= 1024 * 1024 &&
     typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" && env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
     "recognition_configuration_unavailable", 503);
@@ -216,7 +246,14 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
   const publishing: ManagedPublishingConfiguration = managedPublishingConfiguration(JSON.parse(env.MANAGED_PUBLISHING_CONFIGURATION_JSON), trust),
     admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishing), communities = new Map<string, CanonicalCommunity>(),
     grants = new Map<string, ActiveGrantWindow>();
-  const transportFor = transports?.(trust);
+  const transportFor = typeof transports === "function" ? transports(trust) : undefined;
+  const managed = typeof transports === "object" ? transports : undefined;
+  if (!managed) insist(!c.collector, "collector_selection_unexpected", 409);
+  // Status may read retained evidence. Every actual question still needs a
+  // fresh installation, active grant and attached registration in effect mode.
+  const current = (id: string) => (purpose === "effect" ? runtime :
+    configuredRecognitionRuntime(env, "effect", managed)).collectorConfiguration(id);
+  let collect: ((request: Request) => Promise<Response>) | undefined;
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
@@ -252,14 +289,28 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         : {}),
     });
     const client = megaethReadClient(undefined, d.rpcUrl);
-    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration,
-      transport: transportFor?.(r.scope, signer, c.profile),
+    let transport = transportFor?.(r.scope, signer, c.profile);
+    if (managed) {
+      insist(c.collector && managed.mailbox, "collector_selection_required", 409);
+      const route = recognitionRevisionRoute({ selected: true, registration: signed, trust, collector: c.collector,
+        expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId) });
+      const send = (request: Request) => route.fetch(request, managed.mailbox, current);
+      collect = send;
+      transport = async request => {
+        request.signal.throwIfAborted();
+        const config = await current(r.scope.communityId);
+        request.signal.throwIfAborted();
+        return route.transport(config, signer, send)(request);
+      };
+    }
+    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration, transport,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));
   }
-  return sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
+  const runtime = sharedRecognitionRuntime({ db: env.DB, queue: env.JOBS, profile: c.profile, signer, credentials, binding: c.binding,
     catalogToken, communities, grants, quotas: c.quotas, dailySongs: c.dailySongs, journal: c.journal,
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
+  return collect ? { ...runtime, collect } : runtime;
 }

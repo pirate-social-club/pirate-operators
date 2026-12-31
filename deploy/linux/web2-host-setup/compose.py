@@ -19,14 +19,14 @@ SLOWEST_DISK = 4 * 1024 ** 2  # Bytes in a second that a server must manage whil
 
 
 CONFIRM = """This community comes back from a copy. Go on only if all of this is true:
-- The old server is destroyed. That means it was deleted at its provider together with its disk, or the disk of your own machine was wiped. If it only was switched off or cut off, it can come back and pay, post and stream beside this one.
+- The old server is destroyed. That means it was deleted at its provider together with its disk, or the disk of your own machine was wiped. If it only was switched off or cut off, it can come back and pay, post, stream and answer song requests beside this one.
 - No other server is bringing this community back.
 - The old Telegram, Swarm, Filebase and speech tokens are revoked at their providers.
-Nothing on this server can check the first two for you.
+Nothing on this server can check the first two for you. Verify separately that the old writer cannot resume, including from snapshots. Silence does not prove this.
 The old address is serverIpv4 in the choices file of the first setup, as it was before you entered the new one. The provider of the old server may still show it too.
 Type the IPv4 address of the old server: """
 SAME_ADDRESS = """The old server had the same address as this one, so setup cannot ask the old server whether it still runs.
-Go on only if the old server is erased or gone, and will not come back. If it runs on under another address, or somebody starts a snapshot of it, it can pay, post and stream beside this one.
+Go on only if the old server is erased or gone, and will not come back. If it runs on under another address, or somebody starts a snapshot of it, it can pay, post, stream and answer song requests beside this one.
 To confirm this, type It is gone: """
 # Why a server cannot take the community, found before anything is placed.
 WRONG_SERVER = {
@@ -100,6 +100,10 @@ class ComposeSteps(WriterSteps):
             require(both and not differs, "return_other_services", **({"differs": differs} if differs else {}), **stopped)
         return moved
 
+    def primary_return(self):
+        return {"shipmentSha256": self.c.get("shipment", {}).get("sha256"),
+                "machine": {"daemonId": self.done["engine"]["daemonId"], "installationId": self.id}}
+
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
         opened = self.opened_folder()
@@ -137,10 +141,10 @@ class ComposeSteps(WriterSteps):
                 "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
-                **({"hostnameMode": self.c["hostnameMode"], "machine": {"daemonId": self.done["engine"]["daemonId"], "installationId": self.id}}
+                **({"hostnameMode": self.c["hostnameMode"], **self.primary_return()}
                    if "hostnameMode" in self.c else {}),
                 **({"writer": writer} if writer else {}),
-                **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+                **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + 3 * size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
                 raise Stop("return_chain_unreadable",
@@ -173,7 +177,7 @@ class ComposeSteps(WriterSteps):
                 "thisRelease": warn["thisRelease"],
                 **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
             }), flush=True)
-        cleanup = {"directory": [original.st_dev, original.st_ino, original.st_uid],
+        cleanup = {"directory": [original.st_dev, original.st_ino, original.st_uid], "size": size,
                    "changed": original.st_ctime_ns, "tag": os.urandom(16).hex()}
         return {**done, "chosen": self.c.get("hnsHostname"), "opened": dict(self.c["returning"]), "cleanup": cleanup}
 
@@ -188,6 +192,9 @@ class ComposeSteps(WriterSteps):
         if "primary" in hns:
             require(hns["name"] == self.c["hostname"] and hns["primary"]["tls"]["hnsHostname"] == hns["name"]
                     and "redirect" not in hns, "return_placement_unconfirmed")
+            if "placementDigest" in result:
+                require(isinstance(result["placementDigest"], str) and re.fullmatch("[0-9a-f]{64}", result["placementDigest"]),
+                        "return_placement_unconfirmed")
         return result
 
     def names_back(self):
@@ -268,6 +275,21 @@ class ComposeSteps(WriterSteps):
             info = os.fstat(parent)
             require(source.parent.resolve() == source.parent and info.st_uid == os.geteuid()
                     and not info.st_mode & 0o022, "return_folder_unsafe")
+            # A prior run may have stopped between replacing steps.json and
+            # syncing its directory. Require this very record before deleting.
+            self.sync_steps()
+            require(json.loads((self.root / "steps.json").read_bytes()).get("returned") == result,
+                    "return_placement_unconfirmed")
+            if "hostnameMode" in self.c:
+                # A saved step can predate this check. Let the restored original
+                # decide whether a digest is required, even during partial cleanup.
+                checked = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-check", {
+                    "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
+                    "checkPlacement": True, "state": str(self.state), "keys": str(self.keys), "setup": str(self.root),
+                    **({"serviceHash": self.done["playback_pair"]["serviceHash"]} if "playback_pair" in self.done else {}),
+                    "serverIpv4": self.c["serverIpv4"], "copySha256": placed["copySha256"], **self.primary_return()}),
+                    seconds=900 + cleanup.get("size", 0) // SLOWEST_DISK)
+                require(checked == {"placementDigest": result.get("placementDigest")}, "return_placement_unconfirmed")
             if opened is not None:
                 self.check_cleanup(parent, source.name, cleanup, placed["copySha256"], moving=True)
                 os.rename(source.name, pending, src_dir_fd=parent, dst_dir_fd=parent)
@@ -309,7 +331,10 @@ class ComposeSteps(WriterSteps):
     def permit_return(self):
         return self.node("web2-host-compose-cli.ts", "--action", "return-permit", "--request", self.request("return-permit", {
             "state": str(self.state), "plans": self.done["verify"]["plans"], "issuerDir": str(self.keys / "issuer"),
-            "provision": str(self.host / "provision.json")}), installed=True)
+            "provision": str(self.host / "provision.json"),
+            **({"copySha256": self.c["returning"]["copySha256"],
+                "placementDigest": self.done["returned"].get("placementDigest")}
+               if "hostnameMode" in self.c else {})}), installed=True)
 
     def issuer(self):
         directory = self.keys / "issuer"

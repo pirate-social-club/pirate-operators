@@ -140,9 +140,15 @@ test("community-upgrade asks the same question of the installed site", async t =
 test("the upgrade checks reward payments before the stop and again before the backup", async () => {
   const source = await readFile("deploy/linux/web2-state-preserving-upgrade.ts", "utf8");
   const [first, second, ...more] = [...source.matchAll(/await requireNoOldRewardPayment\(priorPolicy\b/g)].map(match => match.index);
-  const stop = source.indexOf('await advance("stopping", upgradeDigest)');
+  // The staged admission tests exercise the helper's stopping -> stop -> stopped
+  // sequence. Here the runner must await that helper with the actual writer stop.
+  const stop = source.indexOf("await stopForStagedUpgrade({");
+  const stopped = source.indexOf("});", stop);
+  assert.match(source.slice(stop, stopped), /stop: async \(\) => \{[^}]*await priorController\.stop\(/);
   const backup = source.indexOf('await advance("backing_up", upgradeDigest)');
-  assert(first! > 0 && first! < stop && stop < second! && second! < backup && more.length === 0);
+  const create = source.indexOf("await createAndVerifyPreMigrationBackup(");
+  assert(first! > 0 && first! < stop && stop < stopped && stopped < second! &&
+    second! < backup && backup < create && more.length === 0);
 });
 
 test("an upgrade bounds drawing refusals to end+60m, warns on uncomputable times, and skips drawings on a down site", async t => {

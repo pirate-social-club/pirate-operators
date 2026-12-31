@@ -1,6 +1,13 @@
 /** Request-local diagnostics. Names and counts only; never URLs, arguments,
  * wallet addresses, signatures or provider response contents. */
 export class RequestTiming {
+  private readonly enabled: boolean;
+
+  /** A serving lease can outlive any number of requests. Keep no samples for it. */
+  constructor(mode: "request" | "disabled" = "request") {
+    this.enabled = mode === "request";
+  }
+
   private readonly started = performance.now();
   private readonly entries = new Map<string, { ms: number; count: number }>();
 
@@ -9,6 +16,7 @@ export class RequestTiming {
 
   /** One answer of the chain, just received, by any client of this request. */
   readonly chainCall = (method: string, ms: number) => {
+    if (!this.enabled) return;
     const now = performance.now();
     this.record(`rpc_${method}`, ms);
     this.chain.push([now - ms, now]);
@@ -33,6 +41,7 @@ export class RequestTiming {
   }
 
   record(name: string, ms: number) {
+    if (!this.enabled) return;
     if (!/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(name)) return;
     const entry = this.entries.get(name) ?? { ms: 0, count: 0 };
     entry.ms += ms;

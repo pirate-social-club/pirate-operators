@@ -30,7 +30,7 @@ export type AppRepair =
 type Row = { actual: any };
 
 /** Start time of a process, or null if it is gone. Every user may read it. */
-function startTicks(pid: number): string | null {
+export function startTicks(pid: number): string | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
@@ -89,6 +89,9 @@ export function createWeb2AppWatch(options: {
   repair(): Promise<AppRepair>;
   /** Whether the application's own port accepts a connection. */
   answers(): Promise<boolean>;
+  /** The watched process is gone. Called once for each watched lifetime, before
+   * any repair and without waiting, even while another operation runs. */
+  ended?(): void;
   now?: () => number;
 }) {
   const clock = options.now ?? (() => performance.now());
@@ -98,11 +101,18 @@ export function createWeb2AppWatch(options: {
     attempts = 0,
     runsSince = clock(),
     byHand = false,
+    endedSeen = false,
     lastFailure: string | undefined;
   const pause = () => attempts < SHORT_PAUSES ? FIRST_PAUSE_MS * 2 ** attempts : LONG_PAUSE_MS;
   async function look() {
-    if (looking || !watched || options.busy()) return;
-    if (!byHand && !options.ingressMissing?.() && watched.every(({ pid, ticks }) => ticks !== null && startTicks(pid) === ticks)) return;
+    if (!watched) return;
+    const alive = watched.every(({ pid, ticks }) => ticks !== null && startTicks(pid) === ticks);
+    if (!alive && !endedSeen) {
+      endedSeen = true;
+      options.ended?.();
+    }
+    if (looking || options.busy()) return;
+    if (!byHand && !options.ingressMissing?.() && alive) return;
     if (nextAt === undefined) {
       if (clock() - runsSince >= HEALTHY_MS) attempts = 0;
       nextAt = clock() + pause();
@@ -157,6 +167,7 @@ export function createWeb2AppWatch(options: {
       runsSince = clock();
       nextAt = undefined;
       byHand = false;
+      endedSeen = false;
     },
     stop() {
       clearInterval(timer);

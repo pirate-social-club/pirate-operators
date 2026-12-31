@@ -105,6 +105,7 @@ export async function journalSite(t: TestContext, enabled = true) {
       CREATE TABLE application_identity(id INTEGER PRIMARY KEY,community_id TEXT,community_origin TEXT);
       CREATE TABLE native_business_bindings(kind TEXT,record_id TEXT PRIMARY KEY,original_digest TEXT);
       CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT);
+      CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT,schema_json TEXT);
       CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'immutable'); END;
       CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'immutable'); END;`);

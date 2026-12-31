@@ -13,6 +13,8 @@ import { permitHostReturn } from "../deploy/linux/web2-host-return.ts";
 import { web2HostIssuerPublic } from "../deploy/linux/web2-host-issuer.ts";
 import { actorKey, TELEGRAM_HISTORY_MS, TELEGRAM_OPEN_MS } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import { CURRENT_RETURN, permitDigest } from "../services/return-marker.ts";
 import type { TelegramAlarmStorage } from "../services/telegram-alarm.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
 import { telegramCleanup } from "../services/telegram-cleanup.ts";
@@ -405,6 +407,15 @@ async function finishReturn(state: string) {
   const provision = join(state, "provision.json");
   await writeFile(provision, JSON.stringify({ bindingPolicyBody: { installationId, graph: { durableScope }, hostFingerprint } }), { mode: 0o600 });
   await permitHostReturn({ state, plans, provision, issuerDir: join(dirname(state), "keys/issuer") });
+  // The earlier run that committed this plan left its hold and its marker.
+  const permit = JSON.parse(await readFile(join(plans, "web2-return.json"), "utf8"));
+  const { copySha256 } = permit.body, returnId = "b".repeat(64);
+  await writeFile(join(plans, RETURN_HOLD), JSON.stringify({ schema: "pirate.community-return-hold/1", copySha256, returnId }), { mode: 0o600 });
+  const committed = new DatabaseSync(join(database, "community.sqlite"));
+  try {
+    committed.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,?)")
+      .run(CURRENT_RETURN, JSON.stringify({ returnId, copySha256, permitSha256: permitDigest(permit) }));
+  } finally { committed.close(); }
   await writeFile(join(state, "returned/site.json"), JSON.stringify({
     schema: "pirate.community-return-site/1", hostname: new URL(draft.origin).hostname, own: ["::1"], old: ["::1"],
     accounts: { operator: { address: "operator", transactions: 0 } }, readAt: Date.now() - 600_000,

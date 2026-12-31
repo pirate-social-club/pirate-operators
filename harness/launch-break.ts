@@ -1,18 +1,21 @@
 // Operator entry point for the attended handoff after arming. No owner actions.
 import { mkdir, rename, lstat } from "node:fs/promises";
-import { join } from "node:path";
-import { bytes32, CommunityError, hashJson, object } from "../packages/community/common.ts";
+import { join, resolve } from "node:path";
+import { bytes32, CommunityError, hashJson, object, text } from "../packages/community/common.ts";
+import type { SignedRecord, TrustAnchor } from "../deploy/linux/record-verification.ts";
+import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
-import { pinnedJSON } from "./launch-cli.ts";
+import { fixedCode, pinnedJSON } from "./launch-cli.ts";
 import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
-import { withBreakJournal, type Step } from "./launch-break-journal.ts";
+import { journalCollector, withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
 import { noCoreDumps } from "./launch-key-custody.ts";
-import { comparisons, learningContract, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
+import { collectorBodies, comparisons, migrations, rolesOf, verifyHost, verifySelection, windowOpen } from "./launch-break-rules.ts";
 import { freshLook, recordLook, validateLook } from "./launch-break-approvals.ts";
 import { registrationWindow, type RegistrationWindow } from "./launch-registration-window.ts";
 import { deliver } from "./launch-break-delivery.ts";
 import { earlyEvidence } from "./launch-break-dispatch.ts";
+import { checkPlan } from "./launch-setup-check.ts";
 
 const section = "Approval 2, Install on this server";
 export const closeRegistration = section + '. To close registration from the operator tools, use ' +
@@ -20,6 +23,7 @@ export const closeRegistration = section + '. To close registration from the ope
 const sections: Record<string, string> = {
   registration: section, disarm: section, inclusion: section, export: "Export the registration",
   "registration-input": "Sign the registration", "sign-registration": "Sign the registration",
+  "sign-collector": "Sign the recognition settings",
   "recognition-input": "Sign the recognition settings", "sign-recognition": "Sign the recognition settings",
   "package-id": "Build the package", package: "Build the package",
   "inventory-to-dispatch": "Prove that nobody else writes to the catalog, then Deploy once",
@@ -67,9 +71,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   if (checkOnly) {
     const look = validateLook(await pinnedJSON(lookFile, lookPin), rightsPin, 1, null, 0);
     freshLook(look, true);
-    for (const key of sources) if (key !== "workers") await source(key);
+    await checkPlan(plan, source, binding, io);
     await verifySelection({ plan, io, source }, binding, selection, comparisons());
     windowOpen(await source("terms"));
+    // Every registrar command makes this check first. After approval 2 a refusal would leave registration open.
+    await io.registrar(text(request.deployment), bytes32(object(request.target).packageDigest));
     const probe = await io.host(plan, "registration");
     check(probe.state === "waiting");
     io.notice("Inputs checked. The server reports waiting. Operator account ID not compared.");
@@ -119,7 +125,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const ctx = { plan, io, step, dir, path, source, community, look, close };
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
-    await verifySelection(ctx, binding, selection, audit);
+    const route = await verifySelection(ctx, binding, selection, audit);
     let early: ReturnType<typeof earlyEvidence> = Promise.resolve(null);
     try {
     await step("registration", "repeat", async () => {
@@ -268,12 +274,27 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     }, evidence(signed));
     const registration = await read(signed), services = await source("services"), values = await source("values");
     const catalog = await source("binding"), recognitionJournal = object(values.recognition);
-    await step("recognition-input", "repeat", () => remember(dir, "recognition", {
+    const serviceTrust = await source("serviceTrust");
+    const collect = async () => {
+      const signedRegistration = registration as unknown as SignedRecord<ManagedPublishingRegistration>;
+      const anchor = serviceTrust as unknown as TrustAnchor;
+      const original = collectorBodies(route, signedRegistration, anchor).config;
+      return journalCollector(step, path("signed-collector"), { ...route, registration: signedRegistration, trust: anchor },
+        original, async () => {
+          windowOpen(terms);
+          await sign("collector", ["--trust-digest", hashJson(serviceTrust), "--registration", signed,
+            "--registration-digest", hashJson(registration), "--input", resolve(file), "--input-sha256", pin]);
+        });
+    };
+    const collector = route.selected ? await collect() : undefined;
+    const recognitionInput = {
       schema: "pirate.shared-recognition-service/1", profile: services.recognition,
       binding: catalog, journal: { epoch: recognitionJournal.epoch, restoreAnchorSha256: recognitionJournal.restoreAnchorSha256 },
-      quotas: terms.quotas, communities: [registration] }), evidence(body));
-    const proof = { trust: hashJson(await source("serviceTrust")), registration: hashJson(registration),
-      binding: hashJson(catalog), body: hashJson(await read(body)) };
+      quotas: terms.quotas, communities: [registration], ...(collector ? { collector } : {}) };
+    await step("recognition-input", "repeat", () => remember(dir, "recognition", recognitionInput), evidence(body));
+    check(hashJson(await read(body)) === hashJson(recognitionInput));
+    const proof = { trust: hashJson(serviceTrust), registration: hashJson(registration),
+      binding: hashJson(catalog), body: hashJson(recognitionInput) };
     const record = path("signed-recognition");
     await step("sign-recognition", "recover", async () => {
       windowOpen(terms);
@@ -306,10 +327,13 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     const planId = bytes32((await read(path("package-id"))).id);
     await step("package", "repeat", async () => {
       const recognition = await read(record);
+      check(hashJson(recognition.body) === proof.body);
       const publishing = object(values.publishing);
       const key = "build-" + fresh(), directory = join(dir, key);
-      const learning = learningContract(services);
-      const expected = { prefix: plan.prefix, planId, publishing: {
+      const learning = route.expectedLearningRecords;
+      // The raw policy stays in the private input. The terminal independently
+      // checks the package projection and reconstructs the reviewed proof.
+      const expected = { prefix: plan.prefix, planId, ...(route.selected ? { installation: route.installation } : {}), publishing: {
         schema: "pirate.managed-publishing-service/1", origin: plan.publishingOrigin,
         journal: { epoch: publishing.epoch, restoreAnchorSha256: publishing.restoreAnchorSha256 },
         registrations: [registration], disabledAdmissionReferences: [],
@@ -339,7 +363,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     }, evidence(path("profile"), path("draft")));
     await privateDirectory(join(dir, "state"));
     await deliver(ctx, { proof, custody, reference, install, tx: bytes32(tx), hostTrust: object(selection.trust),
-      registration: { worker, accountId: workerAccount }, early });
+      registration: { worker, accountId: workerAccount }, early }, route, collector);
     await leftKey();
     } catch (error) {
       await leftKey().catch(() => {});
@@ -366,8 +390,9 @@ if (import.meta.main) {
     // A crash must not write the logins to disk.
     await noCoreDumps();
     await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, { checkOnly });
-  } catch {
-    process.stderr.write(checkOnly ? "Check failed. Do not arm. Verify the SSH alias, server.env and saved state.\n" :
+  } catch (error) {
+    process.stderr.write(checkOnly ? "Check failed: " + fixedCode(error, "break_unconfirmed") +
+      ". Do not arm. After break_unconfirmed, verify the SSH alias, server.env and saved state too.\n" :
       "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");
     process.exitCode = 1;
   } finally { endTerminal(); }

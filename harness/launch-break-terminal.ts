@@ -6,18 +6,22 @@ import { verifyRecord, type SignedRecord, type TrustAnchor } from "../deploy/lin
 import { authenticateInstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { observeApproval } from "./managed-install-host.ts";
 import { buildRegistrationFromInput } from "./managed-registration-cli.ts";
-import { loadManagedWeb2Package } from "./managed-web2-operations.ts";
-import { loadWorkerBuild } from "./managed-worker-prebundle.ts";
+import { verifyStockPackage } from "./enrollment-origin-package.ts";
+import { loadManagedWeb2Package, type ManagedWeb2PackageProfile } from "./managed-web2-operations.ts";
+import { MANAGED_WEB2_WORKER_ENTRIES, reviewedWorkerKind } from "./managed-package.ts";
+import { collectorEntry, loadWorkerBuild, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from "./managed-configuration-delivery.ts";
 import { recognizeDenial } from "./launch-break-approvals.ts";
-import { check } from "./launch-break-inputs.ts";
+import { check, read, type BreakPlan } from "./launch-break-inputs.ts";
+import { reviewedCollector } from "./launch-break-rules.ts";
+import { managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { setTimeout } from "node:timers/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { bytes32, CommunityError, hashText, insist, object } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashJson, hashText, insist, object } from "../packages/community/common.ts";
 import { infisicalTarget } from "../packages/community/infisical-target.ts";
 import { infisicalRoleStore, postOnce } from "./create-install-roles.ts";
-import { isCode } from "./launch-cli.ts";
+import { isCode, pinnedJSON } from "./launch-cli.ts";
 import { quote, serverScript } from "./launch-break-server.ts";
 import { readSecret } from "./launch-deploy.ts";
 import { keptLogins } from "./launch-login.ts";
@@ -141,6 +145,48 @@ export function endOnSignals() {
   });
 }
 
+// Setup caches this check before the host has answered. The entry here identifies
+// only the static artifact. The reviewed installation must select it again.
+export async function checkLaunchWorkers(pin: WorkerBuildPin) {
+  const bundled = (await read(pin.path)).recognitionEntry === collectorEntry;
+  await launchDelivery(pin, bundled, {}, {});
+}
+
+async function launchDelivery(pin: WorkerBuildPin, selected: boolean, publishing: unknown, recognition: unknown) {
+  const workers = await loadWorkerBuild(pin, selected);
+  return MANAGED_WEB2_WORKER_ENTRIES.map(({ kind, entry }) => {
+    const identity = reviewedWorkerKind(selected && kind === "recognition" ? collectorEntry : entry);
+    return preparedDeliveryModule(workers[kind], identity, publishing, recognition);
+  });
+}
+
+// Reopen the reviewed sources even when the package already existed. Only the
+// policy projection is shipped. Reconstruct its proof independently of expected.
+async function launchInstallation(plan: BreakPlan, profile: ManagedWeb2PackageProfile, expected: Record<string, unknown>) {
+  const source = (key: "request" | "services" | "serviceTrust") => pinnedJSON(plan.pins[key].path, plan.pins[key].sha256);
+  const request = await source("request"), selection = object(request.selection);
+  check(typeof request.journal === "string");
+  const preview = await read(join(request.journal, "preview.json"));
+  check(hashJson(preview) === plan.review && hashJson(profile.trust) === hashJson(await source("serviceTrust")));
+  const binding = object(preview.binding);
+  const route = reviewedCollector(plan.site, binding, selection, await source("services"));
+  const registration = profile.publishing.registrations[0];
+  check(profile.publishing.registrations.length === 1 && registration &&
+    registration.body.scope.hostInstallationId === plan.site && registration.body.scope.enrollmentId === binding.enrollmentId &&
+    registration.body.configurationSha256 === binding.configurationSha256);
+  const { hostPolicyHash, issuerHash } = binding;
+  if (route.selected) {
+    // The pinned loader verifies both signed slots against this registration and publishing target.
+    check(profile.recognitionPolicy && hashJson(profile.recognitionPolicy) === hashJson({
+      kind: "hns-primary", hostPolicyHash, issuerHash, registrationDigest: hashJson(registration),
+    }) && managedPrivatePracticeTarget(profile.publishing, registration.body.scope.communityId) === route.expectedLearningRecords);
+  } else check(profile.recognitionPolicy === undefined);
+  const installation = { hostPolicy: selection.hostPolicy, trust: selection.trust, hostPolicyHash, issuerHash };
+  const supplied = Object.hasOwn(expected, "installation");
+  if (route.selected || supplied) check(supplied && hashJson(expected.installation) === hashJson(installation));
+  return { selected: route.selected, proof: supplied ? { installation } : {} };
+}
+
 export const terminal: Ports = {
   notice(message) { process.stderr.write(message + "\n"); },
   async wait(ms) { await setTimeout(ms); },
@@ -157,9 +203,10 @@ export const terminal: Ports = {
     const result = spawnSync("/usr/bin/sha256sum", ["--check", "--strict", "--quiet", "SHA256SUMS"],
       { cwd: folder, env: {}, timeout: 600000, stdio: "ignore" });
     insist(result.status === 0, "break_tools_files_changed");
-    await loadWorkerBuild(plan.pins.workers);
+    await checkLaunchWorkers(plan.pins.workers);
     return digest;
   },
+  async registrar(directory, digest) { await verifyStockPackage(directory, bytes32(digest), false); },
   async activation(config, packet, sealDigest) {
     const { r } = authenticateInstalledWeb2ManagedServiceInputs(
       packet.record as Parameters<typeof authenticateInstalledWeb2ManagedServiceInputs>[0],
@@ -177,9 +224,10 @@ export const terminal: Ports = {
   },
   async package(plan, directory, expected, profileHash) {
     const { profile } = await loadManagedWeb2Package(directory, bytes32(profileHash));
-    const workers = await loadWorkerBuild(plan.pins.workers);
-    const bundles = (["publishing", "recognition"] as const).map((kind, index) => {
-      const delivered = preparedDeliveryModule(workers[kind], kind, expected.publishing, expected.recognition);
+    const { selected, proof } = await launchInstallation(plan, profile, expected);
+    const modules = await launchDelivery(plan.pins.workers, selected, expected.publishing, expected.recognition);
+    const bundles = MANAGED_WEB2_WORKER_ENTRIES.map(({ kind }, index) => {
+      const delivered = modules[index]!;
       const digest = hashText(delivered.text);
       check(profile.bundles[index]?.sha256 === digest && profile.configurationDelivery[kind] === delivered.digest);
       return digest;
@@ -189,7 +237,7 @@ export const terminal: Ports = {
       !object(profile).operatorSigning && profile.identity.prefix === plan.prefix);
     const { prefix, publishing, recognition, trust, admissionMigrationName, admissionWindowRotationMigrationName,
       recognitionMigrationName, recognitionOperationsMigrationName } = profile;
-    return { bundles, inputs: { prefix, planId: profile.identity.planId, publishing, recognition, trust,
+    return { bundles, inputs: { prefix, planId: profile.identity.planId, publishing, recognition, trust, ...proof,
       admissionMigrationName, admissionWindowRotationMigrationName, recognitionMigrationName, recognitionOperationsMigrationName } };
   },
   async command(name, args, capture) {

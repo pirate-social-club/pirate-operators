@@ -160,8 +160,11 @@ export async function runSetup(file: string, lookFile: string, given: Ports) {
       // Everything the handoff compares before it waits. After opening, a wrong input is too late.
       const plan = settings.plan({ name: String((await read(at("name"))).name), review: String((await read(at("review"))).review),
         request: await pinned("request"), credential: await pinned("credential") });
-      await verifySelection({ plan, io: ports, source: key => pinnedJSON(plan.pins[key].path, plan.pins[key].sha256) },
-        object((await read(join(journal, "preview.json"))).binding), selection, comparisons(attempt));
+      const pinnedSource = (key: keyof typeof plan.pins) => pinnedJSON(plan.pins[key].path, plan.pins[key].sha256);
+      const request = await pinnedSource("request");
+      check(request.journal === journal && hashJson(request.selection) === hashJson(selection) &&
+        hashJson(await read(join(journal, "preview.json"))) === plan.review && plan.review === planned.review);
+      await verifySelection({ plan, io: ports, source: pinnedSource }, binding, selection, comparisons(attempt));
       await remember(attempt, "plan", plan);
     }
 

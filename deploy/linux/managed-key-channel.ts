@@ -409,8 +409,9 @@ export async function startManagedKeyAgent(input:{
           const plan=web2.admissions.find((a):a is Web2InstallPlanSigningAdmission=>
             a.purpose==="install-plan" && a.generation===admission.generation);
           const policyFile=plan?.registeredPlan?.bindingPolicyFile;
+          let policy: Web2RuntimeBindingPolicy | undefined;
           if(policyFile){
-            const policy=verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(policyFile,16*1024**2),input.trust);
+            policy=verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(policyFile,16*1024**2),input.trust);
             assert(policy.schema==="pirate.web2-runtime-binding-policy/1" && policy.generation===admission.generation &&
               policy.installationId===input.installationId,"web2_record_signing_denied");
             requireMaintenanceGraph(policy,body.graph as NativeGraph);
@@ -422,6 +423,8 @@ export async function startManagedKeyAgent(input:{
             validateMaintenanceGraph(body.graph as NativeGraph);
             assertNoDirectLiveGraphBindings(body.graph as NativeGraph);
           }
+          const {requireWeb2CollectorGraph}=await import("./web2-runtime-binding.ts");
+          requireWeb2CollectorGraph(policy,body.graph as NativeGraph,plan,bootstrap);
         } else {
           exactKeys(body,["schema","artifactDigest","sourceDigest","graph",...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[])]);
           exactKeys(graph!,["installationId","durableScope","directoryRuntimeBinding"]);

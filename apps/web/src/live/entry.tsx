@@ -559,7 +559,7 @@ function CommunityPage(props: {
   });
   setSessionRecheck(async () => {
     if (!session() || settling()) return;
-    await refreshSession({ keep: true });
+    await refreshSession({ keep: true, timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS });
   });
   onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead?.abort(); danceAuthority.dispose(); });
   createEffect(

@@ -4,7 +4,7 @@ const frameBytes = 64 * 1024;
 
 // Site side. The canonical producer can supply the entire recording in one
 // read. Keep its remainder here and send only independently backed frames.
-export function collectorFrames(body: ReadableStream<Uint8Array>) {
+export function collectorFrames(body: ReadableStream<Uint8Array>, settled?: () => void) {
   const reader = body.getReader();
   let remaining: Uint8Array | undefined;
   let stopped = false;
@@ -20,9 +20,12 @@ export function collectorFrames(body: ReadableStream<Uint8Array>) {
       return frame;
     },
     stop(reason?: unknown) {
+      // A second cancel or reader.closed can resolve while the producer is still stopping.
+      if (stopped) return;
       stopped = true;
       remaining = undefined;
-      void reader.cancel(reason).catch(() => {});
+      const cancelled = reader.cancel(reason).catch(() => {});
+      if (settled) void cancelled.then(settled);
       reader.releaseLock();
     },
   };

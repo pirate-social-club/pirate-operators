@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID, X509Certificate } from "node:crypto";
+import { readdirSync } from "node:fs";
 import { readdir, rename, unlink } from "node:fs/promises";
 import { isIPv4, isIPv6 } from "node:net";
 import { dirname, join } from "node:path";
@@ -7,6 +8,7 @@ import { exact, object } from "../../packages/community/common.ts";
 import { primaryRegistrarKeys } from "../../packages/community-setup/primary-registrar.ts";
 import { hash, privateDirectory, rawDigest, syncDirectory, writePrivateFileOnce } from "./backend-state.ts";
 import { canonicalPublicKeyIdentity, readPrivateText, verifyRecord, type SignedRecord } from "./installed-records.ts";
+import { privateDirectoryNow, readFileNow } from "./private-files-now.ts";
 import { canonicalProfile } from "./profile-canonical.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import { openRegularNoSymlinkFile } from "./hns-redirect-entrance.ts";
@@ -129,7 +131,9 @@ const encode = (value: unknown) => canonicalProfile(value) + "\n";
 const committed = (n: number) => "primary-approval-" + n + ".done";
 async function history(dir: string) {
   await privateDirectory(dir);
-  const names = await readdir(dir);
+  return historyAmong(await readdir(dir));
+}
+function historyAmong(names: string[]) {
   let latest = 0;
   for (const name of names) {
     const found = /^primary-approval-([1-9][0-9]*)[.](json|done)$/.exec(name);
@@ -255,6 +259,32 @@ export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnl
       }
       return "hns_primary_approval_damaged";
     }
+  });
+}
+
+/** All that a read-only `primaryAdmission` looks at, in one turn. It asks no
+ * clock, so equal bytes give the same answer there. A missing file throws. */
+export function primaryAdmissionBytes(p: PublicIngress): Buffer[] {
+  assert(p.tls.kind === "hns-primary");
+  const dir = directory(p);
+  privateDirectoryNow(dir);
+  const { latest, present, complete } = historyAmong(readdirSync(dir));
+  return [Buffer.from(JSON.stringify([latest, present, complete])), readFileNow(join(dir, archive(latest)), 8192),
+    readFileNow(join(dir, current), 8192), readFileNow(join(dir, committed(latest)), 64),
+    readFileNow(p.tls.entrance.tlsCertFile, 65536, true)];
+}
+
+/** Whether intake of these bytes would change nothing. The registrar repeats a
+ * delivered approval on every status read. Never an admission by itself. */
+export function primaryApprovalSaved(p: PublicIngress, value: unknown) {
+  return serialized(async () => {
+    try {
+      const { sequence } = checked(value), bytes = encode(value), dir = directory(p);
+      const { latest, present, complete } = await history(dir);
+      return present && complete && latest === sequence &&
+        await readPrivateText(join(dir, current), 8192) === bytes &&
+        await readPrivateText(join(dir, archive(latest)), 8192) === bytes;
+    } catch { return false; }
   });
 }
 

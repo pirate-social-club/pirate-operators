@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, type Stats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { link, lstat, open, readdir, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -101,6 +101,37 @@ export function sameProcess(a: ProcessIdentity, b: ProcessIdentity | null) {
     .every((key) => a[key as keyof ProcessIdentity] === b[key as keyof ProcessIdentity]);
 }
 
+// The lease check runs several times around every guarded step. It makes the
+// same reads as processIdentity and privateFile, in the same order, but on this
+// thread. With all processors busy each of these small calls would otherwise
+// wait for a worker thread, and together they outlast the work they guard.
+function ownIdentity(): ProcessIdentity {
+  const prefix = "/proc/" + process.pid;
+  const fields = () => {
+    const raw = readFileSync(prefix + "/stat", "utf8");
+    return raw.slice(raw.lastIndexOf(")") + 2).split(/\s+/);
+  };
+  const own = fields();
+  const observed = { hostPid: process.pid, hostStartTicks: own[19]!, hostGroup: Number(own[2]), hostSession: Number(own[3]),
+    uid: lstatSync(prefix).uid, pidNamespace: readlinkSync(prefix + "/ns/pid"), networkNamespace: readlinkSync(prefix + "/ns/net") };
+  assert.equal(fields()[19], observed.hostStartTicks, "backend_process_lifetime_changed_during_observation");
+  return observed;
+}
+function readLease(path: string, identity: { dev: number; ino: number }) {
+  const mine = (info: Stats) =>
+    info.isFile() && info.nlink === 1 && info.uid === process.getuid!() && !(info.mode & 0o077);
+  assert.equal(realpathSync(path), path, "backend_file_not_canonical");
+  const before = lstatSync(path);
+  assert(mine(before), "backend_private_file_required");
+  const file = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const actual = fstatSync(file);
+    assert(mine(actual) && actual.dev === before.dev && actual.ino === before.ino && actual.size <= 65536, "backend_file_changed");
+    assert(actual.dev === identity.dev && actual.ino === identity.ino, "backend_custody_file_changed");
+    return readFileSync(file);
+  } finally { closeSync(file); }
+}
+
 /** Persistent exclusive operation lease. A crash leaves a recoverable barrier.
  * No stale-lock stealing, permission repair, adoption or automatic retry. */
 export async function acquireOperation(directory: string, operationId: string, installationId: string, intent: unknown,
@@ -119,12 +150,8 @@ export async function acquireOperation(directory: string, operationId: string, i
   let sequence = 0, previous = intentRef.sha256, released = false;
   let lastNamed: Promise<unknown> = Promise.resolve();
   async function assertHeld() {
-    assert(!released && sameProcess(holder, await processIdentity(process.pid)), "backend_custody_changed");
-    const fd = await privateFile(leasePath, 65536);
-    try {
-      const current = await fd.stat(); assert(current.dev === identity.dev && current.ino === identity.ino);
-      assert.equal(hash(await fd.readFile()), hash(bytes), "backend_custody_file_changed");
-    } finally { await fd.close(); }
+    assert(!released && sameProcess(holder, ownIdentity()), "backend_custody_changed");
+    assert.equal(hash(readLease(leasePath, identity)), hash(bytes), "backend_custody_file_changed");
   }
   return {
     directory, operationId, installationId, holder, intentRef, assertHeld,

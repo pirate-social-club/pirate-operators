@@ -82,17 +82,23 @@ async function pendingImport(gate: AttendedGate, installationId: string) {
 export async function firstImport(gate: AttendedGate, installationId: string) {
   if (!await exists(gate.managedInputsFile)) return pendingImport(gate, installationId);
 }
+type CheckDelivery = (record: Request["packet"]["record"]) => void;
 /** The limits and dates in the record this host already holds. It reads only. */
-export async function installedPublishingTerms(gate: AttendedGate, installationId: string): Promise<OwnerBudgetGrant> {
+export async function installedPublishingTerms(gate: AttendedGate, installationId: string, check: CheckDelivery): Promise<OwnerBudgetGrant> {
   const record = await readPrivateJSON<Request["packet"]["record"]>(gate.managedInputsFile, bound);
-  return authenticateInstalledWeb2ManagedServiceInputs(record, gate.inputsTrust, installationId).r.grant;
+  const { r } = authenticateInstalledWeb2ManagedServiceInputs(record, gate.inputsTrust, installationId);
+  check(record);
+  return r.grant;
 }
 /** What the paired page may show: the delivered limits and dates, or that none
  * have arrived. It reads only, and accepts and saves nothing. A packet that
  * cannot be authenticated throws, and every check runs again when it is admitted. */
-export async function publishingDelivery(gate: AttendedGate, installationId: string): Promise<"waiting" | OwnerBudgetGrant> {
-  if (await exists(gate.managedInputsFile)) return installedPublishingTerms(gate, installationId);
-  return (await pendingImport(gate, installationId))?.r.grant ?? "waiting";
+export async function publishingDelivery(gate: AttendedGate, installationId: string, check: CheckDelivery): Promise<"waiting" | OwnerBudgetGrant> {
+  if (await exists(gate.managedInputsFile)) return installedPublishingTerms(gate, installationId, check);
+  const staged = await pendingImport(gate, installationId);
+  if (!staged) return "waiting";
+  check(staged.request.packet.record);
+  return staged.r.grant;
 }
 type Import = NonNullable<Awaited<ReturnType<typeof pendingImport>>>;
 
@@ -111,6 +117,15 @@ export async function attendedCommand(action: "stage-attended" | "read-attended"
     requireOwnerGrantTime(r.grant);
     if (!await exists(path)) insist(!await exists(managedInputsFile) && !await exists(proof), "install_destination_conflict", 409);
     await preflightDestination(path, recordBytes(request));
+    // Provisioning keeps the signed host binding beside the managed file.
+    // Never take a policy, practice address or host issuer from the delivery.
+    const backend = resolve(dirname(managedInputsFile), "backend.json");
+    if (await exists(backend)) {
+      const { checkStagingPolicy } = await import("./web2-production-bootstrap.ts");
+      checkStagingPolicy(await readPrivateJSON(backend, bound), receiver, packet.record);
+    } else {
+      insist(!Object.hasOwn(packet.record.body, "collector"), "collector_host_policy_required", 409);
+    }
     await remember(path, request);
     return { sealDigest: expected, admitted: false };
   }
@@ -162,6 +177,7 @@ function requireRecord(proposed: Import, current: Request["packet"]["record"], g
   insist(active.body.managedProfileGeneration && active.body.managedProfileHash &&
     canonical(active.r.credential) === canonical(r.credential) &&
     canonical(active.body.serviceTrust) === canonical(proposed.body.serviceTrust) &&
+    canonical(active.body.collector ?? null) === canonical(proposed.body.collector ?? null) &&
     canonical(active.body.publisherPolicy) === canonical(proposed.body.publisherPolicy) &&
     active.r.serviceOrigin === r.serviceOrigin && canonical(active.r.scope) === canonical(r.scope) &&
     active.r.configurationSha256 === r.configurationSha256 &&

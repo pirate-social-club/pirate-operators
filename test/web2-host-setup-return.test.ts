@@ -33,7 +33,6 @@ class Checked(m.Setup):
         if isinstance(fail, str): raise m.Stop("command_failed", command=script, exit=1, reason=fail)
         if fail: raise m.Stop("injected")
         sent.append([args[1], json.loads(Path(args[3]).read_text())]); return way.get("reply", {})
-    def save(self, name, result): self.done[name] = result; return result
     def timing(self, *args): pass
 class Machine(m.Host):
     setup = keys = library = Path(sys.argv[3])
@@ -136,6 +135,7 @@ class Setup(m.Setup):
     def directory(self, *args): pass
     def node(self, *args, **kwargs):
         if "primary-trust" in args: return {"state": "challenge-only"}
+        if private and json.loads(Path(args[4]).read_text()).get("checkPlacement"): return {"placementDigest": None}
         if "returned" in self.done: raise m.Stop("placed_twice")
         if private: return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "a.example", "primary": {"tls": {"hnsHostname": "a.example"}}}}}
         return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "site.hns-test"}}}

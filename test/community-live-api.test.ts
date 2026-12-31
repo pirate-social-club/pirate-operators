@@ -2395,6 +2395,7 @@ function faultyPublicationReads() {
     batch: db.batch.bind(db),
     exec: db.exec.bind(db),
     dump: db.dump.bind(db),
+    withSession: db.withSession.bind(db),
     prepare(query: string) {
       const statement = db.prepare(query);
       const isLease = query.startsWith("SELECT * FROM live_swarm_publications WHERE");
