@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { hashJson } from "../../packages/community/common.ts";
+import { canonical, hashJson } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
-import { web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
+import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBody, type Web2PrivatePracticeActivation } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { collectorSelector, type CollectorRevisions } from "../../packages/recognition/collector-selection.ts";
@@ -13,6 +13,7 @@ import { canonicalDigest, verifyRecord, type SignedRecord, type TrustAnchor } fr
 import type { listenCollectorAuthority } from "./web2-collector-authority.ts";
 import { web2CollectorLifetime } from "./web2-collector-lifetime.ts";
 import { compareSettledCollectorReceipts } from "./web2-collector-receipts.ts";
+import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "./web2-private-practice-release.ts";
 import { verifyWeb2HostAdmission, type Web2EnrollmentEvidence, type Web2HostAdmission } from "./web2-profile-authority.ts";
 
@@ -22,6 +23,8 @@ export interface CollectorSource {
   socketPath: string;
   bootId: string;
   original: string;
+  // Only from readVerifiedCompletedWeb2Upgrade for this guarded launch.
+  activeUpgrade?: Web2InstallationHostInputs["activeUpgrade"];
   expectedLoaded: string;
   policy: SitePins["choice"];
   running: ContainerInstance[];
@@ -57,19 +60,30 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
   lost.throwIfAborted();
   const state = structuredClone(snapshot);
   const { bootId, original, expectedLoaded, policy, trust, managedTrust, managedProfileHash, managedProfileGeneration } = source;
-  const native = await web2NativeOriginal(original), plan = native.record.body;
-  const { installationId, generation, targetDigest, draft, releaseArtifactDigest, hostFingerprint, planId } = plan;
+  const { activeUpgrade } = source;
+  const verified = activeUpgrade === undefined ? undefined : await web2NativeUpgrade(canonical(activeUpgrade.upgrade), original);
+  const native = verified?.original ?? await web2NativeOriginal(original);
+  const originalPlan = native.record.body, active = verified?.upgrade.record.body ?? originalPlan;
+  if (verified) {
+    assert(activeUpgrade && verified.originalDigest === activeUpgrade.originalNativeDigest &&
+      verified.upgradeDigest === activeUpgrade.upgradeDigest &&
+      canonicalDigest(native.trust) === canonicalDigest(trust) && canonicalDigest(active.draft) === canonicalDigest(originalPlan.draft),
+      "collector_upgrade_changed");
+  }
+  const { installationId, generation, targetDigest, releaseArtifactDigest, hostFingerprint, planId } = active;
   assert(lease.installationId === installationId && state.bootId === bootId &&
     generation === policy.generation && targetDigest === policy.targetDigest &&
     recordedLifetime(source.running, state.running) === "same", "collector_spawn_changed");
   assert(state.primary === true && state.retired === true && Array.isArray(state.holds) && !state.holds.length,
     "collector_held");
-  const current = verifyWeb2HostAdmission({ trust, now: Date.now, installationId, draft,
+  const current = verifyWeb2HostAdmission({ trust, now: Date.now, installationId, draft: active.draft,
     releaseArtifactDigest, targetDigest, hostFingerprint, minimumGeneration: generation, planId }, state.admission);
   assert(current.generation === generation, "collector_generation_changed");
-  const publishing = web2PublishingActivationBody(verifyRecord(JSON.parse(state.activation), native.trust), plan);
-  const practice = state.practice && web2PrivatePracticeActivationBody(verifyRecord(state.practice.record, trust), plan);
-  compareSettledCollectorReceipts({ originalPlan: plan, running: state.running,
+  // Publishing, practice and both receipts retain their installation identity.
+  const { draft, publishingAttachmentDigest } = originalPlan;
+  const publishing = web2PublishingActivationBody(verifyRecord(JSON.parse(state.activation), native.trust), originalPlan);
+  const practice = state.practice && web2PrivatePracticeActivationBody(verifyRecord(state.practice.record, trust), originalPlan);
+  compareSettledCollectorReceipts({ originalPlan, running: state.running,
     publishing: { verified: publishing, applied: state.applied },
     practice: practice ? { verified: practice, applied: state.practice!.applied } : "unselected" });
   const { configuration, safe, registration, slots } = state;
@@ -85,7 +99,7 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
     publishing.managedProfileGeneration === managedProfileGeneration &&
     publishing.attachment.custodyBindingDigest === custody.custodyBindingDigest &&
     publishing.attachment.selection.selectionDigest === selectionDigest &&
-    (!plan.publishingAttachmentDigest || plan.publishingAttachmentDigest === publishing.attachmentDigest),
+    (publishingAttachmentDigest === undefined || publishingAttachmentDigest === publishing.attachmentDigest),
     "collector_activation_changed");
   assert(slot && safe.schema === "pirate.linux-web2-enrollment-evidence/1" &&
     "safeBlock" in safe && !("includedBlock" in safe) && safe.transactionHash === registrationTransaction &&
@@ -93,11 +107,21 @@ async function inspect(lease: OperationLease, source: Source, signal: AbortSigna
     /^\d+$/.test(safe.registrationBlock) && /^\d+$/.test(safe.safeBlock) &&
     BigInt(safe.registrationBlock) <= BigInt(safe.safeBlock) &&
     /^\d+$/.test(safe.observedAt) && BigInt(safe.observedAt) <= BigInt(Math.floor(Date.now() / 1000)) &&
-    BigInt(safe.observedAt) + BigInt(plan.registrationAuthority.maxSafeBlockAgeSeconds) >= BigInt(Math.floor(Date.now() / 1000)) &&
+    BigInt(safe.observedAt) + BigInt(active.registrationAuthority.maxSafeBlockAgeSeconds) >= BigInt(Math.floor(Date.now() / 1000)) &&
     safe.configurationRevision === (practice ? 2 : 1) && configuration.configurationRevision === safe.configurationRevision &&
     "0x" + safe.configurationSha256 === slot.body.configurationSha256, "collector_unsettled");
+  if (verified) {
+    const { enrollment } = active;
+    // Practice may have been activated after this upgrade.
+    assert(enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" &&
+      enrollment.transactionHash === registrationTransaction && enrollment.registrationBlock === safe.registrationBlock &&
+      enrollment.registrationBlockHash === safe.registrationBlockHash &&
+      (enrollment.configurationRevision === 1 ? "0x" + enrollment.configurationSha256 === originalSha256 :
+        enrollment.configurationRevision === 2 && practice && enrollment.configurationSha256 === safe.configurationSha256),
+      "collector_registration_changed");
+  }
   assert.deepEqual(state.storagePins, practice ? [originalSha256, practice.configurationSha256] : [originalSha256]);
-  const pins: SitePins = { choice: policy, installationId, planDigest: canonicalDigest(plan),
+  const pins: SitePins = { choice: policy, installationId, planDigest: canonicalDigest(active),
     originalSha256, registrationTransaction, safe, managedProfileHash, managedProfileGeneration,
     attachmentDigest: publishing.attachmentDigest, custodyBindingDigest: custody.custodyBindingDigest, selectionDigest };
   let expiresAt = Math.min(current.expiresAt, grant.expiresAt * 1000);
