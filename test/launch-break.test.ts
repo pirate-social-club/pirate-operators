@@ -71,6 +71,10 @@ async function staleWorkers(dir: string, primary: boolean) {
 // added or deployed again. If that happens later still, nothing is deployed before
 // the next start. Closing registration deploys that service's own Worker again, and this
 // may fall between the two looks at the account: it must not stop the deployment.
+// Before registration is opened by hand, the check must name a Worker file for the other
+// kind of address, and a registrar whose package the closing command would refuse.
+// A Handshake site whose registration was opened by hand signs its posting source
+// too, and may stop after any step, that one included.
 // Opened by hand, the registration may be sent and then refused: the service must
 // still be closed. The next start may come a day later, when the approvals
 // have ended. The deployment may stop after its claim and before its intent, with
@@ -99,14 +103,17 @@ const forbidden: Record<string, string> = {
   "setup-manifest": "approved", "setup-credential": "arm-service", "setup-failed": "observe-inclusion",
   "close-refused": "stage", "close-refused-late": "stage", "stopped-open": "sign", "sent-refused": "observe-inclusion",
 };
-for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
+for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "before", "after", "paste-next-day",
   "evidence-beside", "evidence-refused", "evidence-old", "evidence-added", "evidence-redeployed", "account-changed",
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused", "setup-primary-planned",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
-  ...Object.keys(forbidden)]) test("attended handoff / " + scenario, async t => {
+  "hand-primary", "hand-primary-after",
+  ...Object.keys(forbidden)]) test("attended handoff / " + named, async t => {
+  // The same scenarios with a Handshake main address and registration opened by hand.
+  const byHand = named.startsWith("hand-primary"), scenario = byHand ? named.slice("hand-primary-".length) || "normal" : named;
   const lost = scenario === "lost";
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -116,7 +123,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     return hash(value);
   };
   const read = async (path: string) => JSON.parse(await readFile(path, "utf8"));
-  const site = "pirate-example", prefix = site + "-publish", primary = scenario.startsWith("setup-primary");
+  const site = "pirate-example", prefix = site + "-publish", primary = byHand || scenario.startsWith("setup-primary");
   const now = Date.now(), inputs = setupInputs(prefix, now, { songs: scenario === "tracks" ? 1 : 0 });
   const delayed = scenario.endsWith("next-day"), tomorrow = scenario.endsWith("-tomorrow");
   if (delayed || tomorrow || scenario === "evidence-old") t.mock.timers.enable({ apis: ["Date"], now });
@@ -228,8 +235,8 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
   let armed = scenario === "setup-open", late = ["setup-late", "setup-offline", "setup-cut"].includes(scenario), asked = 0;
   // The registration of the fixture service, and what the server knows of it.
   let polls = 0, openedAt = 0, longest = 0, busy = scenario === "setup-busy" ? 3 : 0;
-  const sent = scenario === "setup-sent" || scenario === "setup-unsettled", timedOut = late || sent || primary;
-  let primaryPhase = "unprepared";
+  const sent = scenario === "setup-sent" || scenario === "setup-unsettled", timedOut = late || sent || primary && setup;
+  let primaryPhase = byHand ? "signed" : "unprepared";
   const intents = new Set<string>(), guards: number[] = [];
   const output = async (operation: string, file: string, data: unknown) => {
     // Signed or not, nothing was saved. The same command signs the same input again.
@@ -238,6 +245,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     if (scenario === "lost-" + operation) throw Error("lost");
   };
   const interruptions = new Set<string>();
+  let foreignRegistrar = false;
   let stateDir = "", absences = 0, planned = 0, finishing: [string, string][] = [];
   let opened = 0, dropped = false, logins = 0, loggingIn = 0, repaired = false;
   const ports: Ports = {
@@ -284,6 +292,10 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       }
     },
     release: async () => scenario === "folder" ? "c".repeat(64) : tools.listSha256,
+    registrar: async (directory, digest) => {
+      assert.deepEqual([directory, digest], [request.deployment, request.target.packageDigest]);
+      if (foreignRegistrar) throw Error("stock_dependencies_changed");
+    },
     hostPlan: (original, anchor) => {
       assert.deepEqual(anchor, trust);
       if (scenario === "trust") throw Error("signature");
@@ -605,6 +617,13 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     await probe("waiting");
     await assert.rejects(probe("consumed"));
     await assert.rejects(probe("unknown"));
+    foreignRegistrar = true;
+    await assert.rejects(probe("waiting"), /stock_dependencies_changed/);
+    foreignRegistrar = false;
+    const swapped = join(dir, "swapped.json"), swappedLook = join(dir, "swapped-look.json");
+    const swappedPin = await save(swapped, { ...plan, pins: { ...pins, workers: await workersFor(!primary) } });
+    await assert.rejects(runBreak(swapped, swappedPin, ports, swappedLook, await save(swappedLook, { ...first, pin: swappedPin }),
+      { checkOnly: true }), /install_prebundle_entry_changed/);
     assert.deepEqual(checks, ["registration", "registration", "registration"]);
     assert.equal(events.length, 0);
     await assert.rejects(lstat(root), { code: "ENOENT" });
@@ -656,7 +675,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       try { await run(); break; }
       catch (error) { assert.equal((error as Error).message, "interruption"); }
     }
-    assert.equal(interruptions.size, 24);
+    assert.equal(interruptions.size, primary ? 25 : 24);
     for (const action of ["deploy", "seal", "recognition"]) assert.equal(events.filter(x => x === action).length, 1);
     assert.equal(grants.size, 4);
     assert(events.includes("attach-health"));
@@ -669,7 +688,7 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
     look = join(dir, "look-2.json");
     lookPin = await save(look, { ...first, lookedAtMs: Date.now(), previous: lookPin, number: 2 });
   }
-  if (primary) {
+  if (primary && setup) {
     const stopped = async (reason: RegExp) => {
       await assert.rejects(run(), reason);
       assert.equal(armed, false);
@@ -868,4 +887,14 @@ for (const scenario of ["normal", "songs-only", "lost", "next-day", "old-look", 
       ...(resealed ? ["seal"] : []), "seal", "stage", "receipt", "receipt", "activation", ...(scenario === "lost-attach" ? ["attach-health"] : scenario === "safe-behind" ? ["attach-health", "attach-health"] : []), "attach-health"]);
   if (scenario === "safe-behind")
     assert.equal(notices.filter(line => line.includes("goes on by itself")).length, 1, "the wait is named once");
+});
+
+test("a failed check says why, and says not to open registration", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const plan = join(dir, "plan.json");
+  await writeFile(plan, saved({}), { mode: 0o600 });
+  const result = await finished(process.execPath, [join(repo, "harness/launch-break.ts"), "--check", plan, "0".repeat(64), plan, "0".repeat(64)]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /^Check failed: launch_input_digest_mismatch\. Do not arm\./m);
 });
