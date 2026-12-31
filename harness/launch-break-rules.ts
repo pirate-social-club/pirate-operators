@@ -113,9 +113,9 @@ export function windowOpen(terms: Row) {
 
 /** The reviewer approves the plan's digest, and with it every pinned file.
  * Check that those files, the reviewed preview and this folder agree. */
-type Pinned = Pick<Context, "plan" | "source" | "io">;
+type Pinned = Pick<Context, "plan" | "source" | "io" | "successorList">;
 /** What can be checked before the owner has approved anything. */
-export async function verifyInputs({ plan: p, source, io }: Pinned, audit: Audit) {
+export async function verifyInputs({ plan: p, source, io, successorList }: Pinned, audit: Audit) {
   const release = await source("release"), tools = await source("tools");
   check(tools.schema === "pirate.operator-tools/1" && release.schema === "pirate.linux-web2-release-build-manifest/1" &&
     release.profile === "web2-first-song/1");
@@ -125,7 +125,7 @@ export async function verifyInputs({ plan: p, source, io }: Pinned, audit: Audit
   bytes32(release.sourceDigest);
   audit.compare("tools", "release-build-manifest", { sourceHead: release.sourceHead, sourceTree: release.sourceTree },
     "operator-tools-report", { sourceHead: tools.sourceHead, sourceTree: tools.sourceTree });
-  check(await io.release(p) === tools.listSha256);
+  check(await io.release(p) === (successorList ?? tools.listSha256));
   learningContract(await source("services"));
   const catalog = await source("binding");
   exact(await source("others"), ["otherCatalogs"]);

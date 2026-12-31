@@ -90,6 +90,10 @@ async function staleWorkers(dir: string, primary: boolean) {
 // The login to the approvals runs beside the deployment. It may fail once or for
 // good, or still run when the deployment fails: it must be named, must not hide or
 // repeat the deployment, and must have ended when the program stops.
+// The tools themselves may have a fault that stops the readback after the one
+// deployment. Repaired tools may go on with the same plan, but only the reviewed
+// ones: a wrong file, plan or folder, or a second file, must change nothing, and
+// neither may anything finished or sent happen again.
 // Attach and health follow approval 4. The registration may not be safe yet then,
 // which must not stop the setup, and nothing before them may be repeated.
 const heldRefusals: Record<string, RegExp> = {
@@ -115,11 +119,11 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
   "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
-  "hand-primary", "hand-primary-after",
+  "hand-primary", "hand-primary-after", "hand-primary-successor",
   ...Object.keys(forbidden)]) test("attended handoff / " + named, async t => {
   // The same scenarios with a Handshake main address and registration opened by hand.
   const byHand = named.startsWith("hand-primary"), scenario = byHand ? named.slice("hand-primary-".length) || "normal" : named;
-  const lost = scenario === "lost";
+  const successor = scenario === "successor", lost = scenario === "lost" || successor;
   const dir = await mkdtemp(join(tmpdir(), "launch-break-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const save = async (path: string, body: unknown) => {
@@ -219,6 +223,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     previous: null, lookedAtMs: scenario === "old-look" ? now - 22 * 3600000 - 60000 : now, machine: { roles: ["read-this-folder"], groupRoles: [], additionalPrivileges: [],
       folderGrants: [], temporary: [] }, canCreate: !scenario.startsWith("paste-"), role: "administrator" };
   let lookPin = await save(look, first);
+  let toolsList = tools.listSha256, takeover: { file: string; sha256: string } | undefined;
   const events: string[] = [];
   const grants = new Map<string, string>(), versions = new Map<string, number>();
   const memory = join(dir, "memory"), keyFolder = join(memory, "pirate-launch-signing");
@@ -251,7 +256,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     if (scenario === "lost-" + operation) throw Error("lost");
   };
   const interruptions = new Set<string>();
-  let foreignRegistrar = false;
+  let foreignRegistrar = false, takeovers = 0;
   let stateDir = "", absences = 0, planned = 0, finishing: [string, string][] = [];
   let opened = 0, dropped = false, logins = 0, loggingIn = 0, repaired = false;
   const ports: Ports = {
@@ -297,7 +302,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
         versions.set(key, (versions.get(key) ?? 0) + 1);
       }
     },
-    release: async () => scenario === "folder" ? "c".repeat(64) : tools.listSha256,
+    release: async () => scenario === "folder" ? "c".repeat(64) : toolsList,
     registrar: async (directory, digest) => {
       assert.deepEqual([directory, digest], [request.deployment, request.target.packageDigest]);
       if (foreignRegistrar) throw Error("stock_dependencies_changed");
@@ -612,7 +617,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
       return { action: "deploy", commitment, approval, planDigest };
     },
   };
-  const run = () => setup ? runSetup(settingsFile, look, ports) : runBreak(path, pin, ports, look, lookPin);
+  const run = () => setup ? runSetup(settingsFile, look, ports) : runBreak(path, pin, ports, look, lookPin, { successor: takeover });
   if (timedOut) t.mock.timers.enable({ apis: ["Date"], now });
   if (scenario === "normal") {
     const checks: string[] = [];
@@ -873,6 +878,38 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
     // Closing runs beside the deployment and may finish on either side of it.
     assert.equal(events.filter(x => x !== "closed").at(-1), "deploy");
   }
+  const journalFile = join(root, "break.jsonl");
+  /** Starts with these tools and this file. Nothing may happen, not even in the journal. */
+  const refused = async (reason: RegExp, list: string, row?: Record<string, unknown>, sha256?: string) => {
+    const journal = await readFile(journalFile, "utf8"), happened = events.slice(), own = takeover;
+    toolsList = list;
+    takeover = undefined;
+    if (row) {
+      const file = join(dir, "successor-" + ++takeovers + ".json"), saved = await save(file, row);
+      takeover = { file, sha256: sha256 ?? saved };
+    }
+    await assert.rejects(run(), reason);
+    takeover = own;
+    assert.equal(await readFile(journalFile, "utf8"), journal);
+    assert.deepEqual(events, happened);
+  };
+  const firstList = tools.listSha256, repairedList = "9".repeat(64), other = "8".repeat(64);
+  const reviewed = { schema: "pirate.launch-break-successor/1", plan: pin, listSha256: repairedList };
+  if (successor) {
+    // Without the file, everything is as before.
+    await refused(/break_unconfirmed/, repairedList);
+    await refused(/launch_input_digest_mismatch/, repairedList, reviewed, "0".repeat(64));
+    await refused(/break_successor_for_another_plan/, repairedList, { ...reviewed, plan: other });
+    await refused(/break_successor_tools_differ/, repairedList, { ...reviewed, listSha256: other });
+    await refused(/break_successor_tools_differ/, firstList, reviewed);
+    await refused(/break_successor_invalid/, repairedList, { ...reviewed, schema: "pirate.launch-break/1" });
+    await refused(/invalid/, repairedList, { ...reviewed, pins: {} });
+    // Nor for a check before opening, however right the file is.
+    toolsList = repairedList;
+    const file = join(dir, "successor.json");
+    takeover = { file, sha256: await save(file, reviewed) };
+    await assert.rejects(runBreak(path, pin, ports, look, lookPin, { checkOnly: true, successor: takeover }), /break_unconfirmed/);
+  }
   if (scenario === "login-refused") {
     await assert.rejects(run(), /login/);
     const early = notices.findIndex(line => line.startsWith("The early login to the approvals in Infisical failed"));
@@ -914,6 +951,19 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);
+  if (successor) {
+    // The use is one line of the chain, right after the step that stopped.
+    const lines = (await readFile(journalFile, "utf8")).trimEnd().split("\n"), rows = lines.map(line => JSON.parse(line));
+    const uses = rows.filter(row => row.name === "successor-tools"), at = rows.indexOf(uses[0]);
+    assert.equal(uses.length, 1);
+    assert.deepEqual(uses[0], { name: "successor-tools", phase: "use", digest: hashJson(reviewed).slice(2), previous: hash(lines[at - 1]!) });
+    assert.deepEqual([rows[at - 1].name, rows[at - 1].phase, rows[at + 1].previous], ["inventory-to-dispatch", "recover", hash(lines[at]!)]);
+    // Neither a second file, nor the first tools, nor the same tools without the file.
+    await refused(/break_successor_changed/, other, { ...reviewed, listSha256: other });
+    await refused(/break_successor_required/, firstList);
+    await refused(/break_successor_required/, repairedList);
+    assert.equal(events.filter(x => x === "deploy").length, 1);
+  }
   assert.equal(exports, ["close-slow", "close-redeploys"].includes(scenario) ? 1 : 2);
   if (scenario === "normal" || scenario.startsWith("evidence-")) assert.equal(captures, /refused|old|added|redeployed/.test(scenario) ? 2 : 1);
   assert.equal(pastes, scenario === "paste-next-day" ? 2 : scenario === "paste-tomorrow" ? 3 : 0);

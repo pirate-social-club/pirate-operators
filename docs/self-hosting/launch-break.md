@@ -118,3 +118,36 @@ The duration of every step and command is in `timing.jsonl` in the same folder. 
 ## If a reply is lost
 
 Keep the private journal, numbered attempts, comparisons, original package, dispatch claim and evidence. Never delete a marker. The only one to move is that of a rejected approval, as described above. Use the same invocation after review. Read-only SSH queries wait for a lost connection. They share one SSH connection, which the program closes at its end. After a kill it ends by itself within a minute. Staging always opens its own. Only `--check` stops after ten. Local work may repeat with a fresh output. If the deployment stopped before it created anything, also because Alchemy’s plan failed, start the same command again: it keeps the old files in the folder of the next attempt and deploys with new captures. It knows this because the deployment saves `state/creation-began.json` directly before the first creation. Once that file is there, recovery only reads back the deployment. If `launch-managed-login` then stops with `machine_outcome_unknown`, start the same command again, because a short failure of the network gives the same code. If it stops there again, some of the nine resources may be missing: delete nothing, create nothing by hand, keep the folder, and have the reviewer compare the account with it. If a signature was not saved, the same command signs the same saved input again, which gives the same bytes. A saved one is only verified. The same invocation continues the preparation and the seal until `state/sealed.json` exists. Sealing the same record again gives the same bytes. The program looks for a key that a killed command left at `/dev/shm/pirate-launch-signing`, at each start and at the end. It removes the key, or says what to do if the command still runs or the folder holds anything else. A stage retry must use identical bytes. The owner’s page alone sends the attachment. Operator attach and health check the resulting state.
+
+## If the tools need a repair
+
+The journal belongs to one plan, and the plan pins the list of the tools that began. If the program stops on a fault of the tools themselves, repaired tools can go on, but only after the step `package` is done. The reviewer checks the repaired tools and their difference to the first ones, and approves one private file:
+
+```json
+{
+  "schema": "pirate.launch-break-successor/1",
+  "plan": "<plan SHA-256>",
+  "listSha256": "<SHA-256 of SHA256SUMS in the repaired tools>"
+}
+```
+
+The deployment package and the registration service both pin the absolute path and the content of the first tools' installed packages. So nothing may run from the first tools' folder: rename it beside itself, keep it, and unpack the repaired tools at exactly the old path. Before the resume, run `ownedManagedPackageDependencies` from `harness/managed-install-dependencies.ts` there. All six fields of its `provenance` must equal `dependencies.selection` in `publishing-break/package/deployment/managed-web2-package.json`.
+
+Then start the same command with the file and its independently provided SHA-256 at the end:
+
+```sh
+clean_env node harness/launch-break.ts "$BREAK_PLAN" "$BREAK_PLAN_SHA256" "$LOOK" "$LOOK_SHA256" "$SUCCESSOR" "$SUCCESSOR_SHA256"
+```
+
+The plan, its pins and the rights statement stay in force. A finished step is not run again, and an uncertain one is recovered as before. The program writes the use into the chain of the journal. From then on every start needs the same file, and neither the first tools nor any others can go on. A refusal before that line changes nothing in the journal.
+
+| Reason | Meaning |
+| --- | --- |
+| `launch_input_digest_mismatch` | The file does not have the given SHA-256 |
+| `break_successor_for_another_plan` | The file names another plan |
+| `break_successor_tools_differ` | The running tools are not the ones that the file names |
+| `break_successor_too_early` | The package is not done. The first tools have to go on |
+| `break_successor_changed` | The journal has already taken another file |
+| `break_successor_required` | The journal has taken a file, and this start names none |
+
+`--check` takes no such file. A journal of [Setup with one start](launch-setup.md) cannot use one.

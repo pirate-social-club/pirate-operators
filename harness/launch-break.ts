@@ -1,12 +1,12 @@
 // Operator entry point for the attended handoff after arming. No owner actions.
 import { mkdir, rename, lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { bytes32, CommunityError, hashJson, object, text } from "../packages/community/common.ts";
+import { bytes32, CommunityError, hashJson, insist, object, text } from "../packages/community/common.ts";
 import type { SignedRecord, TrustAnchor } from "../deploy/linux/record-verification.ts";
 import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
 import { createJSON, privateDirectory } from "../deploy/linux/backend-state.ts";
 import { fixedCode, pinnedJSON } from "./launch-cli.ts";
-import { check, evidence, fresh, parsePlan, read, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
+import { check, evidence, fresh, parsePlan, read, readSuccessor, remember, sha, sources, timed, type Ports, type Source } from "./launch-break-inputs.ts";
 import { journalCollector, withBreakJournal, type Step } from "./launch-break-journal.ts";
 import { endOnSignals, endTerminal, terminal } from "./launch-break-terminal.ts";
 import { noCoreDumps } from "./launch-key-custody.ts";
@@ -36,7 +36,8 @@ const sections: Record<string, string> = {
 const SENT_MS = 20_000;
 
 export async function runBreak(file: string, pin: string, ports: Ports, lookFile: string, lookPin: string,
-  { checkOnly = false, rightsPin = pin, opened }: { checkOnly?: boolean; rightsPin?: string; opened?: RegistrationWindow } = {}) {
+  { checkOnly = false, rightsPin = pin, opened, successor: named }: { checkOnly?: boolean; rightsPin?: string; opened?: RegistrationWindow;
+    successor?: { file: string; sha256: string } } = {}) {
   let folder: string | undefined, window: RegistrationWindow | undefined = opened;
   const io: Ports = { ...ports, command(name, args, capture) {
     const run = () => ports.command(name, args, capture);
@@ -68,6 +69,10 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
   check(typeof worker === "string" && worker && typeof workerAccount === "string" && workerAccount);
   const community = bytes32(binding.communityId);
   const dir = join(root, "publishing-break");
+  check(!named || !checkOnly && !opened);
+  const successor = named && await readSuccessor(named.file, named.sha256, pin);
+  // Before the journal takes the file, because it never takes another one.
+  if (successor) insist(await ports.release(plan) === successor.listSha256, "break_successor_tools_differ", 409);
   if (checkOnly) {
     const look = validateLook(await pinnedJSON(lookFile, lookPin), rightsPin, 1, null, 0);
     freshLook(look, true);
@@ -122,7 +127,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     await leftKey().catch(() => {});
     const look = await recordLook(dir, rightsPin, lookFile, lookPin);
     const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
-    const ctx = { plan, io, step, dir, path, source, community, look, close };
+    const ctx = { plan, io, step, dir, path, source, community, look, close, successorList: successor?.listSha256 };
     const audit = comparisons(dir);
     io.notice("Operator account ID not compared. Verify the reviewed CLI profile and administrator statement.");
     const route = await verifySelection(ctx, binding, selection, audit);
@@ -374,7 +379,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
       if (open) await close().catch(() => {});
       if (!opened) service.stop();
     }
-  });
+  }, successor?.digest);
 }
 
 if (import.meta.main) {
@@ -383,14 +388,17 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const checkOnly = args[0] === "--check";
   if (checkOnly) args.shift();
-  if (args.length !== 4) {
+  // Reviewed successor tools: their file and its digest, never for a check.
+  const successor = args.length === 6 && !checkOnly ? { file: args[4]!, sha256: args[5]! } : undefined;
+  if (args.length !== 4 && !successor) {
     process.stderr.write('{"error":"break_arguments_required"}\n');
     process.exitCode = 1;
   } else try {
     // A crash must not write the logins to disk.
     await noCoreDumps();
-    await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, { checkOnly });
+    await runBreak(args[0]!, args[1]!, terminal, args[2]!, args[3]!, { checkOnly, successor });
   } catch (error) {
+    if (successor) process.stderr.write("Reason: " + fixedCode(error, "break_unconfirmed") + ".\n");
     process.stderr.write(checkOnly ? "Check failed: " + fixedCode(error, "break_unconfirmed") +
       ". Do not arm. After break_unconfirmed, verify the SSH alias, server.env and saved state too.\n" :
       "Stopped. Keep all records. Review the last step. Never repeat a send. " + closeRegistration + "\n");

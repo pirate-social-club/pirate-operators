@@ -7,6 +7,7 @@ import { readPrivateBytes, readPrivateJSON } from "../deploy/linux/installed-rec
 import type { ApprovalStore } from "./launch-break-approvals.ts";
 import type { Look } from "./launch-break-approvals.ts";
 import type { Step } from "./launch-break-journal.ts";
+import { pinnedJSON } from "./launch-cli.ts";
 
 export const sources = ["request", "policy", "rolePlan", "identities", "serviceTrust", "inputsTrust",
   "credential", "services", "binding", "values", "terms", "others", "catalog", "tools", "release", "workers"] as const;
@@ -105,6 +106,19 @@ export function parsePlan(v: Row) {
   return v as unknown as BreakPlan;
 }
 
+/** Repaired tools that go on with a handoff which other tools began. One reviewed
+ * file names them. The plan and all its pins stay in force. The journal takes the
+ * file once, after the package is done, and from then on accepts no other tools. */
+export async function readSuccessor(file: string, sha256: string, plan: string) {
+  const row = await pinnedJSON(file, sha256);
+  exact(row, ["schema", "plan", "listSha256"]);
+  const { schema, listSha256 } = row;
+  insist(schema === "pirate.launch-break-successor/1" && typeof listSha256 === "string" && rawDigest(listSha256),
+    "break_successor_invalid");
+  insist(row.plan === plan, "break_successor_for_another_plan", 409);
+  return { listSha256, digest: hashJson(row).slice(2) };
+}
+
 export const read = async (path: string) => object(await readPrivateJSON(path, 16 * 1024 ** 2));
 export const sha = async (path: string) => hash(await readPrivateBytes(path, 16 * 1024 ** 2));
 export const evidence = (...files: string[]) => async () => hash((await Promise.all(files.map(sha))).join(":"));
@@ -143,6 +157,8 @@ export interface Context {
   look: Look;
   plan: BreakPlan; io: Ports; step: Step; dir: string; path(name: string): string;
   source(key: Source): Promise<Row>; community: string;
+  /** The digest of the list of reviewed successor tools, when they run. */
+  successorList?: string;
   /** Settles when the registration service is closed. Starts the closing once. */
   close(): Promise<void>;
 }

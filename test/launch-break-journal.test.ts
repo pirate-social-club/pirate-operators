@@ -78,3 +78,46 @@ test("an interrupted disarm can repeat but a lost signature cannot", async t => 
   assert.equal(disarms, 2);
   assert.equal(signatures, 1);
 });
+
+// Repaired tools may arrive at any point. Before the package is done, or with a
+// changed history, they must not go on. Taking over must not make an uncertain
+// single call repeatable, and a power cut may follow the line of the takeover.
+test("successor tools go on only after the package, and turn no uncertain call into a second one", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "break-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const journal = join(dir, "break.jsonl"), one = "1".repeat(64), two = "2".repeat(64);
+  const calls: string[] = [];
+  let stop = "package";
+  const act = (name: string) => async () => {
+    calls.push(name);
+    if (stop === name) throw Error("stopped");
+  };
+  const run = (successor?: string) => withBreakJournal(dir, "c".repeat(64), async step => {
+    for (const name of ["registration", "package"]) await step(name, "repeat", act(name));
+    await step("send", "once", act("send"));
+  }, successor);
+  await assert.rejects(run(one), /break_successor_too_early/);
+  await assert.rejects(stat(journal), { code: "ENOENT" });
+  await assert.rejects(run(), /stopped/);
+  const early = await readFile(journal, "utf8");
+  await assert.rejects(run(one), /break_successor_too_early/);
+  assert.equal(await readFile(journal, "utf8"), early);
+  stop = "send";
+  await assert.rejects(run(), /stopped/);
+  const uncertain = await readFile(journal, "utf8");
+  // A changed line before the takeover is found before the takeover is written.
+  await writeFile(journal, uncertain.replace('"name":"registration"', '"name":"registratiom"'));
+  await assert.rejects(run(one), /break_evidence_changed/);
+  await writeFile(journal, uncertain);
+  stop = "";
+  await assert.rejects(run(one), /break_uncertain/);
+  const taken = await readFile(journal, "utf8");
+  assert(taken.startsWith(uncertain) && taken.trimEnd().split("\n").length === uncertain.trimEnd().split("\n").length + 1);
+  await assert.rejects(run(one), /break_uncertain/);
+  await assert.rejects(run(two), /break_successor_changed/);
+  await assert.rejects(run(), /break_successor_required/);
+  await appendFile(journal, taken.trimEnd().split("\n").at(-1)! + "\n");
+  await assert.rejects(run(one), /break_evidence_changed/);
+  await writeFile(journal, taken);
+  assert.deepEqual(calls, ["registration", "package", "package", "send"]);
+});
