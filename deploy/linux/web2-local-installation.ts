@@ -106,9 +106,9 @@ import {
 import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent, startTicks } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
-import { primaryAdmission } from "./primary-admission.ts";
+import { primaryAdmission, primaryAdmissionBytes } from "./primary-admission.ts";
 import {
-  CollectorClosed, readCollectorInstallation, type CollectorApplication, type CollectorInstallationReading,
+  CollectorClosed, collectorInstallationBytes, readCollectorInstallation, type CollectorApplication, type CollectorInstallationReading,
 } from "./web2-collector-installation.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
@@ -268,6 +268,10 @@ export interface Web2InstallationHostInputs {
 export interface Web2InstalledService extends LinuxWeb2Installation {
   /** Reads only, for the collector's source. Refused while members are shut out. */
   collector: {
+    /** The lease and the open gate. Nothing about these is ever reused. */
+    live(): Promise<void>;
+    /** Every file behind `read`, in one turn. Throws if one is missing. */
+    bytes(): Buffer[];
     read(): Promise<CollectorInstallationReading>;
     inspect(signal: AbortSignal): Promise<CollectorApplication>;
   };
@@ -1540,17 +1544,20 @@ export async function createWeb2Installation(
       throw new CollectorClosed("launch_release_changed");
     compared = bytes;
   }
+  const collectorFiles = { planDirectory: selected.planDirectory, wizardDirectory: selected.wizardDirectory,
+    maintenanceDirectory: selected.target.maintenanceDirectory,
+    currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust };
   const collector: Web2InstalledService["collector"] = {
-    async read() {
+    async live() {
       await open();
       if (selected.activeUpgrade || selected.minimumGeneration !== 1)
         throw new CollectorClosed("installation_upgraded");
       requireMembers();
-      const reading = await readCollectorInstallation({
-        planDirectory: selected.planDirectory, wizardDirectory: selected.wizardDirectory,
-        maintenanceDirectory: selected.target.maintenanceDirectory,
-        currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust,
-      });
+    },
+    bytes: () => [...collectorInstallationBytes(collectorFiles), ...primaryAdmissionBytes(ingress)],
+    async read() {
+      await collector.live();
+      const reading = await readCollectorInstallation(collectorFiles);
       requireOwnRelease(reading);
       const plan = verifyRecord(reading.record, selected.trust);
       await load(selectionFor(plan));
@@ -1558,8 +1565,7 @@ export async function createWeb2Installation(
       if (await primaryAdmission(ingress, { communityId: enrollment.communityId,
         installationId: configuration.installationId, enrollmentId: enrollment.enrollmentId }, true))
         throw new CollectorClosed("primary_approval_refused");
-      requireMembers();
-      await open();
+      await collector.live();
       return reading;
     },
     async inspect(stop) {

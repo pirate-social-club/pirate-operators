@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { keccak256, stringToHex } from "viem";
 import { canonicalDigest, verifyRecord } from "../../deploy/linux/installed-records.ts";
-import { readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
+import { collectorInstallationBytes, readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../../deploy/linux/web2-private-practice-release.ts";
 import { authenticateWeb2InstallationAuthorization, type Web2HostAdmission, type Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
@@ -186,18 +186,23 @@ export async function collectorHost(t: TestContext) {
 
   const held = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
   cleanup.unshift(held.closeControl);
-  const evidence = { reads: 0, inspections: 0, alive: true, containers: [container], managed, pins: new Set<string>([pin.sha256,
+  const evidence = { reads: 0, verified: 0, inspections: 0, alive: true, containers: [container], managed, pins: new Set<string>([pin.sha256,
     managed.registration.body.configurationSha256]), refusal: undefined as Error | undefined,
     pending: 0, silence: undefined as Promise<void> | undefined };
+  const ownFiles = { planDirectory: at("plans"), wizardDirectory: at("plans/wizard"),
+    maintenanceDirectory: at("maintenance"), currentAdmissionFile, trust };
   const installation: CollectorEvidencePorts["installation"] = {
-    async read() {
+    async live() {
       evidence.reads++;
       evidence.pending++;
       await evidence.silence;
       evidence.pending--;
       if (evidence.refusal) throw evidence.refusal;
-      return readCollectorInstallation({ planDirectory: at("plans"), wizardDirectory: at("plans/wizard"),
-        maintenanceDirectory: at("maintenance"), currentAdmissionFile, trust });
+    },
+    bytes: () => collectorInstallationBytes(ownFiles),
+    async read() {
+      evidence.verified++;
+      return readCollectorInstallation(ownFiles);
     },
     async inspect() {
       evidence.inspections++;
@@ -222,8 +227,8 @@ export async function collectorHost(t: TestContext) {
   /** The service's own wiring, as the launch calls it. */
   function collect(connected: boolean, times: { retryMs?: number; watchMs?: number; chainMs?: number; viewMs?: number } = {}) {
     const collection = installedCollection({ binding, collector: {
-      managed: async () => structuredClone(evidence.managed),
-      confirmedPins: async expected => expected.map(e => e.sha256).filter(sha256 => evidence.pins.has(sha256)),
+      managed: { bytes: () => Buffer.from(JSON.stringify(evidence.managed)), read: async () => structuredClone(evidence.managed) },
+      confirmedPins: expected => expected.map(e => e.sha256).filter(sha256 => evidence.pins.has(sha256)),
     } }, t.signal, connected, { retryMs: 3600_000, watchMs: 25, chainMs: 250, report: reason => { reasons.push(reason); }, ...times });
     collection.attach(installation);
     cleanup.unshift(() => collection.close().catch(() => {}));

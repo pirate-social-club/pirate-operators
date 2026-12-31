@@ -44,10 +44,17 @@ export interface CollectorEvidencePorts {
   trust: TrustAnchor;
   chain: Web2ChainAuthority;
   /** The installation with its live gate, only while members are let in. */
-  installation: { read(): Promise<CollectorInstallationReading>; inspect(signal: AbortSignal): Promise<CollectorApplication> };
-  managed(): Promise<CollectorManagedReading>;
-  /** The given files, in order, as far as active storage has confirmed them. */
-  confirmedPins(expected: CollectorConfigurationPin[]): Promise<string[]>;
+  installation: {
+    /** Refuses once the lease is lost or the gate has closed. */
+    live(): Promise<void>;
+    /** Every file behind `read`, in one turn. Equal bytes give an equal answer. */
+    bytes(): Buffer[];
+    read(): Promise<CollectorInstallationReading>;
+    inspect(signal: AbortSignal): Promise<CollectorApplication>;
+  };
+  managed: { bytes(): Buffer; read(): Promise<CollectorManagedReading> };
+  /** The given files, in order, as far as active storage has confirmed them now. */
+  confirmedPins(expected: CollectorConfigurationPin[]): string[];
 }
 type Lookup = { source: Omit<CollectorSource, "bind">; target: Parameters<typeof listenCollectorAuthority>[1]; readbackKeyFile: string };
 
@@ -136,7 +143,7 @@ export function installedCollectorSource(
 ) {
   const { policy, trust, chain } = ports;
   let reported: string | undefined, head: { number: bigint; hash: string } | undefined;
-  let parsed: { bytes: string; value: ReturnType<typeof launchedWith> } | undefined;
+  let kept: { bytes: Buffer[]; value: Verified } | undefined;
   let retry: ReturnType<typeof setInterval> | undefined, retrying = false, stopped = false;
   function close(error: unknown) {
     const reason = error instanceof CollectorClosed ? error.message
@@ -152,20 +159,41 @@ export function installedCollectorSource(
     finally { retrying = false; }
   }
 
-  /** This server's own records. Cheap enough for every operation. */
+  type Verified = Awaited<ReturnType<typeof verified>>;
+  /** Reads and verifies the files, and names the reason if one is refused. */
+  async function verified() {
+    const files = await ports.installation.read(), launched = launchedWith(ports, files);
+    return { files, launched, managed: await ports.managed.read() };
+  }
+  /** Every file, read again on each call. A refusal is left to `verified`. */
+  function present() {
+    try { return [...ports.installation.bytes(), ports.managed.bytes()]; }
+    catch { return; }
+  }
+  const equal = (a: Buffer[], b: Buffer[] | undefined) => a.length === b?.length && a.every((bytes, i) => bytes.equals(b[i]!));
+
+  /** This server's own records. Cheap enough for every operation. All of it is
+   * read each time, and only the verification of equal bytes is used again.
+   * Nothing in that verification depends on the time or on the gate. */
   async function local() {
-    const files = await ports.installation.read();
-    // The same raw texts give the same answer. Only a change is verified again.
-    if (parsed?.bytes !== files.bytes) parsed = { bytes: files.bytes, value: launchedWith(ports, files) };
-    const launched = parsed.value, { plan, practice } = launched;
-    const managed = await ports.managed();
+    await ports.installation.live();
+    const bytes = present();
+    let value = bytes && kept && equal(bytes, kept.bytes) ? kept.value : undefined;
+    if (!value) {
+      kept = undefined;
+      value = await verified();
+      if (bytes && equal(bytes, present())) kept = { bytes, value };
+    }
+    const { files, launched, managed } = value, { plan, practice } = launched;
     const { registrationOriginal, configurationSha256 } = managed.registration.body;
-    const pins = await ports.confirmedPins([
+    // Still in the same turn as the files, unless they were verified again.
+    const pins = ports.confirmedPins([
       { operationId: parsePlan(registrationOriginal.plan).commitment, sha256: configurationSha256 },
       { operationId: hashJson({ schema: "pirate.web2-activation-rev2-pin/1",
         communityId: plan.draft.enrollment.communityId, sha256: practice.configurationSha256 }), sha256: practice.configurationSha256 },
     ]);
     if (pins.length !== 2) throw new CollectorClosed("storage_configuration_unconfirmed");
+    await ports.installation.live();
     return { files, launched, managed, pins };
   }
   type Local = Awaited<ReturnType<typeof local>>;
@@ -198,6 +226,7 @@ export function installedCollectorSource(
     }
     // Before the first read, so that a change during the reads ends this too.
     const lost = revocation.current();
+    kept = undefined;
     function current() {
       signal.throwIfAborted();
       if (lost.aborted) throw new CollectorClosed("changed_while_reading");

@@ -2,13 +2,14 @@
 // collector closed with one plain reason, and reading must change nothing.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, readPrivateBytes, signRecord } from "../deploy/linux/installed-records.ts";
+import { readFileNow } from "../deploy/linux/private-files-now.ts";
 import {
-  CollectorClosed, collectorHolds, readCollectorInstallation, type CollectorInstallationFiles,
+  CollectorClosed, collectorHolds, collectorInstallationBytes, readCollectorInstallation, type CollectorInstallationFiles,
 } from "../deploy/linux/web2-collector-installation.ts";
 
 const plans = "plans", admission = "admission", wizard = "plans/wizard", maintenance = "state/maintenance";
@@ -89,4 +90,47 @@ test("another generation, another start or an empty activation keeps it closed",
   await assert.rejects(readCollectorInstallation(files), closed("practice_not_activated"));
   await save("plans/web2-start-intent.json", { planId: "other" });
   await assert.rejects(readCollectorInstallation(files), closed("start_intent_changed"));
+});
+
+test("the pass on one thread sees every file and every unfinished operation", async t => {
+  const { root, files, save } = await installation(t), before = collectorInstallationBytes(files);
+  const same = () => canonicalDigest(collectorInstallationBytes(files).map(b => b.toString("hex"))) ===
+    canonicalDigest(before.map(b => b.toString("hex")));
+  assert(same());
+  const paths = (await readdir(root, { recursive: true })).filter(path => path.endsWith(".json"));
+  assert.equal(paths.length, 8);
+  for (const path of paths) {
+    const text = await readFile(join(root, path), "utf8");
+    await save(path, text.trimEnd() + " ");
+    assert(!same(), path);
+    await rm(join(root, path));
+    assert.throws(() => collectorInstallationBytes(files), { code: "ENOENT" }, path);
+    await save(path, text);
+    assert(same(), path);
+  }
+  for (const path of ["plans/web2-return.json", "plans/wizard/web2-renewal-1.json", "state/maintenance/maintenance-guard.json", "state/returned"]) {
+    await save(path, "");
+    assert(!same(), path);
+    await rm(join(root, path));
+  }
+  assert(same());
+});
+
+test("the pass on one thread refuses what the shared reader refuses", async t => {
+  const { root, save } = await installation(t), at = (name: string) => join(root, name);
+  await save("good", "text");
+  assert.deepEqual(readFileNow(at("good")), await readPrivateBytes(at("good")));
+  await save("open", "text");
+  await chmod(at("open"), 0o644);
+  await save("twice", "text");
+  await link(at("twice"), at("again"));
+  await symlink(at("good"), at("link"));
+  await save("large", "x".repeat(11));
+  for (const [name, reason] of [["open", /backend_private_file_required/], ["twice", /backend_private_file_required/],
+    ["link", /backend_file_not_canonical/], ["plans", /backend_private_file_required/], ["large", /backend_file_changed/],
+    ["missing", /ENOENT/]] as const) {
+    await assert.rejects(readPrivateBytes(at(name), 10), reason, name);
+    assert.throws(() => readFileNow(at(name), 10), reason, name);
+  }
+  assert.equal(readFileNow(at("open"), 10, true).toString(), "text");
 });

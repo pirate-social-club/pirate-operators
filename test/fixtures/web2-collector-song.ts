@@ -8,9 +8,10 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../../deploy/linux/installed-records.ts";
-import { acceptPrimaryApproval, primaryAdmission } from "../../deploy/linux/primary-admission.ts";
+import { acceptPrimaryApproval, primaryAdmission, primaryAdmissionBytes } from "../../deploy/linux/primary-admission.ts";
+import { readFileNow } from "../../deploy/linux/private-files-now.ts";
 import { startTicks } from "../../deploy/linux/web2-app-watch.ts";
-import { readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
+import { collectorInstallationBytes, readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
 import { openWeb2ConfigurationPins } from "../../deploy/linux/web2-configuration-pins.ts";
 import type { InstalledWeb2ManagedServiceInputs } from "../../deploy/linux/web2-managed-service-inputs.ts";
@@ -43,18 +44,31 @@ import { renewalPractice } from "./web2-renewal-practice.ts";
 /** Calls, total and longest time of each part, without changing its answer. */
 function costs() {
   const parts: Record<string, { calls: number; ms: number; maxMs: number }> = {};
+  function part(name: string) {
+    const own = parts[name] = { calls: 0, ms: 0, maxMs: 0 };
+    return () => {
+      const started = performance.now();
+      return () => {
+        const ms = performance.now() - started;
+        own.calls++;
+        own.ms += ms;
+        own.maxMs = Math.max(own.maxMs, ms);
+      };
+    };
+  }
   return {
     timed<A extends unknown[], R>(name: string, work: (...args: A) => Promise<R>) {
-      const part = parts[name] = { calls: 0, ms: 0, maxMs: 0 };
+      const start = part(name);
       return async (...args: A) => {
-        const started = performance.now();
-        try { return await work(...args); }
-        finally {
-          const ms = performance.now() - started;
-          part.calls++;
-          part.ms += ms;
-          part.maxMs = Math.max(part.maxMs, ms);
-        }
+        const end = start();
+        try { return await work(...args); } finally { end(); }
+      };
+    },
+    now<A extends unknown[], R>(name: string, work: (...args: A) => R) {
+      const start = part(name);
+      return (...args: A) => {
+        const end = start();
+        try { return work(...args); } finally { end(); }
       };
     },
     snapshot: () => Object.fromEntries(Object.entries(parts).map(([name, { calls, ms, maxMs }]) =>
@@ -180,8 +194,9 @@ export async function collectorSong(t: TestContext) {
   ] as const) await pins.pin({ operationId, uri: uri!, bytes: new TextEncoder().encode(canonical(value)), sha256: hashJson(value) });
 
   const managedHost = { bindingPolicy: policy.body, managedInputsTrust: host.trust, policy: parsePolicyDocument(managedPolicy) };
-  const files = cost.timed("files", () => readCollectorInstallation({ planDirectory: at("plans"), wizardDirectory: stateRoot,
-    maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust }));
+  const ownFiles = { planDirectory: at("plans"), wizardDirectory: stateRoot,
+    maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust };
+  const files = cost.timed("files", () => readCollectorInstallation(ownFiles));
   const approval = cost.timed("approval", () => primaryAdmission(ingress, identity, true));
   // The installation's own `load` verifies the plan again. Its gate needs Caddy.
   const load = cost.timed("load", async () => {
@@ -192,6 +207,8 @@ export async function collectorSong(t: TestContext) {
   const ticks = startTicks(process.pid);
   const ports: Omit<CollectorEvidencePorts, "policy" | "bootstrap" | "trust" | "chain"> = {
     installation: {
+      live: () => lease.assertHeld(),
+      bytes: cost.now("bytes", () => [...collectorInstallationBytes(ownFiles), ...primaryAdmissionBytes(ingress)]),
       async read() {
         await lease.assertHeld();
         const reading = await files();
@@ -202,9 +219,12 @@ export async function collectorSong(t: TestContext) {
       },
       inspect: cost.timed("inspect", async () => ({ running: structuredClone(running), alive: () => startTicks(process.pid) === ticks })),
     },
-    managed: cost.timed("managed", () => readCollectorManaged(() =>
-      readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(at("managed-inputs.json"), 16 * 1024 ** 2), managedHost)),
-    confirmedPins: cost.timed("pins", expected => readCollectorPins(pins, vault, expected)),
+    managed: {
+      bytes: cost.now("managedBytes", () => readFileNow(at("managed-inputs.json"), 16 * 1024 ** 2)),
+      read: cost.timed("managed", () => readCollectorManaged(() =>
+        readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(at("managed-inputs.json"), 16 * 1024 ** 2), managedHost)),
+    },
+    confirmedPins: cost.now("pins", expected => readCollectorPins(pins, vault, expected)),
   };
   const binding = { policy, bootstrap: host.sign({ artifactDigest, sourceDigest }), trust: host.trust, lease,
     chain: { client: megaethReadClient(undefined, deployment.rpcUrl), send: communityIpfsTransport(deployment), now: () => BigInt(Math.floor(Date.now() / 1000)),

@@ -852,7 +852,8 @@ export function installedCollection(
   const revocation = collectorRevocation(() => collector);
   const source = connected && evidence ? installedCollectorSource({
     policy: binding.policy.body, bootstrap: binding.bootstrap.body, trust: binding.trust, chain: binding.chain, ...evidence,
-    installation: { read: async () => attached().read(), inspect: async stop => attached().inspect(stop) },
+    installation: { live: async () => attached().live(), bytes: () => attached().bytes(),
+      read: async () => attached().read(), inspect: async stop => attached().inspect(stop) },
   }, revocation, () => collector.run(), options) : undefined;
   const collector = serviceCollector(binding.lease, signal, source?.lookup);
   return {

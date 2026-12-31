@@ -1,6 +1,8 @@
 // The collector asks the backend which configuration files the active storage
 // holds. Only a confirmed row of this very file under this very token counts.
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
@@ -24,7 +26,7 @@ test("only files that the active storage has confirmed count for the collector",
   };
   const first = await file("first"), second = await file("second"), expected = [first, second];
   const confirmed = (files = expected) => readCollectorPins(pins, vault, files.map(({ operationId, sha256 }) => ({ operationId, sha256 })));
-  assert.deepEqual(await confirmed(), [], "no storage was saved");
+  assert.deepEqual(confirmed(), [], "no storage was saved");
 
   const save = async (key: string, baseGeneration: number | null) => {
     const saved = await vault.checkAndSave({ requestId: crypto.randomUUID().replaceAll("-", ""), token: key, baseGeneration });
@@ -35,20 +37,29 @@ test("only files that the active storage has confirmed count for the collector",
   storage.key(original);
   const generation = await save(original, null);
   await pins.pin(first);
-  assert.deepEqual(await confirmed(), [first.sha256], "a missing row");
+  assert.deepEqual(confirmed(), [first.sha256], "a missing row");
   storage.failNextAdd("lost");
   await assert.rejects(pins.pin(second));
-  assert.deepEqual(await confirmed(), [first.sha256], "an add without an answer");
+  assert.deepEqual(confirmed(), [first.sha256], "an add without an answer");
   await pins.pin(second);
-  assert.deepEqual(await confirmed(), [first.sha256, second.sha256]);
-  assert.deepEqual(await confirmed([second, first]), [second.sha256, first.sha256], "in the order asked for");
-  assert.deepEqual(await confirmed([{ ...first, sha256: second.sha256 }]), [], "another file under this operation");
+  assert.deepEqual(confirmed(), [first.sha256, second.sha256]);
+  assert.deepEqual(confirmed([second, first]), [second.sha256, first.sha256], "in the order asked for");
+  assert.deepEqual(confirmed([{ ...first, sha256: second.sha256 }]), [], "another file under this operation");
+
+  // Each call asks the journal again, also for a row that another one changed.
+  const journal = new DatabaseSync(join(stateRoot, "web2-configuration-pins", "configuration-pins.sqlite"));
+  const set = (state: string) => journal.prepare("UPDATE setup_pins SET state=? WHERE operation_id=?").run(state, first.operationId);
+  set("uncertain");
+  assert.deepEqual(confirmed(), [second.sha256], "a changed row");
+  set("confirmed");
+  assert.deepEqual(confirmed(), [first.sha256, second.sha256]);
+  journal.close();
 
   // A new token has confirmed nothing until its files are checked under it.
   const next = token("community");
   storage.key(next, original);
   await save(next, generation);
-  assert.deepEqual(await confirmed(), []);
+  assert.deepEqual(confirmed(), []);
   await pins.pin(first);
-  assert.deepEqual(await confirmed(), [first.sha256]);
+  assert.deepEqual(confirmed(), [first.sha256]);
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { join } from "node:path";
+import { readdirSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import {
   readPrivateJSON,
@@ -9,6 +10,7 @@ import {
   evidenceId,
 } from "./installed-records.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
+import { readFileNow } from "./private-files-now.ts";
 import {
   checkPinListAccess,
   type IpfsTransport,
@@ -189,10 +191,11 @@ export async function createCommunityMediaStorage(
         installationId: input.installationId,
       }),
     );
-  async function generations(): Promise<number[]> {
+  const generations = async () => generationsAmong(await readdir(input.directory));
+  function generationsAmong(names: string[]): number[] {
     const prefix = evidenceId(CREDENTIAL_ID) + "-";
     const result: number[] = [];
-    for (const name of await readdir(input.directory)) {
+    for (const name of names) {
       if (!name.startsWith(prefix) || !name.endsWith(".json")) continue;
       const digits = name.slice(prefix.length, -".json".length);
       if (!/^[0-9]{1,9}$/.test(digits)) continue;
@@ -230,10 +233,9 @@ export async function createCommunityMediaStorage(
     }
     return null;
   }
-  async function load(generation: number): Promise<CipherRecord> {
-    const record = await readPrivateJSON<CipherRecord>(
-      join(input.directory, fileName(generation)),
-    );
+  const load = async (generation: number) => credential(
+    await readPrivateJSON<CipherRecord>(join(input.directory, fileName(generation))), generation);
+  function credential(record: CipherRecord, generation: number): CipherRecord {
     assert(
       record.schema === "pirate.community-media-credential/1" &&
         record.id === CREDENTIAL_ID &&
@@ -689,6 +691,14 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       const record = await active();
       return record ? record.generation : null;
+    },
+    /** The same number, on this thread. */
+    activeGenerationNow(): number | null {
+      assert(!disposed);
+      const generation = generationsAmong(readdirSync(input.directory)).at(-1);
+      if (generation === undefined) return null;
+      const text = readFileNow(join(input.directory, fileName(generation))).toString("utf8");
+      return credential(JSON.parse(text) as CipherRecord, generation).generation;
     },
     dispose() {
       disposed = true;

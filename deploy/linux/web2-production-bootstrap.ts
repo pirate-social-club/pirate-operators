@@ -56,6 +56,7 @@ import { openWeb2EnsMirrorOrDisable, readMemberPageForRecovery } from "./web2-en
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { primaryCa } from "./primary-admission.ts";
+import { readFileNow } from "./private-files-now.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { hasManualEntrance, policyPrimary, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { collectorForPolicy, verifyPaidLiveRelease, web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -202,7 +203,7 @@ export function authenticateHostManagedInputs(
   return { body, requireOriginal };
 }
 
-/** The installed managed record for the collector, authenticated on each call. */
+/** The installed managed record for the collector. It asks no clock. */
 export async function readCollectorManaged(
   read: () => Promise<SignedRecord<InstalledWeb2ManagedServiceInputs>>, host: ManagedHost,
 ): Promise<CollectorManagedReading> {
@@ -220,18 +221,14 @@ export async function readCollectorManaged(
 }
 
 /** Which of these files the active storage holds, by the local journal alone. */
-export async function readCollectorPins(
-  pins: Pick<Web2ConfigurationPins, "journal" | "isConfirmedAt">,
-  storage: { activeGeneration(): Promise<number | null> },
+export function readCollectorPins(
+  pins: Pick<Web2ConfigurationPins, "confirmedNow">,
+  storage: { activeGenerationNow(): number | null },
   expected: CollectorConfigurationPin[],
 ) {
-  const generation = await storage.activeGeneration(), confirmed: string[] = [];
-  for (const { operationId, sha256 } of expected) {
-    const row = generation === null ? null : await pins.journal(operationId);
-    if (row && row.sha256 === sha256 && row.generation === generation &&
-        await pins.isConfirmedAt(operationId, generation!)) confirmed.push(sha256);
-  }
-  return confirmed;
+  const generation = storage.activeGenerationNow();
+  if (generation === null) return [];
+  return expected.filter(({ operationId, sha256 }) => pins.confirmedNow(operationId, generation) === sha256).map(e => e.sha256);
 }
 
 // Preview and staging can check the host choice before any registration is
@@ -856,7 +853,7 @@ export async function createProductionWeb2BootstrapInputs(
     };
     // Known once the service opens the Wizard, the only caller of what uses it.
     let collectorChange: CollectorChange = (_reason, action) => action();
-    let confirmedPins: ((expected: CollectorConfigurationPin[]) => Promise<string[]>) | undefined;
+    let confirmedPins: ((expected: CollectorConfigurationPin[]) => string[]) | undefined;
     async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
       const exactOriginal = policyCustody ? await requireExactOriginal(draft, attachment) : null;
       const plan = exactOriginal ? exactOriginal.plan : await readOriginalPlan();
@@ -1109,8 +1106,8 @@ export async function createProductionWeb2BootstrapInputs(
           }
         : {}),
       collector: {
-        managed: () => readCollectorManaged(managedRecord, managedHost),
-        async confirmedPins(expected) {
+        managed: { bytes: () => readFileNow(cfg.managedInputsFile, 16 * 1024 ** 2), read: () => readCollectorManaged(managedRecord, managedHost) },
+        confirmedPins(expected) {
           if (!confirmedPins) throw new CollectorClosed("storage_not_opened");
           return confirmedPins(expected);
         },
@@ -1203,7 +1200,7 @@ export async function createProductionWeb2BootstrapInputs(
           }
           return pins;
         };
-        confirmedPins = async (expected) => {
+        confirmedPins = (expected) => {
           // Opening the store would create it. The setup of this run has.
           if (!pins) throw new CollectorClosed("storage_not_opened");
           return readCollectorPins(pins, mediaStorage, expected);

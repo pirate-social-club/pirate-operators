@@ -4,7 +4,7 @@
 import "./fixtures/service-user.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rm, stat, utimes, writeFile } from "node:fs/promises";
 import test from "node:test";
 import type { FullRelease } from "../deploy/linux/installed-release.ts";
 import { CollectorClosed } from "../deploy/linux/web2-collector-installation.ts";
@@ -59,7 +59,10 @@ const file = (path: string, value: (site: Site) => unknown): Change => async sit
 const evidence = (change: Partial<Site["evidence"]> | ((site: Site) => Partial<Site["evidence"]>)): Change => site => {
   const before = { ...site.evidence };
   Object.assign(site.evidence, typeof change === "function" ? change(site) : change);
-  return () => { const { reads, inspections } = site.evidence; Object.assign(site.evidence, before, { reads, inspections }); };
+  return () => {
+    const { reads, verified, inspections } = site.evidence;
+    Object.assign(site.evidence, before, { reads, verified, inspections });
+  };
 };
 const other = "9".repeat(64);
 /** A release that the same key signed for the same bootstrap. */
@@ -172,6 +175,35 @@ test("the watch alone finds each change while the application asks for nothing",
     assert.equal(app.entries, entries + 1, name);
     await back();
   }
+  await close();
+});
+
+test("a session reads every file each time and verifies equal bytes once", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot(), { evidence: seen } = site;
+  const { collector, close } = site.collect(true);
+  const running = collector.run(), path = "admission/web2-host-admission.json", at = site.at(path);
+  await until("many entries", () => app.entries > 10, site.reasons);
+  assert.equal(seen.verified, 1);
+  assert(seen.reads > 40, "reads " + seen.reads);
+  // As long as before, in the same file and with the same time on it.
+  const { ino, size, atime, mtime } = await stat(at);
+  await writeFile(at, JSON.stringify(site.host.sign({ ...site.admission, draftDigest: other })));
+  await utimes(at, atime, mtime);
+  const after = await stat(at);
+  assert.deepEqual([after.ino, after.size], [ino, size]);
+  assert.equal(await running, "drained");
+  assert.deepEqual(site.reasons, ["installation_changed"]);
+  await close();
+});
+
+test("an admission that runs out ends the session although no file has changed", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot(), expiresAt = Date.now() + 2500;
+  await site.save("admission/web2-host-admission.json", site.host.sign({ ...site.admission, expiresAt }));
+  const { collector, close } = site.collect(true), running = collector.run();
+  await until("a session", () => app.entries > 2, site.reasons);
+  assert.equal(await running, "drained");
+  assert(Date.now() >= expiresAt - 50 && Date.now() < expiresAt + 1500, "ended " + (Date.now() - expiresAt));
+  await assert.rejects(collector.run(), /collector_expired/);
   await close();
 });
 
