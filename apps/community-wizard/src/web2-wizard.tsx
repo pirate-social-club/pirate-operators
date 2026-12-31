@@ -3135,7 +3135,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 </Match>
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
-                    community={view()?.selection ?? undefined}
                     busy={telegramBusy()}
                     confirming={confirmsTelegramSave(telegramSave())}
                     error={telegramShownError(telegramSave())}

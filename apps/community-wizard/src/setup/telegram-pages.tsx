@@ -5,7 +5,6 @@
 // the server checks it with Telegram, keeps it and sets up delivery.
 import { Show, type ParentProps } from "solid-js";
 import { Button, buttonVariants, cn } from "../design-system.ts";
-import { CommunityIdentityCard } from "./community-images.tsx";
 import { isArabic, SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { botName } from "./settings-values.ts";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
@@ -21,7 +20,6 @@ const TELEGRAM_ERRORS: Record<TelegramError, string> = {
 const TELEGRAM_FIELD_ERRORS: TelegramError[] = ["empty", "rejected", "not-saved"];
 
 export interface ConnectTelegramPageProps {
-  community?: { name: string; communityId: string; avatarSrc?: string };
   value: string;
   onInput?: (value: string) => void;
   /** Save, or Check again while `confirming`. */
@@ -82,23 +80,6 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
             <Button disabled={props.busy} onClick={takeOver()} size="sm" type="button" variant="outline">
               {ar() ? "استخدم هذا البوت" : "Use this bot"}
             </Button>
-          </div>
-        )}
-      </Show>
-      <p class="text-sm text-muted-foreground" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
-        {ar() ? "يحتاج كل مجتمع إلى بوت خاص به." : "Each community needs its own bot."}
-      </p>
-      <Show when={props.community}>
-        {(community) => (
-          <div class="grid gap-2">
-            <CommunityIdentityCard
-              label="Community profile"
-              name={community().name}
-              communityId={community().communityId}
-              avatarSrc={community().avatarSrc}
-              detail="Community"
-            />
-            <p class="text-sm text-muted-foreground">Set the bot name and photo in BotFather to match your community.</p>
           </div>
         )}
       </Show>
