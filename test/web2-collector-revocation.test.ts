@@ -12,11 +12,14 @@ import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts
 
 async function service(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "revocation-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
   const control = join(root, "control");
   await mkdir(control, { mode: 0o700 });
   const held = await acquireWeb2ServiceControl(control, "revocation-fixture", { ownerKind: "web2-service" });
-  t.after(held.closeControl);
+  // Teardown hooks run in order, and closing the lease still reads its files.
+  t.after(async () => {
+    await held.closeControl();
+    await rm(root, { recursive: true, force: true });
+  });
   const signals: AbortSignal[] = [];
   let pending: PromiseWithResolvers<void> | undefined;
   const holder = serviceCollector(held.lease, t.signal, async () => {
