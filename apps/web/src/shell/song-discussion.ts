@@ -834,8 +834,11 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         attempt.allow(actionLimit);
         return;
       }
-      setData(undefined);
-      setVotesUnavailable(false);
+      // Who gives the scan up keeps the form while the read below is on its way.
+      if (outcome !== "ended" || endedNotice) {
+        setData(undefined);
+        setVotesUnavailable(false);
+      }
       if (endedNotice && active(scope)) setNotice(endedNotice);
       attempt.finish(outcome);
       if (outcome !== "session" && active(scope)) {
