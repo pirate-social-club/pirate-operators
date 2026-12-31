@@ -177,6 +177,8 @@ This applies only if the main address of the site is a Handshake name, not if su
 | The new version failed while it started, and the old one is back | They are posted again |
 | It failed after the site had stopped but before the new version was started, and the old one is back | They can stay off |
 
+The table is for a site that has not finished an upgrade before. Once one is finished, new songs stay off, however a later upgrade with this version ends.
+
 Members can read, play, comment and vote as before in all four cases.
 
 ## What is deleted afterwards
