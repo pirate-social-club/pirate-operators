@@ -1,7 +1,8 @@
 /** One exchange with the application, remembered until its end is proven. The
  * record outlives this service, because the application may go on without it.
  * Its end is proven by the application's own slot, which admits the next one
- * only after a confirmed drain, or by a later start of that same container. */
+ * only after a confirmed drain, or by Docker: that start of the container is
+ * over, or the container is gone. */
 import assert from "node:assert/strict";
 import { unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
