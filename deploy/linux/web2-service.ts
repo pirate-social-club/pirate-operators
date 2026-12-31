@@ -929,8 +929,8 @@ export async function launchWeb2LocalInstallation(
   const closeRenderer = async () => {
     await (await danceRenderer?.catch(() => undefined))?.close();
   };
-  // This `false` keeps installed collection off. `true` connects its source.
-  const collection = installedCollection(inputs, signal, false);
+  // `true` connects the installed source. With `false` new songs would wait.
+  const collection = installedCollection(inputs, signal, true);
   const { collector, revocation } = collection;
   const installation = await openForegroundInstallation(
       {

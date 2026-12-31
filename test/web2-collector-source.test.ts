@@ -20,7 +20,7 @@ async function until(what: string, done: () => boolean, reasons: string[] = []) 
   }
 }
 
-test("the released switch reads nothing and never collects", { timeout: 60_000 }, async t => {
+test("without its source the collection reads nothing and never collects", { timeout: 60_000 }, async t => {
   const site = await collectorHost(t), app = await site.boot();
   const { collector, revocation } = site.collect(false);
   collector.start();
