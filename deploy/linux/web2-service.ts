@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
 import { listenCollectorAuthority } from "./web2-collector-authority.ts";
+import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
 import { foregroundCollector, type CollectorSource } from "./web2-foreground-collector.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
@@ -142,6 +143,7 @@ export interface Web2BootstrapInputs {
     telegram?: Web2TelegramSetup;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
+    collectorChange?: CollectorChange;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
   }): Promise<PairedOperatorRuntime>;
 }
@@ -295,6 +297,7 @@ export async function createWeb2BootstrapInstallation(
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
   collector?: ReturnType<typeof foregroundCollector>,
+  revocation?: ReturnType<typeof collectorRevocation>,
 ) {
   const { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest } = inputs.policy.body;
   const recoveryPolicy = { bindingDirectory, retiredBindingPolicyFile, retiredBindingPolicyDigest };
@@ -332,7 +335,11 @@ export async function createWeb2BootstrapInstallation(
     }
   }
   function changing<T>(action: () => Promise<T>) {
-    return exclusive(() => collector ? collector.change(action) : action());
+    return exclusive(() => {
+      // A failed change of the installation keeps the holder closed.
+      revocation?.revoke("installation_changed");
+      return collector ? collector.change(action) : action();
+    });
   }
   // The page repeats the reads that only observe every few seconds. They compare
   // every release path with the check of the service start and read all bytes
@@ -368,7 +375,7 @@ export async function createWeb2BootstrapInstallation(
         const scope = createInstalledArtifactVerificationScope();
         const draft = linuxWeb2DraftFrom(value);
         const host = await binder.bind(draft, reselection, scope);
-        installation ??= await createWeb2Installation(host, signal, scope);
+        installation ??= await createWeb2Installation(host, signal, scope, revocation?.revoke);
         const plan = await installation.prepare(draft, undefined, scope);
         await installation.openPublicAddress({ planId: plan.planId, planDigest: plan.planDigest }, scope);
         return plan;
@@ -523,7 +530,7 @@ export async function createWeb2BootstrapInstallation(
               scope,
             );
             if (host) {
-              installation ??= await createWeb2Installation(host, signal, scope);
+              installation ??= await createWeb2Installation(host, signal, scope, revocation?.revoke);
               if (fence) {
                 // A completed prepare or interrupted binding does not approve a start.
                 // If an intent exists the Wizard must retain approval for this exact successor.
@@ -711,6 +718,7 @@ export async function openForegroundInstallation(
   verificationScope?: InstalledArtifactVerificationScope,
   staleSafeWait?: Web2ServiceStaleSafeWaitOptions,
   collector?: ReturnType<typeof foregroundCollector>,
+  revocation?: ReturnType<typeof collectorRevocation>,
 ) {
   try {
     signal?.throwIfAborted();
@@ -727,6 +735,7 @@ export async function openForegroundInstallation(
       bindingScope,
       staleSafeWait,
       collector,
+      revocation,
     );
   } catch (error) {
     const cleanup = () => inputs.closeControl();
@@ -856,6 +865,7 @@ export async function launchWeb2LocalInstallation(
   // authenticated per-operation verification are available. Never substitute
   // the readback key, a Wizard observation or a launcher decision here.
   const collector = serviceCollector(inputs.binding.lease, signal);
+  const revocation = collectorRevocation(() => collector);
   const installation = await openForegroundInstallation(
       {
         ...inputs,
@@ -869,6 +879,7 @@ export async function launchWeb2LocalInstallation(
       hadRenewalCutover ? undefined : startupScope,
       undefined,
       collector,
+      revocation,
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
@@ -970,6 +981,7 @@ export async function launchWeb2LocalInstallation(
             : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
+          collectorChange: revocation.before,
         }),
     });
     // Start unattended IPNS renewal only after paired operator + runtime resume succeed.

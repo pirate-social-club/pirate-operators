@@ -142,8 +142,8 @@ try {
     res.end(JSON.stringify(req.url === "/.well-known/pirate-client.json"
       ? { schema: "pirate.community-client-config/1", communityId, canonicalOrigin: origin } : { communityId }));
   });
-  const launch = (ingress = p) => startPublicIngress(ingress, f.lease, () => f.lease.assertHeld(),
-    communityId, { kind: "client", identity: ids });
+  const launch = (ingress = p, closing?: () => void) => startPublicIngress(ingress, f.lease, () => f.lease.assertHeld(),
+    communityId, { kind: "client", identity: ids }, undefined, closing);
   const opened = async () => {
     for (let i = 0; i < 80; i++) {
       if (await read("/") === 200) return;
@@ -875,7 +875,9 @@ try {
     await writeFile(join(wizard, "primary-approval-5.json"), bytes, { mode: 0o600 });
     const pending = join(wizard, ".primary-" + randomUUID());
     await writeFile(pending, "interrupted", { mode: 0o600 });
-    const listener = await launch();
+    // The collector's admission ends with the gate, once for each closing.
+    let closings = 0;
+    const listener = await launch(p, () => { closings++; });
     try {
       assert.equal(await read("/"), 200);
       await assert.rejects(readFile(pending), { code: "ENOENT" });
@@ -886,9 +888,11 @@ try {
       assert.equal(await read("/"), 200);
       await chmod(current, 0o600);
       results.push("read retried");
+      assert.equal(closings, 0);
       await rm(current);
       await delay(2100);
       assert.equal(await read("/"), 503);
+      assert.equal(closings, 1);
       assert.equal(await primaryAdmission(p, ids), "hns_primary_approval_missing");
       results.push("closed");
       await acceptPrimaryApproval(p, ids, later);

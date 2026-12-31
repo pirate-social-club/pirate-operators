@@ -38,6 +38,7 @@ import { assertIndependentTrustAnchors, canonicalDigest, readPrivateJSON, readPr
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
+import type { CollectorChange } from "./web2-collector-revocation.ts";
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery, type AttendedReceiver } from "./web2-attended-import.ts";
@@ -819,6 +820,8 @@ export async function createProductionWeb2BootstrapInputs(
       attach: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.attach(digest)),
       reconcile: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.reconcile(digest)),
     };
+    // Known once the service opens the Wizard, the only caller of what uses it.
+    let collectorChange: CollectorChange = (_reason, action) => action();
     async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
       const exactOriginal = policyCustody ? await requireExactOriginal(draft, attachment) : null;
       const plan = exactOriginal ? exactOriginal.plan : await readOriginalPlan();
@@ -855,12 +858,14 @@ export async function createProductionWeb2BootstrapInputs(
           await file.writeFile(bytes);
           await file.sync();
         } finally { await file.close(); }
-        if (exactOriginal)
-          insist(canonical(await managedRecord()) === exactOriginal.bytes, "managed_installed_binding_changed", 409);
-        await lease.assertHeld();
-        insist(await readActivation() === current, "web2_publishing_activation_changed", 409);
-        await rename(temporary, activationFile);
-        await syncDirectory(dirname(activationFile));
+        await collectorChange("publishing_activation_changed", async () => {
+          if (exactOriginal)
+            insist(canonical(await managedRecord()) === exactOriginal.bytes, "managed_installed_binding_changed", 409);
+          await lease.assertHeld();
+          insist(await readActivation() === current, "web2_publishing_activation_changed", 409);
+          await rename(temporary, activationFile);
+          await syncDirectory(dirname(activationFile));
+        });
       } finally { await rm(temporary, { force: true }); }
       return canonicalDigest(body);
     }
@@ -935,14 +940,16 @@ export async function createProductionWeb2BootstrapInputs(
         } finally {
           await file.close();
         }
-        await lease.assertHeld();
-        insist(
-          (await readCurrent()) === current,
-          "web2_private_practice_activation_changed",
-          409,
-        );
-        await rename(temporary, privatePracticeActivationFile);
-        await syncDirectory(dirname(privatePracticeActivationFile));
+        await collectorChange("practice_activation_changed", async () => {
+          await lease.assertHeld();
+          insist(
+            (await readCurrent()) === current,
+            "web2_private_practice_activation_changed",
+            409,
+          );
+          await rename(temporary, privatePracticeActivationFile);
+          await syncDirectory(dirname(privatePracticeActivationFile));
+        });
       } finally {
         await rm(temporary, { force: true });
       }
@@ -1074,6 +1081,7 @@ export async function createProductionWeb2BootstrapInputs(
         signProfile: (body, generation, witness) => signDynamic("install-plan", body, generation, witness) },
       async createWizard(input) {
         insist(publishingReader, "web2_renewal_recovery_required", 409);
+        if (input.collectorChange) collectorChange = input.collectorChange;
         await privateDirectory(input.directory);
         let dns: Web2SetupInputs["dns"];
         if (!named && !policyPrimary(bindingPolicy)) {
@@ -1198,7 +1206,7 @@ export async function createProductionWeb2BootstrapInputs(
             : {}),
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
-            await (await getPins()).pin(pin);
+            await collectorChange("storage_pins_changed", async () => (await getPins()).pin(pin));
           },
           configurationPins: {
             stageWithToken: async (pin, token) => (await getPins()).stageWithToken(pin, token),

@@ -1,5 +1,6 @@
 import type { foregroundCollector } from "./web2-foreground-collector.ts";
 
+export type CollectorChange = <T>(reason: string, action: () => Promise<T>) => Promise<T>;
 type Holder = Pick<ReturnType<typeof foregroundCollector>, "change">;
 
 /** The service's one revocation signal. Each admitted lookup gets its own
@@ -32,10 +33,6 @@ export function collectorRevocation(holder: () => Holder | undefined) {
           return { value: await action() };
         } catch (error) {
           return { error };
-        } finally {
-          // A lookup cannot start during a change, but its signal may have
-          // been taken just before it.
-          revoke(reason);
         }
       });
       if ("error" in outcome) throw outcome.error;

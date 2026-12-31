@@ -258,6 +258,20 @@ export function primaryAdmission(p: PublicIngress, ids: PrimaryIdentity, readOnl
   });
 }
 
+/** Whether intake of these bytes would change nothing. The registrar repeats a
+ * delivered approval on every status read. Never an admission by itself. */
+export function primaryApprovalSaved(p: PublicIngress, value: unknown) {
+  return serialized(async () => {
+    try {
+      const { sequence } = checked(value), bytes = encode(value), dir = directory(p);
+      const { latest, present, complete } = await history(dir);
+      return present && complete && latest === sequence &&
+        await readPrivateText(join(dir, current), 8192) === bytes &&
+        await readPrivateText(join(dir, archive(latest)), 8192) === bytes;
+    } catch { return false; }
+  });
+}
+
 export function acceptPrimaryApproval(p: PublicIngress, ids: PrimaryIdentity, value: unknown) {
   const candidate = structuredClone(value);
   const identity = primaryIdentity(ids);
