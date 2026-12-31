@@ -33,6 +33,8 @@ export async function collectorPlace(root: string, { origin, installationId, dur
   await save("inputs/readback.key", readbackKey);
 
   const leaf = await sharedLeaf(root, "DNS:" + hostname, hostname), ca = await readFile(leaf.tlsCertFile);
+  // The entrance keeps its folder to itself, so the readback's own copy is apart.
+  await save("plans/upstream.pem", ca.toString());
   const readbacks: string[] = [];
   const server = createServer({ cert: ca, key: await readFile(leaf.tlsKeyFile) }, (req, res) => {
     const headers = new Headers();
@@ -55,7 +57,7 @@ export async function collectorPlace(root: string, { origin, installationId, dur
 
   const primary = registrationIngress(origin, true);
   const ingress = publicIngressFrom({ ...primary, upstream: "https://127.0.0.1:" + port, upstreamServerName: hostname,
-    upstreamCaFile: leaf.tlsCertFile, upstreamCaSha256: leaf.tlsCertSha256, configurationFile: at("plans/Caddyfile"),
+    upstreamCaFile: at("plans/upstream.pem"), upstreamCaSha256: leaf.tlsCertSha256, configurationFile: at("plans/Caddyfile"),
     tls: { kind: "hns-primary", entrance: leaf, placement: { ipv4: "192.0.2.1", ipv6: null, hostFingerprint } } });
   const inputs = at("inputs"), user = process.getuid!() + ":" + process.getgid!();
   const target: Web2RuntimeBindingPolicy["target"] = {
