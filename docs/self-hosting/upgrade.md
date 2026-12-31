@@ -178,6 +178,8 @@ This applies only if the main address of the site is a Handshake name, not if su
 
 There are two exceptions. If the site has finished an upgrade before and a later one goes back, new songs can stay off until the next upgrade is finished. If somebody brought an older version back by hand after members could open the newer one, new songs stay off for good, also after later upgrades.
 
+An upgrade does not switch new songs on where they were off before: on a site that was [returned from a copy](community-return.md), or one whose publishing permission was renewed.
+
 Members can read, play, comment and vote as before in all of these cases.
 
 ## What is deleted afterwards
