@@ -1106,7 +1106,9 @@ function CommunityPage(props: {
   }
   function refuseSong(at: number, postId: string, visit = songVisit) {
     if (!olderSongs.record(at, postId)) return;
-    if (visit === songVisit && (fragment() === `#song-${postId}` || view() === "home"))
+    // Visits own navigation feedback. A mounted clip follows the accepted row.
+    if ((visit === songVisit && fragment() === `#song-${postId}`) ||
+        (view() === "home" && homeSongs.has(postId)))
       noteMissing(postId);
     showOlderSongs();
   }
@@ -1740,10 +1742,12 @@ function CommunityPage(props: {
     const broadcasts = live ? livePosts : before?.livePosts;
     const moved = songs && olderSongs.list(read, next);
     if (songs && !next.older && before) {
-      // Clips stay mounted across song polls. Keep their accepted removals
-      // distinct from songs that have never been looked up on this visit.
-      const missing = before.posts.map(song => song.manifest.postId).filter(id =>
-        !olderSongs.has(id) && (fragment() === `#song-${id}` || (view() === "home" && homeSongs.has(id))));
+      // A complete head can also settle a tap before its first card arrives.
+      // Only an absence recorded by this read rules out an unknown clip song.
+      const missing = view() === "home"
+        ? [...homeSongs].filter(id => olderSongs.missingAt(id, read))
+        : before.posts.map(song => song.manifest.postId).filter(id =>
+          !olderSongs.has(id) && fragment() === `#song-${id}`);
       if (missing.length) setNotSongs(ids => new Set([...ids, ...missing]));
     }
     const shown = renewFeed(found, withOlderSongs({

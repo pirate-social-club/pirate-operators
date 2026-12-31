@@ -109,6 +109,10 @@ export function createOlderSongs(
   }
   return {
     stamp, observe, record, has, next,
+    missingAt(id: string, at: number) {
+      const row = rows.get(id);
+      return row?.at === at && !row.song;
+    },
     unresolved: (id: string, at: number) => (rows.get(id)?.at ?? 0) < at,
     retained: (id: string) => has(id) && !listed.includes(id),
     clear() {

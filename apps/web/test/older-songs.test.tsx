@@ -2014,6 +2014,67 @@ test("a complete song list removes and restores both actions on the same Home cl
   }
 });
 
+test.each(["pending tap", "previous detail"])("Home applies a refusal to the mounted clip (%s)", async source => {
+  pollClock();
+  try {
+    prepareVideoHome();
+    clips = [1, 6];
+    clipSongPostId = postId;
+    all = [5, 4, 3, 2, 1];
+    studyDisabled = source === "previous detail";
+    await open("/#/");
+    const clip = (n = 1) => host.querySelector(`[data-media-post="${clipId(n)}"]`);
+    const action = (type: string, n = 1) =>
+      clip(n)?.querySelector<HTMLButtonElement>(`button[data-feed-action="${type}"]`);
+    await soon(() => expect(action("study")).toBeTruthy());
+    const path = `/api/public/posts/${postId(1)}`;
+    const pending = source === "pending tap" ? holdNext(path) : undefined;
+    let mounted = clip();
+    action("study")!.click();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+    if (!pending) {
+      await soon(() => expect(action("study")).toBeNull());
+      all.pop();
+      const detail = holdNext(path);
+      location.hash = `#song-${postId(1)}`;
+      await soon(() => expect(lookedUpSongs).toEqual([postId(1), postId(1)]));
+      await soon(() => expect(action("karaoke")).toBeFalsy());
+      location.hash = "#/";
+      await soon(() => expect(action("karaoke")).toBeTruthy());
+      expect(action("study")).toBeNull();
+      mounted = clip();
+      detail.release();
+      await soon(() => expect(action("karaoke")).toBeNull());
+      expect(document.body.textContent).not.toContain("This song isn’t here.");
+    } else {
+      all.pop();
+      await poll();
+      expect(pending.polls()).toBe(1);
+      await soon(() => expect(action("karaoke")).toBeNull());
+      pending.release();
+      await quiet();
+    }
+    expect(clip()).toBe(mounted);
+    expect(action("karaoke")).toBeNull();
+    expect(action("study")).toBeNull();
+    expect(action("study", 6)).toBeTruthy();
+    expect(action("karaoke", 6)).toBeTruthy();
+    expect(location.hash).toBe("#/");
+    expect(location.search).toBe("");
+    expect(lookedUpSongs).toEqual(pending ? [postId(1)] : [postId(1), postId(1)]);
+
+    all = [5, 4, 3, 1];
+    await poll();
+    await soon(() => expect(action("study")).toBeTruthy());
+    expect(action("karaoke")).toBeTruthy();
+    expect(clip()).toBe(mounted);
+    expect(lookedUpSongs).toHaveLength(pending ? 1 : 2);
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("a stalled Home prefetch is aborted and can be retried without replacing the shared video", async () => {
   prepareVideoHome();
   clips = [1];
