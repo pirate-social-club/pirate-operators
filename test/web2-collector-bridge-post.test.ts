@@ -32,6 +32,7 @@ import { collectorLoaded, collectorSession, createCollectorSession } from "../se
 import { siteCollectorSelection } from "../services/linux-recognition-confirmation.ts";
 import { keptD1Handles } from "./fixtures/kept-d1-handles.ts";
 import { postMailbox } from "./fixtures/service-post-mailbox.ts";
+import "./fixtures/service-user.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";

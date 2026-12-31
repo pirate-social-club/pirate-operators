@@ -30,6 +30,7 @@ import { startupCollector, type SiteVerifier } from "../services/linux-collector
 import { collectorSession, createCollectorSession } from "../services/linux-community.ts";
 import { siteCollectorSelection } from "../services/linux-recognition-confirmation.ts";
 import { servicePort } from "./fixtures/collector-service-port.ts";
+import "./fixtures/service-user.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 import { renewalPractice } from "./fixtures/web2-renewal-practice.ts";

@@ -25,6 +25,7 @@ import type { ManagedPublishingRegistration } from "../packages/release/managed-
 import { startupCollector } from "../services/linux-collector-binding.ts";
 import { collectorLoaded, collectorSession, createCollectorSession } from "../services/linux-community.ts";
 import { siteCollectorSelection } from "../services/linux-recognition-confirmation.ts";
+import "./fixtures/service-user.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 

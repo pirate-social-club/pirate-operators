@@ -24,6 +24,7 @@ import { collectorVerifier } from "../services/linux-collector-authority.ts";
 import { siteStart, startupCollector, type SitePins, type SiteVerifier } from "../services/linux-collector-binding.ts";
 import { linuxCollectorPeer } from "../services/linux-collector-peer.ts";
 import { siteCollectorSelection } from "../services/linux-recognition-confirmation.ts";
+import "./fixtures/service-user.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 
