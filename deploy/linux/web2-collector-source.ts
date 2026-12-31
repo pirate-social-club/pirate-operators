@@ -5,10 +5,11 @@
  * It reads everything twice and never repairs, signs or writes. */
 import assert from "node:assert/strict";
 import { lstat, readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Hex } from "viem";
 import { canonical, CommunityError, hashJson } from "../../packages/community/common.ts";
 import { parsePlan } from "../../packages/community/hosted-enrollment.ts";
+import { web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
 import type { CollectorRevisions } from "../../packages/recognition/collector-selection.ts";
@@ -77,12 +78,17 @@ async function registeredDraft(chain: Web2ChainAuthority, draft: LinuxWeb2Draft,
 function launchedWith(ports: CollectorEvidencePorts, files: CollectorInstallationReading) {
   const { policy, trust, bootstrap } = ports, { launch } = files;
   const plan = verifyRecord(files.record, trust), release = verifyRecord(launch.release, trust);
-  assert(launch.schema === "pirate.linux-web2-launch/1" && !Object.hasOwn(launch, "upgradeDigest") &&
+  // The same checks as the launcher's own, which read this file at the start.
+  assert.deepEqual(Object.keys(launch).sort(), ["applicationRelease", "currentAdmissionFile", "maintenanceDirectory",
+    "minimumGeneration", "privateRuntimeDirectory", "release", "schema", "trust"], "collector_launch_changed");
+  assert(launch.schema === "pirate.linux-web2-launch/1" && release.schema === "pirate.complete-linux-web2-release/1" &&
+    launch.maintenanceDirectory === policy.target.maintenanceDirectory &&
     launch.minimumGeneration === 1 && launch.currentAdmissionFile === policy.currentAdmissionFile &&
     launch.privateRuntimeDirectory === policy.nativeRuntimeDirectory && canonicalDigest(launch.trust) === canonicalDigest(trust) &&
     release.artifactDigest === plan.releaseArtifactDigest && release.sourceDigest === plan.releaseSourceDigest,
     "collector_launch_changed");
-  verifyRecord(launch.applicationRelease, trust);
+  assert(canonicalDigest(verifyRecord(launch.applicationRelease, trust)) === canonicalDigest(web2ApplicationReleaseBody(release)),
+    "collector_launch_changed");
   requireWeb2CollectorGraph(policy, release.graph, plan, bootstrap);
   const practice = verifyRecord(JSON.parse(files.practice.text) as SignedRecord<unknown>, trust);
   const body = web2PrivatePracticeActivationBody(practice, plan, policy.privatePracticeTemplate);
@@ -92,7 +98,8 @@ function launchedWith(ports: CollectorEvidencePorts, files: CollectorInstallatio
   const inputs = collectorInputs(expiry === undefined ? graph : { ...graph, applicationBindings: [...graph.applicationBindings,
     { name: "WEB2_DANCE_OWNER_CONTEXT_EXPIRES_AT", text: String(expiry) }] }, "serve", canonicalDigest(body));
   if (!inputs) throw new CollectorClosed("collector_not_selected");
-  const { file: _, ...profile } = inputs;
+  const { file, ...profile } = inputs;
+  assert(file === join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json"), "collector_launch_changed");
   const original = JSON.stringify({ schema: "pirate.web2-native-application-original/1", record: files.record,
     release: launch.applicationRelease, trust: launch.trust, durableScope: release.graph.durableScope }) + "\n";
   return { plan, practice: body, original, host: { originalGeneration: 1, original, upgrade: null,
@@ -129,7 +136,7 @@ export function installedCollectorSource(
 ) {
   const { policy, trust, chain } = ports;
   let reported: string | undefined, head: { number: bigint; hash: string } | undefined;
-  let parsed: { files: string; value: ReturnType<typeof launchedWith> } | undefined;
+  let parsed: { bytes: string; value: ReturnType<typeof launchedWith> } | undefined;
   let retry: ReturnType<typeof setInterval> | undefined, retrying = false, stopped = false;
   function close(error: unknown) {
     const reason = error instanceof CollectorClosed ? error.message
@@ -147,9 +154,9 @@ export function installedCollectorSource(
 
   /** This server's own records. Cheap enough for every operation. */
   async function local() {
-    const files = await ports.installation.read(), key = canonicalDigest(files);
-    // The same bytes give the same answer. Only a change is verified again.
-    if (parsed?.files !== key) parsed = { files: key, value: launchedWith(ports, files) };
+    const files = await ports.installation.read();
+    // The same raw texts give the same answer. Only a change is verified again.
+    if (parsed?.bytes !== files.bytes) parsed = { bytes: files.bytes, value: launchedWith(ports, files) };
     const launched = parsed.value, { plan, practice } = launched;
     const managed = await ports.managed();
     const { registrationOriginal, configurationSha256 } = managed.registration.body;
@@ -182,7 +189,7 @@ export function installedCollectorSource(
   }
   type View = Awaited<ReturnType<typeof settled>>;
   const fixed = ({ files, managed, pins }: Local, view: View) =>
-    canonicalDigest([files, managed, pins, view.configuration, view.transaction]);
+    canonicalDigest([files.bytes, managed, pins, view.configuration, view.transaction]);
 
   async function lookup(signal: AbortSignal): Promise<Lookup | undefined> {
     if (!retry && !stopped) {
@@ -198,7 +205,6 @@ export function installedCollectorSource(
     try {
       const choice = collectorForPolicy(policy);
       if (!choice?.expectedLearningRecords) throw new CollectorClosed("installation_not_supported");
-      // A change waits for this lookup, so a silent chain must not hold it.
       const chainView = async (from: Local) => {
         const limit = AbortSignal.timeout(viewMs);
         const view = await until(settled(from), AbortSignal.any([signal, lost, limit])).catch(error => {
@@ -208,7 +214,9 @@ export function installedCollectorSource(
         current();
         return accept(view);
       };
-      const first = await local(), firstView = await chainView(first);
+      // A change waits for this lookup, so no read of it may hold that change.
+      const records = () => until(local(), AbortSignal.any([signal, lost]));
+      const first = await records(), firstView = await chainView(first);
       const { plan, original, host } = first.launched;
       const target = { policy, plan: { installationId: plan.installationId, generation: plan.generation, targetDigest: plan.targetDigest },
         ca: await readFile(policy.ingress.upstreamCaFile), readbackKey: await readPrivateText(policy.graph.readbackKeyFile) };
@@ -220,7 +228,7 @@ export function installedCollectorSource(
       // a digest of the host's own texts, twice the same, from this container.
       const loaded = await readWeb2CollectorLoaded({ ...target, host }, signal);
       current();
-      const second = await local();
+      const second = await records();
       let view = await chainView(second);
       const same = await ports.installation.inspect(signal);
       const repeated = await readWeb2CollectorLoaded({ ...target, host }, signal);
@@ -273,7 +281,7 @@ export function installedCollectorSource(
       // The holder aborts `signal` when this session ends in any way.
       for (const ended of [lost, signal]) ended.addEventListener("abort", () => clearInterval(watch), { once: true });
       if (lost.aborted || signal.aborted) clearInterval(watch);
-      await check();
+      await until(check(), AbortSignal.any([signal, lost]));
       current();
       const { bootId, digest } = loaded, { managed } = second;
       return {
@@ -286,7 +294,7 @@ export function installedCollectorSource(
           async read(stop) {
             stop.throwIfAborted();
             lost.throwIfAborted();
-            const now = await check().catch(error => { refuse(error); throw error; });
+            const now = await until(check().catch(error => { refuse(error); throw error; }), AbortSignal.any([stop, lost]));
             // The holder's own inspection reads once. A later read belongs to an
             // open exchange, and only then is the last reason out of date.
             if (++reads > 1) reported = undefined;

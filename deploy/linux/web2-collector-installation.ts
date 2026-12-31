@@ -3,7 +3,8 @@
  * reason to stay closed, and never something to repair here. */
 import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { hash } from "./backend-state.ts";
+import { canonicalDigest, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { ContainerInstance } from "./container-lifetime.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
@@ -27,6 +28,8 @@ export interface CollectorInstallationReading {
   activation: string;
   applied: string;
   practice: { text: string; applied: string };
+  /** Names the raw text of every file above, key order and spacing included. */
+  bytes: string;
 }
 
 /** One running application, as the controller inspected it. */
@@ -71,25 +74,25 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
   const admissionDirectory = dirname(currentAdmissionFile);
   const holds = await collectorHolds(files);
   if (holds.length) throw new CollectorClosed("operation_unfinished_or_unsupported");
-  const record = await required("installation_not_prepared",
-    readPrivateJSON<SignedRecord<Web2InstallPlan>>(join(planDirectory, "web2-original.json")));
+  const texts: string[] = [];
+  async function text(reason: string, path: string, maxBytes?: number) {
+    const value = await required(reason, readPrivateText(path, maxBytes));
+    if (!value.length) throw new CollectorClosed(reason);
+    texts.push(value);
+    return value;
+  }
+  const json = async <T>(...file: Parameters<typeof text>) => JSON.parse(await text(...file)) as T;
+  const record = await json<SignedRecord<Web2InstallPlan>>("installation_not_prepared", join(planDirectory, "web2-original.json"));
   const plan = verifyRecord(record, trust);
   if (plan.generation !== 1) throw new CollectorClosed("installation_not_first_generation");
-  const intent = await required("installation_not_started",
-    readPrivateJSON<Record<string, unknown>>(join(planDirectory, "web2-start-intent.json")));
+  const intent = await json<Record<string, unknown>>("installation_not_started", join(planDirectory, "web2-start-intent.json"));
   if (canonicalDigest(intent) !== canonicalDigest({ planId: plan.planId, planDigest: canonicalDigest(plan),
     targetDigest: plan.targetDigest, installationId: plan.installationId }))
     throw new CollectorClosed("start_intent_changed");
-  const text = async (reason: string, path: string) => {
-    const value = await required(reason, readPrivateText(path));
-    if (!value.length) throw new CollectorClosed(reason);
-    return value;
-  };
-  return {
+  const reading = {
     record,
-    launch: await required("installation_not_launched",
-      readPrivateJSON<Web2LaunchConfiguration>(join(planDirectory, "web2-launch.json"), 16 * 1024 ** 2)),
-    admission: await required("admission_missing", readPrivateJSON<SignedRecord<Web2HostAdmission>>(currentAdmissionFile)),
+    launch: await json<Web2LaunchConfiguration>("installation_not_launched", join(planDirectory, "web2-launch.json"), 16 * 1024 ** 2),
+    admission: await json<SignedRecord<Web2HostAdmission>>("admission_missing", currentAdmissionFile),
     activation: await text("publishing_not_activated", join(admissionDirectory, "web2-publishing-activation.json")),
     applied: await text("publishing_not_applied", join(planDirectory, "web2-publishing-activation-applied.json")),
     practice: {
@@ -97,4 +100,5 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
       applied: await text("practice_not_applied", join(planDirectory, "web2-private-practice-activation-applied.json")),
     },
   };
+  return { ...reading, bytes: hash(JSON.stringify(texts)) };
 }

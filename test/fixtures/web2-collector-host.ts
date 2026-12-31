@@ -139,7 +139,9 @@ export async function collectorHost(t: TestContext) {
     const startup = startupCollector(), peer = linuxCollectorPeer(true), jobs = new Set<Promise<void>>();
     const wait = (job: Promise<void>) => { jobs.add(job); void job.finally(() => jobs.delete(job)); };
     // Each entry passes the service's listener, as each step of a real poll does.
-    const state = { env, bootId, directory, sessions: 0, entries: 0, open: false, pauseMs: 20 };
+    const state = { env, bootId, directory, sessions: 0, entries: 0, open: false, pauseMs: 20,
+      /** As if its process had ended: no answer to what it had begun. */
+      crash: () => { socket.closeAllConnections(); socket.close(); } };
     const application = async (request: Request) => {
       const route = privateCollectorRequest(request, "application", authorityCall);
       assert(route);
@@ -185,10 +187,14 @@ export async function collectorHost(t: TestContext) {
   const held = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
   cleanup.unshift(held.closeControl);
   const evidence = { reads: 0, inspections: 0, alive: true, containers: [container], managed, pins: new Set<string>([pin.sha256,
-    managed.registration.body.configurationSha256]), refusal: undefined as Error | undefined };
+    managed.registration.body.configurationSha256]), refusal: undefined as Error | undefined,
+    pending: 0, silence: undefined as Promise<void> | undefined };
   const installation: CollectorEvidencePorts["installation"] = {
     async read() {
       evidence.reads++;
+      evidence.pending++;
+      await evidence.silence;
+      evidence.pending--;
       if (evidence.refusal) throw evidence.refusal;
       return readCollectorInstallation({ planDirectory: at("plans"), wizardDirectory: at("plans/wizard"),
         maintenanceDirectory: at("maintenance"), currentAdmissionFile, trust });

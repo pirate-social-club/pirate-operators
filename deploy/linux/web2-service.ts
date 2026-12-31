@@ -3,6 +3,7 @@
  * separate from stopping this service. No detach, systemd mutation or adoption. */
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
+import { appFailureReason } from "./web2-app-watch.ts";
 import { listenCollectorAuthority } from "./web2-collector-authority.ts";
 import { CollectorClosed } from "./web2-collector-installation.ts";
 import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
@@ -864,6 +865,21 @@ export function installedCollection(
   };
 }
 
+/** Collection ends first. If its end stays unconfirmed, as after a crash of the
+ * application, the ingress, the storage and the lease still have to close. A
+ * retry could not confirm it either, so this reports it last and goes on. */
+export async function closeAfterCollection(
+  collection: { close(): Promise<void> },
+  rest: () => Promise<void>,
+  report = (reason: string) => { process.stderr.write(JSON.stringify({ event: "web2_collector_stop_failed", reason }) + "\n"); },
+) {
+  let failure: { error: unknown } | undefined;
+  try { await collection.close(); }
+  catch (error) { failure = { error }; }
+  try { await rest(); }
+  finally { if (failure) report(appFailureReason(failure.error)); }
+}
+
 export async function launchWeb2LocalInstallation(
   config: Web2LocalInstallationConfiguration,
   configurationFile: string,
@@ -1059,18 +1075,19 @@ export async function launchWeb2LocalInstallation(
             finally { steps[name] = Math.round(performance.now() - began); }
           };
           try {
-            await collection.close();
-            await telegram?.stop();
-            // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
-            await step("renewal", () => ensMirror?.close());
-            // Stop explicit service ingress first; closing only setup never does so.
-            await step("ingress", () => installation.shutdownService());
-            await step("setup", closeSetup);
-            await step("renderer", closeRenderer);
-            await step("telegram", () => telegram?.close());
-            await step("speech", () => speech?.close());
-            await step("storage", () => storage?.close());
-            await step("control", () => inputs.closeControl());
+            await closeAfterCollection(collection, async () => {
+              await telegram?.stop();
+              // Stop and drain unattended IPNS renewal before ingress/storage/lease disposal.
+              await step("renewal", () => ensMirror?.close());
+              // Stop explicit service ingress first; closing only setup never does so.
+              await step("ingress", () => installation.shutdownService());
+              await step("setup", closeSetup);
+              await step("renderer", closeRenderer);
+              await step("telegram", () => telegram?.close());
+              await step("speech", () => speech?.close());
+              await step("storage", () => storage?.close());
+              await step("control", () => inputs.closeControl());
+            });
           } finally {
             process.stderr.write(JSON.stringify({ event: "web2-service-stop", ms: steps }) + "\n");
           }
@@ -1081,8 +1098,7 @@ export async function launchWeb2LocalInstallation(
     };
   } catch (error) {
     secret.fill(0);
-    const cleanup = async () => {
-      await collection.close();
+    const cleanup = () => closeAfterCollection(collection, async () => {
       await telegram?.stop();
       await ensMirror?.close();
       await installation.shutdownService();
@@ -1092,7 +1108,7 @@ export async function launchWeb2LocalInstallation(
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();
-    };
+    });
     try {
       await cleanup();
     } catch (failure) {

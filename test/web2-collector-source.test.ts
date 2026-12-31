@@ -6,7 +6,10 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import test from "node:test";
+import type { FullRelease } from "../deploy/linux/installed-release.ts";
 import { CollectorClosed } from "../deploy/linux/web2-collector-installation.ts";
+import { closeAfterCollection } from "../deploy/linux/web2-service.ts";
+import { web2ApplicationReleaseBody } from "../packages/community/web2-native-business-binding.ts";
 import { collectorHost } from "./fixtures/web2-collector-host.ts";
 
 async function until(what: string, done: () => boolean, reasons: string[] = []) {
@@ -59,8 +62,15 @@ const evidence = (change: Partial<Site["evidence"]> | ((site: Site) => Partial<S
   return () => { const { reads, inspections } = site.evidence; Object.assign(site.evidence, before, { reads, inspections }); };
 };
 const other = "9".repeat(64);
+/** A release that the same key signed for the same bootstrap. */
+const launched = (change: (body: FullRelease) => object, application = false) => file("plans/web2-launch.json", s => {
+  const release = s.host.sign(change(s.launch.release.body) as FullRelease);
+  return { ...s.launch, release, ...(application ? { applicationRelease: s.host.sign(web2ApplicationReleaseBody(release.body)) } : {}) };
+});
 const changes: Record<string, Change> = {
   "an unfinished restart journal": file("plans/web2-private-practice-activation-restart.json", () => ({})),
+  "the same original in another key order": file("plans/web2-original.json", s =>
+    JSON.stringify(Object.fromEntries(Object.entries(s.files["plans/web2-original.json"] as object).reverse())) + "\n"),
   "a maintenance guard": file("maintenance/maintenance-guard.json", () => ({})),
   "an admission signed by someone else": file("admission/web2-host-admission.json", s => s.service.sign(s.admission)),
   "an admission for another draft": file("admission/web2-host-admission.json", s => s.host.sign({ ...s.admission, draftDigest: other })),
@@ -84,6 +94,13 @@ test("each missing or changed fact keeps collection closed until it is put back"
   const closed: Record<string, Change> = { ...changes,
     "a launch of a later generation": file("plans/web2-launch.json", s => ({ ...s.launch, minimumGeneration: 2 })),
     "a launch of an upgrade": file("plans/web2-launch.json", s => ({ ...s.launch, upgradeDigest: other })),
+    "a launch with an unknown field": file("plans/web2-launch.json", s => ({ ...s.launch, other })),
+    "a launch for another maintenance folder": file("plans/web2-launch.json", s => ({ ...s.launch, maintenanceDirectory: s.at("run") })),
+    "a release of another kind": launched(body => ({ ...body, schema: "pirate.complete-linux-release/1" }), true),
+    "an application release for another graph": launched(({ graph, ...body }) =>
+      ({ ...body, graph: { ...graph, directoryRuntimeBinding: graph.directoryRuntimeBinding + " " } })),
+    "an activation file elsewhere": launched(({ graph, ...body }) => ({ ...body, graph: { ...graph,
+      applicationBindings: graph.applicationBindings.map(b => b.file ? { ...b, file: b.file + "-other" } : b) } })),
     "a graph without the collector": file("plans/web2-launch.json", s => {
       const { recognitionCollector: _, ...graph } = s.launch.release.body.graph;
       return { ...s.launch, release: s.host.sign({ ...s.launch.release.body, graph }) };
@@ -134,6 +151,38 @@ test("each change found during a session drains it, and collection returns with 
     await back();
   }
   await close();
+});
+
+test("the watch alone finds each change while the application asks for nothing", { timeout: 120_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot();
+  app.pauseMs = 3600_000;
+  const { collector, close } = site.collect(true, { chainMs: 3600_000 });
+  for (const [name, change] of Object.entries(changes)) {
+    const { entries } = app, running = collector.run();
+    void running.catch(() => {});
+    await until("a session before " + name, () => app.entries === entries + 1 && app.open, site.reasons);
+    // Past the end of that one entry, so that the holder reads nothing more.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const back = await change(site, app);
+    assert.equal(await running, "drained", name);
+    assert.equal(app.entries, entries + 1, name);
+    await back();
+  }
+  await close();
+});
+
+test("an end that stays unconfirmed is reported after everything else has closed", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot(), steps: string[] = [];
+  const collection = site.collect(true), running = collection.collector.run();
+  await until("a session", () => app.open, site.reasons);
+  app.crash();
+  await assert.rejects(running, /web2_collector_drain_unconfirmed/);
+  await assert.rejects(collection.close(), /web2_collector_drain_unconfirmed/);
+  await closeAfterCollection(collection, async () => { steps.push("ingress", "lease"); }, reason => { steps.push(reason); });
+  assert.deepEqual(steps, ["ingress", "lease", "web2_collector_drain_unconfirmed"]);
+  // A failure of the rest is still the caller's.
+  await assert.rejects(closeAfterCollection(collection, async () => { throw Error("lease_lost"); }, () => {}), /lease_lost/);
+  assert(!existsSync(site.socket));
 });
 
 test("a change through the service waits until the session has drained", { timeout: 60_000 }, async t => {
@@ -222,17 +271,21 @@ test("a silent chain hides no local change, and its late answer changes nothing"
   await close();
 });
 
-test("a change does not wait for a lookup that the chain keeps waiting", { timeout: 60_000 }, async t => {
-  const site = await collectorHost(t);
-  await site.boot();
-  const silence = Promise.withResolvers<void>();
-  site.chain.silence = silence.promise;
-  const { collector, revocation, close } = site.collect(true);
-  collector.start();
-  await until("a hanging lookup", () => site.chain.pending > 0);
-  const since = performance.now();
-  assert.equal(await revocation.before("storage_changed", async () => 7), 7);
-  assert(performance.now() - since < 1000);
-  await close();
-  silence.resolve();
+test("neither a change nor the stop waits for a lookup that hangs", { timeout: 60_000 }, async t => {
+  for (const part of ["chain", "evidence"] as const) {
+    const site = await collectorHost(t);
+    await site.boot();
+    const silence = Promise.withResolvers<void>();
+    site[part].silence = silence.promise;
+    const { collector, revocation, close } = site.collect(true);
+    collector.start();
+    await until("a hanging lookup", () => site[part].pending > 0);
+    const { pending } = site[part], since = performance.now();
+    assert.equal(await revocation.before("storage_changed", async () => 7), 7);
+    collector.start();
+    await until("another one", () => site[part].pending > pending);
+    await close();
+    assert(performance.now() - since < 1000, part);
+    silence.resolve();
+  }
 });

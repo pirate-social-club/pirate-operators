@@ -1532,6 +1532,14 @@ export async function createWeb2Installation(
     if (!primary) throw new CollectorClosed("primary_name_required");
     if (ingressFailure || !edge?.membersOpen()) throw new CollectorClosed("member_gate_closed");
   }
+  let compared: string | undefined;
+  /** The launch file is only a copy of what this service itself has verified. */
+  function requireOwnRelease({ bytes, launch }: CollectorInstallationReading) {
+    if (compared === bytes) return;
+    if (canonicalDigest([launch.release, launch.applicationRelease]) !== canonicalDigest([selected.release, selected.applicationRelease]))
+      throw new CollectorClosed("launch_release_changed");
+    compared = bytes;
+  }
   const collector: Web2InstalledService["collector"] = {
     async read() {
       await open();
@@ -1543,6 +1551,7 @@ export async function createWeb2Installation(
         maintenanceDirectory: selected.target.maintenanceDirectory,
         currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust,
       });
+      requireOwnRelease(reading);
       const plan = verifyRecord(reading.record, selected.trust);
       await load(selectionFor(plan));
       const { configuration, enrollment } = plan.draft;
