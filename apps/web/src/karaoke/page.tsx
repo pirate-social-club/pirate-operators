@@ -1061,8 +1061,12 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         ? { account: owner.account, communityId, postId: owner.postId, lessonId } : undefined;
     },
   });
+  let checkingResult = false;
   async function checkResult() {
+    if (checkingResult) return;
+    checkingResult = true;
     const expected = finished()?.ticketId ?? take()?.ticketId;
+    if (!finished()) setResultPhase("checking");
     try {
       const value = await attemptView();
       if (!isCurrentOwner()) return;
@@ -1098,6 +1102,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         else if (finished()) setResultError("Couldn’t check right now.");
         else setResultPhase("unavailable");
       }
+    } finally {
+      checkingResult = false;
     }
   }
   return (
