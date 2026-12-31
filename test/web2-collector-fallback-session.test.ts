@@ -1,5 +1,5 @@
-/** Signed polls on a site that an update has left again. The updater's own run is
- * in web2-collector-after-fallback.test.ts. Its records are built by hand here,
+/** Signed polls on a site that an update has left again. The updater's own runs are
+ * in web2-collector-after-fallback.test.ts and web2-collector-after-rollback.test.ts. Its records are built by hand here,
  * because its fixture has no primary Handshake name. Written down first:
  * 1. The records are accepted, and the session still never opens.
  * 2. A session stays open after its receipt has gone or changed.
@@ -8,8 +8,8 @@
 import "./fixtures/service-user.ts";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { canonicalDigest, type SignedRecord } from "../deploy/linux/installed-records.ts";
@@ -80,13 +80,13 @@ async function fallenBack(t: TestContext) {
   await restore();
   return { site, restore, receipt, pin, list, backup: backup.text, upgrade, upgradeDigest, marker: "maintenance/backups/upgrade-opened" };
 }
-const unfinished = "operation_unfinished_or_unsupported", unverified = "restore_not_verified";
+const unfinished = "operation_unfinished_or_unsupported", unverified = "restore_not_verified", opened = "new_version_may_have_opened";
 
 test("signed polls follow a fallback, and each change of its records ends them", { timeout: 60_000 }, async t => {
   const { site, restore, receipt, pin, list, backup, upgrade, upgradeDigest, marker } = await fallenBack(t), app = await site.boot();
   const { collector, close } = site.collect(true);
   const changes: Array<[reason: string, change: () => Promise<unknown>]> = [
-    [unfinished, () => rm(site.at(receipt))],
+    [unverified, () => rm(site.at(receipt))],
     [unverified, () => site.save(receipt, "{")],
     [unverified, () => rm(site.at(pin))],
     [unverified, () => site.save("maintenance/" + list, backup + " ")],
@@ -129,7 +129,7 @@ test("signed polls follow a fallback, and each change of its records ends them",
 
 test("a receipt that goes or changes between the two readings of a lookup opens nothing", { timeout: 60_000 }, async t => {
   const { site, restore, receipt } = await fallenBack(t), app = await site.boot(), { collector, close } = site.collect(true);
-  for (const [reason, change] of [[unfinished, () => rm(site.at(receipt))],
+  for (const [reason, change] of [[unverified, () => rm(site.at(receipt))],
     ["changed_while_reading", () => restore("2026-12-31T01:00:00.000Z")]] as const) {
     // The chain is asked after the first reading and before the second.
     const silence = Promise.withResolvers<void>(), { verified } = site.evidence;
@@ -147,5 +147,48 @@ test("a receipt that goes or changes between the two readings of a lookup opens 
   }
   void collector.run().catch(() => {});
   await until("a session with both readings equal", () => app.entries > 2, site.reasons);
+  await close();
+});
+
+test("signed polls follow a rollback, and later evidence ends them or keeps them from opening", { timeout: 60_000 }, async t => {
+  const { site, receipt, pin, marker } = await fallenBack(t), native = "plans/web2-original-native.json";
+  // A rollback leaves the original alone, and neither a receipt nor its pin.
+  await rm(site.at(receipt));
+  await rm(site.at("maintenance/backups/restore-pin"), { recursive: true });
+  const text = await readFile(site.at(native), "utf8"), app = await site.boot(), { collector, close } = site.collect(true);
+  const add = async (path: string) => {
+    await mkdir(dirname(site.at(path)), { mode: 0o700, recursive: true });
+    await site.save(path, "{}");
+  };
+  const changes: Array<[reason: string, path: string]> = [[unverified, native], [opened, receipt], [unverified, pin],
+    [unverified, join(marker, "web2-upgrade-opened-" + "7".repeat(64) + ".json")], [unfinished, "plans/web2-upgrade-journal.json"]];
+  async function undo(path: string) {
+    if (path === native) return site.save(native, text);
+    await rm(site.at(path.startsWith("plans/") ? path : dirname(path)), { recursive: true });
+  }
+  for (const [reason, path] of changes) {
+    const { sessions, entries } = app, polls = site.polls.length, running = collector.run();
+    void running.catch(() => {});
+    await until("polls before " + path, () => app.sessions === sessions + 1 && app.entries > entries + 2 && site.polls.length > polls + 2, site.reasons);
+    await add(path);
+    assert.equal(await running, "drained", path);
+    assert(!app.open && !existsSync(site.socket), path);
+    assert.equal(site.reasons.at(-1), reason, path);
+    await undo(path);
+
+    // The same change between the two readings of a lookup.
+    const silence = Promise.withResolvers<void>(), { verified } = site.evidence;
+    site.chain.silence = silence.promise;
+    const opening = collector.run();
+    await until("the first reading before " + path, () => site.chain.pending > 0, site.reasons);
+    assert(site.evidence.verified > verified, path);
+    await add(path);
+    site.chain.silence = undefined;
+    silence.resolve();
+    assert.equal(await opening, "disabled", path);
+    assert.equal(site.reasons.at(-1), reason, path);
+    assert.equal(app.sessions, sessions + 1, path);
+    await undo(path);
+  }
   await close();
 });

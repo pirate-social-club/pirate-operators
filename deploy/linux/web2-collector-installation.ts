@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { hash } from "./backend-state.ts";
 import { canonicalDigest, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { ContainerInstance } from "./container-lifetime.ts";
-import { FALLBACK_RECORDS, fallbackBytes, fellBack, verifyFallback } from "./web2-collector-fallback.ts";
+import { fallbackBytes, fallbackRecords, verifyFallback } from "./web2-collector-fallback.ts";
 import { readFileNow } from "./private-files-now.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
@@ -44,8 +44,8 @@ export interface CollectorApplication {
 
 // By name, so that an unreadable or empty journal still counts. Upgrade, return
 // and restore records stay behind after a finished one, and those installations
-// are not supported here either. The one exception is an update that fell back
-// before anybody could open it. Its two records are verified instead.
+// are not supported here either. The one exception is an update that went back
+// before anybody could open it. What it left is verified instead.
 const PLAN_HOLDS = [
   "web2-upgrade", "web2-original-native", "web2-restore", "web2-return", "web2-renewal-",
   "web2-publishing-activation-restart", "web2-private-practice-activation-restart",
@@ -55,7 +55,7 @@ const folders = ({ planDirectory, wizardDirectory, maintenanceDirectory }: Colle
   [planDirectory, wizardDirectory, maintenanceDirectory, dirname(maintenanceDirectory)];
 
 function holdsAmong([plans = [], wizard = [], maintenance = [], state = []]: string[][]) {
-  const verified = fellBack(plans) ? FALLBACK_RECORDS : [];
+  const verified = fallbackRecords(plans);
   return [
     ...plans.filter(name => !verified.includes(name) &&
       (PLAN_HOLDS.some(prefix => name.startsWith(prefix)) || /^\.web2-.*\.tmp/.test(name))),
@@ -88,8 +88,8 @@ function recordFiles({ planDirectory, currentAdmissionFile }: CollectorInstallat
 /** All that `readCollectorInstallation` looks at, in one turn. Equal bytes give
  * the same answer there: it asks no clock and nothing outside these files. */
 export function collectorInstallationBytes(files: CollectorInstallationFiles): Buffer[] {
-  const names = folders(files).map(path => path ? readdirSync(path) : []);
-  return [Buffer.from(JSON.stringify(holdsAmong(names))), ...(fellBack(names[0]!) ? fallbackBytes(files) : []),
+  const names = folders(files).map(path => path ? readdirSync(path) : []), records = fallbackRecords(names[0]!);
+  return [Buffer.from(JSON.stringify([holdsAmong(names), records])), ...(records.length ? fallbackBytes(files, records) : []),
     ...Object.values(recordFiles(files)).map(([path, maxBytes]: [string, number?]) => readFileNow(path, maxBytes))];
 }
 
@@ -122,8 +122,9 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
     targetDigest: plan.targetDigest, installationId: plan.installationId }))
     throw new CollectorClosed("start_intent_changed");
   const launch = await json<Web2LaunchConfiguration>("installation_not_launched", at.launch);
-  if (fellBack(names[0]!)) {
-    const fallback = await verifyFallback(files, record, launch)
+  const records = fallbackRecords(names[0]!);
+  if (records.length) {
+    const fallback = await verifyFallback(files, record, launch, records)
       .catch(cause => { throw new CollectorClosed("restore_not_verified", { cause }); });
     if (!fallback) throw new CollectorClosed("new_version_may_have_opened");
     texts.push(...fallback);
