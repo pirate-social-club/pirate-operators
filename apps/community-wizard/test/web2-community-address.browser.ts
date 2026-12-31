@@ -41,6 +41,7 @@ async function runner(
       observation: { outcome: "ok", checkedAt: f.state.now },
     }),
     activeGeneration: unused,
+    activeGenerationNow: () => { throw Error("unexpected storage effect"); },
     checkAndSave: unused,
     reconcile: unused,
     recheckActive: unused,

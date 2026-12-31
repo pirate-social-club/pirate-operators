@@ -524,6 +524,8 @@ export async function createWeb2BootstrapInstallation(
   return {
     port,
     collector: {
+      live: async () => attached().live(),
+      bytes: () => attached().bytes(),
       read: async () => attached().read(),
       inspect: async (stop: AbortSignal) => attached().inspect(stop),
     },

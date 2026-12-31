@@ -3704,6 +3704,7 @@ test("primary Handshake service recovers its listener after registration", { tim
   const [original] = await processes();
   assert(original);
   await assert.rejects(service.collector.read(), { message: "member_gate_closed" });
+  await assert.rejects(service.collector.live(), { message: "member_gate_closed" });
   offline.register();
   primary.unavailable = true;
   await acceptPrimaryApproval(ingress, ids, issue({ schema: "pirate.hns-primary-approval/1", origin, ...ids,
@@ -3791,6 +3792,11 @@ test("primary Handshake service recovers its listener after registration", { tim
   await writeFile(join(dirname(h.activationFile), practice[0]!), "{}\n", { mode: 0o600 });
   await writeFile(join(h.planDir, practice[1]!), "{}\n", { mode: 0o600 });
   const reading = await service.collector.read();
+  await service.collector.live();
+  const bytes = service.collector.bytes();
+  // One list of names and eight files, then the approval's own and its certificate.
+  assert.equal(bytes.length, 14);
+  assert(bytes.some(b => b.toString() === "{}\n"));
   assert.equal(reading.record.body.planId, h.selection.planId);
   assert.deepEqual(reading.practice, { text: "{}\n", applied: "{}\n" });
   const later = spawn("sleep", ["300"], { stdio: "ignore" });

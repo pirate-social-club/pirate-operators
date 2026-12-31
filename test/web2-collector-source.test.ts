@@ -187,7 +187,7 @@ test("a session reads every file each time and verifies equal bytes once", { tim
   assert(seen.reads > 40, "reads " + seen.reads);
   // As long as before, in the same file and with the same time on it.
   const { ino, size, atime, mtime } = await stat(at);
-  await writeFile(at, JSON.stringify(site.host.sign({ ...site.admission, draftDigest: other })));
+  await writeFile(at, JSON.stringify(site.host.sign({ ...site.admission, draftDigest: other })) + "\n");
   await utimes(at, atime, mtime);
   const after = await stat(at);
   assert.deepEqual([after.ino, after.size], [ino, size]);
@@ -203,7 +203,7 @@ test("an admission that runs out ends the session although no file has changed",
   await until("a session", () => app.entries > 2, site.reasons);
   assert.equal(await running, "drained");
   assert(Date.now() >= expiresAt - 50 && Date.now() < expiresAt + 1500, "ended " + (Date.now() - expiresAt));
-  await assert.rejects(collector.run(), /collector_expired/);
+  await assert.rejects(collector.run(), /web2_host_admission_expired/);
   await close();
 });
 
