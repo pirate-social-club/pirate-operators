@@ -174,12 +174,11 @@ This applies only if the main address of the site is a Handshake name, not if su
 | --- | --- |
 | It was refused before the site stopped | They go on as before |
 | It is finished | They stay off until you install a version that supports posting after an upgrade |
-| The new version failed while it started, and the old one is back | They are posted again |
-| It failed after the site had stopped but before the new version was started, and the old one is back | They can stay off |
+| It failed before the new version opened, and the old one is back | They are posted again |
 
 The table is for a site that has not finished an upgrade before. Once one is finished, new songs stay off, however a later upgrade with this version ends.
 
-Members can read, play, comment and vote as before in all four cases.
+Members can read, play, comment and vote as before in all three cases.
 
 ## What is deleted afterwards
 

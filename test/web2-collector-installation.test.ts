@@ -72,7 +72,7 @@ for (const [path, reason] of [
 
 for (const path of [
   "plans/web2-upgrade.json", "plans/web2-upgrade-journal.json", "plans/web2-upgrade-completed.json",
-  "plans/web2-original-native.json", "plans/web2-restore-journal.json", "plans/web2-return.json",
+  "plans/web2-restore-completed.json", "plans/web2-restore-journal.json", "plans/web2-return.json",
   "plans/web2-renewal-cutover.json", "plans/web2-publishing-activation-restart.json",
   "plans/web2-private-practice-activation-restart.json", "plans/.web2-applied.tmp-1",
   "plans/wizard/web2-renewal-draft.json", "state/maintenance/maintenance-guard.json", "state/returned",
@@ -81,6 +81,12 @@ for (const path of [
   await save(path, "");
   assert.equal((await collectorHolds(files)).length, 1);
   await assert.rejects(readCollectorInstallation(files), closed("operation_unfinished_or_unsupported"));
+});
+
+test("an empty original record keeps it closed, because what an update left is verified", async t => {
+  const { files, save } = await installation(t);
+  await save("plans/web2-original-native.json", "");
+  await assert.rejects(readCollectorInstallation(files), closed("restore_not_verified"));
 });
 
 test("another generation, another start or an empty activation keeps it closed", async t => {
