@@ -131,10 +131,11 @@ export async function collectorSong(t: TestContext, root: string) {
     .applicationBindings.find(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON")!.text!;
   const directory = await mkdtemp(at("run/boot-")), socketPath = directory + "/serve.sock";
   await save(directory.slice(root.length + 1) + "/web2-original.json", original);
-  child = { ...env, DB: keptD1Handles(env.DB), NATIVE_APPLICATION_ORIGINAL_JSON: original,
+  const bound = { ...env, DB: keptD1Handles(env.DB), NATIVE_APPLICATION_ORIGINAL_JSON: original,
     COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: profile,
     NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest }),
     UPGRADE_HOLD: { fetch: async () => new Response(null, { status: 404 }) } as unknown as NonNullable<typeof env.UPGRADE_HOLD> };
+  child = bound;
 
   const identity = { communityId: scope.communityId, installationId: scope.installationId, enrollmentId: scope.enrollmentId };
   assert(ingress.tls.kind === "hns-primary" && ingress.tls.placement);

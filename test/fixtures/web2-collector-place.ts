@@ -49,6 +49,8 @@ export async function collectorPlace(root: string, { origin, installationId, dur
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
+  // A fixture that fails later must still let its test process end.
+  server.unref();
   const { port } = server.address() as { port: number };
 
   const primary = registrationIngress(origin, true);
