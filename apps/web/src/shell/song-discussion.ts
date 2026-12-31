@@ -834,8 +834,9 @@ export function createSongDiscussion(props: CommunityPagesProps, post: () => str
         attempt.allow(actionLimit);
         return;
       }
-      // Who gives the scan up keeps the form while the read below is on its way.
-      if (outcome !== "ended" || endedNotice) {
+      // Without a notice the thread stays while the read below is on its way.
+      // Else nothing at all would show, for as long as that read may wait.
+      if (endedNotice || outcome === "aborted" || outcome === "session") {
         setData(undefined);
         setVotesUnavailable(false);
       }

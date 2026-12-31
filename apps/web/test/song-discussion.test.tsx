@@ -1041,6 +1041,62 @@ test("post-end fresh read drops old score immediately, never holds the action, a
   }
 });
 
+test("a scan that runs out keeps the thread of an unconfirmed vote while the fresh read hangs", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    let opened = 0, hang = false, hung = 0;
+    // The tab remembers the unconfirmed vote, so no other case may share this member.
+    const voter = "0x" + "e".repeat(64);
+    const transport: typeof fetch = async (_path, options) => {
+      if (options?.method === "POST") {
+        const body = JSON.parse(String(options.body));
+        if (body.verification === "open") return Response.json(++opened === 1 ? { state: "complete" }
+          : { state: "pending", launchUrl: "veros://verify?action=verify" });
+        if (body.verification) return Response.json({ state: "pending" });
+        throw new TypeError("lost");
+      }
+      if (hang) {
+        hung++;
+        return new Promise<Response>(() => {});
+      }
+      return Response.json({ communityId, postId, viewer: { authorId: voter, access: "verified" },
+        score: 14, viewerVote: null, voteVersion: 0, comments: [], commentCount: 0, nextCursor: null });
+    };
+    vi.stubGlobal("fetch", transport);
+    const host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => {
+      const verification = createSongVerification({ device: "android", transport, simulateOpenApp: () => {} });
+      return <>
+        <CommunityPages view="song" hash={"#song-" + postId} name="Community" communityId={communityId}
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards={false} offers={null}
+          session={{ authorId: voter, csrf: "csrf-1" } as CommunitySessionView}
+          integrations={{ version: 1, verifySongEngagement: verification.verify }}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()} onNavigate={vi.fn()} onLearningLink={vi.fn()} />
+        <verification.Sheet />
+      </>;
+    }, host);
+    const up = () => host.querySelector<HTMLButtonElement>('button[aria-label="Upvote"]');
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(host.textContent).toContain("Couldn’t confirm your change."));
+    await vi.waitFor(() => expect(up()?.disabled).toBe(false));
+    up()!.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).not.toBeNull());
+    hang = true;
+    await vi.advanceTimersByTimeAsync(330_000);
+    flush();
+    await vi.waitFor(() => expect(hung).toBe(1));
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(up()?.disabled).toBe(false);
+    expect(host.querySelector('input[aria-label="Add a comment"]')).not.toBeNull();
+    expect(host.textContent).toContain("Couldn’t confirm your change.");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test.each(["stale-data", "late-error"] as const)(
   "late post-end fresh read cannot overwrite a new scan begun at the same moment (%s)", async mode => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
