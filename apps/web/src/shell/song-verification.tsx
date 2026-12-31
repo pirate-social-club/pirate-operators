@@ -201,6 +201,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     <Show when={waiting()} keyed>
       {({ VerifySheet, cancel, scan, signal, current }) => {
         const [step, setStep] = createSignal<"scan" | "waiting" | "notOpened">(scan ? "scan" : "waiting");
+        const [returned, setReturned] = createSignal(false);
         const [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null);
         const launch = source === "member" ? (url: string) => location.assign(url) : source.simulateOpenApp;
         // `asked`: for Very.org, and for no store since. `opening`: until the page stayed in view.
@@ -209,15 +210,18 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         const openApp = () => {
           if (!scan || scan.device === "desktop" || !launch || opening || signal.aborted || !current()) return;
           opening = asked = true;
+          setReturned(false);
           setStep("waiting");
           unopened = setTimeout(() => { opening = false; setStep("notOpened"); }, appOpenLimit);
           try { launch(scan.url); } catch { cancel(); }
         };
-        // Also after a system question that took longer to answer.
+        // Also after a system question that took longer to answer. Whoever comes
+        // back without a scan can open the app again.
         const covered = () => {
           if (document.visibilityState !== "hidden" || !asked) return;
           clearTimeout(unopened);
-          opening = true;
+          opening = false;
+          setReturned(true);
           setStep("waiting");
         };
         document.addEventListener("visibilitychange", covered, { signal });
@@ -227,7 +231,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         };
         return (
           <VerifySheet device={scan?.device ?? fixture?.device ?? "desktop"} qrSrc={scan?.qrSrc}
-            locale={liveStatusLocale()} state={{ step: step(), method: "palm" }}
+            locale={liveStatusLocale()} state={{ step: step(), method: "palm", returned: returned() }}
             gettingApp={gettingApp()} onGetApp={getApp}
             onClose={cancel} onCancel={cancel} onBack={() => gettingApp() ? setGettingApp(null) : cancel()}
             onChoose={cancel} onRetry={cancel} onOpenApp={openApp} />

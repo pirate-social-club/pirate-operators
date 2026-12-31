@@ -185,6 +185,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
     [verifierOpened, setVerifierOpened] = createSignal(false),
     [notOpened, setNotOpened] = createSignal(false),
+    // The app had opened. Whoever is back without a scan can open it again.
+    [returned, setReturned] = createSignal(false),
     [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null),
     [scanProblem, setScanProblem] = createSignal<ScanProblem | null>(null),
     [qr, setQr] = createSignal(""),
@@ -241,7 +243,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (document.visibilityState !== "hidden" || !deviceRunsVerifierApp()) return;
     clearTimeout(openTimer);
     // Here it is the store that covers the page.
-    if (intent() && !fetchingApp) setVerifierOpened(true);
+    if (intent() && !fetchingApp) {
+      setVerifierOpened(true);
+      setReturned(true);
+    }
   };
   const scanState = () => (fetchingApp ? { [GETTING_APP]: fetchingApp } : null);
   function markFetchingApp(store: VerifierAppStore | null) {
@@ -257,6 +262,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   function askedForApp() {
     clearTimeout(openTimer);
     setVerifierOpened(true);
+    setReturned(false);
     openTimer = setTimeout(() => {
       setVerifierOpened(false);
       setNotOpened(true);
@@ -711,6 +717,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     setVerifyingCreditId(creditId);
     setVerifierOpened(false);
     setNotOpened(false);
+    setReturned(false);
     setQr("");
     clearNotice();
     // Verification owns a fresh busy ticket, including when started inside run().
@@ -1034,6 +1041,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
     verifierOpened: () => active() && verifierOpened(),
     notOpened: () => active() && notOpened(),
+    returned: () => active() && returned(),
     gettingApp: () => (active() ? gettingApp() : null),
     /** The store or its code is shown. The scan stays, and the sheet is at its start. */
     getApp(store: VerifierAppStore) {

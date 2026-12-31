@@ -173,6 +173,36 @@ for (const [label, agent, touch, url, logo] of [
   });
 }
 
+test("a phone back from Very.org without a scan can open it again, with the same code", async () => {
+  clock();
+  device(IPHONE, 5);
+  const f = server();
+  await claim(wallet(f.data));
+  const visible = vi.spyOn(document, "visibilityState", "get");
+  const show = async (state: "visible" | "hidden") => {
+    visible.mockReturnValue(state);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(500);
+  };
+  await press("Open Very.org app");
+  await says("Waiting for Very.org");
+  expect(named("Open again")).toBeUndefined();
+  for (let again = 1; again <= 2; again++) {
+    await show("hidden");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await show("visible");
+    await says("Waiting for Very.org");
+    expect(named("Cancel")).toBeDefined();
+    await press("Open again");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(named("Open again")).toBeUndefined();
+  }
+  expect(followed).toEqual(Array(3).fill("veros://verify?sessionId=intent-code-1"));
+  expect(f.codes()).toBe(1);
+  await vi.advanceTimersByTimeAsync(2_500);
+  await says("The app didn’t open");
+});
+
 for (const reloads of [false, true]) {
   test(`a code that ends after the store stays quiet, and the next tap asks for a new one${reloads ? ", also when the page was loaded again" : ""}`, async () => {
     clock();

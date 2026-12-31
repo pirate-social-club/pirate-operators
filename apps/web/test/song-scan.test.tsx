@@ -104,6 +104,29 @@ test("a phone back from the app asks at once and forgets the question it left", 
   expect(page.result).toHaveBeenCalledOnce();
 });
 
+test("a phone back without a scan can open the app again, with the same scan", async () => {
+  const page = await scan();
+  action("Open Very.org app")!.click();
+  await vi.advanceTimersByTimeAsync(500);
+  // While the app opens there is nothing to open again.
+  expect(action("Open again")).toBeUndefined();
+  for (const launches of [2, 3]) {
+    await show("hidden");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await show("visible");
+    expect(dialog()!.textContent).toContain("Waiting for Very.org");
+    expect(action("Cancel")).toBeDefined();
+    action("Open again")!.click();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(page.launches).toEqual(Array(launches).fill("veros://verify?action=verify"));
+    expect(action("Open again")).toBeUndefined();
+  }
+  // An app that no longer opens is said as before.
+  await vi.advanceTimersByTimeAsync(2_500);
+  expect(dialog()!.textContent).toContain("The app didn’t open");
+  expect(page.result).not.toHaveBeenCalled();
+});
+
 test.each([["verification_refused", 403, true], ["verification_changed", 409, false]] as const)(
   "%s ends the scan and says which end it was", async (error, status, refused) => {
     const page = await scan();

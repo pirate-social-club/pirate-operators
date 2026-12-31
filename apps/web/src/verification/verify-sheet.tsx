@@ -19,7 +19,9 @@ export type VerifyDevice = "desktop" | "iphone" | "android";
 export type VerifyMethod = "palm" | "id";
 export type VerifyState =
   | { readonly step: "start" }
-  | { readonly step: "scan" | "waiting" | "linked"; readonly method: VerifyMethod }
+  | { readonly step: "scan" | "linked"; readonly method: VerifyMethod }
+  /** `returned`, phone only: the app had opened, and the member is back from it. */
+  | { readonly step: "waiting"; readonly method: VerifyMethod; readonly returned?: boolean }
   | { readonly step: "unchecked" | "expired" }
   /** Phone only: Very.org was asked to open, and this page stayed in view. */
   | { readonly step: "notOpened"; readonly method: "palm" };
@@ -145,6 +147,11 @@ export function VerifySheet(props: VerifySheetProps) {
             <Show when={["scan", "notOpened", "unchecked", "expired"].includes(props.state.step)}>
               <Button class="w-full" size="lg" variant="outline" onClick={() => props.onBack()}>
                 {h("back")}
+              </Button>
+            </Show>
+            <Show when={phone() && props.state.step === "waiting" && props.state.returned}>
+              <Button class="w-full" size="lg" variant="outline" onClick={() => props.onOpenApp(method()!)}>
+                {h("openAgain")}
               </Button>
             </Show>
             <Show when={props.state.step === "waiting"}>
