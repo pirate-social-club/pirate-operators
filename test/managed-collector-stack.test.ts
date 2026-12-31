@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { verifyMailboxStack } from "../harness/managed-install-stack.ts";
 import { verifyMailboxVersion } from "../harness/managed-install-cloud.ts";
-import { requireSameDeployment, type DeploymentVerifiedReceipt } from "../harness/managed-web2-operations.ts";
+import { requireSameDeployment, verifyManagedWeb2DeploymentReadback, type DeploymentVerifiedReceipt,
+  type LoadedManagedWeb2Package } from "../harness/managed-web2-operations.ts";
 import { hashText } from "../packages/community/common.ts";
+import { recognitionWorkerVersion } from "./fixtures/recognition-worker-version.ts";
 
 const name = "RECOGNITION_MAILBOX", type = "durable_object_namespace";
 const declared = { name, type, className: "Mailbox", storage: "sqlite" };
@@ -13,7 +15,9 @@ const persisted = { bindings: saved(declared) };
 const namespaceId = "fixture-namespace", scriptName = "fixture-recognition";
 const binding = { name, type, class_name: "Mailbox", namespace_id: namespaceId };
 const live = { type: "durable-object", storage: "sqlite" };
-const version = { bindings: [binding], exports: { Mailbox: live }, migration_tag: "fixture-tag" };
+// The real answer has no migration tag. `tagged` is what an older or later Worker might have.
+const answer = recognitionWorkerVersion(scriptName, namespaceId);
+const version = { ...answer, bindings: [binding] }, tagged = { ...version, migration_tag: "fixture-tag" };
 
 const summary = { created: [], updated: [], deleted: [], renamed: [], transferred: [], transfer_pending: [],
   removable_entries: [], info: [], warnings: [] };
@@ -84,7 +88,7 @@ test("clean reconciliation preserves ordinary, newly created and updated mailbox
     assert.deepEqual(verifyMailboxVersion(false, { name: scriptName }, { bindings: [], exports_reconciliation }), {});
   for (const exports_reconciliation of [null, summary, { ...summary, created: ["Mailbox"] }, { ...summary, updated: ["Mailbox"] }])
     assert.deepEqual(read(namespaceId, { ...version, exports_reconciliation }), {
-      mailbox: { scriptName, className: "Mailbox", storage: "sqlite", namespaceId, migrationTag: "fixture-tag" },
+      mailbox: { scriptName, className: "Mailbox", storage: "sqlite", namespaceId },
     });
 });
 
@@ -105,7 +109,24 @@ test("ordinary and selected readback require empty warnings and info when reconc
   }
 });
 
-test("a version must prove the installed namespace, local class, storage and deployment tag", () => {
+// Cloudflare gives no tag for a declarative export. Demanding one stopped an
+// installation after everything was created. The other proofs must all remain.
+test("the real answer without a migration tag proves the mailbox, and a reported tag must be text", () => {
+  const proof = { scriptName, className: "Mailbox", storage: "sqlite", namespaceId };
+  assert(!Object.hasOwn(answer, "migration_tag"));
+  assert.deepEqual(read(namespaceId, answer), { mailbox: proof });
+  assert.deepEqual(read(namespaceId, tagged), { mailbox: { ...proof, migrationTag: "fixture-tag" } });
+  for (const migration_tag of ["", " ", " fixture-tag", null, 0, 1, false, [], {}])
+    assert.throws(() => read(namespaceId, { ...answer, migration_tag }), /install_mailbox_version_changed/);
+  const others = answer.bindings.filter(b => b.name !== name);
+  for (const data of [{ ...answer, exports: undefined }, { ...answer, exports: {} }, { ...answer, bindings: others },
+    { ...answer, exports: { Mailbox: { type: "durable-object" } } }, { ...answer, exports: { Mailbox: { storage: "sqlite" } } },
+    { ...answer, bindings: [...others, { ...binding, namespace_id: undefined }] }])
+    assert.throws(() => read(namespaceId, data), /install_mailbox_version_changed/);
+  assert.throws(() => read("other", answer), /install_mailbox_version_changed/);
+});
+
+test("a version must prove the installed namespace, local class and storage", () => {
   for (const namespaces of [{}, { Other: namespaceId }, { Mailbox: namespaceId, Other: "extra" }, { Mailbox: "" }])
     assert.throws(() => verifyMailboxStack(true, { ...persisted, namespaces }), /install_mailbox/);
   const changed = (change: object) => ({ ...version, bindings: [{ ...binding, ...change }] });
@@ -113,7 +134,7 @@ test("a version must prove the installed namespace, local class, storage and dep
     { ...version, bindings: [binding, { ...binding, name: "ALIAS" }] },
     changed({ type: "plain_text" }), changed({ class_name: "Other" }), changed({ namespace_id: "other" }),
     changed({ namespace_id: null }), changed({ script_name: "other" }), changed({ environment: "other" }),
-    changed({ dispatch_namespace: "other" }), { ...version, migration_tag: " " }, { ...version, migration_tag: null },
+    changed({ dispatch_namespace: "other" }),
     { ...version, migrations: { steps: [{ new_classes: ["Other"] }] } },
     { ...version, exports_reconciliation: { ...summary, updated: ["Other"] } },
     { ...version, exports_reconciliation: { ...summary, transfer_pending: [{ class: "Mailbox", from: "other" }] } },
@@ -124,10 +145,29 @@ test("a version must prove the installed namespace, local class, storage and dep
     assert.throws(() => read(namespaceId, data), /install_mailbox/);
 });
 
+// The saved receipt is checked again on every later command, also after an update.
+test("a saved readback needs the mailbox proof, and its tag only when one was reported", () => {
+  const prefix = "fixture", bundles = [hashText("publishing"), hashText("recognition")], migrationsApplied = ["one", "two", "three", "four"];
+  const loaded = { profile: { prefix, recognitionPolicy: {}, bundles: bundles.map(sha256 => ({ sha256 })), migrations: ["one"],
+    admissionMigrationName: "two", admissionWindowRotationMigrationName: "three", recognitionMigrationName: "four" } } as unknown as LoadedManagedWeb2Package;
+  const { mailbox } = read(namespaceId, answer);
+  const check = (change: object) => verifyManagedWeb2DeploymentReadback(loaded, JSON.parse(JSON.stringify({
+    publishingWorker: { name: prefix, versionId: "one", bundleSha256: bundles[0], bindings: ["DB", "MEDIA", "JOBS"] },
+    recognitionWorker: { name: scriptName, versionId: "two", bundleSha256: bundles[1],
+      bindings: answer.bindings.map(b => b.name), mailbox: { ...mailbox, ...change } },
+    publishingDatabase: { id: "one", name: "fixture-db", migrationsApplied },
+    recognitionDatabase: { id: "two", name: "fixture-recognition-db", migrationsApplied },
+    mediaBucket: { name: "fixture-media", publicAccess: false },
+  })));
+  check({});
+  check({ migrationTag: "fixture-tag" });
+  for (const change of [{ migrationTag: "" }, { migrationTag: " " }, { migrationTag: null }, { migrationTag: 1 }, { migrationTag: {} },
+    { namespaceId: undefined }, { namespaceId: " " }, { storage: "legacy-kv" }, { className: "Other" }, { scriptName: "other" }])
+    assert.throws(() => check(change), /managed_mailbox_readback_required/);
+});
+
 test("even a consistent replacement of state and version must match the first deployment receipt", () => {
   const proof = read(namespaceId, version);
-  assert.deepEqual(proof, { mailbox: { scriptName, className: "Mailbox", storage: "sqlite",
-    namespaceId, migrationTag: "fixture-tag" } });
   assert.deepEqual(read(namespaceId, { ...version, containers: [], exports_reconciliation: { ...summary, created: ["Mailbox"] },
     bindings: [{ ...binding, script_name: scriptName }],
     exports: { default: { type: "worker" }, Mailbox: { ...live, container: null } } }), proof);
@@ -144,5 +184,11 @@ test("even a consistent replacement of state and version must match the first de
   check(read(namespaceId, { ...version, exports: { Mailbox: { ...live, state: "created" } } }));
   assert.throws(() => check(read("other", { ...version, bindings: [{ ...binding, namespace_id: "other" }] })),
     /install_deployment_changed/);
+  // Without a tag in the receipt a later one is a change, and the other way round.
+  assert.throws(() => check(read(namespaceId, tagged)), /install_deployment_changed/);
+  Object.assign(receipt.recognitionWorker, read(namespaceId, tagged));
+  check(read(namespaceId, tagged));
   assert.throws(() => check(read(namespaceId, { ...version, migration_tag: "another" })), /install_deployment_changed/);
+  const { mailbox } = read(namespaceId, version);
+  assert.throws(() => check({ mailbox }), /install_deployment_changed/);
 });
