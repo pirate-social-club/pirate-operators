@@ -210,3 +210,20 @@ test("a site stays closed after a version that was open and was given up", { tim
   await upgrade();
   await closed(opened, "updated again");
 });
+
+test("a version that was open and was put back by hand keeps the site closed after the next update too", { timeout }, async t => {
+  const site = await collectorUpdater(t), { f, upgrade, restore, closed, third } = site;
+  await upgrade();
+  const hop = await third();
+  await upgrade(undefined, hop);
+  await updated(site, 3);
+  await restore(false, hop);
+  await closed(unfinished, "put back to an earlier update");
+  // A return from a copy outlasts an update as well, and has its own reason.
+  const returned = join(dirname(f.dirs.maintenance), "returned");
+  await site.save(returned, "");
+  await upgrade(undefined, hop);
+  await closed(unfinished, "returned from a copy");
+  await rm(returned);
+  await closed(opened, "updated again");
+});

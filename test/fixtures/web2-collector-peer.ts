@@ -49,6 +49,8 @@ export function collectorPeer({ runtime, authority, selection, publisher = web2P
     const state = { env, bootId, directory, sessions: 0, entries: 0, open: false, pauseMs: 20,
       /** The next poll is answered with this, and a poll can be held. */
       refusal: undefined as string | undefined, held: undefined as Promise<void> | undefined,
+      /** What the service told the application about the installation. */
+      pins: undefined as Awaited<ReturnType<NonNullable<ReturnType<typeof privateCollectorRequest>>["verify"]>>["pins"] | undefined,
       /** The connections break and the application goes on. */
       cut: () => socket.closeAllConnections(),
       /** As if its process had ended: no answer to what it had begun. */
@@ -58,6 +60,7 @@ export function collectorPeer({ runtime, authority, selection, publisher = web2P
       assert(route);
       return peer(route.request, bootId, ready, async (id, signal) => {
         const grant = await route.verify("application", id, signal);
+        state.pins = grant.pins;
         return { ...grant, expectedStart: siteStart(id, grant.pins), async run(session) {
           state.sessions++;
           state.open = true;

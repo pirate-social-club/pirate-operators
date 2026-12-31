@@ -10,6 +10,9 @@ import { existsSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { nativeCanonical } from "../packages/community/native-business-binding.ts";
+import { web2NativeUpgrade } from "../packages/community/web2-native-business-binding.ts";
+import { linuxCollectorChoice } from "../services/linux-collector-choice.ts";
 import { collectorUpdated } from "./fixtures/web2-collector-updated.ts";
 import { collectorUpdater } from "./fixtures/web2-collector-updater.ts";
 
@@ -25,7 +28,13 @@ for (const hops of [1, 2]) test("signed polls after update " + hops + " of a sit
   const u = await collectorUpdater(t, { primary: true });
   await u.upgrade();
   if (hops === 2) await u.upgrade(undefined, await u.third());
-  assert.equal((await u.answers()).reading.upgrade!.active.upgrade.record.body.generation, hops + 1);
+  const { reading } = await u.answers(), { record, upgrade } = reading, plan = upgrade!.active.upgrade.record.body;
+  assert.equal(plan.generation, hops + 1);
+  // As the launcher writes both texts for the application.
+  const json = async (name: string) => JSON.parse(await readFile(u.at(name), "utf8"));
+  const upgradeRaw = nativeCanonical(await json("web2-upgrade.json"));
+  const { original } = await web2NativeUpgrade(upgradeRaw, nativeCanonical(await json("web2-original-native.json")));
+  assert.deepEqual([upgrade!.original, upgrade!.text], [JSON.stringify(original) + "\n", upgradeRaw + "\n"]);
   const site = await collectorUpdated(t, u), app = await site.boot(), { collector, close } = site.collect();
   // The service hands its installation the updater's own check of this update.
   const host = await site.hostInputs(), checked = await host?.completedUpgrade?.();
@@ -34,6 +43,15 @@ for (const hops of [1, 2]) test("signed polls after update " + hops + " of a sit
   const running = collector.run();
   void running.catch(() => {});
   await until("polls", () => site.polls.length > 3, site.reasons);
+  await t.test("the application admits the updater's own records", async () => {
+    const { pins, env } = app;
+    assert(pins?.choice);
+    assert.notEqual(plan.targetDigest, record.body.targetDigest);
+    const { target } = await linuxCollectorChoice({ env, ...pins });
+    assert.equal(target.configurationRevision, 2);
+    for (const other of [{ choice: { ...pins.choice, targetDigest: record.body.targetDigest } }, { planDigest: "7".repeat(64) }])
+      await assert.rejects(linuxCollectorChoice({ env, ...pins, ...other }), { code: "collector_target_changed" });
+  });
   await close();
   assert.equal(await running, "drained");
   assert.equal(app.open, false);
