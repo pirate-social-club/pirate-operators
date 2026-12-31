@@ -6,7 +6,7 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
 
-The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
+The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Do not take this route with a Handshake main address: in this version such a site can post songs only after approval 4, which this route does not have. Nobody has finished this route on a server yet.
 
 Collect everything in this table before you rent a server. Each item has a role, because one person can hold several roles. Where nobody is named for an item in version 1, the table says so. An item without a provider stops you at the step shown.
 
@@ -2196,7 +2196,7 @@ An order buys eight days of storage, and the site needs at least 96 hours left a
 3. The quote lasts 10 minutes, so everyone should be present. A payer who closed the page opens the same link again and signs in. The host’s page also has “Copy payment link”, which leads straight to the price.
 4. If the page says “Connect a wallet”, “Wrong account” or “Switch to Gnosis”, the payer puts that right first. The payer then chooses “Pay”. The price is shown rounded up; the wallet shows the exact amount. Keep the page open and visible.
 5. The payer chooses “Approve … xBZZ”. The page waits for the approval by itself and then offers “Pay … xBZZ”. Never send tokens to the contract by hand.
-6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again.
+6. After the purchase is sent, the page checks it by itself, because both Gnosis endpoints must agree that it is final. Wait for “Paid”. If the page shows “Check again” after 5 minutes, it still checks once a minute, and the button checks at once. Never pay again. If the price expired and the host sends a new link, the payer first cancels the old request in the wallet if it is still open, or looks in the wallet’s history to see that nothing was sent. An old request that is confirmed later still pays.
 7. The host’s own page finds the payment by itself. The host chooses “Open camera”, checks picture and sound and chooses “Go live”. Look at the post from another device.
 8. The host presses “End live”, confirms with “End live” and waits for “Live ended”. The remaining files are sent first. The time was not measured. Keep the page open, and after 5 minutes choose “End live” again. Then open the post every minute until the replay plays. After 30 minutes call the operator. The replay stays for 72 hours from the start.
 
