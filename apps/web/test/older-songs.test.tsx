@@ -346,7 +346,7 @@ test("a failed page waits until somebody scrolls to the end again", async () => 
 });
 
 test("a new song moves the feed on and no older one falls out", async () => {
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+  pollClock();
   try {
     await open("/#/community");
     await soon(() => expect(ends.size).toBeGreaterThan(0));
@@ -365,7 +365,10 @@ test("a new song moves the feed on and no older one falls out", async () => {
 
 // Only the server's answers change when another browser withdraws a song.
 const poll = () => vi.advanceTimersByTimeAsync(16_000);
-const pollClock = () => vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+// Keep pending frames on this clock. jsdom shares one interval across tests.
+const pollClock = () => vi.useFakeTimers({
+  toFake: ["setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"],
+});
 
 // Capture the original HTTP answer, even if the fixture changes before delivery.
 function holdNext(path: string, substitute?: Response) {
@@ -583,6 +586,7 @@ test.each(["revision", "withdrawal"])("5 leaves its page between reads by %s", a
     await soon(() => expect(document.activeElement).toBe(title));
     check.release();
     await quiet();
+    vi.advanceTimersToNextFrame();
     expect(head.polls()).toBe(1);
     expect(lookedUpSongs).toEqual([postId(5)]);
     expect(listed().filter(n => n !== 5)).toEqual([10, 9, 8, 7, 6, 4, 3]);
