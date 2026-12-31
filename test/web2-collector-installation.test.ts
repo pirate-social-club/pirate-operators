@@ -27,6 +27,7 @@ async function installation(t: TestContext, generation = 1) {
   const { planId, installationId, targetDigest } = plan;
   await save("plans/web2-original.json", sign(plan));
   await save("plans/web2-start-intent.json", { planId, planDigest: canonicalDigest(plan), targetDigest, installationId });
+  await save("plans/web2-launch.json", { schema: "pirate.linux-web2-launch/1" });
   await save("admission/web2-host-admission.json", sign({ installationId }));
   await save("admission/web2-publishing-activation.json", '{"kind":"publishing"}\n');
   await save("admission/web2-private-practice-activation.json", '{"kind":"practice"}\n');
@@ -56,6 +57,7 @@ test("a finished first installation gives its exact bytes and stays untouched", 
 for (const [path, reason] of [
   ["plans/web2-original.json", "installation_not_prepared"],
   ["plans/web2-start-intent.json", "installation_not_started"],
+  ["plans/web2-launch.json", "installation_not_launched"],
   ["admission/web2-host-admission.json", "admission_missing"],
   ["admission/web2-publishing-activation.json", "publishing_not_activated"],
   ["admission/web2-private-practice-activation.json", "practice_not_activated"],

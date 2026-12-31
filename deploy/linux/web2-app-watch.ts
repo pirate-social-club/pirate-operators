@@ -30,7 +30,7 @@ export type AppRepair =
 type Row = { actual: any };
 
 /** Start time of a process, or null if it is gone. Every user may read it. */
-function startTicks(pid: number): string | null {
+export function startTicks(pid: number): string | null {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;

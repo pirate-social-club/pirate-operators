@@ -5,6 +5,7 @@ import { readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { canonicalDigest, readPrivateJSON, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { ContainerInstance } from "./container-lifetime.ts";
+import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "./web2-profile-authority.ts";
 
 /** A state in which collection stays closed. The message is the whole report. */
@@ -20,6 +21,7 @@ export interface CollectorInstallationFiles {
 
 export interface CollectorInstallationReading {
   record: SignedRecord<Web2InstallPlan>;
+  launch: Web2LaunchConfiguration;
   admission: SignedRecord<Web2HostAdmission>;
   /** The exact bytes on disk. The application was started with these texts. */
   activation: string;
@@ -85,6 +87,8 @@ export async function readCollectorInstallation(files: CollectorInstallationFile
   };
   return {
     record,
+    launch: await required("installation_not_launched",
+      readPrivateJSON<Web2LaunchConfiguration>(join(planDirectory, "web2-launch.json"), 16 * 1024 ** 2)),
     admission: await required("admission_missing", readPrivateJSON<SignedRecord<Web2HostAdmission>>(currentAdmissionFile)),
     activation: await text("publishing_not_activated", join(admissionDirectory, "web2-publishing-activation.json")),
     applied: await text("publishing_not_applied", join(planDirectory, "web2-publishing-activation-applied.json")),

@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
 import { listenCollectorAuthority } from "./web2-collector-authority.ts";
+import { CollectorClosed } from "./web2-collector-installation.ts";
 import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
+import type { CollectorEvidencePorts } from "./web2-collector-source.ts";
 import { foregroundCollector, type CollectorSource } from "./web2-foreground-collector.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
@@ -123,6 +125,8 @@ export interface Web2BootstrapStart {
 /** W1 supplies the Wizard implementation; this module owns the paired transport. */
 export interface Web2BootstrapInputs {
   binding: Web2RuntimeBindingInputs;
+  /** Read-only evidence for the collector's source. */
+  collector?: Pick<CollectorEvidencePorts, "managed" | "confirmedPins">;
   resumeRenewalCutover?(wizardDirectory: string): Promise<void>;
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
@@ -510,8 +514,18 @@ export async function createWeb2BootstrapInstallation(
       await installation?.close();
     },
   };
+  // Not `exclusive`: a lookup must neither refuse nor hold up a Wizard action.
+  // Any change revokes what these reads would admit.
+  const attached = () => {
+    if (closed || !installation) throw new CollectorClosed("installation_not_attached");
+    return installation.collector;
+  };
   return {
     port,
+    collector: {
+      read: async () => attached().read(),
+      inspect: async (stop: AbortSignal) => attached().inspect(stop),
+    },
     resumeOriginal: (resumeVerificationScope?: InstalledArtifactVerificationScope) => {
       const waitSignal =
         signal && staleSafeWait?.signal

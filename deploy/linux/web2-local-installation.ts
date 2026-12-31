@@ -103,9 +103,13 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
-import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
+import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent, startTicks } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { checkPrimaryIngress } from "./shared-ingress.ts";
+import { primaryAdmission } from "./primary-admission.ts";
+import {
+  CollectorClosed, readCollectorInstallation, type CollectorApplication, type CollectorInstallationReading,
+} from "./web2-collector-installation.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
   assertNoInProgressWeb2Upgrade,
@@ -262,6 +266,11 @@ export interface Web2InstallationHostInputs {
   ): Promise<SignedRecord<Web2InstallPlan>>;
 }
 export interface Web2InstalledService extends LinuxWeb2Installation {
+  /** Reads only, for the collector's source. Refused while members are shut out. */
+  collector: {
+    read(): Promise<CollectorInstallationReading>;
+    inspect(signal: AbortSignal): Promise<CollectorApplication>;
+  };
   checkRegisteredApproval?(
     selection: LinuxWeb2PlanSelection,
     commitment: Parameters<
@@ -1517,7 +1526,53 @@ export async function createWeb2Installation(
     }
     await lease.record("community-return-finished", finished);
   }
+  // Each inspection leaves files behind. Only the latest rounds are kept.
+  const collectorRounds = createAppRounds(lease);
+  function requireMembers() {
+    if (!primary) throw new CollectorClosed("primary_name_required");
+    if (ingressFailure || !edge?.membersOpen()) throw new CollectorClosed("member_gate_closed");
+  }
+  const collector: Web2InstalledService["collector"] = {
+    async read() {
+      await open();
+      if (selected.activeUpgrade || selected.minimumGeneration !== 1)
+        throw new CollectorClosed("installation_upgraded");
+      requireMembers();
+      const reading = await readCollectorInstallation({
+        planDirectory: selected.planDirectory, wizardDirectory: selected.wizardDirectory,
+        maintenanceDirectory: selected.target.maintenanceDirectory,
+        currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust,
+      });
+      const plan = verifyRecord(reading.record, selected.trust);
+      await load(selectionFor(plan));
+      const { configuration, enrollment } = plan.draft;
+      if (await primaryAdmission(ingress, { communityId: enrollment.communityId,
+        installationId: configuration.installationId, enrollmentId: enrollment.enrollmentId }, true))
+        throw new CollectorClosed("primary_approval_refused");
+      requireMembers();
+      await open();
+      return reading;
+    },
+    async inspect(stop) {
+      const own = await createLocalController(selected.target, await collectorRounds.begin());
+      try {
+        const { resources } = await own.inspect(AbortSignal.any([serviceStop, stop]));
+        const processes = resources.map(({ actual }) => {
+          const state = actual?.State, pid = Number(state?.Pid);
+          if (state?.Running !== true || state.Paused || state.Restarting) throw new CollectorClosed("application_not_running");
+          const ticks = startTicks(pid);
+          if (ticks === null) throw new CollectorClosed("application_process_not_visible");
+          return { pid, ticks };
+        });
+        return {
+          running: resources.map(({ spec, actual }) => ({ key: spec.key, id: String(actual.Id), startedAt: String(actual.State.StartedAt) })),
+          alive: () => processes.every(({ pid, ticks }) => startTicks(pid) === ticks),
+        };
+      } finally { await own.dispose(); }
+    },
+  };
   const service: Web2InstalledService = {
+    collector,
     handshakeRedirectServed: () => edge?.servesRedirect(),
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
       exclusive(async () => {

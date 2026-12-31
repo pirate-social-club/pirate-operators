@@ -804,6 +804,8 @@ async function launchPublicIngress(
     terminal,
     exited,
     /** The start read the redirect back. Without it, Web2 alone was started. */
+    /** Whether this running listener lets members in now. */
+    membersOpen: () => members && !stopping && !exited(),
     servesRedirect: () => Boolean(p.hnsRedirect) && child.exitCode === null && child.signalCode === null,
     async stop() {
       // Cleanup reduces our own child's authority even if the operation lease

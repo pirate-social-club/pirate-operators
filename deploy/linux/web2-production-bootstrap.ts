@@ -38,7 +38,9 @@ import { assertIndependentTrustAnchors, canonicalDigest, readPrivateJSON, readPr
 import { privateDirectory, privateFile, syncDirectory } from "./backend-state.ts";
 import { renewalCutoverPin } from "./web2-renewal-cutover.ts";
 import { resumePublishingBeforeBinding } from "./web2-renewal-boot.ts";
+import { CollectorClosed } from "./web2-collector-installation.ts";
 import type { CollectorChange } from "./web2-collector-revocation.ts";
+import type { CollectorConfigurationPin } from "./web2-collector-source.ts";
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery, type AttendedReceiver } from "./web2-attended-import.ts";
@@ -822,6 +824,7 @@ export async function createProductionWeb2BootstrapInputs(
     };
     // Known once the service opens the Wizard, the only caller of what uses it.
     let collectorChange: CollectorChange = (_reason, action) => action();
+    let confirmedPins: ((expected: CollectorConfigurationPin[]) => Promise<string[]>) | undefined;
     async function activate(attachment: Web2PublishingAttachment, draft: LinuxWeb2Draft) {
       const exactOriginal = policyCustody ? await requireExactOriginal(draft, attachment) : null;
       const plan = exactOriginal ? exactOriginal.plan : await readOriginalPlan();
@@ -1073,6 +1076,25 @@ export async function createProductionWeb2BootstrapInputs(
             },
           }
         : {}),
+      collector: {
+        async managed() {
+          let record: SignedRecord<InstalledWeb2ManagedServiceInputs>;
+          try { record = await managedRecord(); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new CollectorClosed("managed_registration_missing");
+            throw error;
+          }
+          const { body } = authenticateHostManagedInputs(record, managedHost);
+          if (!body.collector || !body.managedProfileHash || !body.managedProfileGeneration)
+            throw new CollectorClosed("managed_collector_missing");
+          return { managedTrust: body.serviceTrust, managedProfileHash: body.managedProfileHash,
+            managedProfileGeneration: body.managedProfileGeneration, registration: body.registration, slots: body.collector };
+        },
+        async confirmedPins(expected) {
+          if (!confirmedPins) throw new CollectorClosed("storage_not_opened");
+          return confirmedPins(expected);
+        },
+      },
       binding: { bootstrap: cfg.bootstrap, trust: cfg.trust, policy: cfg.bindingPolicy, lease, now: Date.now, chain,
         publishing: { directory: cfg.wizardDirectory, grants, settledGrants, publisher: publisherProof },
         signRelease: (body) => signDynamic("full-release", body, cfg.bindingPolicy.body.generation),
@@ -1160,6 +1182,17 @@ export async function createProductionWeb2BootstrapInputs(
             closeCallbacks.push(() => owned.close());
           }
           return pins;
+        };
+        confirmedPins = async (expected) => {
+          // Opening the store would create it. The setup of this run has.
+          if (!pins) throw new CollectorClosed("storage_not_opened");
+          const generation = await mediaStorage.activeGeneration(), confirmed: string[] = [];
+          for (const { operationId, sha256 } of expected) {
+            const row = generation === null ? null : await pins.journal(operationId);
+            if (row && row.sha256 === sha256 && row.generation === generation &&
+                await pins.isConfirmedAt(operationId, generation!)) confirmed.push(sha256);
+          }
+          return confirmed;
         };
         const speechService =
           input.speechService ??
