@@ -160,3 +160,95 @@ test("cancellation, total deadline, overflow and transport failure stop the one 
     assert.equal(calls.length, index + 1);
   }
 });
+
+// Independent wire vector. The host retains the exact texts, including LF.
+function hostFixture(upgraded = true) {
+  const { policy, plan, ca, readbackKey } = fixture();
+  const host = {
+    originalGeneration: upgraded ? 1 : 2, original: '{"plan":1}' + "\n",
+    upgrade: upgraded ? '{"plan":2}' + "\n" : null,
+    deployment: '{"site":1}', activation: '{"revision":1}' + "\n", recognition: '{"profile":"π"}',
+    practiceProfile: upgraded ? '{"practice":2}' : null, danceExpiry: upgraded ? "1800000000" : null,
+    practiceActivationDigest: upgraded ? other : null,
+  };
+  return { policy, plan, ca, readbackKey, host };
+}
+
+function answer(id: string, upgraded = true) {
+  const { host: h } = hostFixture(upgraded);
+  const bytes = JSON.stringify(["pirate.linux-collector-loaded/1", id, 2, h.original, h.upgrade, h.deployment,
+    h.activation, h.recognition, h.practiceProfile, h.danceExpiry, h.practiceActivationDigest]);
+  return { bootId: id, digest: createHash("sha256").update(bytes).digest("hex") };
+}
+
+test("only the candidate boot ID comes from the response, with exact host bytes captured before sending", async t => {
+  const calls = transport(t);
+  for (const upgraded of [false, true]) {
+    const input = hostFixture(upgraded), pair = answer(upgraded ? bootId : other, upgraded);
+    const result = readWeb2CollectorLoaded(input, t.signal);
+    const { request, challenge } = calls.at(-1)!;
+    input.host.activation = input.host.activation.trimEnd();
+    input.plan.generation++;
+    const text = JSON.stringify({ challenge, ...pair });
+    const response = reply(request);
+    response.write(text.slice(0, 90));
+    response.end(text.slice(90));
+    assert.deepEqual(await result, pair);
+  }
+  assert.equal(calls.length, 2);
+});
+
+test("host comparison rejects a wrong digest, stale bytes, replay and malformed observations", async t => {
+  const calls = transport(t), pair = answer(bootId);
+  for (const fault of ["digest", "boot", "activation", "challenge", "order", "duplicate", "hex", "partial", "tls"]) {
+    const input = hostFixture();
+    if (fault === "activation") input.host.activation = input.host.activation.trimEnd();
+    const result = readWeb2CollectorLoaded(input, t.signal);
+    const { request, challenge } = calls.at(-1)!;
+    const body = { challenge, ...pair };
+    if (fault === "digest") body.digest = digest;
+    if (fault === "boot") body.bootId = other;
+    if (fault === "challenge") body.challenge = calls[0].challenge;
+    if (fault === "hex") Object.assign(body, answer(bootId.toUpperCase()));
+    const response = reply(request, fault === "tls" ? { socket: { authorized: false } } : { complete: fault !== "partial" });
+    if (!response.destroyed) response.end(fault === "order" ? JSON.stringify({ ...pair, challenge }) :
+      fault === "duplicate" ? JSON.stringify(body).replace("{", '{"bootId":"' + bootId + '",') : JSON.stringify(body));
+    await assert.rejects(result, refused);
+    assert(request.destroyed);
+  }
+});
+
+test("mixed expectations and incomplete or inconsistent host inputs never send a request", async t => {
+  const calls = transport(t), input = hostFixture(), { host, ...base } = input;
+  for (const bad of [
+    { ...fixture(), host }, { ...input, bootId: undefined }, { ...input, expectedLoaded }, base,
+    { ...base, host: undefined }, { ...base, host: { ...host, originalGeneration: 2 } },
+    { ...base, host: { ...host, upgrade: null } }, { ...base, host: { ...host, activation: undefined } },
+    { ...base, host: { ...host, digest } }, { ...input, ca: Buffer.from("wrong") },
+  ]) await assert.rejects(readWeb2CollectorLoaded(bad as Parameters<typeof readWeb2CollectorLoaded>[0], t.signal), refused);
+  assert.equal(calls.length, 0);
+});
+
+for (const stop of ["abort", "deadline"]) test("a late host digest cannot outlive " + stop, { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = transport(t), controller = new AbortController();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const real = crypto.subtle.digest.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, "digest", async (...args: Parameters<typeof real>) => {
+    const bytes = await real(...args);
+    entered.resolve();
+    await release.promise;
+    return bytes;
+  });
+  const result = readWeb2CollectorLoaded(hostFixture(), controller.signal);
+  const { request, challenge } = calls[0];
+  t.mock.timers.tick(4900);
+  reply(request).end(JSON.stringify({ challenge, ...answer(bootId) }));
+  await entered.promise;
+  if (stop === "abort") controller.abort();
+  else t.mock.timers.tick(101);
+  try { await assert.rejects(result, refused); }
+  finally { release.resolve(); }
+  assert(request.destroyed);
+  assert.equal(calls.length, 1);
+});
