@@ -96,7 +96,7 @@ export async function collectorSongService(t: TestContext, { connected = "both",
     collection.attach(ports.installation);
     return collection;
   }
-  let run: Pick<Song, "binding" | "ports" | "stop"> = song, collection = collect(run), posted = 0;
+  let run: Pick<Song, "binding" | "ports" | "stop"> = song, collection = collect(run);
   // Also after a failed test, which would otherwise never end.
   t.after(async () => {
     await collection.close().catch(() => {});
@@ -130,20 +130,15 @@ export async function collectorSongService(t: TestContext, { connected = "both",
     },
     /** The connections break and the application goes on. */
     cut: app.cut,
-    /** Nobody restarts anything from here on. A later song has the same recording. */
+    /** Nobody restarts anything from here on. */
     async post() {
       const published = await site.publish(await site.login(), { deliver: async (_id, run) => { await run(); } });
       assert.equal(published.job.phase, "published");
-      if (!posted++) {
-        await site.assertPublicSong(published);
-        assert.equal(site.effects.catalogUploads, 1);
-      } else {
-        const { posts } = await (await site.application.fetch("/api/feed")).json() as { posts: unknown[] };
-        assert.equal(posts.length, posted);
-      }
+      await site.assertPublicSong(published);
+      assert.equal(site.effects.catalogUploads, 1);
       log("published");
       assert.deepEqual([...deliveries].filter(([, times]) => times > 1), [], "a signed request was carried out again");
-      assert.equal(site.effects.broadcasts, posted);
+      assert.equal(site.effects.broadcasts, 1);
     },
     async close() {
       await collection.close();
