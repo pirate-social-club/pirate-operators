@@ -236,7 +236,11 @@ function singleSongChainFixture(config: Web2CommunityConfig) {
   };
 }
 
-async function setupFixture(t: { after(fn: () => Promise<void> | void): void }) {
+async function setupFixture(
+  t: { after(fn: () => Promise<void> | void): void },
+  /** The database as the Dance service sees it. */
+  seen: (db: D1Database) => D1Database = (db) => db,
+) {
   const runtime = await communityRuntime();
   t.after(async () => {
     await runtime.dispose();
@@ -585,7 +589,7 @@ async function setupFixture(t: { after(fn: () => Promise<void> | void): void }) 
   } as Pick<Fetcher, "fetch">;
 
   dance = createPrivatePracticeDance({
-    db: runtime.db,
+    db: seen(runtime.db),
     bucket: runtime.media,
     config: activeConfig,
     reads,
@@ -1000,6 +1004,66 @@ test("delayed private-v2 submit within valid pre-Submit window anchors 7-day dea
     omitAccountHeader: true,
   });
   assert.equal(expiredPlayback.status, 410);
+});
+
+test("dances that nobody judged in time cost the owner's queue nothing each, however many there are", async (t) => {
+  let statements = 0;
+  const counted = <T extends D1Database | D1DatabaseSession>(db: T): T =>
+    new Proxy(db, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        return (...input: unknown[]) => {
+          if (key === "prepare") statements++;
+          const answer = value.apply(target, input);
+          return key === "withSession" ? counted(answer) : answer;
+        };
+      },
+    });
+  const f = await setupFixture(t, counted);
+  const operator = await f.signIn(f.controller);
+  const participant = await f.signIn(f.member2);
+  const submit = async (label: string) => {
+    const take = await recordAndSealTake(f, participant, label);
+    const sent = await f.apiCall("/api/dance/reviews", {
+      method: "POST",
+      user: participant,
+      contentType: "application/json",
+      body: JSON.stringify({
+        commandId: `cmd-${label}`,
+        captureId: take.capture.captureId,
+        mediaId: take.mediaId,
+        recordingSha256: take.recordingSha256,
+        showPubliclyIfPassed: false,
+      }),
+    });
+    assert.equal(sent.status, 200, await sent.clone().text());
+    return take.capture.captureId;
+  };
+  const queue = async (after?: string) => {
+    statements = 0;
+    const reply = await f.apiCall(`/api/dance/queue${after ? `?cursor=${after}` : ""}`, { user: operator });
+    assert.equal(reply.status, 200, await reply.clone().text());
+    return { page: (await reply.json()) as DanceOperatorQueue, statements };
+  };
+
+  const late = [await submit("late-1"), await submit("late-2")];
+  f.advanceMs(1_000);
+  const waiting = await submit("in-time");
+  f.advanceMs(REVIEW_WINDOW_MS - 1_000);
+  // One that still waits stands among them.
+  const mixed = await queue();
+  assert.deepEqual(mixed.page.items.map((item) => item.reviewId), [waiting]);
+  assert.deepEqual(mixed.page.skipped, { count: 2, reasons: { dance_review_expired: 2 } });
+
+  f.advanceMs(1_000);
+  const all = await queue();
+  assert.deepEqual(all.page.items, []);
+  assert.deepEqual(all.page.skipped, { count: 3, reasons: { dance_review_expired: 3 } });
+  const last = await queue([...late, waiting].sort()[1]);
+  assert.deepEqual(last.page.skipped, { count: 1, reasons: { dance_review_expired: 1 } });
+  assert.ok(last.statements > 0);
+  assert.equal(all.statements, last.statements);
 });
 
 test("showPubliclyIfPassed=false still allows authorized operator private playback with no public feed release, pre-Submit expiry rejects late submit, self-submissions/withdrawals are blocked, and controller rotation revokes access", async (t) => {
