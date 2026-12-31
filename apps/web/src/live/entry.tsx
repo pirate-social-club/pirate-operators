@@ -1040,7 +1040,7 @@ function CommunityPage(props: {
     songVisit++;
     linkReading = undefined;
     setLinkFailed(false);
-    setNotSongs(new Set());
+    setNotSongs(new Set<string>());
   }
   const linkReads = new Map<string, {
     at: number; visit: number; controller: AbortController; read: Promise<void>;
