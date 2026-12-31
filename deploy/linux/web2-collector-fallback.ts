@@ -4,8 +4,8 @@
  * It reads only. Whatever it cannot verify keeps collection closed. */
 import { fstatSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
-import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
+import { nativeDigest } from "../../packages/community/native-business-binding.ts";
+import type { Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { RESTORE_COMPLETED, verifyUnopenedRestoreReceipt } from "../../services/linux-discussion-policy.ts";
 import { canonicalDigest, readPrivateBytes, readPrivateText, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { readFileNow, withFileNow } from "./private-files-now.ts";
@@ -56,7 +56,7 @@ export async function verifyFallback({ planDirectory, maintenanceDirectory, trus
   const original: Web2NativeOriginal = { schema: "pirate.web2-native-application-original/1",
     record, release: launch.applicationRelease, trust, durableScope };
   const originalDigest = nativeDigest(original), native = await readPrivateText(join(planDirectory, ORIGINAL_NATIVE));
-  if (nativeDigest(await web2NativeOriginal(nativeCanonical(JSON.parse(native)))) !== originalDigest) throw Error(errorCode);
+  if (nativeDigest(JSON.parse(native)) !== originalDigest) throw Error(errorCode);
   const verified = await verifyUnopenedRestoreReceipt(receipt, { installationId: plan.installationId, durableScope, original, originalDigest,
     originalPlanDigest: canonicalDigest(plan), generation: 1, launchDigest: canonicalDigest(launch), code: errorCode, status: 409 });
   await verifyHostRestoreEvidenceOnHost({ maintenanceDirectory, planDirectory, verified, rawReceiptBytes, errorCode });
