@@ -9,10 +9,10 @@ import test from "node:test";
 import { CollectorClosed } from "../deploy/linux/web2-collector-installation.ts";
 import { collectorHost } from "./fixtures/web2-collector-host.ts";
 
-async function until(what: string, done: () => boolean) {
+async function until(what: string, done: () => boolean, reasons: string[] = []) {
   const end = Date.now() + 10_000;
   while (!done()) {
-    assert(Date.now() < end, "never: " + what);
+    assert(Date.now() < end, "never: " + what + " " + JSON.stringify(reasons));
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 }
@@ -36,7 +36,7 @@ test("the last setup step opens collection without a restart", { timeout: 60_000
   assert.equal(await collector.run(), "disabled");
   assert.deepEqual(site.reasons, ["practice_not_activated"]);
   await collector.change(async () => { for (const path of practice) await site.save(path, site.files[path]); });
-  await until("a session", () => app.entries > 2);
+  await until("a session", () => app.entries > 2, site.reasons);
   assert(existsSync(site.socket));
   const running = collector.run();
   await close();
