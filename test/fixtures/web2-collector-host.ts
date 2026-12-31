@@ -28,6 +28,7 @@ import { nativeCanonical, nativeDigest } from "../../packages/community/native-b
 import { web2ApplicationReleaseBody, web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
+import { collectorPost, collectorUrl, verifyCollectorProof } from "../../packages/recognition/collector-channel.ts";
 import { privateCollectorRequest, siteStart, startupCollector } from "../../services/linux-collector-binding.ts";
 import { linuxCollectorPeer } from "../../services/linux-collector-peer.ts";
 import { collectorLoaded, type LinuxCommunityEnv } from "../../services/linux-community.ts";
@@ -35,6 +36,7 @@ import { siteCollectorSelection } from "../../services/linux-recognition-confirm
 import { registrationIngress } from "./origin-signer.ts";
 import { sharedLeaf } from "./shared-ingress.ts";
 import { h } from "./web2-directory.ts";
+import { web2Publisher } from "./web2-first-song-chain.ts";
 import { renewalInstallation } from "./web2-renewal-installation.ts";
 import { renewalPractice } from "./web2-renewal-practice.ts";
 
@@ -177,6 +179,20 @@ export async function collectorHost(t: TestContext) {
     NATIVE_COLLECTOR_JSON: JSON.stringify({ bootId, practiceActivationDigest: canonicalDigest(practice.body) }),
   }) as unknown as LinuxCommunityEnv;
 
+  // The managed service's side: one challenge, one valid signature for it.
+  const challenges = new Set<string>(), selection = slots.practice.body, polls: string[] = [];
+  async function managedSite(request: Request) {
+    if (request.url === collectorUrl(selection, "/challenge/collect")) {
+      const nonce = "0x" + randomBytes(32).toString("hex");
+      challenges.add(nonce);
+      return Response.json({ nonce, expiresAt: Date.now() + 5000 });
+    }
+    assert.equal(request.url, collectorUrl(selection, "/collect"));
+    const proof = await verifyCollectorProof(selection, "/collect", request.headers);
+    assert(proof && challenges.delete(proof.nonce));
+    polls.push(proof.nonce);
+    return new Response(null, { status: 204 });
+  }
   const authorityCall = (input: Request) => new Promise<Response>((resolve, reject) => {
     unixRequest({ socketPath: at("inputs/collector.sock"), path: new URL(input.url).pathname, method: input.method,
       signal: input.signal, agent: false }, res => resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
@@ -201,7 +217,11 @@ export async function collectorHost(t: TestContext) {
           state.open = true;
           try {
             while (!session.signal.aborted) {
-              await session.enter(async () => { state.entries++; });
+              await session.enter(async () => {
+                state.entries++;
+                const reply = await collectorPost(slots.practice.body, web2Publisher, managedSite, "/collect", { signal: session.signal });
+                assert.equal(reply.status, 204);
+              });
               await new Promise(resolve => setTimeout(resolve, 20));
             }
           } catch (error) {
@@ -258,6 +278,6 @@ export async function collectorHost(t: TestContext) {
     cleanup.unshift(() => collection.close().catch(() => {}));
     return collection;
   }
-  return { at, save, files, boot, collect, evidence, reasons, readbacks, host, service, site, slots, admission, container,
+  return { at, save, files, boot, collect, evidence, reasons, readbacks, polls, host, service, site, slots, admission, container,
     activation, launch, managedB: verifyRecord(site.f.installed(site.B), trust), directoryState, socket: at("inputs/collector.sock") };
 }

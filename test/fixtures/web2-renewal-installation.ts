@@ -273,6 +273,7 @@ export async function renewalInstallation(joined = false, firstGrantSeconds = 30
       const host = await createWeb2BootstrapInstallation(bootstrap, directory);
       return {
         ...host.port,
+        collector: host.collector,
         resumeOriginal: host.resumeOriginal,
         shutdownService: host.shutdownService,
       };

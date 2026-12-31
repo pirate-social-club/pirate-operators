@@ -27,7 +27,7 @@ test("the released switch reads nothing and never collects", { timeout: 60_000 }
   assert(!existsSync(site.socket));
 });
 
-test("the last setup step opens collection without a restart", { timeout: 60_000 }, async t => {
+test("the last setup step is followed by signed polls without a restart", { timeout: 60_000 }, async t => {
   const site = await collectorHost(t), app = await site.boot();
   const practice = ["admission/web2-private-practice-activation.json", "plans/web2-private-practice-activation-applied.json"];
   for (const path of practice) await rm(site.at(path));
@@ -36,7 +36,7 @@ test("the last setup step opens collection without a restart", { timeout: 60_000
   assert.equal(await collector.run(), "disabled");
   assert.deepEqual(site.reasons, ["practice_not_activated"]);
   await collector.change(async () => { for (const path of practice) await site.save(path, site.files[path]); });
-  await until("a session", () => app.entries > 2, site.reasons);
+  await until("signed polls", () => site.polls.length > 2, site.reasons);
   assert(existsSync(site.socket));
   const running = collector.run();
   await close();
@@ -141,11 +141,11 @@ test("a change through the service waits until the session has drained", { timeo
   const { collector, revocation, close } = site.collect(true);
   collector.start();
   for (const reason of ["primary_approval_changed", "storage_changed", "publishing_activation_changed"]) {
-    const { sessions } = app;
     await until("a session before " + reason, () => app.open, site.reasons);
+    const { sessions } = app;
     await revocation.before(reason, async () => {
       assert(!app.open && !existsSync(site.socket), reason);
-      assert.equal(app.sessions, Math.max(sessions, 1), reason);
+      assert.equal(app.sessions, sessions, reason);
     });
   }
   // The watcher and the gate cannot wait. They still stop it at once.
