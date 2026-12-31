@@ -57,7 +57,7 @@ export async function collectorHost(t: TestContext) {
 
   // The application's readback goes through the shipped gateway.
   const leaf = await sharedLeaf(root, "DNS:" + hostname, hostname), ca = await readFile(leaf.tlsCertFile);
-  let answering: { env: LinuxCommunityEnv } | undefined;
+  let answering: { env: LinuxCommunityEnv; bootId: string } | undefined;
   const readbacks: string[] = [];
   const server = createServer({ cert: ca, key: await readFile(leaf.tlsKeyFile) }, (req, res) => {
     const headers = new Headers();
@@ -67,7 +67,7 @@ export async function collectorHost(t: TestContext) {
       const reply: Response = await gateway.fetch(new Request(origin + req.url, { headers }), { READBACK_KEY: readbackKey,
         STARTUP: { fetch: async (url: string) => url.endsWith("/loaded")
           ? collectorLoaded.fetch(new Request(url), answering!.env)
-          : Response.json({ initialized: true, bootId: JSON.parse((answering!.env as { NATIVE_COLLECTOR_JSON: string }).NATIVE_COLLECTOR_JSON).bootId }) } });
+          : Response.json({ initialized: true, bootId: answering!.bootId }) } });
       const body = Buffer.from(await reply.arrayBuffer());
       res.writeHead(reply.status, Object.fromEntries(reply.headers)).end(body);
     })().catch(() => res.destroy());
@@ -156,8 +156,11 @@ export async function collectorHost(t: TestContext) {
   };
   for (const [path, value] of Object.entries(files)) await save(path, value);
 
-  const original = JSON.stringify({ schema: "pirate.web2-native-application-original/1", record,
-    release: applicationRelease, trust, durableScope }) + "\n";
+  // As the launcher builds it: from the files, in the order they were written.
+  const saved = async (path: string) => JSON.parse(await readFile(at(path), "utf8"));
+  const launch = await saved("plans/web2-launch.json");
+  const original = JSON.stringify({ schema: "pirate.web2-native-application-original/1",
+    record: await saved("plans/web2-original.json"), release: launch.applicationRelease, trust: launch.trust, durableScope }) + "\n";
   const profile = buildWeb2PrivatePracticeFromPolicy(deployment, durableScope, template)
     .applicationBindings.find(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON")!.text!;
   const environment = (bootId: string) => ({ NATIVE_APPLICATION_ORIGINAL_JSON: original,
@@ -245,5 +248,5 @@ export async function collectorHost(t: TestContext) {
     return collection;
   }
   return { at, save, files, boot, collect, evidence, reasons, readbacks, host, service, site, slots, admission, container,
-    directoryState, socket: at("inputs/collector.sock") };
+    activation, launch, managedB: verifyRecord(site.f.installed(site.B), trust), directoryState, socket: at("inputs/collector.sock") };
 }

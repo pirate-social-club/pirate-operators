@@ -44,3 +44,133 @@ test("the last setup step opens collection without a restart", { timeout: 60_000
   assert(!app.open && !existsSync(site.socket));
   assert.deepEqual(site.reasons, ["practice_not_activated"]);
 });
+
+type Site = Awaited<ReturnType<typeof collectorHost>>;
+type App = Awaited<ReturnType<Site["boot"]>>;
+/** Each case changes one thing and says how to put it back. */
+type Change = (site: Site, app: App) => Promise<() => unknown> | (() => unknown);
+const file = (path: string, value: (site: Site) => unknown): Change => async site => {
+  await site.save(path, value(site));
+  return () => site.files[path] === undefined ? rm(site.at(path)) : site.save(path, site.files[path]);
+};
+const evidence = (change: Partial<Site["evidence"]> | ((site: Site) => Partial<Site["evidence"]>)): Change => site => {
+  const before = { ...site.evidence };
+  Object.assign(site.evidence, typeof change === "function" ? change(site) : change);
+  return () => { const { reads, inspections } = site.evidence; Object.assign(site.evidence, before, { reads, inspections }); };
+};
+const other = "9".repeat(64);
+const changes: Record<string, Change> = {
+  "an unfinished restart journal": file("plans/web2-private-practice-activation-restart.json", () => ({})),
+  "a maintenance guard": file("maintenance/maintenance-guard.json", () => ({})),
+  "an admission signed by someone else": file("admission/web2-host-admission.json", s => s.service.sign(s.admission)),
+  "an admission for another draft": file("admission/web2-host-admission.json", s => s.host.sign({ ...s.admission, draftDigest: other })),
+  "an expired admission": file("admission/web2-host-admission.json", s =>
+    s.host.sign({ ...s.admission, issuedAt: Date.now() - 2000, expiresAt: Date.now() - 1000 })),
+  "a publishing activation signed by someone else": file("admission/web2-publishing-activation.json", s => s.service.sign(s.activation.body)),
+  "a receipt of another container": file("plans/web2-private-practice-activation-applied.json", s => ({
+    ...s.files["plans/web2-private-practice-activation-applied.json"] as object, containers: [{ ...s.container, id: other }] })),
+  "a renewed registration": evidence(s => ({ managed: { ...s.evidence.managed, registration: s.managedB.registration } })),
+  "exchanged collector slots": evidence(s => ({ managed: { ...s.evidence.managed,
+    slots: { original: s.slots.practice, practice: s.slots.original } } })),
+  "another managed profile": evidence(s => ({ managed: { ...s.evidence.managed, managedProfileGeneration: 7 } })),
+  "an unconfirmed storage pin": evidence(s => ({ pins: new Set([...s.evidence.pins].slice(1)) })),
+  "a closed member gate": evidence({ refusal: new CollectorClosed("member_gate_closed") }),
+  "an ended application": evidence({ alive: false }),
+};
+
+test("each missing or changed fact keeps collection closed until it is put back", { timeout: 120_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot();
+  const { collector, close } = site.collect(true);
+  const closed: Record<string, Change> = { ...changes,
+    "a launch of a later generation": file("plans/web2-launch.json", s => ({ ...s.launch, minimumGeneration: 2 })),
+    "a launch of an upgrade": file("plans/web2-launch.json", s => ({ ...s.launch, upgradeDigest: other })),
+    "a graph without the collector": file("plans/web2-launch.json", s => {
+      const { recognitionCollector: _, ...graph } = s.launch.release.body.graph;
+      return { ...s.launch, release: s.host.sign({ ...s.launch.release.body, graph }) };
+    }),
+    "a second container": evidence(s => ({ containers: [s.container, { ...s.container, id: other }] })),
+    "a container that started again": evidence(s => ({ containers: [{ ...s.container, startedAt: new Date().toISOString() }] })),
+    "texts the host did not build": (_, a) => {
+      const { env } = a;
+      a.env = { ...env, RECOGNITION_PROFILE_JSON: "{}" };
+      return () => { a.env = env; };
+    },
+    "a head before the registration": s => {
+      const { safe } = s.directoryState;
+      s.directoryState.safe = 50n;
+      return () => { s.directoryState.safe = safe; };
+    },
+    "a head that is too old": s => {
+      const { safeTimestamp } = s.directoryState;
+      s.directoryState.safeTimestamp -= 300n;
+      return () => { s.directoryState.safeTimestamp = safeTimestamp; };
+    },
+  };
+  const said: Record<string, string> = {};
+  for (const [name, change] of Object.entries(closed)) {
+    const before = site.reasons.length, back = await change(site, app);
+    const result = await collector.run().catch((error: Error) => "refused: " + error.message);
+    said[name] = site.reasons.length > before ? site.reasons.at(-1)! : result;
+    assert(result === "disabled" || result.startsWith("refused"), name + ": " + result);
+    assert.equal(app.sessions, 0, name);
+    await back();
+  }
+  t.diagnostic(JSON.stringify(said));
+  void collector.run().catch(() => {});
+  await until("a session with everything put back", () => app.entries > 2, site.reasons);
+  await close();
+});
+
+test("each change found during a session drains it, and collection returns with the old state", { timeout: 120_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot();
+  const { collector, close } = site.collect(true);
+  for (const [name, change] of Object.entries(changes)) {
+    const sessions = app.sessions, running = collector.run();
+    void running.catch(() => {});
+    await until("a session before " + name, () => app.sessions === sessions + 1 && app.open, site.reasons);
+    const back = await change(site, app);
+    assert.equal(await running, "drained", name);
+    assert(!app.open && !existsSync(site.socket), name);
+    await back();
+  }
+  await close();
+});
+
+test("a change through the service waits until the session has drained", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot();
+  const { collector, revocation, close } = site.collect(true);
+  collector.start();
+  for (const reason of ["primary_approval_changed", "storage_changed", "publishing_activation_changed"]) {
+    const { sessions } = app;
+    await until("a session before " + reason, () => app.open, site.reasons);
+    await revocation.before(reason, async () => {
+      assert(!app.open && !existsSync(site.socket), reason);
+      assert.equal(app.sessions, Math.max(sessions, 1), reason);
+    });
+  }
+  // The watcher and the gate cannot wait. They still stop it at once.
+  for (const reason of ["application_ended", "member_gate_closed"]) {
+    await until("a session before " + reason, () => app.open, site.reasons);
+    const running = collector.run();
+    revocation.revoke(reason);
+    assert.equal(await running, "drained", reason);
+    collector.start();
+  }
+  await close();
+});
+
+test("the slow retry opens collection once the safe head arrives, and a lower head ends it", { timeout: 60_000 }, async t => {
+  const site = await collectorHost(t), app = await site.boot(), { directoryState } = site, { safe } = directoryState;
+  directoryState.safe = 50n;
+  const { collector, close } = site.collect(true, { retryMs: 100 });
+  collector.start();
+  await until("a closed answer", () => site.reasons.length === 1);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(site.reasons.length, 1, "one line for one reason");
+  directoryState.safe = safe;
+  await until("a session", () => app.entries > 2, site.reasons);
+  directoryState.safe = safe - 1n;
+  await until("the end of that session", () => site.reasons.includes("chain_head_went_back"), site.reasons);
+  await until("the drain", () => !app.open && !existsSync(site.socket), site.reasons);
+  await close();
+});
