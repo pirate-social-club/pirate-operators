@@ -160,6 +160,8 @@ export async function closedCopy(t: TestContext, privateLive: boolean, phones = 
   const db = new DatabaseSync(dbPath);
   try {
     db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
+    // Every installed database has this table since migration 0008. Without it the return marker is unreadable.
+    db.exec("CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run(originalDigest, nativeCanonical(saved));
     await recordRelease(db, plan);
   } finally { db.close(); }
