@@ -106,6 +106,15 @@ test("a site can post after a finished update, and only with all of its records"
     ["a return", unfinished, join(dirname(f.dirs.maintenance), "returned"), ""],
   ]);
 
+  // Another version opens while the updater's own check runs.
+  const late = join(dirname(marker), "web2-upgrade-opened-" + digest + ".json");
+  await assert.rejects(readCollectorInstallation({ ...files, async completedUpgrade() {
+    const verified = await files.completedUpgrade!();
+    await site.save(late, opening);
+    return verified;
+  } }), { message: unverified });
+  await rm(late);
+
   // A change at each point where the reader asks for a folder. If it comes too
   // late for this reading, the next pass must see it.
   const seen = present(), { bytes } = await readCollectorInstallation(files), text = await readFile(marker, "utf8");
