@@ -1,8 +1,10 @@
+import { siteStart, type SitePins } from "../../services/linux-collector-start.ts";
 import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import { basename, dirname, isAbsolute, normalize } from "node:path";
 
 interface Boot {
+  exchangeId?: string;
   socketPath: string;
   bootId: string;
   generation: number;
@@ -11,6 +13,7 @@ interface Boot {
   // is pending. Missing trust, a hold or uncertain evidence must throw.
   admit(signal: AbortSignal): Promise<"pending" | {
     applied: true;
+    pins?: SitePins;
     bootId: string;
     generation: number;
     expiresAt: number;
@@ -26,8 +29,9 @@ const drainMs = 10_000;
 /** One instance per verified, selected serve boot. Run explicitly after
  * readiness and again after committed receipts. No background reconnect.
  * Only a proven drain frees this slot. Never treat failure as child exit. */
-export function web2CollectorLifetime({ socketPath, bootId, generation, signal, admit }: Boot) {
-  if (!isAbsolute(socketPath) || normalize(socketPath) !== socketPath ||
+export function web2CollectorLifetime({ socketPath, bootId, generation, signal, admit, exchangeId }: Boot) {
+  if ((exchangeId !== undefined && !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(exchangeId)) ||
+      !isAbsolute(socketPath) || normalize(socketPath) !== socketPath ||
       basename(socketPath) !== "serve.sock" || !/^boot-[a-zA-Z0-9]{6}$/.test(basename(dirname(socketPath))) ||
       Buffer.byteLength(socketPath) > 107 || !/^[a-f0-9]{64}$/.test(bootId) ||
       !Number.isSafeInteger(generation) || generation < 1) throw Error("web2_collector_boot_required");
@@ -41,11 +45,13 @@ export function web2CollectorLifetime({ socketPath, bootId, generation, signal, 
     const decision = await admit(shutdown);
     if (shutdown.aborted) return "cancelled";
     if (decision === "pending") return "pending";
-    const { lost, expiresAt } = decision;
+    const { lost, expiresAt, pins } = decision;
     if (decision.applied !== true || decision.bootId !== bootId || decision.generation !== generation ||
         !(lost instanceof AbortSignal) || lost.aborted || !Number.isSafeInteger(expiresAt) ||
-        expiresAt <= Date.now()) throw Error("web2_collector_admission_required");
-    return exchange(socketPath, bootId, AbortSignal.any([shutdown, lost]), expiresAt);
+        expiresAt <= Date.now() || ("pins" in decision && !pins)) throw Error("web2_collector_admission_required");
+    const opening = pins ? siteStart(bootId, pins)
+      : JSON.stringify({ action: "start", appBootId: bootId }) + "\n";
+    return exchange(socketPath, bootId, AbortSignal.any([shutdown, lost]), expiresAt, opening, exchangeId);
   }
 
   return {
@@ -67,10 +73,10 @@ export function web2CollectorLifetime({ socketPath, bootId, generation, signal, 
 // One private POST. The peer returns headers after acquiring the boot slot
 // and draining its predecessor. Confirmation may take arbitrarily longer.
 // Only stop + request EOF, matching drain + response EOF is a clean end.
-function exchange(socketPath: string, bootId: string, signal: AbortSignal, expiresAt: number) {
+function exchange(socketPath: string, bootId: string, signal: AbortSignal, expiresAt: number, opening: string, exchangeId?: string) {
   return new Promise<Result>((resolve, reject) => {
     const call = request({
-      method: "POST", path: "/collector", socketPath, agent: false,
+      method: "POST", path: exchangeId ? "/collector/" + exchangeId : "/collector", socketPath, agent: false,
       headers: { "content-type": mime },
     });
     let sent = false, done = false;
@@ -138,7 +144,7 @@ function exchange(socketPath: string, bootId: string, signal: AbortSignal, expir
         if (signal.aborted || Date.now() >= expiresAt) return stop();
         if (Date.now() >= deadline) return fail();
         sent = true;
-        call.write(JSON.stringify({ action: "start", appBootId: bootId }) + "\n");
+        call.write(opening);
       });
     });
     timer = setTimeout(fail, openingMs);

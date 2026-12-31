@@ -12,6 +12,9 @@ export type CollectorAdmission = (bootId: string, signal: AbortSignal) => Promis
   bootId: string;
   expiresAt: number;
   lost: AbortSignal;
+  // Only site peers compare a larger frame, against an independent local decision.
+  expectedStart?: string;
+  beforeEnter?(): Promise<void>;
   check(): void;
   run(session: Session): Promise<void>;
 }>;
@@ -21,7 +24,7 @@ const stopLine = /^\{"action":"stop","stopId":"([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f
 
 // Two short, exact ASCII records. Fence on the first byte after start,
 // even if the rest of stop or its required EOF never arrives.
-function channel(request: Request, stop: () => void) {
+function channel(request: Request, stop: () => void, site: boolean) {
   const reader = request.body!.getReader();
   const disconnected = Promise.withResolvers<void>();
   let bytes = "", dropped = false;
@@ -45,7 +48,7 @@ function channel(request: Request, stop: () => void) {
         return record;
       }
       const part = await reader.read();
-      if (part.done || bytes.length + part.value.length > 192) throw Error("collector_frame_required");
+      if (part.done || bytes.length + part.value.length > (site && !stopping ? 4096 + 192 : 192)) throw Error("collector_frame_required");
       bytes += String.fromCharCode(...part.value);
     }
   }
@@ -69,12 +72,12 @@ function channel(request: Request, stop: () => void) {
   };
 }
 
-async function supervise(admit: CollectorAdmission, bootId: string, lease: AbortController) {
+async function supervise(admit: CollectorAdmission, bootId: string, lease: AbortController, opening?: string) {
   const { signal } = lease;
   const grant = await admit(bootId, signal);
   if (signal.aborted) return;
   const { expiresAt, lost } = grant;
-  if (grant.bootId !== bootId || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
+  if (grant.expectedStart !== opening || grant.bootId !== bootId || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now() ||
       !(lost instanceof AbortSignal) || lost.aborted) throw Error("collector_admission_required");
 
   const revoke = () => lease.abort();
@@ -95,7 +98,12 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
   const pending = new Set<Promise<unknown>>();
   async function enter<T>(call: () => Promise<T>) {
     check();
-    const work = call();
+    const work = grant.beforeEnter ? (async () => {
+      try { await grant.beforeEnter!(); }
+      catch (error) { revoke(); throw error; }
+      check();
+      return call();
+    })() : call();
     pending.add(work);
     try { return await work; }
     finally { pending.delete(work); }
@@ -116,7 +124,7 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
 }
 
 /** One per BootAdmission object. This slot protects only this boot. */
-export function linuxCollectorPeer() {
+export function linuxCollectorPeer(site = false) {
   let owner: { signal: AbortSignal; drained: Promise<void> } | undefined;
   return async (request: Request, bootId: string,
     initialized: () => Promise<{ initialized: boolean; bootId: string } | undefined>,
@@ -128,7 +136,7 @@ export function linuxCollectorPeer() {
         request.headers.has("content-encoding")) return new Response(null, { status: 400 });
 
     const lease = new AbortController();
-    const wire = channel(request, () => lease.abort());
+    const wire = channel(request, () => lease.abort(), site);
     const ready = Promise.withResolvers<Response>();
     let timer = setTimeout(wire.drop, 15_000);
     let output: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -138,7 +146,8 @@ export function linuxCollectorPeer() {
       output?.error(Error("collector_interrupted"));
     }
     async function serve(admission: CollectorAdmission) {
-      if (await wire.start() !== JSON.stringify({ action: "start", appBootId: bootId }) + "\n")
+      const opening = await wire.start();
+      if (site ? opening.length > 4096 : opening !== JSON.stringify({ action: "start", appBootId: bootId }) + "\n")
         return ready.resolve(new Response(null, { status: 400 }));
       const stopped = wire.finish();
       while (owner) {
@@ -163,7 +172,7 @@ export function linuxCollectorPeer() {
           cancel: wire.drop,
         });
         ready.resolve(new Response(body, { headers: { "content-type": mime, "x-pirate-boot": bootId } }));
-        if (!lease.signal.aborted) await supervise(admission, bootId, lease);
+        if (!lease.signal.aborted) await supervise(admission, bootId, lease, site ? opening : undefined);
         const stopId = await stopped;
         if (!stopId || wire.dropped) throw Error("collector_stop_required");
         output!.enqueue(new TextEncoder().encode(JSON.stringify({ status: "drained", stopId }) + "\n"));

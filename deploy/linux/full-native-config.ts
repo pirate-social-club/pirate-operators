@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { Web2CollectorGraph } from "./web2-runtime-binding.ts";
 import { discussionPolicy } from "../../services/linux-discussion-policy.ts";
 import { nativeDigest } from "../../packages/community/native-business-binding.ts";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
@@ -135,15 +135,17 @@ export function collectorInputs(g: NativeGraph, mode: string, practiceActivation
 
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch,practiceActivationDigest?:string|null) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,privateLive?:PrivateLiveRead,discussion?:DiscussionLaunch,practiceActivationDigest?:string|null,collectorSocket?:string) {
   validateMaintenanceGraph(g);
   const reserved = ["LIVE_PRIVATE_WRITER", "COMMUNITY_LIVE_WRITER_SERVICE", "COMMUNITY_LIVE_AUTHOR_SERVICE", "NATIVE_LIVE_WRITER_JSON"];
   const privateService = (name?: string) => name === "community-live-writer" || name === "community-live-author";
   const declared = [...g.applicationBindings, ...g.actors.flatMap(a => a.bindings)];
   // Never let the graph supply either side of the private service.
-  assert(![...declared, ...g.secretBindings].some(b => ["NATIVE_COLLECTOR_JSON", "COLLECTOR_LAUNCH"].includes(b.name)) &&
-    !declared.some(b => b.service === "collector-launch" || b.durable?.service === "collector-launch") &&
-    !g.actors.some(a => a.service === "collector-launch"), "reserved_collector_binding");
+  const collectorService = (name?: string) => name === "collector-launch" || name === "collector-authority";
+  assert(![...declared, ...g.secretBindings].some(b =>
+    ["NATIVE_COLLECTOR_JSON", "COLLECTOR_LAUNCH", "COLLECTOR_SESSION", "COLLECTOR_AUTHORITY"].includes(b.name)) &&
+    !declared.some(b => collectorService(b.service) || collectorService(b.durable?.service)) &&
+    !g.actors.some(a => collectorService(a.service)), "reserved_collector_binding");
   const authority = ["NATIVE_DISCUSSION_JSON", "DISCUSSION_LAUNCH", "UPGRADE_HOLD", "SONG_ENGAGEMENT", "SONG_ENGAGEMENT_VERY"];
   assert(![...declared, ...g.secretBindings].some(b => authority.includes(b.name)) &&
     !declared.some(b => b.service === "discussion-launch" || b.durable?.service === "discussion-launch") &&
@@ -274,6 +276,18 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   if(nativeUpgradeFile)assert(nativeOriginalFile && nativeUpgradeFile.startsWith("/"),"native_upgrade_requires_original");
   const collector = collectorInputs(g, mode, practiceActivationDigest);
   if (collector) assert(nativeOriginalFile, "collector_loaded_invalid");
+  // Separate offline opt-in. No graph field or installed caller selects it.
+  let callback = "";
+  if (collectorSocket !== undefined) {
+    const inputs = dirname(g.readbackKeyFile);
+    assert(collector && upgradeJournalRoot && upgradeJournalRoot === g.stateRoots.configuration &&
+      basename(inputs) === "inputs" && resolve(inputs) === inputs && g.readbackKeyFile === join(inputs, "readback.key") &&
+      collectorSocket === join(inputs, "collector.sock") && Buffer.byteLength(collectorSocket) <= 107 &&
+      /^boot-[a-zA-Z0-9]{6}$/.test(basename(dirname(runtimeSocket))) &&
+      runtimeSocket === join(dirname(g.socket), basename(dirname(runtimeSocket)), "serve.sock"), "collector_socket_invalid");
+    services.push('(name="collector-authority",external=(address='+q("unix:"+collectorSocket)+',http=()))');
+    callback = binding({ name: "COLLECTOR_AUTHORITY", service: "collector-authority" }) + ",";
+  }
   services.push(worker("application","application.mjs",
     '(name="DB",wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")])),'
     +'(name="MEDIA",r2Bucket="media-entry"),(name="JOBS",queue=(name="queue")),(name="ASSETS",service="assets"),'
@@ -285,6 +299,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'
       +(nativeUpgradeFile?'(name="NATIVE_APPLICATION_UPGRADE_JSON",text=embed '+q(nativeUpgradeFile)+'),':'')
       +'(name="NATIVE_READBACK_KEY",text=embed '+q(g.readbackKeyFile)+'),':'')
+    +callback
     +(collector ? binding({ name: "NATIVE_COLLECTOR_JSON", text: q({ bootId, practiceActivationDigest }) }) + "," : "")
     +(discussion ? binding({ name: "NATIVE_DISCUSSION_JSON", text: discussionBinding(g, bootId!, discussion) }) +
       ',(name="DISCUSSION_LAUNCH",service="discussion-launch"),' : '')
@@ -301,7 +316,9 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     ns("readiness","HandlerReadbackAudit","readback-v1-"+scope),"readback-storage"));
   services.push(worker("startup","full-startup.worker.mjs",
     '(name="QUEUE",service="queue"),(name="SCHEDULER",service="scheduler"),(name="BOOT_ID",text='+q(bootId??"")+'),'
-    +(collector ? '(name="COLLECTOR_LAUNCH",service=(name="application",entrypoint="collectorLoaded")),' : "")
+    +callback
+    +(collector ? '(name="COLLECTOR_LAUNCH",service=(name="application",entrypoint="collectorLoaded")),'
+      + '(name="COLLECTOR_SESSION",service=(name="application",entrypoint="collectorSession")),' : "")
     +doBinding("BOOT_STATE","startup","BootAdmission"),ns("startup","BootAdmission","boot-admission-v1-"+scope),"readback-storage"));
   services.push(worker("gateway","full-gateway.worker.mjs",'(name="APPLICATION",service="application"),(name="STARTUP",service="startup"),(name="OBSERVER",service="readiness"),'
     +'(name="READBACK_KEY",text=embed '+q(g.readbackKeyFile)+')'));
