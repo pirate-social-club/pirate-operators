@@ -35,11 +35,13 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 const id = "0x" + "1".repeat(64), author = "0x" + "3".repeat(64);
 const postId = (n: number) => "0x" + n.toString(16).padStart(64, "0");
 const singer = (n: number) => "0x" + (0xa000 + n).toString(16).padStart(64, "0");
+const revisedSongs = new Map<number, string>();
 const song = (n: number) => ({
-  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.`, language: "en", rating: "general",
+  manifest: { schema: "pirate.community-post/3", postId: postId(n), authorId: manyAuthors ? singer(n) : author, title: `Song number ${n}.${revisedSongs.has(n) ? " Revised" : ""}`, language: "en", rating: "general",
     ...(clips.length ? { publishedAt: n * 1000 } : {}) },
-  audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: id,
+  audioUrl: `/api/public/posts/${postId(n)}/audio`, postUrl: `/#song-${postId(n)}`, transactionHash: revisedSongs.get(n) ?? id,
 });
+const noStudy = { chainId: 6343, postsContract: "0x" + "2".repeat(40), study: false } as const;
 const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", communityId: id, authorId, revision: 1,
   displayName: `Singer ${Number(BigInt(authorId)) - 0xa000}.`, bio: null, avatarRef: null, coverRef: null });
 /** All songs, newest first. The feed lists the first four, a page has three. */
@@ -90,13 +92,15 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     all = all.filter((n) => postId(n) !== withdrawn[1]);
     return Response.json({});
   }
+  if (url.pathname.startsWith("/api/public/live/"))
+    return Response.json({ error: "live_broadcast_not_found" }, { status: 404 });
   const oneSong = /^\/api\/public\/posts\/(0x[0-9a-f]{64})$/.exec(url.pathname);
   if (oneSong) {
     lookedUpSongs.push(oneSong[1]!);
     const found = all.find((n) => postId(n) === oneSong[1]);
     return found !== undefined
-      ? Response.json({ ...song(found), ...(studyDisabled ? { practice: { study: false } } : {}) })
-      : Response.json({ error: "not_found" }, { status: 404 });
+      ? Response.json({ ...song(found), ...(studyDisabled ? { practice: noStudy } : {}) })
+      : Response.json({ error: "public_song_not_found" }, { status: 404 });
   }
   if (url.pathname === "/api/public/authors") {
     const ids = url.searchParams.get("ids")!.split(",");
@@ -172,6 +176,7 @@ beforeEach(() => {
     this.scrollTop = typeof options === "object" ? options.top ?? 0 : 0;
   } as typeof HTMLElement.prototype.scrollTo;
   all = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+  revisedSongs.clear();
   first = 4;
   size = 3;
   manyAuthors = false;
@@ -353,6 +358,1104 @@ test("a new song moves the feed on and no older one falls out", async () => {
       await quiet();
     }
     expect(listed()).toEqual(all);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Only the server's answers change when another browser withdraws a song.
+const poll = () => vi.advanceTimersByTimeAsync(16_000);
+const pollClock = () => vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date", "performance"] });
+
+// Capture the original HTTP answer, even if the fixture changes before delivery.
+function holdNext(path: string, substitute?: Response) {
+  let release!: () => void, waiting = false, polls = 0;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const reply = answer(input, init);
+    if (url.pathname === "/api/feed") polls++;
+    if (url.pathname === path && !waiting) {
+      waiting = true;
+      await held;
+      if (substitute) return substitute;
+    }
+    return reply;
+  });
+  return { release, polls: () => polls };
+}
+
+// A lookup has no position. The last page cannot tell a new post above
+// yesterday's head from one withdrawn before the first scroll.
+test.each(["immediate", "delayed"])("a new link survives the last page with an older head (%s)", async timing => {
+  pollClock();
+  try {
+    studyEnabled = true;
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    all.unshift(11);
+    const link = timing === "delayed" ? holdNext(`/api/public/posts/${postId(11)}`) : undefined;
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(lookedUpSongs).toEqual([postId(11)]));
+    if (!link) await soon(() => expect(shown()).toEqual([11]));
+    location.hash = "#/community";
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    const before = songTitle(11);
+    if (!link) expect(before).toBeTruthy();
+    scroll(true);
+    await soon(() => expect(ends.size).toBe(0));
+    expect(pages).toEqual([postId(7), postId(4)]);
+    link?.release();
+    await soon(() => expect(listed()).toEqual([...all.slice(1), 11]));
+    if (before) expect(songTitle(11)).toBe(before);
+    const title = songTitle(11)!;
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(songTitle(11)).toBe(title);
+    expect(lookedUpSongs).toEqual([postId(11), postId(11), postId(7)]);
+    expect(pages).toEqual([postId(7), postId(4), postId(8)]);
+    location.hash = title.hash;
+    await soon(() => expect(shown()).toEqual([11]));
+    await soon(() => expect([...host.querySelectorAll("a")].some(a => a.textContent?.trim() === "Study")).toBe(true));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a failed recheck after a moved head leaves an older valid answer usable", async () => {
+  pollClock();
+  try {
+    const link = holdNext(`/api/public/posts/${postId(1)}`);
+    await open(`/#song-${postId(1)}`);
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    all.unshift(11);
+    const gateway = holdNext(`/api/public/posts/${postId(1)}`, new Response(null, { status: 503 }));
+    gateway.release();
+    await poll();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1), postId(1)]));
+    expect(listed()).toEqual([11, 10, 9, 8, 7]);
+    link.release();
+    await soon(() => expect(listed()).toEqual([11, 10, 9, 8, 7, 1]));
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a terminal refresh from an earlier feed cannot refuse the current visit", async () => {
+  pollClock();
+  try {
+    size = 6;
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    const head = holdNext("/api/feed");
+    await poll();
+    expect(head.polls()).toBe(1);
+    all.unshift(11);
+    const link = holdNext(`/api/public/posts/${postId(11)}`);
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(lookedUpSongs).toEqual([postId(11)]));
+    head.release();
+    await soon(() => expect(pages).toEqual([postId(7), postId(7)]));
+    await quiet();
+    expect(host.textContent).not.toContain("This post is gone");
+    link.release();
+    await soon(() => expect(shown()).toEqual([11]));
+    expect(lookedUpSongs).toEqual([postId(11)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+const songTitle = (n: number) => host.querySelector<HTMLAnchorElement>(
+  `[data-community-post="${postId(n)}"] a[href="/#song-${postId(n)}"]`,
+);
+
+// A revision keeps the same ID but moves to the front. A shared ID
+// therefore cannot tell us which neighbors the new head covered.
+test("revising 7 and posting 11 keeps 8 focused behind the new head", async () => {
+  pollClock();
+  try {
+    studyEnabled = true;
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    const title = songTitle(8)!;
+    title.focus();
+    revisedSongs.set(7, postId(70));
+    all = [11, 7, 10, 9, 8, 6, 5, 4, 3, 2, 1];
+    const check = holdNext(`/api/public/posts/${postId(8)}`);
+    await poll();
+    await soon(() => expect(listed()).toEqual([11, 7, 10, 9, 8]));
+    expect(songTitle(8)).toBe(title);
+    expect(document.activeElement).toBe(title);
+    expect(lookedUpSongs).toEqual([postId(8)]);
+    check.release();
+    await quiet();
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(8), postId(8)]);
+    expect(pages).toEqual([]);
+    expect(listed()).toEqual([11, 7, 10, 9, 8]);
+    expect(songTitle(8)).toBe(title);
+    expect(document.activeElement).toBe(title);
+    location.hash = title.hash;
+    await soon(() => expect(shown()).toEqual([8]));
+    await soon(() => expect([...host.querySelectorAll("a")].some(a => a.textContent?.trim() === "Study")).toBe(true));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["posts", "posts and revisions"])("a withdrawal reaches the loaded tail during steady %s", async changes => {
+  pollClock();
+  try {
+    studyEnabled = true;
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    await soon(() => expect(ends.size).toBe(0));
+    expect(pages).toEqual([postId(7), postId(4)]);
+    const title = songTitle(2)!;
+    title.focus();
+    all.pop();
+    for (let n = 11; n <= 20; n++) {
+      const from = pages.length, checks = lookedUpSongs.length;
+      if (changes === "posts and revisions") {
+        // Move a different retained position into each new head.
+        const [revised] = all.splice(5, 1);
+        revisedSongs.set(revised!, postId(100 + n));
+        all.unshift(revised!);
+      }
+      all.unshift(n);
+      await poll();
+      await soon(() => expect(listed()[0]).toBe(n));
+      expect(pages.length - from).toBeLessThanOrEqual(1);
+      expect(lookedUpSongs.length - checks).toBeLessThanOrEqual(1);
+      expect(listed().filter(id => id !== 1)).toEqual(all);
+      expect(songTitle(2)).toBe(title);
+      expect(document.activeElement).toBe(title);
+    }
+    expect(listed()).toEqual(all);
+    expect(lookedUpSongs.filter(id => id === postId(1))).toEqual([postId(1)]);
+    location.hash = title.hash;
+    await soon(() => expect(shown()).toEqual([2]));
+    await soon(() => expect([...host.querySelectorAll("a")].some(a => a.textContent?.trim() === "Study")).toBe(true));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Match the failed page and retry in the unchanged-cursor test below.
+// The head still says [10, 9, 8, 7]. A revision published after that
+// read produces exactly the same page as withdrawing 5 before it.
+test.each(["revision", "withdrawal"])("5 leaves its page between reads by %s", async change => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+    const title = songTitle(5)!;
+    title.focus();
+    if (change === "withdrawal") all = all.filter(n => n !== 5);
+    failing = true;
+    await poll();
+    expect(pages).toEqual([postId(7), postId(7)]);
+    expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]);
+    failing = false;
+    const head = holdNext("/api/feed");
+    await poll();
+    expect(head.polls()).toBe(1);
+    if (change === "revision") {
+      revisedSongs.set(5, postId(50));
+      all = [5, ...all.filter(n => n !== 5)];
+    }
+    const check = holdNext(`/api/public/posts/${postId(5)}`);
+    head.release();
+    await soon(() => expect(pages).toEqual(Array(3).fill(postId(7))));
+    await soon(() => expect(lookedUpSongs).toEqual([postId(5)]));
+    expect(songTitle(5)).toBe(title);
+    await soon(() => expect(document.activeElement).toBe(title));
+    check.release();
+    await quiet();
+    expect(head.polls()).toBe(1);
+    expect(lookedUpSongs).toEqual([postId(5)]);
+    expect(listed().filter(n => n !== 5)).toEqual([10, 9, 8, 7, 6, 4, 3]);
+    if (change === "revision") {
+      // A changed transaction supplies a new card, still for the same link.
+      const revised = songTitle(5)!;
+      expect(revised.href).toBe(title.href);
+      expect(revised.textContent).toContain("Revised");
+      expect(document.activeElement).toBe(revised);
+      await poll();
+      await soon(() => expect(listed()[0]).toBe(5));
+      expect(songTitle(5)).toBe(revised);
+      await soon(() => expect(document.activeElement).toBe(revised));
+      expect(lookedUpSongs.filter(id => id === postId(5))).toHaveLength(1);
+    } else {
+      expect(songTitle(5)).toBeNull();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a late head shares one check between a saved link and the open detail", async () => {
+  pollClock();
+  try {
+    await open(`/#song-${postId(1)}`);
+    await soon(() => expect(shown()).toEqual([1]));
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 1]));
+    const head = holdNext("/api/feed");
+    await poll();
+    expect(head.polls()).toBe(1);
+    location.hash = `#song-${postId(2)}`;
+    await soon(() => expect(shown()).toEqual([2]));
+    expect(lookedUpSongs).toEqual([postId(1), postId(2)]);
+    all.pop();
+    head.release();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1), postId(2), postId(1)]));
+    await quiet();
+    expect(shown()).toEqual([2]);
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 2]));
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("two omitted cards share one check per poll, even when the first check fails", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+    expect(lookedUpSongs).toEqual([]);
+    await poll();
+    expect(lookedUpSongs).toEqual([]);
+    const title = songTitle(4)!;
+    title.focus();
+    all = all.filter(n => n !== 6 && n !== 5);
+    const gateway = holdNext(`/api/public/posts/${postId(6)}`, new Response(null, { status: 503 }));
+    gateway.release();
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(6)]);
+    expect(listed().filter(n => n !== 5 && n !== 6)).toEqual(all.slice(0, 7));
+    expect(songTitle(6)).toBeTruthy();
+    expect(songTitle(5)).toBeTruthy();
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(6), postId(5)]);
+    expect(songTitle(5)).toBeNull();
+    expect(songTitle(6)).toBeTruthy();
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(6), postId(5), postId(6)]);
+    expect(listed()).toEqual(all.slice(0, 7));
+    expect(pages).toEqual(Array(5).fill(postId(7)));
+    expect(songTitle(4)).toBe(title);
+    await soon(() => expect(document.activeElement).toBe(title));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["visible", "withdrawn", "filtered"])("restoring the boundary checks its displaced neighbor (%s)", async state => {
+  pollClock();
+  try {
+    all = all.filter(n => n !== 4);
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 3]));
+    const title = songTitle(3)!;
+    title.focus();
+    all.splice(6, 0, 4);
+    if (state === "withdrawn") all = all.filter(n => n !== 3);
+    // A page can stop at 4 without displaying it.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+      const reply = await answer(input, init);
+      if (path === "/api/public/songs" && state === "filtered")
+        return Response.json({
+          schema: "pirate.community-songs/1", communityId: id, posts: [song(6), song(5)], next: postId(4),
+        });
+      if (path === `/api/public/posts/${postId(3)}`) return new Response(null, { status: 503 });
+      return reply;
+    });
+    await poll();
+    await soon(() => expect(pages).toEqual([postId(7), postId(7)]));
+    await quiet();
+    const visible = state === "filtered" ? [10, 9, 8, 7, 6, 5, 3] : [10, 9, 8, 7, 6, 5, 4, 3];
+    expect(listed()).toEqual(visible);
+    expect(songTitle(3)).toBe(title);
+    expect(document.activeElement).toBe(title);
+    expect(lookedUpSongs).toEqual([postId(3)]);
+    const gateway = holdNext(`/api/public/posts/${postId(3)}`, new Response(null, { status: 404 }));
+    gateway.release();
+    await poll();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(3), postId(3)]));
+    await quiet();
+    expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4, 3]);
+    expect(document.activeElement).toBe(title);
+    await poll();
+    await soon(() => expect(lookedUpSongs).toEqual(Array(3).fill(postId(3))));
+    await soon(() => expect(listed()).toEqual(all.slice(0, -2)));
+    expect(pages).toEqual(Array(4).fill(postId(7)));
+    if (state !== "withdrawn") {
+      expect(songTitle(3)).toBe(title);
+      expect(document.activeElement).toBe(title);
+    }
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages.at(-1)).toBe(postId(4));
+    if (state !== "withdrawn") expect(songTitle(3)).toBe(title);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a new head keeps the displaced card focused until its own refusal", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    const title = songTitle(7)!;
+    title.focus();
+    all.unshift(11);
+    const link = holdNext(`/api/public/posts/${postId(7)}`);
+    await poll();
+    await soon(() => expect(listed()).toEqual([11, 10, 9, 8, 7]));
+    expect(lookedUpSongs).toEqual([postId(7)]);
+    expect(document.activeElement).toBe(title);
+    link.release();
+    await quiet();
+    expect(songTitle(7)).toBe(title);
+    expect(document.activeElement).toBe(title);
+    all = all.filter(n => n !== 7);
+    await poll();
+    await soon(() => expect(listed()).toEqual([11, 10, 9, 8]));
+    expect(lookedUpSongs).toEqual([postId(7), postId(7)]);
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["before", "after"])("an unplaced withdrawal survives an answer released %s the last page", async timing => {
+  const link = holdNext(`/api/public/posts/${postId(5)}`);
+  await open(`/#song-${postId(5)}`);
+  await soon(() => expect(lookedUpSongs).toEqual([postId(5)]));
+  location.hash = "#/community";
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  all = all.filter(n => n !== 5);
+  if (timing === "before") {
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4, 3]));
+    link.release();
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4, 3, 5]));
+  }
+  scroll(true);
+  await soon(() => expect(listed()).toEqual(all));
+  expect(pages).toEqual([postId(7), postId(3)]);
+  // One direct check covers what the old head cannot establish.
+  await soon(() => expect(lookedUpSongs).toEqual([postId(5), postId(5)]));
+  if (timing === "after") link.release();
+  await quiet();
+  expect(listed()).toEqual(all);
+  all.splice(5, 0, 5);
+  location.hash = `#song-${postId(5)}`;
+  await soon(() => expect(shown()).toEqual([5]));
+  expect(lookedUpSongs).toEqual([postId(5), postId(5), postId(5)]);
+});
+
+test("a partial scroll leaves a pending song beyond its continuation alone", async () => {
+  const link = holdNext(`/api/public/posts/${postId(1)}`);
+  await open(`/#song-${postId(1)}`);
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  location.hash = "#/community";
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(listed()).toEqual(all.slice(0, 7)));
+  link.release();
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4, 1]));
+  scroll(true);
+  await soon(() => expect(listed()).toEqual(all));
+  expect(pages).toEqual([postId(7), postId(4)]);
+  expect(lookedUpSongs).toEqual([postId(1)]);
+});
+
+test("a complete feed without a cursor supersedes an unplaced lookup", async () => {
+  pollClock();
+  try {
+    all = [10, 9, 8];
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual(all));
+    const link = holdNext(`/api/public/posts/${postId(11)}`);
+    all.unshift(11);
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(lookedUpSongs).toEqual([postId(11)]));
+    location.hash = "#/community";
+    all = [10, 9];
+    await soon(() => expect(listed()).toEqual([10, 9, 8]));
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    link.release();
+    await quiet();
+    expect(listed()).toEqual(all);
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a Home tap after leaving a detail gets its own answer before the old refusal arrives", async () => {
+  prepareVideoHome();
+  signedIn = true;
+  clips = [1];
+  clipSongPostId = () => postId(1);
+  all.pop();
+  const detail = holdNext(`/api/public/posts/${postId(1)}`);
+  await open(`/#song-${postId(1)}`);
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  location.hash = "#/";
+  const study = () => host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${clipId(1)}"] button[data-feed-action="study"]`,
+  );
+  await soon(() => expect(study()).toBeTruthy());
+  all.push(1);
+  study()!.click();
+  await soon(() => expect(new URL(location.href).searchParams.get("study")).toBe(postId(1)));
+  expect(lookedUpSongs).toEqual([postId(1), postId(1)]);
+  detail.release();
+  await quiet();
+  expect(location.search).toBe(`?study=${postId(1)}`);
+  expect(document.body.textContent).not.toContain("This song isn’t here.");
+});
+
+test("Exit study keeps Community visible after a late song refusal", async () => {
+  studyEnabled = true;
+  all.pop();
+  const link = holdNext(`/api/public/posts/${postId(1)}`);
+  await open(`/?study=${postId(1)}#/community`);
+  const exit = () => host.querySelector<HTMLButtonElement>('[aria-label="Exit study"]');
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  await soon(() => expect(exit()).toBeTruthy());
+  exit()!.click();
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+  link.release();
+  await quiet();
+  expect(location.search).toBe("");
+  expect(host.textContent).not.toContain("This isn’t here");
+  expect(listed()).toEqual([10, 9, 8, 7]);
+});
+
+test("a failing first page keeps its rows and gives the next page a turn", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    pages = [];
+    all.pop();
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.pathname === "/api/public/songs" && url.searchParams.get("after") === postId(7)) {
+        pages.push(postId(7));
+        return Promise.resolve(Response.json({ error: "posts_not_confirmed" }, { status: 503 }));
+      }
+      return answer(input, init);
+    });
+    await poll();
+    expect(pages).toEqual([postId(7)]);
+    expect(listed()).toEqual([...all, 1]);
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages).toEqual([postId(7), postId(4)]);
+    await poll();
+    expect(pages).toEqual([postId(7), postId(4), postId(7)]);
+    expect(listed()).toEqual(all);
+    expect(lookedUpSongs).toEqual([postId(1)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a refused detail stays gone across an earlier scroll, then a fresh page can restore it", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    const page = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7)]));
+    all = all.filter(n => n !== 5);
+    location.hash = `#song-${postId(5)}`;
+    await soon(() => expect(host.textContent).toContain("This post is gone"));
+    page.release();
+    await quiet();
+    expect(host.textContent).toContain("This post is gone");
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4]));
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages).toEqual([postId(7), postId(4)]);
+    all.splice(5, 0, 5);
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(lookedUpSongs).toEqual([postId(5)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an earlier newest list cannot restore a refusal but a new visit can", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    all.unshift(11);
+    const feed = holdNext("/api/feed");
+    await poll();
+    expect(feed.polls()).toBe(1);
+    all.shift();
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(host.textContent).toContain("This post is gone"));
+    feed.release();
+    await quiet();
+    expect(host.textContent).toContain("This post is gone");
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    all.unshift(11);
+    location.hash = `#song-${postId(11)}`;
+    await soon(() => expect(shown()).toEqual([11]));
+    expect(lookedUpSongs).toEqual([postId(11), postId(7), postId(11)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a gateway 404 after a scroll cannot remove its row or suppress the next visit", async () => {
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  const page = holdNext("/api/public/songs");
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(pages).toHaveLength(1));
+  const lookup = holdNext(`/api/public/posts/${postId(5)}`, new Response(null, { status: 404 }));
+  location.hash = `#song-${postId(5)}`;
+  await soon(() => expect(lookedUpSongs).toEqual([postId(5)]));
+  page.release();
+  await soon(() => expect(shown()).toEqual([5]));
+  lookup.release();
+  await quiet();
+  expect(shown()).toEqual([5]);
+  location.hash = "#/community";
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+  location.hash = `#song-${postId(5)}`;
+  await soon(() => expect(lookedUpSongs).toEqual([postId(5), postId(5)]));
+  await soon(() => expect(shown()).toEqual([5]));
+});
+
+test.each(["success", "refusal"])("a later page wins over a delayed direct %s", async result => {
+  pollClock();
+  try {
+    if (result === "refusal") all = all.filter(n => n !== 5);
+    const link = holdNext(`/api/public/posts/${postId(5)}`);
+    await open(`/#song-${postId(5)}`);
+    await soon(() => expect(lookedUpSongs).toEqual([postId(5)]));
+    location.hash = "#/community";
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    if (result === "refusal") all.splice(5, 0, 5);
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+    if (result === "success") {
+      all = all.filter(n => n !== 5);
+      await poll();
+      await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4, 3]));
+    }
+    link.release();
+    await quiet();
+    expect(listed()).toEqual(all.slice(0, 7));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a new check updates Study on a retained link and an earlier page cannot undo it", async () => {
+  studyEnabled = studyDisabled = true;
+  await open(`/#song-${postId(5)}`);
+  const offersStudy = () => [...host.querySelectorAll("a")].some(a => a.textContent?.trim() === "Study");
+  await soon(() => expect(shown()).toEqual([5]));
+  expect(offersStudy()).toBe(false);
+  location.hash = "#/community";
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  const page = holdNext("/api/public/songs", Response.json({
+    schema: "pirate.community-songs/1", communityId: id,
+    posts: [song(6), { ...song(5), practice: noStudy }], next: postId(4),
+  }));
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(pages).toEqual([postId(7)]));
+  studyDisabled = false;
+  location.hash = `#song-${postId(5)}`;
+  await soon(() => expect(offersStudy()).toBe(true));
+  page.release();
+  await quiet();
+  expect(offersStudy()).toBe(true);
+  location.hash = "#/community";
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5]));
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  scroll(true);
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 3, 2, 1]));
+  expect(pages).toEqual([postId(7), postId(4)]);
+});
+
+test("a Home tap can use the song from a scroll when its own lookup fails", async () => {
+  prepareVideoHome();
+  signedIn = true;
+  clips = [5];
+  clipSongPostId = () => postId(5);
+  await open("/#/community");
+  await soon(() => expect(ends.size).toBeGreaterThan(0));
+  const page = holdNext("/api/public/songs");
+  scroll(true);
+  scroll(false);
+  await soon(() => expect(pages).toHaveLength(1));
+  location.hash = "#/";
+  const action = (type: string) => host.querySelector<HTMLButtonElement>(
+    `[data-media-post="${clipId(5)}"] button[data-feed-action="${type}"]`,
+  );
+  await soon(() => expect(action("karaoke")).toBeTruthy());
+  const link = holdNext(`/api/public/posts/${postId(5)}`, new Response(null, { status: 503 }));
+  action("karaoke")!.click();
+  await soon(() => expect(lookedUpSongs).toEqual([postId(5)]));
+  page.release();
+  await quiet();
+  link.release();
+  await soon(() => expect(new URL(location.href).searchParams.get("sing")).toBe(postId(5)));
+  expect(lookedUpSongs).toEqual([postId(5)]);
+});
+
+test("a Home tap keeps its pending lookup across two cursor changes", async () => {
+  pollClock();
+  try {
+    prepareVideoHome();
+    signedIn = true;
+    clips = [1];
+    clipSongPostId = () => postId(1);
+    await open("/#/");
+    const action = () => host.querySelector<HTMLButtonElement>(
+      `[data-media-post="${clipId(1)}"] button[data-feed-action="study"]`,
+    );
+    await soon(() => expect(action()).toBeTruthy());
+    const link = holdNext(`/api/public/posts/${postId(1)}`);
+    action()!.click();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+    for (const count of [1, 2]) {
+      all.unshift(10 + count);
+      await poll();
+      expect(link.polls()).toBe(count);
+      await quiet();
+      expect(location.search).toBe("");
+      expect(lookedUpSongs.filter(id => id === postId(1))).toEqual([postId(1)]);
+      expect(lookedUpSongs).toHaveLength(count + 1);
+    }
+    link.release();
+    await soon(() => expect(new URL(location.href).searchParams.get("study")).toBe(postId(1)));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["study", "karaoke"])("a delayed Home %s tap survives an unchanged feed poll", async (action) => {
+  pollClock();
+  try {
+    prepareVideoHome();
+    signedIn = true;
+    clips = [1];
+    clipSongPostId = () => postId(1);
+    await open("/#/");
+    const button = () => host.querySelector<HTMLButtonElement>(
+      `[data-media-post="${clipId(1)}"] button[data-feed-action="${action}"]`,
+    );
+    await soon(() => expect(button()).toBeTruthy());
+    const song = holdNext(`/api/public/posts/${postId(1)}`);
+    button()!.click();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+    await poll();
+    expect(song.polls()).toBe(1);
+    expect(location.search).toBe("");
+    song.release();
+    const target = action === "study" ? "study" : "sing";
+    await soon(() => expect(new URL(location.href).searchParams.get(target)).toBe(postId(1)));
+    expect(lookedUpSongs).toEqual([postId(1)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Starting at zero depth, every scroll can be slower than the next post.
+// Neither an obsolete page nor its terminal cursor can answer for today's list.
+test.each(["visible", "refused"])("slow first scrolls keep advancing during publication (5 %s)", async state => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    const firstPage = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7)]));
+    all.unshift(11);
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(firstPage.polls()).toBe(1);
+    expect(lookedUpSongs).toEqual([postId(7)]);
+    if (state === "refused") {
+      all = all.filter(n => n !== 5);
+      location.hash = `#song-${postId(5)}`;
+      await soon(() => expect(host.textContent).toContain("This post is gone"));
+      location.hash = "#/community";
+      await soon(() => expect(ends.size).toBeGreaterThan(0));
+      expect(lookedUpSongs).toEqual([postId(7), postId(5)]);
+    }
+    firstPage.release();
+    await quiet();
+    expect(listed()).toEqual([11, 10, 9, 8, 7]);
+
+    const second = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7), postId(4)]));
+    all.unshift(12);
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(second.polls()).toBe(1);
+    second.release();
+    await quiet();
+    expect(listed()).toEqual([12, 11, 10, 9, 8, 7]);
+    expect(ends.size).toBeGreaterThan(0);
+    expect(pages).toEqual([postId(7), postId(4)]);
+    expect(lookedUpSongs).toEqual((state === "visible" ? [7, 8] : [7, 5, 8]).map(postId));
+
+    // The current first page never gets below 7. Keep every continuation
+    // slow in one run, and let the moving prefix catch up in the other.
+    let oldest = 7, newest = 12;
+    async function publish(expected: number, delay: number, startsPage: boolean) {
+      const from = pages.length, before = lookedUpSongs.length;
+      all.unshift(++newest);
+      if (delay) await vi.advanceTimersByTimeAsync(delay);
+      else for (let i = 0; i < 16 && pages.length === from; i++) await vi.advanceTimersByTimeAsync(1_000);
+      oldest = Math.min(oldest, expected);
+      await soon(() => expect(listed()).toEqual(all.filter(n => n >= oldest)));
+      expect(pages.slice(from)).toEqual(startsPage ? [postId(newest - 3)] : []);
+      expect(lookedUpSongs.slice(before)).toEqual([postId(expected)]);
+    }
+    if (state === "visible") {
+      for (const [one, two] of [[7, 6], [5, 4], [9, 8], [3, 2], [1, 10]] as const) {
+        const slow = holdNext("/api/public/songs");
+        await publish(one, 0, true);
+        await publish(two, 18_000, false);
+        expect(slow.polls()).toBe(2);
+        slow.release();
+        await quiet();
+        expect(listed()).toEqual(all.filter(n => n >= oldest));
+      }
+    } else {
+      for (const expected of [7, 6, 4, 3, 2, 1]) await publish(expected, 15_000, true);
+      const from = pages.length, before = lookedUpSongs.length;
+      revisedSongs.set(5, postId(50));
+      all.unshift(5);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await soon(() => expect(listed()).toEqual(all));
+      expect(songTitle(5)?.textContent).toContain("Revised");
+      expect(pages.slice(from)).toEqual([postId(16)]);
+      expect(lookedUpSongs.slice(before)).toEqual([postId(7)]);
+      expect(lookedUpSongs.filter(id => id === postId(5))).toEqual([postId(5)]);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a complete head retires queued IDs and an outstanding scroll even after more posts", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    const page = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7)]));
+    all.unshift(11);
+    await vi.advanceTimersByTimeAsync(18_000);
+    page.release();
+    await quiet();
+    await vi.advanceTimersByTimeAsync(11_000);
+    const last = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7), postId(4)]));
+    all = [11, 10, 9, 8];
+    await vi.advanceTimersByTimeAsync(5_000);
+    await soon(() => expect(ends.size).toBe(0));
+    all.unshift(12);
+    await vi.advanceTimersByTimeAsync(13_000);
+    expect(last.polls()).toBe(2);
+    last.release();
+    await quiet();
+    expect(listed()).toEqual(all);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(lookedUpSongs).toEqual([postId(7), postId(8), postId(8)]);
+    expect(pages).toEqual([postId(7), postId(4)]);
+    all.push(3);
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages).toEqual([postId(7), postId(4), postId(9)]);
+    expect(lookedUpSongs).toEqual([postId(7), postId(8), postId(8)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an 18-second scroll and page refresh both finish across a 15-second poll", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    const page = holdNext("/api/public/songs");
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(pages).toEqual([postId(7)]));
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(page.polls()).toBe(1);
+    expect(listed()).toEqual([10, 9, 8, 7]);
+    page.release();
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+
+    all = all.filter(n => n !== 5);
+    const refresh = holdNext("/api/public/songs");
+    for (let i = 0; i < 16 && pages.length === 1; i++) await vi.advanceTimersByTimeAsync(1_000);
+    expect(pages).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(refresh.polls()).toBe(2);
+    expect(pages).toEqual([postId(7), postId(7)]);
+    refresh.release();
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4, 3]));
+    expect(lookedUpSongs).toEqual([postId(5)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a new detail visit checks withdrawal despite an older successful lookup in flight", async () => {
+  pollClock();
+  try {
+    await open(`/#song-${postId(1)}`);
+    await soon(() => expect(shown()).toEqual([1]));
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 1]));
+    const previous = holdNext(`/api/public/posts/${postId(1)}`);
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(1), postId(1)]);
+    all = all.filter(n => n !== 1);
+    location.hash = `#song-${postId(1)}`;
+    await soon(() => expect(host.textContent).toContain("This post is gone"));
+    previous.release();
+    await quiet();
+    expect(host.textContent).toContain("This post is gone");
+    expect(lookedUpSongs).toEqual([postId(1), postId(1), postId(1)]);
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an unchanged feed cursor refreshes an older page, keeps it on failure and lets scrolling continue", async () => {
+  pollClock();
+  try {
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    scroll(false);
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]));
+    const standing = host.querySelector(`[data-community-post="${postId(4)}"]`)!;
+    all = all.filter(n => n !== 5);
+    failing = true;
+    await poll();
+    expect(pages).toEqual([postId(7), postId(7)]);
+    expect(listed()).toEqual([10, 9, 8, 7, 6, 5, 4]);
+    failing = false;
+    await poll();
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 6, 4, 3]));
+    expect(standing.isConnected).toBe(true);
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages.at(-1)).toBe(postId(3));
+    expect(lookedUpSongs).toEqual([postId(5)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("Try again refreshes deeper pages and a separate saved link after missed polls", async () => {
+  pollClock();
+  try {
+    let missed = 0;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+      if (path === "/api/feed" && missed < 2) {
+        missed++;
+        return Promise.resolve(Response.json({ error: "posts_not_confirmed" }, { status: 503 }));
+      }
+      return answer(input, init);
+    });
+    size = 2;
+    await open(`/#song-${postId(1)}`);
+    await soon(() => expect(shown()).toEqual([1]));
+    location.hash = "#/community";
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    for (const count of [7, 9]) {
+      scroll(true);
+      scroll(false);
+      await soon(() => expect(listed()).toHaveLength(count));
+    }
+    all = all.filter(n => n !== 4 && n !== 1);
+    await poll();
+    await poll();
+    const retry = () => host.querySelector<HTMLButtonElement>("[data-refresh-notice] button");
+    await soon(() => expect(retry()).toBeTruthy());
+    expect(lookedUpSongs).toEqual([postId(1)]);
+    pages = [];
+    retry()!.click();
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1), postId(1)]));
+    await soon(() => expect(songTitle(1)).toBeNull());
+    expect(songTitle(4)).toBeTruthy();
+    expect(pages).toEqual([postId(7)]);
+    await poll();
+    expect(pages).toEqual([postId(7), postId(5)]);
+    expect(lookedUpSongs).toEqual([postId(1), postId(1), postId(4)]);
+    await soon(() => expect(listed()).toEqual(all));
+    await soon(() => expect(ends.size).toBe(0));
+    location.hash = `#song-${postId(1)}`;
+    await soon(() => expect(host.textContent).toContain("This post is gone"));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("polls revisit deeper pages without rereading the whole list or keeping a linked duplicate", async () => {
+  pollClock();
+  try {
+    await open(`/#song-${postId(1)}`);
+    await soon(() => expect(shown()).toEqual([1]));
+    location.hash = "#/community";
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(ends.size).toBe(0));
+    expect(listed()).toEqual(all);
+    all = all.filter(n => n !== 1);
+    pages = [];
+    lookedUpSongs = [];
+    await poll();
+    expect(pages).toHaveLength(1);
+    expect(lookedUpSongs).toEqual([]);
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(pages).toHaveLength(2);
+    expect(lookedUpSongs).toEqual([postId(1)]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the last older page goes away when the feed has no cursor", async () => {
+  pollClock();
+  try {
+    all = [5, 4, 3, 2, 1];
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
+    all = all.slice(0, first);
+    await poll();
+    await soon(() => expect(listed()).toEqual(all));
+    expect(ends.size).toBe(0);
+    expect(lookedUpSongs).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("reopening a saved link checks the song again and only a song refusal removes its card", async () => {
+  await open(`/#song-${postId(1)}`);
+  await soon(() => expect(shown()).toEqual([1]));
+  location.hash = "#/community";
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 1]));
+  let gateway = true;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (gateway && path === `/api/public/posts/${postId(1)}`) {
+      gateway = false;
+      return Promise.resolve(new Response(null, { status: 404 }));
+    }
+    return answer(input, init);
+  });
+  location.hash = `#song-${postId(1)}`;
+  await soon(() => expect(gateway).toBe(false));
+  await soon(() => expect(shown()).toEqual([1]));
+  location.hash = "#/community";
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7, 1]));
+  all = all.filter(n => n !== 1);
+  location.hash = `#song-${postId(1)}`;
+  await soon(() => expect(host.textContent).toContain("This post is gone"));
+  location.hash = "#/community";
+  await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+});
+
+test("late page and saved link replies cannot put withdrawn songs back after a refresh", async () => {
+  pollClock();
+  try {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+      const result = await answer(input, init);
+      if (path === "/api/public/songs" || path === `/api/public/posts/${postId(1)}`) await held;
+      return result;
+    });
+    await open("/#/community");
+    await soon(() => expect(ends.size).toBeGreaterThan(0));
+    scroll(true);
+    await soon(() => expect(pages).toHaveLength(1));
+    location.hash = `#song-${postId(1)}`;
+    await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+    location.hash = "#/community";
+    await soon(() => expect(listed()).toEqual([10, 9, 8, 7]));
+    all = [11, 10, 9, 8, 7, 3, 2];
+    await poll();
+    expect(lookedUpSongs).toEqual([postId(1), postId(1)]);
+    await soon(() => expect(listed()).toEqual([11, 10, 9, 8, 7]));
+    release();
+    await quiet();
+    expect(listed()).toEqual([11, 10, 9, 8, 7]);
+    scroll(true);
+    await soon(() => expect(listed()).toEqual(all));
   } finally {
     vi.useRealTimers();
   }
@@ -865,6 +1968,50 @@ test.each(["study", "karaoke", "study-disabled"])("an unavailable older song exp
   });
   expect(lookedUpSongs).toEqual([postId(1)]);
   expect(location.search).toBe("");
+});
+
+test("a complete song list removes and restores both actions on the same Home clip", async () => {
+  pollClock();
+  try {
+    prepareVideoHome();
+    clips = [1];
+    all = [5, 4, 3, 2, 1];
+    clipSongPostId = () => postId(1);
+    studyDisabled = true;
+    await open("/#/");
+    const clip = () => host.querySelector(`[data-media-post="${clipId(1)}"]`);
+    const action = (type: string) => clip()?.querySelector<HTMLButtonElement>(`button[data-feed-action="${type}"]`);
+    await soon(() => expect(action("study")).toBeTruthy());
+    const mounted = clip();
+    action("study")!.click();
+    await soon(() => {
+      expect(document.body.textContent).toContain("Not available here.");
+      expect(action("study")).toBeNull();
+      expect(action("karaoke")).toBeTruthy();
+    });
+    expect(lookedUpSongs).toEqual([postId(1)]);
+
+    all.pop();
+    await poll();
+    await soon(() => expect(action("karaoke")).toBeNull());
+    expect(action("study")).toBeNull();
+    expect(clip()).toBe(mounted);
+    expect(lookedUpSongs).toEqual([postId(1)]);
+
+    studyDisabled = false;
+    all = [5, 4, 3, 1];
+    await poll();
+    await soon(() => {
+      expect(action("study")).toBeTruthy();
+      expect(action("karaoke")).toBeTruthy();
+    });
+    expect(clip()).toBe(mounted);
+    expect(location.search).toBe("");
+    expect(lookedUpSongs).toEqual([postId(1)]);
+    expect(pages).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a stalled Home prefetch is aborted and can be retried without replacing the shared video", async () => {

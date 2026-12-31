@@ -741,20 +741,24 @@ function CommunityPage(props: {
         }
       : undefined;
   async function changeSong(postId: string, change: "title" | "withdraw", body: object) {
+    const gen = bootGeneration;
     await post(`/api/operator/songs/${postId}/${change}`, body, session()?.csrf).catch((failure) => {
       // `post` words every 403 as a failed load.
       throw failure instanceof CommunityRequestError && failure.status === 403
         ? new Error("You can’t change this song. Reload and try again.")
         : failure;
     });
-    const gen = bootGeneration,
-      read = ++feedReads;
+    if (gen !== bootGeneration) return;
     try {
-      // The feed does not list this one, so it is read again by itself.
-      if (olderSongs.drop(postId)) await readLinkedSong(postId);
-      const next = await readFeed();
-      if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
-        showFeed(read, next);
+      cancelLinkRead(postId);
+      if (change === "withdraw") refuseSong(olderSongs.stamp(), postId);
+      else if (olderSongs.retained(postId)) await sharedLinkRead(postId).read;
+      if (gen !== bootGeneration) return;
+      await olderSongs.observe(async read => {
+        const next = await readFeed();
+        if (gen === bootGeneration && next.communityId === boot()?.communityId && isValidFeedPosts(next.posts))
+          showFeed(read, next);
+      });
     } catch {
       toast.info("Saved. Reload to see it.");
     }
@@ -946,6 +950,8 @@ function CommunityPage(props: {
     setSinging(song);
   }
   function closeStudy() {
+    // replaceState below does not dispatch a navigation event.
+    beginSongVisit();
     setDancing({ kind: "none" });
     actionOwner.clear();
     setOpening(false);
@@ -977,15 +983,42 @@ function CommunityPage(props: {
       throw new Error("older_songs_invalid");
     return page;
   });
+  // Moving a card can blur its title. A real revision can also replace
+  // the title node. Restore only the same song in the same visit.
+  function setSongFeed(shown: CommunityFeed) {
+    const title = document.activeElement;
+    const id = title instanceof HTMLAnchorElement
+      ? title.closest("[data-community-post]")?.getAttribute("data-community-post") : null;
+    const visit = songVisit;
+    setFeed(shown);
+    if (id && mayBeOlderSong(id) && title?.getAttribute("href") === `/#song-${id}`) {
+      requestAnimationFrame(() => {
+        if (visit !== songVisit || document.activeElement !== document.body) return;
+        document.querySelector<HTMLAnchorElement>(
+          `[data-community-post="${id}"] a[href="/#song-${id}"]`,
+        )?.focus({ preventScroll: true });
+      });
+    }
+  }
   /** Shows what was read. Says whether there is still more. */
   function showOlderSongs() {
     const before = feed();
-    if (before) setFeed(renewFeed(before, withOlderSongs(before)));
+    if (before) setSongFeed(renewFeed(before, withOlderSongs(before)));
     return olderSongs.next() !== null;
   }
   /** A failure is tried again by the end of the list that asks. */
   const loadOlderSongs = () =>
-    olderSongs.load().then((read) => read && showOlderSongs(), () => false);
+    olderSongs.load().then(read => {
+      if (!read) return false;
+      const more = showOlderSongs();
+      // Check one unresolved link at the end of a scroll. A success may
+      // already have arrived between pages under an older head.
+      if (!more) {
+        const id = pendingLink() ?? olderSongs.linkToCheck();
+        if (id) checkLink(id);
+      }
+      return more;
+    }, () => false);
   /** How far back the songs on show go. One without a time is an old one. */
   const songsShown = () => {
     const shown = feed(), last = shown?.posts.at(-1);
@@ -994,55 +1027,131 @@ function CommunityPage(props: {
       older: shown!.older !== undefined,
     };
   };
+  // Route feedback only. New visits may always ask again. The ordering of
+  // replies, including refusals for IDs that never had a card, lives in rows.
   const [notSongs, setNotSongs] = createSignal(new Set<string>());
-  const mayBeOlderSong = (postId: string) =>
-    /^0x[0-9a-f]{64}$/.test(postId) && !notSongs().has(postId);
-  const linkReads = new Map<string, Promise<CommunityFeed | undefined>>();
-  /** The feed with the song in it, or nothing if there is no such song. */
-  function readLinkedSong(postId: string) {
-    let read = linkReads.get(postId);
-    if (!read) {
-      read = requestLinkedSong(postId).finally(() => linkReads.delete(postId));
-      linkReads.set(postId, read);
-    }
-    return read;
+  let homeSongs = new Set<string>();
+  const mayBeOlderSong = (postId: string) => /^0x[0-9a-f]{64}$/.test(postId);
+  let songVisit = 0;
+  function beginSongVisit() {
+    songVisit++;
+    linkReading = undefined;
+    setLinkFailed(false);
+    setNotSongs(new Set());
   }
-  async function requestLinkedSong(postId: string): Promise<CommunityFeed | undefined> {
+  const linkReads = new Map<string, {
+    at: number; visit: number; controller: AbortController; read: Promise<void>;
+  }>();
+  // A new check can finish before an earlier visit. Keep both cancellable
+  // on community change, even after the new check leaves the sharing map.
+  const songControllers = new Set<AbortController>();
+  let checkedFeed = 0, checkedPending = false;
+  function pendingLink(before = Infinity) {
+    for (const [id, request] of linkReads)
+      if (request.visit !== songVisit && request.at < before && olderSongs.unresolved(id, request.at)) return id;
+  }
+  function cancelLinkRead(postId: string) {
+    linkReads.get(postId)?.controller.abort();
+    linkReads.delete(postId);
+  }
+  function clearSongs() {
+    for (const controller of songControllers) controller.abort();
+    songControllers.clear();
+    linkReads.clear();
+    checkedPending = false;
+    checkedFeed = 0;
+    olderSongs.clear();
+    homeSongs.clear();
+    beginSongVisit();
+    setSongLookup(undefined);
+  }
+  function sharedLinkRead(postId: string) {
+    const pending = linkReads.get(postId);
+    // Share within one visit, including successive choices on the same clip.
+    // A previous visit may still contribute data, but cannot answer a new tap.
+    if (pending?.visit === songVisit) return pending;
+    const controller = new AbortController(), at = olderSongs.stamp(), visit = songVisit;
+    songControllers.add(controller);
+    const read = olderSongs.observe(() => requestLinkedSong(postId, at, controller.signal, visit), at, postId)
+      .finally(() => {
+        songControllers.delete(controller);
+        if (linkReads.get(postId)?.at === at) linkReads.delete(postId);
+      });
+    const request = { at, visit, controller, read };
+    linkReads.set(postId, request);
+    return request;
+  }
+  /** A lookup is only one way a song can arrive. Resolve the current choice
+   * against what is on show, even when that particular request failed. */
+  async function readLinkedSong(postId: string, wanted: () => boolean) {
     const communityId = boot()?.communityId;
-    if (!mayBeOlderSong(postId)) return;
+    for (;;) {
+      const { controller, read } = sharedLinkRead(postId);
+      try {
+        await read;
+      } catch (failure) {
+        if (!controller.signal.aborted && !olderSongs.has(postId)) throw failure;
+      }
+      if (!wanted() || communityId !== boot()?.communityId) return;
+      if (olderSongs.has(postId)) {
+        showOlderSongs();
+        return feed();
+      }
+      if (!controller.signal.aborted) return;
+      // Only a still-active choice can retry an explicitly cancelled read.
+    }
+  }
+  function noteMissing(postId: string) {
+    setNotSongs(ids => new Set([...ids].filter(id => homeSongs.has(id))).add(postId));
+  }
+  function refuseSong(at: number, postId: string, visit = songVisit) {
+    if (!olderSongs.record(at, postId)) return;
+    if (visit === songVisit && (fragment() === `#song-${postId}` || view() === "home"))
+      noteMissing(postId);
+    showOlderSongs();
+  }
+  async function requestLinkedSong(postId: string, at: number, signal: AbortSignal, visit: number) {
     let song: unknown;
     try {
-      song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
+      song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000, signal });
     } catch (failure) {
-      if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
-      // A generic file or gateway 404 is not a song lookup result.
-      if (publicService && failure.code !== "public_song_not_found") throw failure;
-      if (boot()?.communityId === communityId) setNotSongs((ids) => new Set(ids).add(postId));
-      return;
+      if (signal.aborted) return;
+      if (failure instanceof CommunityRequestError && failure.status === 404 && failure.code === "public_song_not_found")
+        return refuseSong(at, postId, visit);
+      throw failure;
     }
+    if (signal.aborted) return;
     const found = [song];
     if (!isValidFeedPosts(found) || found[0]!.manifest.postId !== postId)
       throw new Error("linked_song_invalid");
-    const before = feed();
-    if (!before || before.communityId !== communityId) return;
-    olderSongs.link(found[0]!);
-    const shown = withOlderSongs(before);
-    setFeed(shown);
-    return shown;
+    if (olderSongs.record(at, postId, found[0]!)) showOlderSongs();
   }
-  /** For the song page. After a failure a later look stays quiet until it is
-   * asked for with `again` or finds the song. */
+  function checkLink(id: string) {
+    // Keep the last good song on a transport or validation failure.
+    void sharedLinkRead(id).read.catch(() => undefined);
+  }
+  // Preserve the same-origin unknown-route screen without caching a refusal.
+  const unknownRoute = (failure: unknown) => !publicService &&
+    failure instanceof CommunityRequestError && failure.status === 404 && failure.code === "not_found";
   function lookUpSong(postId: string, again = false) {
+    if (!again && notSongs().has(postId)) {
+      setSongLookup(undefined);
+      return;
+    }
+    if (!again && songLookup()?.postId === postId) return;
     if (again) window.pirateAddressRetry?.();
-    setSongLookup((last) =>
-      !again && last?.postId === postId && last.state === "failed"
-        ? last
-        : { postId, state: "reading" });
-    const settle = (state?: "failed") =>
-      setSongLookup((last) =>
-        last?.postId === postId ? state && { postId, state } : last);
-    readLinkedSong(postId).then(() => settle(), failure => {
-      settle("failed");
+    const visit = { postId, state: "reading" as const };
+    setSongLookup(visit);
+    const current = () => songLookup() === visit && unlistedPostId() === postId;
+    void readLinkedSong(postId, current).then(shown => {
+      if (!current()) return;
+      // A newer complete range may have ruled out a late direct success.
+      if (!shown && !notSongs().has(postId)) noteMissing(postId);
+      setSongLookup(undefined);
+    }, failure => {
+      if (!current()) return;
+      if (unknownRoute(failure)) return setSongLookup(undefined);
+      setSongLookup({ postId, state: "failed" });
       openingFailure(failure, () => unlistedPostId() === postId && songLookup()?.state === "failed");
     });
   }
@@ -1067,28 +1176,34 @@ function CommunityPage(props: {
   };
   function withOlderSongs({ older: _, ...shown }: CommunityFeed): CommunityFeed {
     const next = olderSongs.next();
+    setNotSongs(ids => [...ids].some(olderSongs.has)
+      ? new Set([...ids].filter(id => !olderSongs.has(id))) : ids);
     return { ...shown, posts: olderSongs.songs(), ...(next ? { older: next } : {}) };
   }
-  let linkReading: string | undefined;
+  let linkReading: { postId: string } | undefined;
   /** Holds the opening state of Study or Karaoke while the song is looked up. */
   function openLinkedSong(postId: string) {
     setOpening(true);
-    if (linkReading === postId) return;
-    linkReading = postId;
+    if (linkReading?.postId === postId) return;
+    const visit = linkReading = { postId };
     setLinkFailed(false);
-    const current = () => {
-      if (linkReading !== postId) return false;
-      linkReading = undefined;
-      return true;
-    };
-    readLinkedSong(postId).then(
+    const current = () => linkReading === visit;
+    void readLinkedSong(postId, current).then(
       (shown) => {
         if (!current()) return;
+        linkReading = undefined;
         setOpening(false);
-        syncActivity(shown);
+        if (shown) syncActivity(shown);
+        else setRouteNotice("This isn’t here");
       },
       failure => {
         if (!current()) return;
+        linkReading = undefined;
+        if (unknownRoute(failure)) {
+          setOpening(false);
+          setRouteNotice("This isn’t here");
+          return;
+        }
         setLinkFailed(true);
         recoverOpening(failure, () => opening() && linkFailed());
       },
@@ -1182,9 +1297,16 @@ function CommunityPage(props: {
       setComposerInitialVideo(undefined);
       composerRuntime.viewClosed();
     }
+    const detail = location.hash.startsWith("#song-") ? location.hash.slice(6) : "";
+    // A different practice URL can replace one that was still opening.
+    if (linkReading) setOpening(false);
+    beginSongVisit();
     setView(nextView);
     setFragment(location.hash);
-    if (location.hash.startsWith("#song-")) refreshRewardOffers();
+    if (detail) {
+      refreshRewardOffers();
+      if (olderSongs.retained(detail)) checkLink(detail);
+    }
     actionOwner.clear();
     setStudying(null);
     setSinging(null);
@@ -1227,15 +1349,15 @@ function CommunityPage(props: {
     if (!song && feed() && mayBeOlderSong(requested.postId)) {
       const tap = learningLookup;
       const from = location.href;
-      void readLinkedSong(requested.postId).then(
+      const wanted = () => tap === learningLookup && from === location.href;
+      void readLinkedSong(requested.postId, wanted).then(
         (shown) => {
-          if (tap !== learningLookup || from !== location.href) return;
+          if (!wanted()) return;
           if (shown) resumeLearning(href);
           else toast.error("This song isn’t here.");
         },
         () => {
-          if (tap === learningLookup && from === location.href)
-            toast.error("Couldn’t open that song. Try again.");
+          if (wanted()) toast.error("Couldn’t open that song. Try again.");
         },
       );
       return;
@@ -1550,7 +1672,7 @@ function CommunityPage(props: {
       }
       setBoot(null);
       setFeed(null);
-      olderSongs.clear();
+      clearSongs();
       setName("");
       setCommunityAvatar(undefined);
       setCommunityCover(undefined);
@@ -1563,8 +1685,7 @@ function CommunityPage(props: {
   // Reads of the feed overlap. One that began before the one on show is the
   // older, and would bring back what that replaced. Songs and broadcasts are
   // also read apart, so each keeps its own place in the one count of reads.
-  let feedReads = 0,
-    feedShown = 0,
+  let feedShown = 0,
     liveShown = 0,
     liveReadOpen = false,
     liveDueAt = 0,
@@ -1590,6 +1711,18 @@ function CommunityPage(props: {
       feedDueAt = performance.now() + FEED_FRESH_MS;
     }
   }
+  // The head and its page share one direct read. A slow page may finish
+  // after another head. Do not spend the newer poll's slot twice either.
+  function checkRetained(pending?: string) {
+    if (checkedFeed === feedShown) return false;
+    const detail = fragment().startsWith("#song-") ? fragment().slice(6) : "";
+    const id = pending && !checkedPending ? pending : olderSongs.linkToCheck(detail) ?? pending;
+    if (!id) return false;
+    checkedPending = id === pending;
+    checkedFeed = feedShown;
+    checkLink(id);
+    return true;
+  }
   function showFeed(read: number, next: CommunityFeed): CommunityFeed {
     const found = feed();
     const before = found?.communityId === next.communityId ? found : null;
@@ -1605,21 +1738,34 @@ function CommunityPage(props: {
     if (live) liveShown = read;
     const { livePosts, ...rest } = next;
     const broadcasts = live ? livePosts : before?.livePosts;
-    if (songs) olderSongs.list(next);
+    const moved = songs && olderSongs.list(read, next);
+    if (songs && !next.older && before) {
+      // Clips stay mounted across song polls. Keep their accepted removals
+      // distinct from songs that have never been looked up on this visit.
+      const missing = before.posts.map(song => song.manifest.postId).filter(id =>
+        !olderSongs.has(id) && (fragment() === `#song-${id}` || (view() === "home" && homeSongs.has(id))));
+      if (missing.length) setNotSongs(ids => new Set([...ids, ...missing]));
+    }
     const shown = renewFeed(found, withOlderSongs({
       ...rest,
       ...(broadcasts ? { livePosts: broadcasts } : {}),
     }));
-    setFeed(shown);
+    setSongFeed(shown);
     setFeedMisses(0);
-    if (olderSongs.parted())
-      // Until it is read, the next feed tries again.
-      void olderSongs.join().then((read) => read && showOlderSongs(), () => false);
+    if (songs && before) {
+      const page = olderSongs.refresh();
+      const checked = checkRetained(moved ? pendingLink(read) : undefined);
+      void page.then(updated => {
+        if (!updated) return;
+        showOlderSongs();
+        if (!checked) checkRetained();
+      });
+    }
     return shown;
   }
   /** Broadcasts alone: a small read that waits for no chain. */
   async function readLive() {
-    const read = ++feedReads;
+    const read = olderSongs.stamp();
     liveReadOpen = true;
     // A failed read waits as long as the songs do, which bring them as well.
     let wait = FEED_FRESH_MS;
@@ -1848,8 +1994,7 @@ function CommunityPage(props: {
     }
     return { config, community, communityName: community.name, posts };
   }
-  async function loadPublicCommunity(gen: number) {
-    const read = ++feedReads;
+  async function loadPublicCommunity(gen: number, read: number) {
     // The answers already on their way serve the first load only.
     const early = gen === 1 ? earlyPublic : undefined;
     earlyPublic = undefined;
@@ -1862,8 +2007,7 @@ function CommunityPage(props: {
       stagedCapabilities.gen === gen &&
       stagedCapabilities.ready;
     if (switched) {
-      olderSongs.clear();
-      setNotSongs(new Set<string>());
+      clearSongs();
       clearScopedState({
         clearPublic: false,
         clearCapabilities: !stagedReady,
@@ -1935,7 +2079,7 @@ function CommunityPage(props: {
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
     try {
-      await loadPublicCommunity(gen);
+      await olderSongs.observe(read => loadPublicCommunity(gen, read));
       if (gen === bootGeneration) {
         if (memberGeneration && namedReady()) sessionTask = refreshSession({ timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS });
         setNotOpen(false);
@@ -2586,11 +2730,12 @@ function CommunityPage(props: {
       (!feedLeft && (bootPending() || performance.now() < feedDueAt))
     ) return;
     feedLeft = false;
-    const read = ++feedReads;
-    void readFeed().then((posts) => {
+    void olderSongs.observe(async read => {
+      const posts = await readFeed();
       if (
         posts.schema === "pirate.community-feed/1" &&
-        posts.communityId === boot()?.communityId
+        posts.communityId === boot()?.communityId &&
+        isValidFeedPosts(posts.posts)
       )
         showFeed(read, posts);
     }).catch(() => setFeedMisses((count) => count + 1));
@@ -2947,16 +3092,17 @@ function CommunityPage(props: {
               const owner = scope.runtime();
               if (!owner) return;
               // Never joins a poll: one that is open may predate the post.
-              const read = ++feedReads;
-              const posts = await readFeed();
-              if (!owner.active()) return;
-              if (
-                posts.schema !== "pirate.community-feed/1" ||
-                posts.communityId !== owner.owner.communityId ||
-                !isValidFeedPosts(posts.posts)
-              )
-                throw new Error("The published feed changed community.");
-              showFeed(read, posts);
+              await olderSongs.observe(async read => {
+                const posts = await readFeed();
+                if (!owner.active()) return;
+                if (
+                  posts.schema !== "pirate.community-feed/1" ||
+                  posts.communityId !== owner.owner.communityId ||
+                  !isValidFeedPosts(posts.posts)
+                )
+                  throw new Error("The published feed changed community.");
+                showFeed(read, posts);
+              });
             },
             videos: {
               listed: (id) => publicVideos()?.some((video) => video.id === id) === true,
@@ -3562,7 +3708,10 @@ function CommunityPage(props: {
             livePosts={feed()?.livePosts}
             authorOf={(authorId) => authorJoinResolver({ communityId }, authors?.())(authorId)}
             linked={linkedVideo(fragment())}
-            onItems={(items) => setHomeAuthors(feedAuthorIds(undefined, items).join())}
+            onItems={(items) => {
+              setHomeAuthors(feedAuthorIds(undefined, items).join());
+              homeSongs = new Set(items.map(item => item.songPostId?.toLowerCase() ?? ""));
+            }}
             communityName={name()}
             activities={feedActivities}
             navigate={navigateInApp}
