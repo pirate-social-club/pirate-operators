@@ -12,6 +12,7 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TestContext } from "node:test";
 import { keccak256, stringToHex } from "viem";
+import { recordedLifetime } from "../../deploy/linux/container-lifetime.ts";
 import { canonicalDigest, verifyRecord } from "../../deploy/linux/installed-records.ts";
 import { collectorInstallationBytes, readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
@@ -140,6 +141,10 @@ export async function collectorHost(t: TestContext) {
     const wait = (job: Promise<void>) => { jobs.add(job); void job.finally(() => jobs.delete(job)); };
     // Each entry passes the service's listener, as each step of a real poll does.
     const state = { env, bootId, directory, sessions: 0, entries: 0, open: false, pauseMs: 20,
+      /** The next poll is answered with this, and a poll can be held. */
+      refusal: undefined as string | undefined, held: undefined as Promise<void> | undefined,
+      /** The connections break and the application goes on. */
+      cut: () => socket.closeAllConnections(),
       /** As if its process had ended: no answer to what it had begun. */
       crash: () => { socket.closeAllConnections(); socket.close(); } };
     const application = async (request: Request) => {
@@ -154,6 +159,8 @@ export async function collectorHost(t: TestContext) {
             while (!session.signal.aborted) {
               await session.enter(async () => {
                 state.entries++;
+                if (state.refusal) throw Error(state.refusal);
+                await state.held;
                 const reply = await collectorPost(slots.practice.body, web2Publisher, managedSite, "/collect", { signal: session.signal });
                 assert.equal(reply.status, 204);
               });
@@ -174,7 +181,8 @@ export async function collectorHost(t: TestContext) {
       void startup(incoming, bootId, ready, application, undefined, wait, authorityCall).then(async reply => {
         res.writeHead(reply.status, Object.fromEntries(reply.headers));
         res.flushHeaders();
-        res.end(await reply.text());
+        for await (const part of reply.body ?? []) res.write(part);
+        res.end();
       }).catch(() => res.destroy());
     });
     socket.listen(join(directory, "serve.sock"));
@@ -186,7 +194,7 @@ export async function collectorHost(t: TestContext) {
 
   const held = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
   cleanup.unshift(held.closeControl);
-  const evidence = { reads: 0, verified: 0, inspections: 0, alive: true, containers: [container], managed, pins: new Set<string>([pin.sha256,
+  const evidence = { reads: 0, verified: 0, inspections: 0, alive: true, stopped: false, unreadable: false, containers: [container], managed, pins: new Set<string>([pin.sha256,
     managed.registration.body.configurationSha256]), refusal: undefined as Error | undefined,
     pending: 0, silence: undefined as Promise<void> | undefined };
   const ownFiles = { planDirectory: at("plans"), wizardDirectory: at("plans/wizard"),
@@ -208,6 +216,11 @@ export async function collectorHost(t: TestContext) {
       evidence.inspections++;
       return { running: structuredClone(evidence.containers), alive: () => evidence.alive };
     },
+    async ended(application) {
+      if (evidence.unreadable) throw Error("inspection_failed");
+      const row = evidence.containers.find(({ id }) => id === application.id);
+      return Boolean(row) && (evidence.stopped || recordedLifetime([application], [row!]) === "earlier");
+    },
   };
   // Every chain call waits here while the chain is told not to answer.
   const chain = { pending: 0, silence: undefined as Promise<void> | undefined };
@@ -225,7 +238,7 @@ export async function collectorHost(t: TestContext) {
     chain: { ...authority, client, initialSetup: true } } as unknown as Web2RuntimeBindingInputs;
   const reasons: string[] = [];
   /** The service's own wiring, as the launch calls it. */
-  function collect(connected: boolean, times: { retryMs?: number; watchMs?: number; chainMs?: number; viewMs?: number } = {}) {
+  function collect(connected: boolean, times: { firstRetryMs?: number; retryMs?: number; reasonMs?: number; watchMs?: number; chainMs?: number; viewMs?: number } = {}) {
     const collection = installedCollection({ binding, collector: {
       managed: { bytes: () => Buffer.from(JSON.stringify(evidence.managed)), read: async () => structuredClone(evidence.managed) },
       confirmedPins: expected => expected.map(e => e.sha256).filter(sha256 => evidence.pins.has(sha256)),

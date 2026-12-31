@@ -12,6 +12,7 @@ import type { OperationLease } from "./backend-state.ts";
 import { recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import { canonicalDigest, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { listenCollectorAuthority } from "./web2-collector-authority.ts";
+import type { CollectorCustody } from "./web2-collector-custody.ts";
 import { web2CollectorLifetime } from "./web2-collector-lifetime.ts";
 import { compareSettledCollectorReceipts } from "./web2-collector-receipts.ts";
 import type { Web2InstallationHostInputs } from "./web2-local-installation.ts";
@@ -192,8 +193,10 @@ function snapshot(source: Source): Source {
 
 // Keep the original guarded lease. Reads do not restart a group. Changes
 // close admission synchronously, before even a pending inspection can finish.
+// With custody an unproven end can still be proven later. Until then neither a
+// new exchange nor a change begins. Without it that end stays unproven for good.
 export function foregroundCollector(lease: OperationLease, cancellation?: AbortSignal,
-  input?: CollectorSource | CollectorSourceProvider) {
+  input?: CollectorSource | CollectorSourceProvider, custody?: CollectorCustody) {
   const closed = new AbortController();
   const shutdown = cancellation ? AbortSignal.any([cancellation, closed.signal]) : closed.signal;
   let active: Promise<Result> | undefined, revoke: AbortController | undefined;
@@ -247,9 +250,11 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       throw error;
     }
     try {
+      let result: Result;
       try {
         if (lost.aborted) return "cancelled";
         check();
+        await custody?.open(source);
         const callback = listener?.publish(bootId, opening, verify);
         if (!callback) {
           assert(source.bind, "collector_pair_required");
@@ -259,7 +264,7 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
           ...(callback && { exchangeId: callback.id }),
           signal: callback ? AbortSignal.any([lost, callback.signal]) : lost,
           async admit() { check(); return { applied: true, bootId, generation, lost, expiresAt, pins }; } });
-        return await lifetime.run();
+        result = await lifetime.run();
       } finally {
         stage = undefined;
         // close retires this exchange and waits for outstanding reads.
@@ -267,6 +272,8 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
         if (listener) await listener.close();
         else source.bind?.(undefined);
       }
+      await custody?.closed();
+      return result;
     } catch (error) {
       uncertain = true;
       throw error;
@@ -289,6 +296,8 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       let source: Source | undefined;
       try {
         source = await provider?.(stop);
+        // After the lookup, which also starts the retry that asks again.
+        if (source) await custody?.settle(stop);
       } catch (error) {
         if (stop.aborted) return "cancelled";
         throw error;
@@ -297,7 +306,7 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       return source ? collect(snapshot(source), stop) : "disabled";
     }).finally(() => {
       attempt.abort();
-      if (!uncertain) active = undefined;
+      if (!uncertain || custody) active = undefined;
     });
   }
   // A change or close may already be waiting when listen rejects. Report
@@ -315,14 +324,22 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
       // A successful sibling cannot clear a failure in the same group.
       if (!changes) failed = false;
       changes++;
+      let begun = !custody;
       try {
         revoke?.abort();
-        if (active) await drain();
+        if (custody) {
+          // Only an open exchange stands in the way, however the attempt failed.
+          await active?.catch(() => {});
+          await custody.settle(AbortSignal.any([shutdown, AbortSignal.timeout(30_000)]));
+          await lease.assertHeld();
+          begun = true;
+        } else if (active) await drain();
         // Listener creation itself can fail because the lease was lost.
         if (listenerFailed) await lease.assertHeld();
         return await action();
       } catch (error) {
-        failed = true;
+        // A change that never began has left nothing half done.
+        if (begun) failed = true;
         throw error;
       } finally {
         changes--;
@@ -331,7 +348,9 @@ export function foregroundCollector(lease: OperationLease, cancellation?: AbortS
     },
     async close() {
       closed.abort();
-      await drain();
+      if (!custody) return drain();
+      await active?.catch(() => {});
+      if (custody.unproven()) throw Error("web2_collector_drain_unconfirmed");
     },
   };
 }

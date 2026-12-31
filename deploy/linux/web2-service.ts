@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import { CommunityError, insist } from "../../packages/community/common.ts";
 import { appFailureReason } from "./web2-app-watch.ts";
+import type { ContainerInstance } from "./container-lifetime.ts";
 import { listenCollectorAuthority } from "./web2-collector-authority.ts";
+import { collectorCustody, type CollectorCustody } from "./web2-collector-custody.ts";
 import { CollectorClosed } from "./web2-collector-installation.ts";
 import { collectorRevocation, type CollectorChange } from "./web2-collector-revocation.ts";
 import { installedCollectorSource, type CollectorEvidencePorts } from "./web2-collector-source.ts";
@@ -528,6 +530,7 @@ export async function createWeb2BootstrapInstallation(
       bytes: () => attached().bytes(),
       read: async () => attached().read(),
       inspect: async (stop: AbortSignal) => attached().inspect(stop),
+      ended: async (application: ContainerInstance, stop: AbortSignal) => attached().ended(application, stop),
     },
     resumeOriginal: (resumeVerificationScope?: InstalledArtifactVerificationScope) => {
       const waitSignal =
@@ -827,7 +830,7 @@ export function serviceCollector(lease: OperationLease, signal?: AbortSignal,
     source: Omit<CollectorSource, "bind">;
     target: Parameters<typeof listenCollectorAuthority>[1];
     readbackKeyFile: string;
-  } | undefined>) {
+  } | undefined>, custody?: CollectorCustody) {
   return foregroundCollector(lease, signal, lookup && (async stop => {
     const current = await lookup(stop);
     if (!current || stop.aborted) return;
@@ -835,7 +838,7 @@ export function serviceCollector(lease: OperationLease, signal?: AbortSignal,
     assert(!("bind" in source), "collector_private_source_required");
     return { ...source, read: source.read.bind(source), observe: source.observe.bind(source),
       listen: () => listenCollectorAuthority(lease, target, readbackKeyFile) };
-  }));
+  }), custody);
 }
 
 /** The service's collector, its revocation and, only when connected, its
@@ -855,9 +858,11 @@ export function installedCollection(
   const source = connected && evidence ? installedCollectorSource({
     policy: binding.policy.body, bootstrap: binding.bootstrap.body, trust: binding.trust, chain: binding.chain, ...evidence,
     installation: { live: async () => attached().live(), bytes: () => attached().bytes(),
-      read: async () => attached().read(), inspect: async stop => attached().inspect(stop) },
+      read: async () => attached().read(), inspect: async stop => attached().inspect(stop),
+      ended: async (application, stop) => attached().ended(application, stop) },
   }, revocation, () => collector.run(), options) : undefined;
-  const collector = serviceCollector(binding.lease, signal, source?.lookup);
+  const collector = serviceCollector(binding.lease, signal, source?.lookup,
+    source && collectorCustody(binding.lease, (application, stop) => attached().ended(application, stop)));
   return {
     collector, revocation,
     attach(value: CollectorEvidencePorts["installation"]) { installation = value; },
@@ -869,8 +874,9 @@ export function installedCollection(
 }
 
 /** Collection ends first. If its end stays unconfirmed, as after a crash of the
- * application, the ingress, the storage and the lease still have to close. A
- * retry could not confirm it either, so this reports it last and goes on. */
+ * application, the ingress, the storage and the lease still have to close. The
+ * next service proves it before it collects or changes anything, so this only
+ * reports it last and goes on. */
 export async function closeAfterCollection(
   collection: { close(): Promise<void> },
   rest: () => Promise<void>,

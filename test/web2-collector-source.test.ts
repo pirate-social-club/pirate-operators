@@ -201,7 +201,8 @@ test("an admission that runs out ends the session although no file has changed",
   await site.save("admission/web2-host-admission.json", site.host.sign({ ...site.admission, expiresAt }));
   const { collector, close } = site.collect(true), running = collector.run();
   await until("a session", () => app.entries > 2, site.reasons);
-  assert.equal(await running, "drained");
+  // Both sides hold the same expiry, and either may notice it first.
+  assert.match(await running, /^(drained|ended:collector_ended)$/);
   assert(Date.now() >= expiresAt - 50 && Date.now() < expiresAt + 1500, "ended " + (Date.now() - expiresAt));
   await assert.rejects(collector.run(), /web2_host_admission_expired/);
   await close();

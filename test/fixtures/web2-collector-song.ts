@@ -13,10 +13,10 @@ import { readFileNow } from "../../deploy/linux/private-files-now.ts";
 import { startTicks } from "../../deploy/linux/web2-app-watch.ts";
 import { collectorInstallationBytes, readCollectorInstallation } from "../../deploy/linux/web2-collector-installation.ts";
 import type { CollectorEvidencePorts } from "../../deploy/linux/web2-collector-source.ts";
-import { openWeb2ConfigurationPins } from "../../deploy/linux/web2-configuration-pins.ts";
+import { openWeb2ConfigurationPins, type Web2ConfigurationPins } from "../../deploy/linux/web2-configuration-pins.ts";
 import type { InstalledWeb2ManagedServiceInputs } from "../../deploy/linux/web2-managed-service-inputs.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../../deploy/linux/web2-private-practice-release.ts";
-import { readCollectorManaged, readCollectorPins } from "../../deploy/linux/web2-production-bootstrap.ts";
+import { collectorPins, readCollectorManaged } from "../../deploy/linux/web2-production-bootstrap.ts";
 import type { Web2HostAdmission, Web2InstallPlan } from "../../deploy/linux/web2-profile-authority.ts";
 import type { Web2RuntimeBindingInputs } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
@@ -175,61 +175,76 @@ export async function collectorSong(t: TestContext) {
     schema: "pirate.linux-web2-managed-service-inputs/1", installationId, serviceTrust: service.trust, registration,
     publisherPolicy: managedPolicy, collector: slots, managedProfileHash: hashText("actual Web2 fixture managed"), managedProfileGeneration: 2 }));
 
-  const lock = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
-  cleanup.unshift(lock.closeControl);
-  const cost = costs(), lease = { ...lock.lease, assertHeld: cost.timed("lease", () => lock.lease.assertHeld()) };
-  const keys = await communityStorageHost(installationId), storage = filebaseBuckets(), stateRoot = at("plans/wizard");
+  const cost = costs(), keys = await communityStorageHost(installationId), storage = filebaseBuckets(), stateRoot = at("plans/wizard");
   cleanup.unshift(keys.close);
   const token = Buffer.from(crypto.randomUUID() + ":secret:community").toString("base64");
   storage.key(token);
-  const vault = await openCommunityMediaVault({ stateRoot, lease, channel: keys.channel, keyRef: "community-media",
-    keyGeneration: 1, installationId, send: storage.send });
-  cleanup.unshift(() => vault.dispose());
-  assert.equal((await vault.checkAndSave({ requestId: "11".repeat(16), token, baseGeneration: null })).state, "saved");
-  const pins = await openWeb2ConfigurationPins({ stateRoot, vault, lease, installationId, send: storage.send });
-  cleanup.unshift(() => pins.close());
-  for (const [operationId, uri, value] of [
-    [parsePlan(registration.body.registrationOriginal.plan).commitment, chain.original.plan.uri, first],
-    [hashJson({ schema: "pirate.web2-activation-rev2-pin/1", communityId: scope.communityId, sha256: hashJson(second) }), log.args.uri, second],
-  ] as const) await pins.pin({ operationId, uri: uri!, bytes: new TextEncoder().encode(canonical(value)), sha256: hashJson(value) });
+  /** One service run: its lease, its storage and pins, and what it reads. */
+  async function serve(fresh: boolean) {
+    const lock = await acquireWeb2ServiceControl(at("control"), installationId, { ownerKind: "web2-service" });
+    const steps: Array<() => unknown> = [lock.closeControl];
+    const stop = async () => { for (const step of steps.splice(0)) await step(); };
+    cleanup.unshift(stop);
+    const lease = { ...lock.lease, assertHeld: cost.timed("lease", () => lock.lease.assertHeld()) };
+    const vault = await openCommunityMediaVault({ stateRoot, lease, channel: keys.channel, keyRef: "community-media",
+      keyGeneration: 1, installationId, send: storage.send });
+    steps.unshift(() => vault.dispose());
+    if (fresh) assert.equal((await vault.checkAndSave({ requestId: "11".repeat(16), token, baseGeneration: null })).state, "saved");
+    let pins: Web2ConfigurationPins | undefined;
+    const openPins = async () => {
+      const own = await openWeb2ConfigurationPins({ stateRoot, vault, lease, installationId, send: storage.send });
+      steps.unshift(() => own.close());
+      return pins = own;
+    };
+    // Only setup opens this journal before the collector asks for it.
+    if (fresh) for (const [operationId, uri, value] of [
+      [parsePlan(registration.body.registrationOriginal.plan).commitment, chain.original.plan.uri, first],
+      [hashJson({ schema: "pirate.web2-activation-rev2-pin/1", communityId: scope.communityId, sha256: hashJson(second) }), log.args.uri, second],
+    ] as const) await (pins ?? await openPins()).pin({ operationId, uri: uri!, bytes: new TextEncoder().encode(canonical(value)), sha256: hashJson(value) });
 
-  const managedHost = { bindingPolicy: policy.body, managedInputsTrust: host.trust, policy: parsePolicyDocument(managedPolicy) };
-  const ownFiles = { planDirectory: at("plans"), wizardDirectory: stateRoot,
-    maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust };
-  const files = cost.timed("files", () => readCollectorInstallation(ownFiles));
-  const approval = cost.timed("approval", () => primaryAdmission(ingress, identity, true));
-  // The installation's own `load` verifies the plan again. Its gate needs Caddy.
-  const load = cost.timed("load", async () => {
-    const body = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(at("plans/web2-original.json")), host.trust);
-    assert.equal(canonicalDigest(body), planDigest);
-    assert.equal(canonicalDigest(linuxWeb2DraftFrom(body.draft)), canonicalDigest(body.draft));
-  });
-  const ticks = startTicks(process.pid);
-  const ports: Omit<CollectorEvidencePorts, "policy" | "bootstrap" | "trust" | "chain"> = {
-    installation: {
-      live: () => lease.assertHeld(),
-      bytes: cost.now("bytes", () => [...collectorInstallationBytes(ownFiles), ...primaryAdmissionBytes(ingress)]),
-      async read() {
-        await lease.assertHeld();
-        const reading = await files();
-        await load();
-        assert.equal(await approval(), null);
-        await lease.assertHeld();
-        return reading;
+    const managedHost = { bindingPolicy: policy.body, managedInputsTrust: host.trust, policy: parsePolicyDocument(managedPolicy) };
+    const ownFiles = { planDirectory: at("plans"), wizardDirectory: stateRoot,
+      maintenanceDirectory: at("maintenance"), currentAdmissionFile: place.currentAdmissionFile, trust: host.trust };
+    const files = cost.timed("files", () => readCollectorInstallation(ownFiles));
+    const approval = cost.timed("approval", () => primaryAdmission(ingress, identity, true));
+    // The installation's own `load` verifies the plan again. Its gate needs Caddy.
+    const load = cost.timed("load", async () => {
+      const body = verifyRecord(await readPrivateJSON<SignedRecord<Web2InstallPlan>>(at("plans/web2-original.json")), host.trust);
+      assert.equal(canonicalDigest(body), planDigest);
+      assert.equal(canonicalDigest(linuxWeb2DraftFrom(body.draft)), canonicalDigest(body.draft));
+    });
+    const ticks = startTicks(process.pid);
+    const ports: Omit<CollectorEvidencePorts, "policy" | "bootstrap" | "trust" | "chain"> = {
+      installation: {
+        live: () => lease.assertHeld(),
+        bytes: cost.now("bytes", () => [...collectorInstallationBytes(ownFiles), ...primaryAdmissionBytes(ingress)]),
+        async read() {
+          await lease.assertHeld();
+          const reading = await files();
+          await load();
+          assert.equal(await approval(), null);
+          await lease.assertHeld();
+          return reading;
+        },
+        inspect: cost.timed("inspect", async () => ({ running: structuredClone(running), alive: () => startTicks(process.pid) === ticks })),
+        ended: async () => false,
       },
-      inspect: cost.timed("inspect", async () => ({ running: structuredClone(running), alive: () => startTicks(process.pid) === ticks })),
-    },
-    managed: {
-      bytes: cost.now("managedBytes", () => readFileNow(at("managed-inputs.json"), 16 * 1024 ** 2)),
-      read: cost.timed("managed", () => readCollectorManaged(() =>
-        readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(at("managed-inputs.json"), 16 * 1024 ** 2), managedHost)),
-    },
-    confirmedPins: cost.now("pins", expected => readCollectorPins(pins, vault, expected)),
-  };
-  const binding = { policy, bootstrap: host.sign({ artifactDigest, sourceDigest }), trust: host.trust, lease,
-    chain: { client: megaethReadClient(undefined, deployment.rpcUrl), send: communityIpfsTransport(deployment), now: () => BigInt(Math.floor(Date.now() / 1000)),
-      maxSafeBlockAgeSeconds: 600n, deployment: directoryDeployment, registrar, registrarRevision, initialSetup: true },
-  } as unknown as Web2RuntimeBindingInputs;
+      managed: {
+        bytes: cost.now("managedBytes", () => readFileNow(at("managed-inputs.json"), 16 * 1024 ** 2)),
+        read: cost.timed("managed", () => readCollectorManaged(() =>
+          readPrivateJSON<SignedRecord<InstalledWeb2ManagedServiceInputs>>(at("managed-inputs.json"), 16 * 1024 ** 2), managedHost)),
+      },
+      confirmedPins: cost.now("pins", collectorPins(stateRoot, () => pins, openPins, vault)),
+    };
+    const binding = { policy, bootstrap: host.sign({ artifactDigest, sourceDigest }), trust: host.trust, lease,
+      chain: { client: megaethReadClient(undefined, deployment.rpcUrl), send: communityIpfsTransport(deployment), now: () => BigInt(Math.floor(Date.now() / 1000)),
+        maxSafeBlockAgeSeconds: 600n, deployment: directoryDeployment, registrar, registrarRevision, initialSetup: true },
+    } as unknown as Web2RuntimeBindingInputs;
+    return { binding, ports, managedHost, stop };
+  }
+  const current = await serve(true);
   return { at, save, site, child, mailbox, selected: slots.practice.body, bootId, socketPath, authority: at("inputs/collector.sock"),
-    binding, ports, cost, release, pins, vault, managedHost, hostKey: host, readbacks: place.readbacks };
+    ...current, cost, release, hostKey: host, readbacks: place.readbacks,
+    /** The next service on this server, after `stop`. The application goes on. */
+    again: () => serve(false) };
 }

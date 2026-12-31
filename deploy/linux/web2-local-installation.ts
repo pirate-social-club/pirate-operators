@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
-import { recordedLifetime } from "./container-lifetime.ts";
+import { containerStartEnded, recordedLifetime, type ContainerInstance } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { finishCommunityReturn, hasCommunityReturn, recheckCommunityReturn } from "./community-return-finish.ts";
 import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
@@ -274,6 +274,8 @@ export interface Web2InstalledService extends LinuxWeb2Installation {
     bytes(): Buffer[];
     read(): Promise<CollectorInstallationReading>;
     inspect(signal: AbortSignal): Promise<CollectorApplication>;
+    /** Whether exactly this start of the application's container is over. */
+    ended(application: ContainerInstance, signal: AbortSignal): Promise<boolean>;
   };
   checkRegisteredApproval?(
     selection: LinuxWeb2PlanSelection,
@@ -1583,6 +1585,13 @@ export async function createWeb2Installation(
           running: resources.map(({ spec, actual }) => ({ key: spec.key, id: String(actual.Id), startedAt: String(actual.State.StartedAt) })),
           alive: () => processes.every(({ pid, ticks }) => startTicks(pid) === ticks),
         };
+      } finally { await own.dispose(); }
+    },
+    async ended(application, stop) {
+      const own = await createLocalController(selected.target, await collectorRounds.begin());
+      try {
+        const { resources } = await own.inspect(AbortSignal.any([serviceStop, stop]));
+        return containerStartEnded(application, resources.find(({ spec }) => spec.key === application.key)?.actual);
       } finally { await own.dispose(); }
     },
   };
