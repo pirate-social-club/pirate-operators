@@ -147,6 +147,9 @@ export async function communityNotificationsApi(
     /** Since when the host's certificate for phones should have been renewed. */
     phoneCertificateLate?: () => Promise<number | null>;
     controller?: () => Promise<string>;
+    /** False only for a wallet that is not the owner this process last saw. It
+     * gives no right: what the owner is told still waits for `controller`. */
+    mayBeController?: (wallet: string) => boolean;
     now?: () => number;
   },
 ): Promise<Response> {
@@ -163,6 +166,8 @@ export async function communityNotificationsApi(
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
     ordinary = !isMemberAction(request),
+    // A member's bell asks for nothing that only the owner is told.
+    asksForOwner = ordinary && (ports.mayBeController?.(wallet) ?? true),
     rewardsOperator = ordinary && ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
   const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt, phoneLateAt, comments] =
     await Promise.all([
@@ -172,15 +177,15 @@ export async function communityNotificationsApi(
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],
       media ? media.failedVideos(session.account_id, LIMIT) : [],
-      media ? media.lateRemovals(late, LIMIT) : [],
-      ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
-      songsWaitingForFunds(db, context.communityId, late),
-      media ? media.waitingForFunds(late) : null,
-      ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
-      ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
-      ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
-      songsWaitingForCheck(db, context.communityId, checkLate),
-      ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
+      asksForOwner && media ? media.lateRemovals(late, LIMIT) : [],
+      asksForOwner && ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
+      asksForOwner ? songsWaitingForFunds(db, context.communityId, late) : null,
+      asksForOwner && media ? media.waitingForFunds(late) : null,
+      asksForOwner && ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
+      asksForOwner && ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
+      asksForOwner && ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
+      asksForOwner ? songsWaitingForCheck(db, context.communityId, checkLate) : null,
+      asksForOwner && ports.phoneCertificateLate ? ports.phoneCertificateLate().catch(() => null) : null,
       // A blocked member's own comments are not shown to anyone.
       !session.blocked && ports.comments
         ? ports.comments().then((open) => open ? commentNotices(db, context.communityId, session) : [])
@@ -192,7 +197,7 @@ export async function communityNotificationsApi(
       : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
-    operator = ordinary && (failing.length + removals.length > 0 || waiting !== null ||
+    operator = asksForOwner && (failing.length + removals.length > 0 || waiting !== null ||
       fundsAt !== null || speechAt !== null || storageFullAt !== null ||
       storageWaitAt !== null || songCheckAt !== null || phoneLateAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;

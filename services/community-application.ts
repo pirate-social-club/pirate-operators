@@ -2770,6 +2770,10 @@ async function communityFetchBusiness(
           if (controller) return { controller };
           throw error;
         })).controller,
+        mayBeController: (wallet) => {
+          const last = lastController.get(context.communityId);
+          return last === undefined || last.toLowerCase() === wallet;
+        },
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);

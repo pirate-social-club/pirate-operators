@@ -1801,7 +1801,10 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
   ]);
   const kinds = async (cookie: string) =>
     ((await (await mounted(cookie)).json()) as CommunityNotifications).items.map((item) => item.kind);
+  // Once this process knows the owner, a member's bell asks for nothing that only the owner may see.
+  const askedForOwner = pinServiceCalls;
   assert.deepEqual(await kinds(member.cookie), []);
+  assert.equal(pinServiceCalls, askedForOwner, "a member's bell must not ask the host");
   phoneLateAt = undefined;
   assert.deepEqual(await kinds(owner.cookie), ["storage_plan_full", "storage_waiting"]);
   storageFullAt = null;
