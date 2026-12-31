@@ -24,7 +24,8 @@ import { applyWeb2PolicyFeatures, web2TargetDigest, type Web2RuntimeBindingInput
 import { installedCollection } from "../../deploy/linux/web2-service.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
 import { bytes32, canonical } from "../../packages/community/common.ts";
-import { initializeWeb2NativeOriginal, web2ApplicationReleaseBody } from "../../packages/community/web2-native-business-binding.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { web2ApplicationReleaseBody, web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { web2PrivatePracticeActivationBodyFor } from "../../packages/community/web2-private-practice-activation.ts";
 import { web2PublishingActivationBodyFor } from "../../packages/community/web2-publishing-activation.ts";
 import { privateCollectorRequest, siteStart, startupCollector } from "../../services/linux-collector-binding.ts";
@@ -164,14 +165,8 @@ export async function collectorHost(t: TestContext) {
   const profile = buildWeb2PrivatePracticeFromPolicy(deployment, durableScope, template)
     .applicationBindings.find(b => b.name === "COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON")!.text!;
   // The application compares its original with the one row its setup stored.
-  const row: Record<string, unknown> = {};
-  await initializeWeb2NativeOriginal({ withSession: () => ({ prepare: (sql: string) => ({
-    bind(...values: unknown[]) {
-      if (sql.startsWith("INSERT")) [row.original_digest, row.original_json] = values;
-      return this;
-    },
-    run: async () => ({}), first: async () => row,
-  }) }) } as unknown as D1Database, original);
+  const stored = await web2NativeOriginal(original);
+  const row = { original_digest: nativeDigest(stored), original_json: nativeCanonical(stored) };
   const DB = { withSession: () => ({ prepare: (sql: string) => sql,
     batch: async (reads: string[]) => reads.map(sql => ({ results: sql.includes("sqlite_schema") ? [] : [row] })) }) };
   const environment = (bootId: string) => ({ DB, NATIVE_APPLICATION_ORIGINAL_JSON: original,
