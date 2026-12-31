@@ -1,6 +1,6 @@
-/** The installed source for the service's collector session. It supports one
- * state: a first installation on a primary Handshake name with its first
- * practice activation, set up by this service run or an earlier one. Everything
+/** The installed source for the service's collector session. It supports an
+ * installation on a primary Handshake name with its first practice activation,
+ * as it was set up or after finished updates. Everything
  * else, and anything missing or unfinished, returns nothing and logs one plain
  * reason. While the site runs it keeps asking, so posting returns by itself.
  * It reads everything twice and never repairs, signs or writes. */
@@ -87,20 +87,24 @@ async function registeredDraft(chain: Web2ChainAuthority, draft: LinuxWeb2Draft,
 /** What the host itself started the application with. The launch file supplies
  * the byte order of the texts, after its records were verified here. */
 function launchedWith(ports: CollectorEvidencePorts, files: CollectorInstallationReading) {
-  const { policy, trust, bootstrap } = ports, { launch } = files;
-  const plan = verifyRecord(files.record, trust), release = verifyRecord(launch.release, trust);
+  const { policy, trust, bootstrap } = ports, { launch, upgrade } = files, updated = upgrade?.active;
+  // Both activations name the first plan. After an update another one runs.
+  const plan = verifyRecord(files.record, trust), active = updated ? verifyRecord(updated.upgrade.record, trust) : plan;
+  const release = verifyRecord(launch.release, trust);
   // The same checks as the launcher's own, which read this file at the start.
   assert(Object.keys(launch).sort().join() === ["applicationRelease", "currentAdmissionFile", "maintenanceDirectory",
-    "minimumGeneration", "privateRuntimeDirectory", "release", "schema", "trust"].join(), "collector_launch_changed");
+    "minimumGeneration", "privateRuntimeDirectory", "release", "schema", "trust", ...(updated ? ["upgradeDigest"] : [])].join() &&
+    launch.upgradeDigest === updated?.upgradeDigest, "collector_launch_changed");
   assert(launch.schema === "pirate.linux-web2-launch/1" && release.schema === "pirate.complete-linux-web2-release/1" &&
     launch.maintenanceDirectory === policy.target.maintenanceDirectory &&
-    launch.minimumGeneration === 1 && launch.currentAdmissionFile === policy.currentAdmissionFile &&
+    launch.minimumGeneration === active.generation && launch.currentAdmissionFile === policy.currentAdmissionFile &&
     launch.privateRuntimeDirectory === policy.nativeRuntimeDirectory && canonicalDigest(launch.trust) === canonicalDigest(trust) &&
-    release.artifactDigest === plan.releaseArtifactDigest && release.sourceDigest === plan.releaseSourceDigest,
+    release.artifactDigest === active.releaseArtifactDigest && release.sourceDigest === active.releaseSourceDigest &&
+    (!updated || canonicalDigest(launch.applicationRelease) === canonicalDigest(updated.upgrade.release)),
     "collector_launch_changed");
   assert(canonicalDigest(verifyRecord(launch.applicationRelease, trust)) === canonicalDigest(web2ApplicationReleaseBody(release)),
     "collector_launch_changed");
-  requireWeb2CollectorGraph(policy, release.graph, plan, bootstrap);
+  requireWeb2CollectorGraph(policy, release.graph, active, bootstrap);
   const practice = verifyRecord(JSON.parse(files.practice.text) as SignedRecord<unknown>, trust);
   const body = web2PrivatePracticeActivationBody(practice, plan, policy.privatePracticeTemplate);
   const produced = buildWeb2PrivatePracticeFromPolicy(plan.draft.deployment, release.graph.durableScope, body.privatePractice);
@@ -111,9 +115,10 @@ function launchedWith(ports: CollectorEvidencePorts, files: CollectorInstallatio
   if (!inputs) throw new CollectorClosed("collector_not_selected");
   const { file, ...profile } = inputs;
   assert(file === join(dirname(policy.currentAdmissionFile), "web2-publishing-activation.json"), "collector_launch_changed");
-  const original = JSON.stringify({ schema: "pirate.web2-native-application-original/1", record: files.record,
+  // An update keeps the first release only in its own copy of the original.
+  const original = upgrade?.original ?? JSON.stringify({ schema: "pirate.web2-native-application-original/1", record: files.record,
     release: launch.applicationRelease, trust: launch.trust, durableScope: release.graph.durableScope }) + "\n";
-  return { plan, practice: body, original, host: { originalGeneration: 1, original, upgrade: null,
+  return { plan, active, updated, practice: body, original, host: { originalGeneration: plan.generation, original, upgrade: upgrade?.text ?? null,
     deployment: release.graph.directoryRuntimeBinding, activation: files.activation, ...profile } };
 }
 
@@ -269,8 +274,8 @@ export function installedCollectorSource(
       // A change waits for this lookup, so no read of it may hold that change.
       const records = () => until(local(), AbortSignal.any([signal, lost]));
       const first = await records(), firstView = await chainView(first);
-      const { plan, original, host } = first.launched;
-      const target = { policy, plan: { installationId: plan.installationId, generation: plan.generation, targetDigest: plan.targetDigest },
+      const { active, updated, original, host } = first.launched;
+      const target = { policy, plan: { installationId: active.installationId, generation: active.generation, targetDigest: active.targetDigest },
         ca: await readFile(policy.ingress.upstreamCaFile), readbackKey: await readPrivateText(policy.graph.readbackKeyFile) };
       const application = await ports.installation.inspect(signal), { running } = application;
       const [app] = running;
@@ -340,7 +345,7 @@ export function installedCollectorSource(
       return {
         target: policy.target, readbackKeyFile: policy.graph.readbackKeyFile,
         source: {
-          socketPath, bootId, original, expectedLoaded: JSON.stringify({ bootId, digest }), policy: choice, running, trust,
+          socketPath, bootId, original, activeUpgrade: updated, expectedLoaded: JSON.stringify({ bootId, digest }), policy: choice, running, trust,
           managedTrust: managed.managedTrust, managedProfileHash: managed.managedProfileHash,
           managedProfileGeneration: managed.managedProfileGeneration,
           observe: (expected, stop) => readWeb2CollectorLoaded({ ...target, bootId, expectedLoaded: expected }, stop),

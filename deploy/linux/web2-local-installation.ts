@@ -115,6 +115,7 @@ import {
   assertNoInProgressWeb2Upgrade,
   removeUnfinishedUpgradeRecords,
   type CompletedWeb2UpgradeReceipt,
+  type VerifiedCompletedWeb2Upgrade,
 } from "./web2-state-preserving-upgrade.ts";
 import type { Web2LaunchConfiguration } from "./web2-launch.ts";
 
@@ -258,6 +259,8 @@ export interface Web2InstallationHostInputs {
     upgradeDigest: string;
     originalNativeDigest: string;
   };
+  /** The check behind `activeUpgrade`, on the records as they are now. */
+  completedUpgrade?(): Promise<VerifiedCompletedWeb2Upgrade | null>;
   checkVacancy?(plan: Web2InstallPlan, created: boolean): Promise<void>;
   signProfile(
     body: Web2InstallPlan,
@@ -1548,18 +1551,20 @@ export async function createWeb2Installation(
   }
   const collectorFiles = { planDirectory: selected.planDirectory, wizardDirectory: selected.wizardDirectory,
     maintenanceDirectory: selected.target.maintenanceDirectory,
-    currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust };
+    currentAdmissionFile: selected.currentAdmissionFile, trust: selected.trust,
+    ...(selected.activeUpgrade && input.completedUpgrade ? { completedUpgrade: input.completedUpgrade } : {}) };
   const collector: Web2InstalledService["collector"] = {
     async live() {
       await open();
-      if (selected.activeUpgrade || selected.minimumGeneration !== 1)
-        throw new CollectorClosed("installation_upgraded");
       requireMembers();
     },
     bytes: () => [...collectorInstallationBytes(collectorFiles), ...primaryAdmissionBytes(ingress)],
     async read() {
       await collector.live();
       const reading = await readCollectorInstallation(collectorFiles);
+      // This service serves the update that it started with, or none.
+      if (reading.upgrade?.active.upgradeDigest !== selected.activeUpgrade?.upgradeDigest)
+        throw new CollectorClosed("installation_upgraded");
       requireOwnRelease(reading);
       const plan = verifyRecord(reading.record, selected.trust);
       await load(selectionFor(plan));

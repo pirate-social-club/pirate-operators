@@ -1280,6 +1280,8 @@ export async function createWeb2RuntimeBinder(
         upgradeDigest: upgraded.upgradeDigest,
         originalNativeDigest: upgraded.originalNativeDigest,
       },
+      completedUpgrade: () => readVerifiedCompletedWeb2Upgrade({
+        policy: captured.policy, bootstrap: captured.bootstrap, trust: captured.trust, verificationScope }),
       signProfile,
     };
   }
