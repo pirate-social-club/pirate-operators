@@ -4,15 +4,18 @@
 // verifier callbacks. No installed route can obtain them from the wire.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
-import { createServer } from "node:http";
+import { renameSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
+import { createServer, request as unixRequest } from "node:http";
 import { connect, createServer as relayServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { canonicalDigest } from "../deploy/linux/installed-records.ts";
+import type { OperationLease } from "../deploy/linux/backend-state.ts";
+import { canonicalDigest, type SignedRecord } from "../deploy/linux/installed-records.ts";
+import { listenCollectorAuthority } from "../deploy/linux/web2-collector-authority.ts";
 import { foregroundCollector, type CollectorSource } from "../deploy/linux/web2-foreground-collector.ts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import type { Web2HostAdmission } from "../deploy/linux/web2-profile-authority.ts";
@@ -54,6 +57,100 @@ function watchOpening(body: ReadableStream<Uint8Array>, waiting: () => void) {
     },
     cancel: reason => reader.cancel(reason),
   }, { highWaterMark: 0 });
+}
+
+type Snapshot = Awaited<ReturnType<CollectorSource["read"]>>;
+interface Change {
+  name: string;
+  // Already so when the exchange is admitted.
+  before?: Partial<Snapshot>;
+  // Applied to the host's facts between two entries, or while one is reading.
+  apply(facts: Snapshot, authority: AbortController): Partial<Snapshot> | void;
+  reading?: boolean;
+  accepted?: boolean;
+  restore?(): Promise<void>;
+}
+
+// Everything compared before admission can change between two entries of an
+// admitted exchange, and nothing already proved for it may hide that. Use the
+// service's own socket and lease with the application's exact request lines.
+async function changesBetweenEntries(t: TestContext, { lease, root, source, changes }: {
+  lease: OperationLease; root: string; source: CollectorSource; changes: Change[];
+}) {
+  const { bootId } = source, inputs = join(root, "inputs");
+  const socketPath = join(await mkdtemp(join(root, "boot-")), "serve.sock");
+  await mkdir(inputs, { mode: 0o700 });
+  const target = { installationId: lease.installationId, stateRoot: root, allowedReadOnlyRoots: [inputs],
+    allowedWritableRoots: [], containers: [{ key: "application", ingress: true,
+      user: process.getuid!() + ":" + process.getgid!(), mounts: [{ source: inputs, target: inputs, readOnly: true }] }] };
+  const { lost: _, ...facts } = await source.read(t.signal);
+  let opened = Promise.withResolvers<string>(), stops = 0;
+  const server = createServer(async (req, res) => {
+    res.writeHead(200, { "content-type": "application/x-ndjson", "x-pirate-boot": bootId }).flushHeaders();
+    opened.resolve(req.url!.slice("/collector/".length));
+    let frames = "";
+    for await (const part of req) frames += part;
+    stops++;
+    res.end(JSON.stringify({ status: "drained", stopId: JSON.parse(frames.split("\n")[1]!).stopId }) + "\n");
+  });
+  server.listen(socketPath);
+  await once(server, "listening");
+  try {
+    for (const change of changes) await t.test("refuses " + change.name, { timeout: 15_000 }, async () => {
+      opened = Promise.withResolvers();
+      stops = 0;
+      const authority = new AbortController();
+      const current: Snapshot = { ...structuredClone({ ...facts, ...change.before }), lost: authority.signal };
+      let reads = 0, during: (() => void) | undefined;
+      const holder = foregroundCollector(lease, t.signal, async () => {
+        const { bind: _, ...fixed } = source;
+        return { ...fixed, socketPath, listen: () => listenCollectorAuthority(lease, target, join(inputs, "readback.key")),
+          async read() {
+            reads++;
+            during?.();
+            // The host's own objects, not copies. A change may be made in place.
+            const { safe } = current;
+            return { ...current, safe: { ...safe, observedAt: safe.observedAt === facts.safe.observedAt
+              ? String(Math.floor(Date.now() / 1000)) : safe.observedAt } };
+          } };
+      });
+      const run = holder.run();
+      try {
+        const id = await Promise.race([opened.promise, run.then(() => assert.fail("ended before admission"))]);
+        const ask = (step: string) => new Promise<number>((resolve, reject) => {
+          unixRequest({ socketPath: join(inputs, "collector.sock"), method: "POST", agent: false,
+            path: ["", id, bootId, step, crypto.randomUUID()].join("/") }, res => {
+            res.resume();
+            res.once("end", () => resolve(res.statusCode!));
+          }).on("error", reject).end();
+        });
+        for (const step of ["startup/admit", "startup/enter", "application/admit", "application/enter", "application/enter"])
+          assert.equal(await ask(step), 200, step);
+        assert.equal(reads, 6, "every entry needs its own fresh read");
+        const apply = () => { during = undefined; Object.assign(current, change.apply(current, authority)); };
+        if (change.reading) during = apply;
+        else apply();
+        if (change.accepted) {
+          assert.equal(await ask("application/enter"), 200);
+          assert.equal(await ask("application/enter"), 200);
+          assert.equal(reads, 8);
+          assert.equal(stops, 0);
+          current.holds = ["renewal"];
+        }
+        assert.equal(await ask("application/enter"), 403);
+        assert.equal(await bounded(run, "drain"), "drained");
+        assert.equal(stops, 1);
+      } finally {
+        await change.restore?.();
+        t.mock.restoreAll();
+        authority.abort();
+        await holder.close();
+      }
+    });
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
 }
 
 for (const [revision, disconnect] of [[1, false], [2, false], [1, true]] as const)
@@ -325,6 +422,67 @@ for (const [revision, disconnect] of [[1, false], [2, false], [1, true]] as cons
     resume.resolve();
     assert.equal(await late, "cancelled");
     await cancel;
+
+    const lockFile = join(control, "active-web2-service.json");
+    const forged = <T extends object>(record: SignedRecord<T>, body: Partial<T>) => ({ ...record, body: { ...record.body, ...body } });
+    const clock = (ms: number) => { const at = Date.now() + ms; t.mock.method(Date, "now", () => at); };
+    const safeBlock = (facts: Snapshot, by: number) => String(BigInt((facts.safe as { safeBlock: string }).safeBlock) + BigInt(by));
+    const safe = (facts: Snapshot, change: object) => ({ safe: { ...facts.safe, ...change } as Snapshot["safe"] });
+    const moved = canonicalDigest("another block");
+    // Each of these facts was admitted, then changes under a running exchange.
+    const { validFrom, expiresAt: grantEnds } = registration.body.grant;
+    await changesBetweenEntries(t, { lease: lock.lease, root, changes: [
+      { name: "a hold", apply: () => ({ holds: ["renewal"] }) },
+      { name: "a lost primary", apply: () => ({ primary: false }) },
+      { name: "an unretired predecessor", apply: () => ({ retired: false }) },
+      { name: "another boot", apply: () => ({ bootId: "c".repeat(64) }) },
+      { name: "another instance, changed in place", apply: facts => { facts.running[0]!.id = "2".repeat(64); } },
+      { name: "a restarted instance", apply: () => ({ running: [{ ...running[0]!, startedAt: "2026-12-28T00:02:00Z" }] }) },
+      { name: "missing storage pins", apply: () => ({ storagePins: [] }) },
+      { name: "a renewed admission", apply: () => ({ admission: host.sign({ ...admission.body, expiresAt: admission.body.expiresAt + 1000 }) }) },
+      { name: "a forged admission", apply: () => ({ admission: forged(admission, { revokedPlanIds: [plan.planId] }) }) },
+      { name: "a later generation", apply: () => ({ admission: host.sign({ ...admission.body, generation: generation + 1 }) }) },
+      { name: "another activation text", apply: () => ({ activation: activation + " " }) },
+      { name: "a forged activation", apply: () => ({ activation: JSON.stringify(forged(JSON.parse(activation), { generation: 2 })) }) },
+      { name: "another publishing receipt", apply: () => ({ applied: state.applied + " " }) },
+      { name: "a newly signed slot", apply: () => ({ slots: { ...slots,
+        original: service.sign({ ...slots.original.body, configurationSha256: hashJson("stale") }) } }) },
+      { name: "a newly signed registration", apply: () => ({ registration: service.sign({ ...registration.body,
+        credential: { ...registration.body.credential, sha256: hashJson("another") } }) }) },
+      { name: "a forged registration", apply: () => ({ registration: forged(registration, { admissionReference: "another" }) }) },
+      { name: "another configuration", apply: facts => ({ configuration: { ...facts.configuration,
+        publisher: ("0x" + "1".repeat(40)) as Snapshot["configuration"]["publisher"] } }) },
+      { name: "another activation transaction", apply: () => ({ transaction: "0x" + moved }) },
+      ...(practice ? [
+        { name: "removed practice", apply: () => ({ practice: undefined }) },
+        { name: "another practice receipt", apply: (facts: Snapshot) => { facts.practice!.applied += " "; } },
+        { name: "a forged practice activation", apply: (facts: Snapshot) => { facts.practice!.record.body.configurationRevision++; } },
+        { name: "another practice slot", apply: () => ({ slots: { ...slots, practice: slots.original } }) },
+      ] : [
+        { name: "added practice", apply: () => ({ practice: { record: {} as never, applied: "" } }) },
+      ]),
+      { name: "a stale safe block", apply: facts => safe(facts, { observedAt: String(Math.floor(Date.now() / 1000) -
+        Number(plan.registrationAuthority.maxSafeBlockAgeSeconds) - 1) }) },
+      { name: "a safe block from the future", apply: facts => safe(facts, { observedAt: String(Math.floor(Date.now() / 1000) + 60) }) },
+      { name: "a lower safe block", apply: facts => safe(facts, { safeBlock: safeBlock(facts, -1) }) },
+      { name: "the same height with another hash", apply: facts => safe(facts, { safeBlockHash: "0x" + moved }) },
+      { name: "an unsettled block", apply: facts => safe(facts, { includedBlock: "1" }) },
+      { name: "another registration block", apply: facts => safe(facts, { registrationBlockHash: "0x" + moved }) },
+      { name: "a higher safe block, until a hold", accepted: true,
+        apply: facts => safe(facts, { safeBlock: safeBlock(facts, 1), safeBlockHash: "0x" + moved }) },
+      { name: "the same start time in another spelling, until a hold", accepted: true,
+        apply: () => ({ running: [{ ...running[0]!, startedAt: "2026-12-28T00:01:00.000Z" }] }) },
+      { name: "an admission that expires during the read", reading: true, apply: () => clock(issuedAt + 180_000 - Date.now()) },
+      { name: "a clock before the admission", reading: true, apply: () => clock(issuedAt - 1 - Date.now()) },
+      { name: "a grant that expires during the read", reading: true, apply: () => clock(grantEnds * 1000 - Date.now()),
+        before: { admission: host.sign({ ...admission.body, expiresAt: grantEnds * 1000 + 60_000 }) } },
+      { name: "a clock before the grant", reading: true, apply: () => clock(validFrom * 1000 - 1 - Date.now()),
+        before: { admission: host.sign({ ...admission.body, issuedAt: validFrom * 1000 - 60_000 }) } },
+      { name: "authority lost during the read", reading: true, apply: (_, authority) => authority.abort() },
+      { name: "a replaced authority signal", apply: () => ({ lost: new AbortController().signal }) },
+      { name: "a displaced service lease", apply: () => { renameSync(lockFile, lockFile + ".held"); },
+        restore: () => rename(lockFile + ".held", lockFile) },
+    ], source: { ...source, observe: expected => observer.observe(expected) } });
     assert.equal(pair, undefined);
     assert.equal(polls, 0);
     const firstRun = holder.run();
