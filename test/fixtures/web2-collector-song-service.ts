@@ -67,6 +67,12 @@ export async function collectorSongService(t: TestContext) {
     return collection;
   }
   let run: Pick<typeof song, "binding" | "ports" | "stop"> = song, collection = collect(run);
+  // Also after a failed test, which would otherwise never end.
+  t.after(async () => {
+    await collection.close().catch(() => {});
+    server.close();
+    server.closeAllConnections();
+  });
   mailbox.release.resolve();
   site.chain.releaseSafe();
 
@@ -103,14 +109,9 @@ export async function collectorSongService(t: TestContext) {
       assert.deepEqual([site.effects.broadcasts, site.effects.catalogUploads], [1, 1]);
     },
     async close() {
-      try {
-        await collection.close();
-        await Promise.all(jobs);
-        assert(!existsSync(song.at("control/collector-exchange.json")));
-      } finally {
-        server.close();
-        server.closeAllConnections();
-      }
+      await collection.close();
+      await Promise.all(jobs);
+      assert(!existsSync(song.at("control/collector-exchange.json")));
     },
   };
 }
