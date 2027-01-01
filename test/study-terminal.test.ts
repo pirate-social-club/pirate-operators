@@ -222,6 +222,45 @@ test("a legacy response received after the deadline is unmeasured, never a new f
   }
 });
 
+test("a recording that meets a closed or expired lesson is not called another recording", async () => {
+  const f = await lessonFixture();
+  try {
+    const digest = sha256(new Uint8Array(await lessonRecording().arrayBuffer()));
+    const closing = await f.start(),
+      { attempt } = await f.lessons.openAttempt(f.owner, closing.lessonId, 1, 1);
+    // The member ends the lesson after the claim has read its attempt.
+    const attempts = new StudyAttemptStore(f.db),
+      get = attempts.get.bind(attempts);
+    let closed = false;
+    attempts.get = async (...args) => {
+      const row = await get(...args);
+      if (!closed) {
+        closed = true;
+        await f.lessons.abandon(f.owner, closing.lessonId);
+      }
+      return row;
+    };
+    assert.equal(
+      await attempts.claim(f.owner, attempt.attemptId, digest, f.clock(), 1000),
+      false,
+      "the same answer as a moment later",
+    );
+    assert.equal((await get(f.owner, attempt.attemptId)).failure, "study_lesson_closed");
+
+    // Its time runs out while the recording is on its way.
+    const expiring = await f.startLegacy();
+    f.advanceClock(expiring.expiresAt! - f.clock() - 1000);
+    const late = (await f.lessons.openAttempt(f.owner, expiring.lessonId, 1, 1)).attempt;
+    f.advanceClock(1000);
+    await assert.rejects(
+      new StudyAttemptStore(f.db).claim(f.owner, late.attemptId, digest, f.clock(), 1000),
+      { code: "study_lesson_changed", status: 409 },
+    );
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("closure retries when a provider claim or saved grade wins its database comparison", async () => {
   const f = await lessonFixture();
   try {
