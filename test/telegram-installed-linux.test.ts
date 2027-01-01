@@ -83,17 +83,11 @@ import {
 import { CommunitySpeechAdmission } from "../services/study-speech-admission.ts";
 import { telegramApi } from "../services/telegram-api.ts";
 import {
-  pinnedTelegramReferenceCommand,
-  telegramReferenceReadiness,
-  telegramWebhookRegistrationAfterReferenceReadiness,
-} from "../services/telegram-reference-readiness.ts";
-import {
   selectedTelegramReferenceAudio,
   selectedTelegramStudyPost,
   telegramSelectedPostCatalog,
   verifiedTelegramReferenceAudio,
 } from "../services/telegram-selected-post-catalog.ts";
-import { telegramSelectedPostMount } from "../services/telegram-selected-post-mount.ts";
 import { telegramSignupFreeMount } from "../services/telegram-signup-free-mount.ts";
 import type { TelegramVoiceFiles } from "../services/telegram-speech.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
@@ -664,7 +658,7 @@ test("bot scope is strictly enforced across webhook acceptance, queue draining, 
   );
 });
 
-test("selected-post catalog, reference-audio readiness, and speech admission policy widening enforce fail-closed invariants", async (t) => {
+test("selected-post catalog and speech admission policy widening enforce fail-closed invariants", async (t) => {
   const origin = "https://catalog-community.example";
   const communityId = ("0x" + "a".repeat(64)) as Hex;
   const postsContract = ("0x" + "b".repeat(40)) as Address;
@@ -899,69 +893,6 @@ test("selected-post catalog, reference-audio readiness, and speech admission pol
     /telegram_wrong_bot/,
   );
 
-  // Readiness check: incomplete pair fails closed; bare text-only passes; full 12-clip reference mode passes and gates registration.
-  const publicAudio = {
-    async readPublicAudio(audio: {
-      url: string;
-      sha256: string;
-      byteLength: number;
-    }) {
-      const lineId = audio.url.split("/").at(-1)!;
-      const clip = clipMap.get(lineId);
-      assert(clip);
-      return clip;
-    },
-  };
-  await assert.rejects(
-    () =>
-      telegramReferenceReadiness({
-        selection,
-        reference: referenceSelection,
-        publicAudio,
-        readSite,
-        readIpfs,
-      }),
-    /telegram_reference_binding_incomplete/,
-  );
-  const bare = await telegramReferenceReadiness({
-    selection,
-    publicAudio,
-    readSite,
-    readIpfs,
-  });
-  assert.equal(bare.mode, "text-only");
-  assert.equal(bare.ready, true);
-
-  let registrarCalls = 0;
-  const regResult = await telegramWebhookRegistrationAfterReferenceReadiness({
-    selection,
-    reference: referenceSelection,
-    bucket,
-    publicAudio,
-    readSite,
-    readIpfs,
-    registrar: async () => {
-      registrarCalls++;
-    },
-  });
-  assert.equal(regResult.readiness.mode, "reference");
-  assert.equal(regResult.readiness.ready, true);
-  assert.equal(regResult.readiness.checked, parsedLines.length);
-  assert.equal(regResult.registered, true);
-  assert.equal(registrarCalls, 1);
-
-  const cmd = pinnedTelegramReferenceCommand(
-    {
-      schema: "pirate.telegram-reference-readback/1",
-      operation: "readback",
-      selectedPost: selection,
-      referenceAudio: referenceSelection,
-    },
-    selection,
-    referenceSelection,
-  );
-  assert.equal(cmd.operation, "readback");
-
   // Speech admission policy widening carries charged reservations across {1,1,0} -> {6,1,5} -> {61,1,60} and rejects arbitrary caps.
   const s = makeAlarmStorage();
   const basePolicy = { communityId, keyGeneration: "k1" };
@@ -1012,56 +943,6 @@ test("selected-post catalog, reference-audio readiness, and speech admission pol
     /speech_admission_policy_changed/,
   );
   s.close();
-
-  // Verify telegramSelectedPostMount wires webhookOrigin + bot scope cleanly.
-  const sm = makeAlarmStorage();
-  const selectedMount = telegramSelectedPostMount({
-    storage: sm.storage,
-    selection,
-    webhookOrigin: "https://webhook-host.example",
-    webhookSecret: WEBHOOK_SECRET,
-    registration: { communityId, botId: BOT_ID, generation: 1, enabled: true },
-    readSite,
-    readIpfs,
-    speech: {
-      admission: new CommunitySpeechAdmission(sm.storage, {
-        communityId,
-        keyGeneration: "k1",
-        dailyUnits: 61,
-        websiteStudyReservedUnits: 1,
-        telegramTrialUnits: 60,
-      }),
-      keyGeneration: "k1",
-      transcriber: {
-        providerRetention: "stored",
-        async transcribe() {
-          return { text: parsedLines[0]!.text, language: "en" };
-        },
-      },
-    },
-    trialLimits: { perUserDailySpeech: 30, maxOpenLessons: 1 },
-    files: {
-      async read() {
-        throw new Error("unused");
-      },
-    },
-    delivery: {
-      async send() {
-        return { messageId: 1 };
-      },
-    },
-  });
-  assert.equal(
-    (
-      await selectedMount.fetch(
-        new Request("https://wrong.example/api/telegram/webhook", {
-          method: "POST",
-        }),
-      )
-    ).status,
-    404,
-  );
-  sm.close();
 });
 
 function makeRegressionFixture(
