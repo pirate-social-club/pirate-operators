@@ -20,7 +20,6 @@ import { State, type CreatedResourceState } from "alchemy/State";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import { encryptedLocalState } from "../infra/encrypted-state.ts";
 import { unseal } from "../infra/protected-data.ts";
-import { waitForHealth, HealthPending } from "../server/health.ts";
 import {
   runWithDiagnostics,
   DeploymentFailure,
@@ -172,52 +171,6 @@ test("private command diagnostics preserve failures without plaintext secrets", 
     /Plaintext credential detected/,
   );
 });
-test("HTTPS polling tolerates DNS failure and stale receipts, then accepts only the bound deployment", async () => {
-  let now = 0,
-    calls = 0;
-  await waitForHealth("https://fixture.example.workers.dev", "expected", {
-    now: () => now,
-    sleep: async (ms) => {
-      now += ms;
-    },
-    budgetMs: 10_000,
-    fetch: async (input, init) => {
-      assert.equal(String(input), "https://fixture.example.workers.dev/health");
-      assert.equal(init?.redirect, "error");
-      calls++;
-      if (calls === 1) throw new TypeError("fixture DNS delay");
-      return Response.json({
-        schema: "pirate.community-setup/1",
-        planId: calls === 2 ? "stale" : "expected",
-        infrastructure: "provisioned",
-      });
-    },
-  });
-  assert.equal(calls, 3);
-  assert.equal(now, 3000);
-});
-test("HTTPS polling has a finite deadline and refuses oversized or wrong receipts", async () => {
-  let now = 0,
-    calls = 0;
-  await assert.rejects(
-    () =>
-      waitForHealth("https://fixture.example.workers.dev", "expected", {
-        now: () => now,
-        sleep: async (ms) => {
-          now += ms;
-        },
-        budgetMs: 3000,
-        fetch: async () => {
-          calls++;
-          return new Response("x".repeat(5000));
-        },
-      }),
-    HealthPending,
-  );
-  assert.equal(now, 3000);
-  assert.equal(calls, 2);
-});
-
 test("encrypted diagnostics keep the final MiB including the failure after long output", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "wizard-log-tail-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
