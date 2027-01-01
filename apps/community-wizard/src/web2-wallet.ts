@@ -1,7 +1,20 @@
 import { hashJson, insist } from "../../../packages/community/common.ts";
 import { isAddress, type Address, type Hex } from "viem";
 import type { Web2Wallet } from "../../../deploy/linux/web2-operator-inputs.ts";
-import { checkedCommunityActivationBatch } from "./web2-moss-window.ts";
+import {
+  checkedCommunityActivationBatch,
+  loopbackSigningOpener,
+  mossSigningOrigin,
+} from "./web2-moss-window.ts";
+import {
+  SITE_LOGIN_WINDOW_SECONDS,
+  checkedSiteLoginData,
+  isValidSiteLoginSignature,
+  siteLoginMessage,
+  siteLoginRequestDigest,
+  type SiteLoginWalletRequest,
+  type SiteLoginWalletResult,
+} from "./web2-site-login.ts";
 
 interface MossReceipt {
   hash?: string;
@@ -23,6 +36,13 @@ interface Moss {
     signature?: string;
     error?: string;
   }>;
+  signMessage?(
+    message: string,
+  ): Promise<{
+    status: "success" | "cancelled" | "error";
+    signature?: string;
+    error?: string;
+  }>;
   callContract?(
     request: Array<{ address: Address; data: Hex; value?: string }>,
   ): Promise<{
@@ -37,7 +57,10 @@ interface Moss {
 export function createWeb2Wallet(
   load: () => Promise<Moss> = async () =>
     (await import("@megaeth-labs/wallet-sdk")).mega as unknown as Moss,
-): Web2Wallet {
+  now: () => number = () => Date.now(),
+): Web2Wallet & {
+  signSiteLogin(request: SiteLoginWalletRequest): Promise<SiteLoginWalletResult>;
+} {
   async function open() {
     const mega = await load();
     await mega.initialise({
@@ -57,6 +80,7 @@ export function createWeb2Wallet(
     insist(account.address && isAddress(account.address), "web2_wallet_address_missing", 409);
     insist(account.network === "testnet", "web2_wallet_network_changed", 409);
     const address = account.address.toLowerCase() as Address;
+    insist(!/^0x0+$/.test(address), "web2_wallet_address_missing", 409);
     insist(!expected || address === expected, "web2_wallet_account_changed", 409);
     return {
       mega,
@@ -180,6 +204,93 @@ export function createWeb2Wallet(
           status: "error",
           code:
             error instanceof Error && error.message.startsWith("web2_wallet_")
+              ? error.message
+              : "web2_wallet_unavailable",
+        };
+      }
+    },
+    async signSiteLogin(request) {
+      try {
+        const frozen = structuredClone(request);
+        const openerOrigin = loopbackSigningOpener(frozen.openerOrigin);
+        const signingOrigin = mossSigningOrigin(frozen.signingOrigin);
+        const expectedController = frozen.expectedController;
+        const checkedData = checkedSiteLoginData(
+          frozen.data,
+          expectedController,
+          signingOrigin,
+        );
+        const digest = siteLoginRequestDigest({
+          channel: frozen.channel,
+          openerOrigin,
+          signingOrigin,
+          expectedController,
+          data: checkedData,
+        });
+        insist(digest === frozen.requestDigest, "web2_wallet_request_changed", 409);
+        let before: { mega: Moss; address: Address; network: "testnet" };
+        if (checkedData.disconnect === true) {
+          const mega = await open();
+          insist(mega.disconnect, "web2_wallet_disconnect_failed", 409);
+          const ended = await mega.disconnect();
+          insist(ended.status === "disconnected", "web2_wallet_disconnect_failed", 409);
+          before = await connect(mega);
+        } else {
+          before = await connect(
+            undefined,
+            expectedController === null ? undefined : (expectedController.toLowerCase() as Address),
+          );
+        }
+        insist(
+          typeof before.mega.signMessage === "function",
+          "web2_wallet_sign_message_unavailable",
+          503,
+        );
+        const issuedAt = Math.floor(now() / 1000);
+        insist(
+          Number.isSafeInteger(issuedAt) && issuedAt > 0,
+          "web2_wallet_clock_invalid",
+          409,
+        );
+        const expiresAt = issuedAt + SITE_LOGIN_WINDOW_SECONDS;
+        const message = siteLoginMessage(checkedData, before.address, issuedAt);
+        const result = await before.mega.signMessage(message);
+        if (result.status === "cancelled") return { status: "cancelled" };
+        if (result.status !== "success") {
+          return { status: "error", code: "web2_wallet_signing_unavailable" };
+        }
+        const after = await before.mega.connect();
+        insist(
+          after.address?.toLowerCase() === before.address &&
+            after.network === "testnet",
+          "web2_wallet_account_changed",
+          409,
+        );
+        insist(
+          isValidSiteLoginSignature(result.signature),
+          "web2_wallet_signature_invalid",
+        );
+        const completedAt = Math.floor(now() / 1000);
+        insist(
+          Number.isSafeInteger(completedAt) &&
+            completedAt >= issuedAt &&
+            completedAt < expiresAt,
+          "web2_wallet_request_expired",
+          409,
+        );
+        return {
+          status: "success",
+          address: before.address,
+          signature: result.signature,
+          issuedAt,
+          expiresAt,
+        };
+      } catch (error) {
+        return {
+          status: "error",
+          code:
+            error instanceof Error &&
+            /^web2_wallet_[a-z_]{1,80}$/.test(error.message)
               ? error.message
               : "web2_wallet_unavailable",
         };

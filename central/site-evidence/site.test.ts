@@ -10,9 +10,13 @@ import { ordinarySignInMessage } from "../../packages/community/ordinary-sign-in
 import {
   createSiteIssuer,
   siteChallenges,
+  siteEvidenceLoginRoute,
+  siteEvidenceLogoutRoute,
   siteEvidenceRoute,
   type Authority,
   type SiteEvidence,
+  type SiteLogin,
+  type SiteLoginRouteSource,
   type SiteRequest,
 } from "./issuer.ts";
 
@@ -247,4 +251,196 @@ test("DNS TXT survives login expiry with a fresh nonce on the same pending site,
       /site_evidence_unavailable/,
     );
   }
+});
+
+test("site-evidence login, logout, and issuer accept wrapped smart-account signatures up to 16384 bytes and refuse out-of-bounds signatures before verification", async () => {
+  const controller = wallet.address.toLowerCase();
+  const baseNow = 1_767_300_100;
+  let nowSec = baseNow;
+  const stored = new Map<string, SiteLogin & { origin: string; revoked: boolean }>();
+  let verifyCalls = 0;
+
+  const expectedProofs = new Map<string, { message: string; signature: `0x${string}` }>();
+  const source: SiteLoginRouteSource = {
+    release,
+    now: () => nowSec,
+    async verifyLogin(account, message, signature) {
+      verifyCalls++;
+      const expected = expectedProofs.get(`${account}:${signature}`);
+      return expected !== undefined && expected.message === message;
+    },
+    async saveLogin(record) {
+      stored.set(record.requestSha256, { ...record, revoked: false });
+    },
+    async readLogin(requestSha256) {
+      const row = stored.get(requestSha256);
+      return row && !row.revoked ? row : null;
+    },
+    async readLoginState(requestSha256) {
+      return stored.get(requestSha256) ?? null;
+    },
+    async revokeLogin(requestSha256) {
+      const row = stored.get(requestSha256);
+      if (row) stored.set(requestSha256, { ...row, revoked: true });
+    },
+  };
+
+  const wrapped1921 = ("0x" + "ab".repeat(1921)) as `0x${string}`;
+  const wrapped16384 = ("0x" + "cd".repeat(16384)) as `0x${string}`;
+  const tooShort64 = ("0x" + "11".repeat(64)) as `0x${string}`;
+  const tooLong16385 = ("0x" + "22".repeat(16385)) as `0x${string}`;
+
+  const req1: SiteRequest = { ...request, nonce: randomBytes(32).toString("hex") };
+  const req1Sha = canonicalDigest(req1);
+
+  // Out-of-bounds signatures fail 400 site_request_invalid before verifyLogin runs.
+  for (const badSig of [tooShort64, tooLong16385, "0x123", wrapped1921 + "\n"]) {
+    const res = await siteEvidenceLoginRoute(
+      new Request(audience + "/v1/site-evidence/login", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          schema: "pirate.web2-site-login/1",
+          request: req1,
+          controller,
+          issuedAt: nowSec - 1,
+          expiresAt: nowSec + 299,
+          signature: badSig,
+        }),
+      }),
+      source,
+    );
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "site_request_invalid" });
+  }
+  assert.equal(verifyCalls, 0);
+
+  // Realistic 1921-byte counterfactual MOSS ERC-8010 login signature succeeds and issues SiteEvidence.
+  const loginIssued1 = nowSec - 2;
+  const loginMsg1 = ordinarySignInMessage(req1.origin, wallet.address, req1.nonce, loginIssued1 * 1000);
+  expectedProofs.set(`${wallet.address}:${wrapped1921}`, { message: loginMsg1, signature: wrapped1921 });
+  const loginRes1 = await siteEvidenceLoginRoute(
+    new Request(audience + "/v1/site-evidence/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        schema: "pirate.web2-site-login/1",
+        request: req1,
+        controller,
+        issuedAt: loginIssued1,
+        expiresAt: loginIssued1 + 300,
+        signature: wrapped1921,
+      }),
+    }),
+    source,
+  );
+  assert.equal(loginRes1.status, 200);
+  const challenges1 = (await loginRes1.json()) as {
+    requestSha256: string;
+    dns: { value: string };
+    http: { value: string };
+    https: { value: string };
+  };
+  assert.equal(challenges1.requestSha256, req1Sha);
+
+  const issue1 = createSiteIssuer(release, {
+    currentLogin: async (id) => source.readLogin(id),
+    verifyLogin: source.verifyLogin,
+    dns: async (id) =>
+      id === req1Sha
+        ? {
+            requestSha256: req1Sha,
+            hostname: req1.draft.hostname,
+            observedAt: loginIssued1 + 1,
+            expiresAt: loginIssued1 + 200,
+            addresses: [req1.draft.serverIpv4],
+            txt: challenges1.dns.value,
+          }
+        : null,
+    reachability: async (id) =>
+      id === req1Sha
+        ? {
+            requestSha256: req1Sha,
+            hostname: req1.draft.hostname,
+            observedAt: loginIssued1 + 1,
+            expiresAt: loginIssued1 + 200,
+            peerIpv4: req1.draft.serverIpv4,
+            http: challenges1.http.value,
+            https: challenges1.https.value,
+          }
+        : null,
+    sign: (body) => signRecord(body, trust, key),
+    now: () => nowSec,
+  });
+  const evidence1 = verifyRecord(await issue1(req1), trust);
+  assert.equal(evidence1.controller, controller);
+
+  // Max-bound 16384-byte wrapped signature succeeds on renewal login and on signed logout.
+  nowSec += 5;
+  const loginIssued2 = nowSec - 1;
+  const loginMsg2 = ordinarySignInMessage(req1.origin, wallet.address, req1.nonce, loginIssued2 * 1000);
+  expectedProofs.set(`${wallet.address}:${wrapped16384}`, { message: loginMsg2, signature: wrapped16384 });
+  const loginRes2 = await siteEvidenceLoginRoute(
+    new Request(audience + "/v1/site-evidence/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        schema: "pirate.web2-site-login/1",
+        request: req1,
+        controller,
+        issuedAt: loginIssued2,
+        expiresAt: loginIssued2 + 300,
+        signature: wrapped16384,
+      }),
+    }),
+    source,
+  );
+  assert.equal(loginRes2.status, 200);
+
+  // Out-of-bounds logout signatures rejected 400 before verifyLogin.
+  const verifyBeforeBadLogout = verifyCalls;
+  for (const badSig of [tooShort64, tooLong16385]) {
+    const res = await siteEvidenceLogoutRoute(
+      new Request(audience + "/v1/site-evidence/logout", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          schema: "pirate.web2-site-logout/1",
+          requestSha256: req1Sha,
+          controller,
+          issuedAt: nowSec,
+          signature: badSig,
+        }),
+      }),
+      source,
+    );
+    assert.equal(res.status, 400);
+  }
+  assert.equal(verifyCalls, verifyBeforeBadLogout);
+
+  // Valid 16384-byte wrapped signature revokes the login cleanly.
+  const logoutIssued = nowSec;
+  const logoutSig16384 = ("0x" + "ef".repeat(16384)) as `0x${string}`;
+  const logoutMsg = ordinarySignInMessage(req1.origin, wallet.address, req1Sha, logoutIssued * 1000);
+  expectedProofs.set(`${wallet.address}:${logoutSig16384}`, { message: logoutMsg, signature: logoutSig16384 });
+  const logoutRes = await siteEvidenceLogoutRoute(
+    new Request(audience + "/v1/site-evidence/logout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        schema: "pirate.web2-site-logout/1",
+        requestSha256: req1Sha,
+        controller,
+        issuedAt: logoutIssued,
+        signature: logoutSig16384,
+      }),
+    }),
+    source,
+  );
+  assert.equal(logoutRes.status, 200);
+  assert.deepEqual(await logoutRes.json(), {
+    schema: "pirate.web2-site-logout-result/1",
+    revoked: true,
+  });
+  assert.equal(await source.readLogin(req1Sha), null);
 });

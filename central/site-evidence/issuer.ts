@@ -71,6 +71,11 @@ export interface Authority {
 
 const features = new Set(["study", "karaoke", "dance", "live", "rewards", "telegram"]);
 const sha256 = /^[0-9a-f]{64}$/;
+// Match account-signature-verifier.ts / web2-wallet.ts (up to 16 KiB wrapped ERC-6492/ERC-8010 signatures)
+// while keeping the existing 65-byte lower bound.
+const siteSignature = /^0x(?:[0-9a-fA-F]{2}){65,16384}(?![\s\S])/;
+const maxLoginBodyBytes = 40 * 1024;
+const maxLogoutBodyBytes = 36 * 1024;
 const invalid = "site_request_invalid";
 const unavailable = "site_evidence_unavailable";
 
@@ -157,7 +162,8 @@ export function createSiteIssuer(pins: SiteRelease, authority: Authority) {
     const id = canonicalDigest(request);
     const login = structuredClone(await authority.currentLogin(id));
     assert(login && login.requestSha256 === id && fresh(login.issuedAt, login.expiresAt, now()) &&
-      typeof login.controller === "string" && /^0x(?!0{40})[0-9a-f]{40}$/.test(login.controller), unavailable);
+      typeof login.controller === "string" && /^0x(?!0{40})[0-9a-f]{40}$/.test(login.controller) &&
+      typeof login.signature === "string" && siteSignature.test(login.signature), unavailable);
     const { controller } = login;
     const account = getAddress(controller);
     const message = ordinarySignInMessage(request.origin, account, request.nonce, login.issuedAt * 1000);
@@ -242,7 +248,7 @@ export async function siteEvidenceLoginRoute(request: Request, source?: SiteLogi
   }
   let parsed: unknown;
   try {
-    parsed = await readCompactJson(request);
+    parsed = await readCompactJson(request, maxLoginBodyBytes);
   } catch {
     return routeError(400, invalid);
   }
@@ -268,7 +274,7 @@ export async function siteEvidenceLoginRoute(request: Request, source?: SiteLogi
     validateSiteRequest(body.request, source.release, network.chainId);
     assert(
       typeof body.controller === "string" && /^0x(?!0{40})[0-9a-f]{40}$/.test(body.controller) &&
-        typeof body.signature === "string" && /^0x(?:[0-9a-fA-F]{2}){65,1024}$/.test(body.signature) &&
+        typeof body.signature === "string" && siteSignature.test(body.signature) &&
         fresh(body.issuedAt, body.expiresAt, now()),
       invalid,
     );
@@ -338,7 +344,7 @@ export async function siteEvidenceLogoutRoute(request: Request, source?: SiteLog
   }
   let parsed: unknown;
   try {
-    parsed = await readCompactJson(request, 4096);
+    parsed = await readCompactJson(request, maxLogoutBodyBytes);
   } catch {
     return routeError(400, invalid);
   }
@@ -357,7 +363,7 @@ export async function siteEvidenceLogoutRoute(request: Request, source?: SiteLog
       body.schema === "pirate.web2-site-logout/1" &&
         typeof body.requestSha256 === "string" && sha256.test(body.requestSha256) &&
         typeof body.controller === "string" && /^0x(?!0{40})[0-9a-f]{40}$/.test(body.controller) &&
-        typeof body.signature === "string" && /^0x(?:[0-9a-fA-F]{2}){65,1024}$/.test(body.signature) &&
+        typeof body.signature === "string" && siteSignature.test(body.signature) &&
         Number.isSafeInteger(body.issuedAt) && body.issuedAt <= now() && now() < body.issuedAt + 300,
       invalid,
     );

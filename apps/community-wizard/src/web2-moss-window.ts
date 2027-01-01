@@ -8,6 +8,7 @@ import {directoryV3Abi} from "../../../packages/community/generated/directory-v3
 import {danceVerdictsAbi} from "../../../packages/dance-chain/v2/abi.ts";
 import {danceCommand,type DancePayload} from "../../../packages/dance-chain/v2/wire.ts";
 import type {Web2ActivationBatchData,Web2Wallet} from "../../../deploy/linux/web2-operator-inputs.ts";
+import {checkedSiteLoginData,siteLoginRequestDigest} from "./web2-site-login.ts";
 export {SUPPORTED_SIGNING_PURPOSES,type SigningPurpose};
 export const MOSS_WINDOW_PROTOCOL="pirate.web2-moss-window/1";
 export interface MossWindowRequest {
@@ -15,7 +16,7 @@ export interface MossWindowRequest {
   purpose:SigningPurpose;expectedController:Address|null;network:"testnet";data:unknown;
 }
 export type MossWindowResponse={protocol:typeof MOSS_WINDOW_PROTOCOL;kind:"response";channel:Hex;requestDigest:Hex;purpose:SigningPurpose;network:"testnet"} &
-  ({status:"connected";address:Address}|{status:"signed";address:Address;signature:Hex}|{status:"executed";address:Address;transactionHash:Hex}|{status:"cancelled"}|{status:"error";code:string});
+  ({status:"connected";address:Address}|{status:"signed";address:Address;signature:Hex;issuedAt?:number;expiresAt?:number}|{status:"executed";address:Address;transactionHash:Hex}|{status:"cancelled"}|{status:"error";code:string});
 const hex32=(v:unknown):v is Hex=>typeof v==="string"&&/^0x[0-9a-f]{64}(?![\s\S])/.test(v);
 const nonZeroHex32=(v:unknown):v is Hex=>hex32(v)&&v!==zeroHash;
 const account=(v:unknown):v is Address=>typeof v==="string"&&/^0x[0-9a-f]{40}(?![\s\S])/.test(v)&&!/^0x0+$/.test(v);
@@ -40,7 +41,7 @@ export function mossSigningOrigin(value:string) {
 const enrollmentFields="enrollmentId:bytes32,inviteId:bytes32,allowanceId:bytes32,communityKey:bytes32,installationId:bytes32,controller:address,publisher:address,origin:string,configurationUri:string,registrationCommitment:bytes32,policyHash:bytes32,noticeSha256:bytes32,expiresAt:uint64";
 const ownerFields="schema:string,communityId:bytes32,ownerWallet:address,policyVersion:string,policySha256:bytes32,validFrom:uint64,expiresAt:uint64";
 const installationFields="enrollmentId:bytes32,communityId:bytes32,installationId:bytes32,generation:uint64,planId:string,durableScope:bytes32,releaseArtifactDigest:bytes32,releaseSourceDigest:bytes32,targetDigest:bytes32,hostFingerprint:string";
-export function mossSigningPurpose(data:unknown,expected:Address):Exclude<SigningPurpose,"connect"|"community-activation"> {
+export function mossSigningPurpose(data:unknown,expected:Address):Exclude<SigningPurpose,"connect"|"community-activation"|"site-login"> {
   const d=object(data);exact(d,["domain","primaryType","types","message"]);
   const domain=object(d.domain),types=object(d.types),message=object(d.message);
   exact(domain,["name","version","chainId","verifyingContract"]);
@@ -192,6 +193,25 @@ export function checkedMossWindowRequest(value:unknown,openerOrigin:string,signi
       "web2_wallet_request_invalid",
     );
     checkedCommunityActivationBatch(r.data,r.expectedController);
+  } else if(r.purpose==="site-login") {
+    loopbackSigningOpener(openerOrigin);
+    mossSigningOrigin(signingOrigin);
+    insist(
+      nonZeroHex32(r.channel)&&
+        (r.expectedController===null||account(r.expectedController)),
+      "web2_wallet_request_invalid",
+    );
+    const checkedData=checkedSiteLoginData(r.data,r.expectedController,signingOrigin);
+    insist(
+      r.requestDigest===siteLoginRequestDigest({
+        channel:r.channel,
+        openerOrigin,
+        signingOrigin,
+        expectedController:r.expectedController,
+        data:checkedData,
+      }),
+      "web2_wallet_request_invalid",
+    );
   } else {
     insist(account(r.expectedController)&&mossSigningPurpose(r.data,r.expectedController)===r.purpose&&hashJson(signingWire(r.data))===r.requestDigest,"web2_wallet_request_invalid");
   }
@@ -264,7 +284,7 @@ export function createWeb2MossWindow(config: {
       if(purpose==="connect"&&v.status==="connected"&&account(v.address))return finish({...base,status:"connected",address:v.address});
       if(purpose==="community-activation"&&v.status==="executed"&&v.address===prepared.expectedController&&account(v.address)&&nonZeroHex32(v.transactionHash))
         return finish({...base,status:"executed",address:v.address,transactionHash:v.transactionHash});
-      if(purpose!=="connect"&&purpose!=="community-activation"&&v.status==="signed"&&v.address===prepared.expectedController&&account(v.address)&&typeof v.signature==="string"&&/^0x(?:[a-fA-F0-9]{2}){1,16384}(?![\s\S])/.test(v.signature))
+      if(purpose!=="connect"&&purpose!=="community-activation"&&purpose!=="site-login"&&v.status==="signed"&&v.address===prepared.expectedController&&account(v.address)&&typeof v.signature==="string"&&/^0x(?:[a-fA-F0-9]{2}){1,16384}(?![\s\S])/.test(v.signature))
         return finish({...base,status:"signed",address:v.address,signature:v.signature});
       fail("web2_wallet_window_protocol_changed");
     }

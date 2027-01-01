@@ -17,6 +17,7 @@ export const SUPPORTED_SIGNING_PURPOSES = [
   "enrollment",
   "installation-plan",
   "owner-authorization",
+  "site-login",
 ] as const;
 
 export type SigningPurpose = (typeof SUPPORTED_SIGNING_PURPOSES)[number];

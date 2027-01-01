@@ -112,6 +112,7 @@ test("SUPPORTED_SIGNING_PURPOSES is canonical, sorted, and in sync with web2-mos
     "enrollment",
     "installation-plan",
     "owner-authorization",
+    "site-login",
   ]);
   assert.deepEqual(MOSS_WINDOW_PURPOSES, SUPPORTED_SIGNING_PURPOSES);
 });
@@ -290,6 +291,28 @@ test("verifyOperatorSigningHelperPreflight rejects a stale helper missing commun
       signingOrigin: ORIGIN,
       expectedClosureSha256: stale.closureSha256!,
       fetch: stale.send,
+    }),
+    (error: unknown) =>
+      error instanceof CommunityError &&
+      error.code === "operator_signing_purpose_unsupported" &&
+      error.status === 503,
+  );
+
+  // A helper advertising only the previous 5 purposes (missing site-login) is also rejected.
+  const staleWithoutSiteLogin = makeSigningWorkerFixture({
+    supportedPurposes: [
+      "community-activation",
+      "connect",
+      "enrollment",
+      "installation-plan",
+      "owner-authorization",
+    ],
+  });
+  await assert.rejects(
+    verifyOperatorSigningHelperPreflight({
+      signingOrigin: ORIGIN,
+      expectedClosureSha256: staleWithoutSiteLogin.closureSha256!,
+      fetch: staleWithoutSiteLogin.send,
     }),
     (error: unknown) =>
       error instanceof CommunityError &&
