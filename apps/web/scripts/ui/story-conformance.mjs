@@ -295,8 +295,7 @@ function walk(root, relative = "") {
     const rel = relative ? `${relative}/${name.name}` : name.name;
     if (name.isDirectory()) entries.push(...walk(root, rel));
     // App-owned code copied from the reference client lives under
-    // `reference/` directories in src; its stories are app stories. The
-    // vendored catalog sits in test/ as `.reference` files, outside this walk.
+    // `reference/` directories in src; its stories are app stories.
     else if (/\.stories\.tsx$/.test(name.name)) entries.push(rel);
   }
   return entries;
