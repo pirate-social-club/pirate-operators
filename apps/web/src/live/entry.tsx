@@ -47,7 +47,7 @@ import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
 } from "./sign-in-attempt.ts";
-import { watchHiddenMossFrame } from "./moss-frame-watch.ts";
+import { startMoss, watchHiddenMossFrame } from "./moss-frame-watch.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   createDelayedLoading,
@@ -232,12 +232,12 @@ function moss(): Promise<MossWalletSdk> {
   if (!mossPending) {
     const task = (async () => {
       const { mega } = await import("@megaeth-labs/wallet-sdk");
-      await mega.initialise({
+      await startMoss(() => mega.initialise({
         network: "testnet",
         logging: "error",
         debug: false,
         handshakeTimeoutMs: 45000,
-      });
+      }));
       return mega;
     })();
     mossPending = task;
