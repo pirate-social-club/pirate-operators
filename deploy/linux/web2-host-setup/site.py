@@ -22,6 +22,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import urllib.parse
 
 from web2_host_setup_attended import ATTENDED
 from web2_host_setup_base import require, sha256, Stop
@@ -37,9 +38,24 @@ INTERFACE = (b'{"schema":"pirate.vps-service-interface/1","publishing":"pirate-m
              b'"recognition":"pirate.recognition-collector/1"}\n')
 CURL = ("/usr/bin/curl", "-q", "-fsS", "--proto", "=https")
 SITE_EVIDENCE_LIMIT = 65536
+LOGIN_BODY_LIMIT = 40960
+OPERATOR_SIGNING_MANIFEST_LIMIT = 65536
+OPERATOR_SIGNING_HTML_LIMIT = 2 * 1024 * 1024
+OPERATOR_SIGNING_CSP = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "connect-src 'self' https://*.megaeth.com; frame-src https://*.megaeth.com; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+OPERATOR_SIGNING_PURPOSES = (
+    "community-activation", "connect", "enrollment", "installation-plan", "owner-authorization", "site-login"
+)
+OPERATOR_SIGNING_CONTENT_TYPES = {
+    "text/html", "text/javascript", "text/css", "image/png", "image/svg+xml", "font/woff2"
+}
 DEFAULT_ACME_CA = "https://acme-v02.api.letsencrypt.org/directory"
 CHALLENGE_PATH = "/.well-known/pirate-site-challenge"
 HEX64 = re.compile(r"[0-9a-f]{64}")
+HEX64_0X = re.compile(r"0x(?!0{64})[0-9a-f]{64}")
 HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -47,12 +63,96 @@ def compact_json(value):
     return json.dumps(value, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
+def _curl_get_https(url, *, limit, timeout=10):
+    require(isinstance(url, str) and url.startswith("https://") and len(url) <= 2048, "operator_signing_origin_invalid")
+    with subprocess.Popen([*CURL, "--max-time", str(timeout), "--max-redirs", "0",
+                           "-H", "Cache-Control: no-store",
+                           "--write-out", "%{http_code}", url],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}) as proc:
+        data = proc.stdout.read(limit + 4)
+        if len(data) > limit + 3:
+            proc.kill()
+            proc.wait()
+            raise Stop("operator_signing_asset_limit")
+        if proc.wait() != 0 or not data.endswith(b"200"):
+            raise Stop("operator_signing_manifest_unavailable")
+        return data[:-3]
+
+
+def verify_signing_helper_preflight(signing_origin, expected_closure_sha256, *,
+                                    opener_origin=f"http://localhost:{first.PORT}",
+                                    required_purposes=("site-login",),
+                                    fetch_bytes=None):
+    """Read-only preflight mirroring operator-signing-preflight.ts before
+    publishing signingOrigin to first_run.py. Verifies manifest schema,
+    pinned closureSha256, required site-login purpose, and served HTML digest."""
+    require(isinstance(signing_origin, str) and first.SIGNING_ORIGIN_RE.fullmatch(signing_origin),
+            "operator_signing_origin_invalid")
+    require(isinstance(expected_closure_sha256, str) and HEX64_0X.fullmatch(expected_closure_sha256),
+            "operator_signing_closure_pin_invalid")
+    reader = fetch_bytes if callable(fetch_bytes) else _curl_get_https
+    manifest_raw = reader(signing_origin + "/operator-signing/manifest.json", limit=OPERATOR_SIGNING_MANIFEST_LIMIT)
+    require(isinstance(manifest_raw, (bytes, bytearray)) and len(manifest_raw) <= OPERATOR_SIGNING_MANIFEST_LIMIT,
+            "operator_signing_manifest_invalid")
+    try:
+        manifest = json.loads(bytes(manifest_raw).decode("utf-8"), object_pairs_hook=first.unique)
+        closed(manifest, ("schema", "origin", "closureSha256", "supportedPurposes", "files"))
+    except (ValueError, UnicodeDecodeError, Stop, RecursionError):
+        raise Stop("operator_signing_manifest_invalid") from None
+    require(manifest["schema"] == "pirate.operator-signing-manifest/1"
+            and manifest["origin"] == signing_origin
+            and isinstance(manifest["closureSha256"], str)
+            and HEX64_0X.fullmatch(manifest["closureSha256"]),
+            "operator_signing_manifest_invalid")
+    purposes = manifest["supportedPurposes"]
+    require(isinstance(purposes, list) and 0 < len(purposes) <= len(OPERATOR_SIGNING_PURPOSES)
+            and all(isinstance(p, str) and p in OPERATOR_SIGNING_PURPOSES for p in purposes)
+            and len(set(purposes)) == len(purposes) and purposes == sorted(purposes),
+            "operator_signing_purposes_invalid")
+    require(all(p in purposes for p in required_purposes), "operator_signing_purpose_unsupported")
+    files = manifest["files"]
+    require(isinstance(files, list) and 0 < len(files) <= 64, "operator_signing_manifest_invalid")
+    seen_paths = set()
+    html_entry = None
+    for row in files:
+        closed(row, ("path", "sha256", "contentType"))
+        p, d, ct = row["path"], row["sha256"], row["contentType"]
+        require(isinstance(p, str) and (p == "/operator-signing" or re.fullmatch(r"/assets/[A-Za-z0-9_-]+\.[A-Za-z0-9]+", p))
+                and isinstance(d, str) and HEX64_0X.fullmatch(d)
+                and isinstance(ct, str) and ct in OPERATOR_SIGNING_CONTENT_TYPES
+                and ((p == "/operator-signing") == (ct == "text/html"))
+                and p not in seen_paths,
+                "operator_signing_manifest_invalid")
+        seen_paths.add(p)
+        if p == "/operator-signing":
+            html_entry = row
+    require(html_entry is not None, "operator_signing_manifest_invalid")
+    closure = {
+        "schema": "pirate.operator-signing-closure/1",
+        "origin": manifest["origin"],
+        "contentSecurityPolicy": OPERATOR_SIGNING_CSP,
+        "supportedPurposes": purposes,
+        "files": files,
+    }
+    recomputed = "0x" + digest(closure).hex()
+    require(recomputed == manifest["closureSha256"] == expected_closure_sha256,
+            "operator_signing_closure_mismatch")
+    html_url = f"{signing_origin}/operator-signing?openerOrigin={urllib.parse.quote(opener_origin, safe='')}"
+    html_raw = reader(html_url, limit=OPERATOR_SIGNING_HTML_LIMIT)
+    require(isinstance(html_raw, (bytes, bytearray)) and len(html_raw) <= OPERATOR_SIGNING_HTML_LIMIT,
+            "operator_signing_html_unavailable")
+    html_sha = "0x" + hashlib.sha256(bytes(html_raw)).hexdigest()
+    require(html_sha == html_entry["sha256"], "operator_signing_html_digest_mismatch")
+    return {"origin": signing_origin, "closureSha256": recomputed, "supportedPurposes": purposes, "htmlSha256": html_sha}
+
+
 def post_json(origin, path, payload, *, limit=SITE_EVIDENCE_LIMIT, timeout=30):
     """Exact no-redirect compact-JSON HTTPS POST for site-evidence routes."""
     require(isinstance(origin, str) and re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?", origin)
             and path in ("/v1/site-evidence", "/v1/site-evidence/login", "/v1/site-evidence/logout"), INVALID)
     body = compact_json(payload)
-    require(len(body) <= 16384, INVALID)
+    body_limit = LOGIN_BODY_LIMIT if path in ("/v1/site-evidence/login", "/v1/site-evidence/logout") else 16384
+    require(len(body) <= body_limit, INVALID)
     with subprocess.Popen([*CURL, "--max-time", str(timeout), "-X", "POST",
                            "-H", "Content-Type: application/json",
                            "-H", "Cache-Control: no-cache",
@@ -282,7 +382,7 @@ def clear_challenge_view(host, hostname):
 def read_user_login(home, uid):
     path = Path(home) / "login.json"
     try:
-        row = first.read(path, uid)
+        row = first.read(path, uid, limit=first.LOGIN_LIMIT)
         return first.validate_login(row)
     except (OSError, Stop, ValueError, KeyError, TypeError):
         return None
@@ -291,7 +391,7 @@ def read_user_login(home, uid):
 def read_user_logout(home, uid):
     path = Path(home) / "logout.json"
     try:
-        row = first.read(path, uid)
+        row = first.read(path, uid, limit=first.LOGIN_LIMIT)
         return first.validate_logout(row)
     except (OSError, Stop, ValueError, KeyError, TypeError):
         return None
@@ -729,7 +829,7 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).digest()
 
 
-def observe_from_private_setup(host, service, state, *, setup, home, uid):
+def observe_from_private_setup(host, service, state, *, setup, home, uid, locked_controller=None):
     """Production host driver path using Host.site_evidence_post, untrusted
     login.json/logout.json from the paired private page, owner-visible DNS
     projection in public-challenge.json, and pinned challenge-only Caddy."""
@@ -743,26 +843,39 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
     hostname = state["draft"]["hostname"]
     server_ipv4 = state["draft"]["serverIpv4"]
 
+    signing_origin = service.get("signingOrigin")
+    signing_closure = service.get("signingClosureSha256")
+    if signing_origin is not None or signing_closure is not None:
+        preflight = getattr(host, "signing_preflight", None)
+        if callable(preflight):
+            preflight(signing_origin, signing_closure)
+        else:
+            verify_signing_helper_preflight(signing_origin, signing_closure)
+    signing_fields = {"signingOrigin": signing_origin} if signing_origin is not None else {}
+
     logout = read_user_logout(home, uid)
     if logout is not None:
-        if set(logout) == {"requestSha256", "controller", "issuedAt", "signature"}:
+        if locked_controller is None:
             post(service["origin"], "/v1/site-evidence/logout",
                  {"schema": "pirate.web2-site-logout/1", **logout})
-        clear_pending_request(host, hostname)
+            clear_pending_request(host, hostname)
+            (Path(home) / "login.json").unlink(missing_ok=True)
         (Path(home) / "logout.json").unlink(missing_ok=True)
-        (Path(home) / "login.json").unlink(missing_ok=True)
 
     request, saved_controller = pending_site_request(host, service, state)
+    if locked_controller is not None:
+        saved_controller = saved_controller or locked_controller
     req_sha = digest(request).hex()
     prior_dns = pending_dns(host, hostname)
     user_login = read_user_login(home, uid)
     if user_login is not None and saved_controller is not None and user_login["controller"] != saved_controller:
-        clear_pending_request(host, hostname)
         (Path(home) / "login.json").unlink(missing_ok=True)
-        request, saved_controller = pending_site_request(host, service, state, reset=True)
-        req_sha = digest(request).hex()
-        prior_dns = None
         user_login = None
+        if locked_controller is None:
+            clear_pending_request(host, hostname)
+            request, saved_controller = pending_site_request(host, service, state, reset=True)
+            req_sha = digest(request).hex()
+            prior_dns = None
 
     expired = user_login is not None and user_login["requestSha256"] == req_sha and now() >= user_login["expiresAt"]
     if user_login is None or user_login["requestSha256"] != req_sha or expired:
@@ -772,12 +885,14 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
             "requestSha256": req_sha,
             "request": request,
             "expired": bool(expired),
+            **({"controller": saved_controller} if saved_controller else {}),
             **({"dns": prior_dns} if prior_dns else {}),
+            **signing_fields,
         }
         publish_challenge_view(host, hostname, view)
         raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=bool(expired),
                    **({"dns": prior_dns} if prior_dns else {}),
-                   prompt="Sign in with the controller wallet on the private setup page, then run this command again.")
+                   prompt="Sign in with your MOSS controller account on the private setup page, then run this command again.")
 
     cached_challenges = pending_accepted_challenges(host, hostname, user_login, request)
     if cached_challenges is not None and now() < cached_challenges["expiresAt"]:
@@ -801,9 +916,10 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
                 "controller": saved_controller,
                 "expired": True,
                 "dns": prior_dns,
+                **signing_fields,
             })
             raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=prior_dns,
-                       prompt="Sign in again on the private setup page with a fresh wallet signature without changing your DNS record.")
+                       prompt="Sign in again on the private setup page with your MOSS controller account without changing your DNS record.")
         require(raw_challenges is not None, "site_evidence_unavailable")
         challenges = parse_site_challenges(raw_challenges, request)
     dns_info = {**challenges["dns"], "ipv4": server_ipv4}
@@ -820,6 +936,7 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
         "expiresAt": challenges["expiresAt"],
         "expired": False,
         "dns": dns_info,
+        **signing_fields,
     })
 
     if caddy_path is None:
@@ -840,9 +957,10 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
                     "controller": challenges["controller"],
                     "expired": True,
                     "dns": dns_info,
+                    **signing_fields,
                 })
                 raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=dns_info,
-                           prompt="Your login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
+                           prompt="Your MOSS login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
             raise Stop("awaiting_site_verification", 3, requestSha256=req_sha, dns=dns_info,
                        expiresAt=challenges["expiresAt"],
                        prompt="Waiting for DNS and HTTPS challenge responses on this server. Check your DNS A and TXT records, then run this command again.")
@@ -865,9 +983,10 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
                     "controller": challenges["controller"],
                     "expired": True,
                     "dns": dns_info,
+                    **signing_fields,
                 })
                 raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=dns_info,
-                           prompt="Your login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
+                           prompt="Your MOSS login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
             raise Stop("awaiting_site_verification", 3, requestSha256=req_sha, dns=dns_info,
                        expiresAt=challenges["expiresAt"],
                        prompt="Publish the DNS A and TXT records shown on the private setup page, then run this command again.")
@@ -875,7 +994,7 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
         return account
 
 
-def controller(host, service, state, *, setup=None, home=None, uid=None):
+def controller(host, service, state, *, setup=None, home=None, uid=None, locked_controller=None):
     observe = getattr(host, "site_evidence", None)
     if callable(observe):
         request = site_request(service, state)
@@ -896,7 +1015,9 @@ def controller(host, service, state, *, setup=None, home=None, uid=None):
         )
         return account
     require(home is not None and uid is not None, "site_evidence_unavailable")
-    return observe_from_private_setup(host, service, state, setup=setup, home=home, uid=uid)
+    return observe_from_private_setup(
+        host, service, state, setup=setup, home=home, uid=uid, locked_controller=locked_controller,
+    )
 
 
 def refresh_site_evidence(setup, service):
@@ -907,7 +1028,10 @@ def refresh_site_evidence(setup, service):
     ctx = getattr(setup, "site_context", None)
     require(ctx is not None and "signed" not in setup.done, "shared_evidence_expired")
     expected_controller = setup.fixed["shared"]["controller"]
-    account = controller(setup.h, service, ctx["state"], setup=setup, home=ctx["home"], uid=ctx["uid"])
+    account = controller(
+        setup.h, service, ctx["state"], setup=setup, home=ctx["home"], uid=ctx["uid"],
+        locked_controller=expected_controller,
+    )
     require(account == expected_controller, "site_controller_changed")
     return account
 

@@ -460,7 +460,7 @@ if (action === "login") {
         # /session, /login, /logout) and Host.site_evidence_post.
         self.assertFalse(hasattr(machine, "site_evidence"))
         self.assertFalse(hasattr(machine, "site_login"))
-        self.assertIn(b"Sign in with wallet", self.request())
+        self.assertIn(b"Sign in with MOSS", self.request())
 
         # Launcher fails closed via real CLI when SHARED_SERVICE is None.
         with patch.object(cli, "SHARED_SERVICE", None):
@@ -783,6 +783,113 @@ if (action === "login") {
         self.assertTrue((copied / "bootstrap-body.json").is_file())
         self.assertEqual(copied.stat().st_mode & 0o777, 0o700)
         self.assertEqual((copied / "shipment.json").stat().st_mode & 0o777, 0o600)
+
+        # 6. MOSS operator signing preflight (INTERFACE.md): verifies manifest, closureSha256,
+        #    site-login purpose, and HTML digest; refuses missing purpose or tampered closure/HTML.
+        signing_origin = "https://signing.central.example"
+        html_bytes = b"<!doctype html><html><body>operator-signing</body></html>"
+        html_sha = "0x" + hashlib.sha256(html_bytes).hexdigest()
+        purposes = sorted(site_mod.OPERATOR_SIGNING_PURPOSES)
+        files = [{"path": "/operator-signing", "sha256": html_sha, "contentType": "text/html"}]
+        closure_sha = "0x" + site_mod.digest({
+            "schema": "pirate.operator-signing-closure/1",
+            "origin": signing_origin,
+            "contentSecurityPolicy": site_mod.OPERATOR_SIGNING_CSP,
+            "supportedPurposes": purposes,
+            "files": files,
+        }).hex()
+        manifest_bytes = json.dumps({
+            "schema": "pirate.operator-signing-manifest/1",
+            "origin": signing_origin,
+            "closureSha256": closure_sha,
+            "supportedPurposes": purposes,
+            "files": files,
+        }).encode("utf-8")
+
+        def ok_fetch(url, *, limit):
+            if url.endswith("/operator-signing/manifest.json"):
+                return manifest_bytes
+            self.assertIn("/operator-signing?openerOrigin=", url)
+            return html_bytes
+
+        checked = site_mod.verify_signing_helper_preflight(signing_origin, closure_sha, fetch_bytes=ok_fetch)
+        self.assertEqual(checked["origin"], signing_origin)
+        self.assertEqual(checked["closureSha256"], closure_sha)
+
+        # All-zero closure pin is rejected
+        with self.assertRaises(cli.Stop) as zero_pin:
+            site_mod.verify_signing_helper_preflight(signing_origin, "0x" + "0" * 64, fetch_bytes=ok_fetch)
+        self.assertEqual(str(zero_pin.exception), "operator_signing_closure_pin_invalid")
+
+        # Missing site-login purpose is refused
+        no_site_login_purposes = [p for p in purposes if p != "site-login"]
+        no_site_closure = "0x" + site_mod.digest({
+            "schema": "pirate.operator-signing-closure/1",
+            "origin": signing_origin,
+            "contentSecurityPolicy": site_mod.OPERATOR_SIGNING_CSP,
+            "supportedPurposes": no_site_login_purposes,
+            "files": files,
+        }).hex()
+        no_site_manifest = json.dumps({
+            "schema": "pirate.operator-signing-manifest/1",
+            "origin": signing_origin,
+            "closureSha256": no_site_closure,
+            "supportedPurposes": no_site_login_purposes,
+            "files": files,
+        }).encode("utf-8")
+        with self.assertRaises(cli.Stop) as missing_purpose:
+            site_mod.verify_signing_helper_preflight(
+                signing_origin, no_site_closure,
+                fetch_bytes=lambda url, *, limit: no_site_manifest if url.endswith("manifest.json") else html_bytes,
+            )
+        self.assertEqual(str(missing_purpose.exception), "operator_signing_purpose_unsupported")
+
+        # Tampered closure pin and tampered HTML are refused
+        with self.assertRaises(cli.Stop) as bad_pin:
+            site_mod.verify_signing_helper_preflight(signing_origin, "0x" + "f" * 64, fetch_bytes=ok_fetch)
+        self.assertEqual(str(bad_pin.exception), "operator_signing_closure_mismatch")
+        with self.assertRaises(cli.Stop) as bad_html:
+            site_mod.verify_signing_helper_preflight(
+                signing_origin, closure_sha,
+                fetch_bytes=lambda url, *, limit: manifest_bytes if url.endswith("manifest.json") else b"tampered",
+            )
+        self.assertEqual(str(bad_html.exception), "operator_signing_html_digest_mismatch")
+
+        # 7. Bounded signatures (65..16,384 bytes, including 1,921-byte ERC-8010 MOSS signature)
+        #    and refusal of unsigned logout, short <65B, and oversized >16,384B signatures.
+        big_moss_sig = "0x" + "ab" * 1921
+        first_mod = site_mod.first
+        first_mod.validate_login({
+            "requestSha256": "a" * 64,
+            "controller": "0x" + "1" * 40,
+            "issuedAt": 1767300000,
+            "expiresAt": 1767300300,
+            "signature": big_moss_sig,
+        })
+        first_mod.validate_logout({
+            "requestSha256": "a" * 64,
+            "controller": "0x" + "1" * 40,
+            "issuedAt": 1767300000,
+            "signature": big_moss_sig,
+        })
+        for bad_sig in ("0x" + "ab" * 64, "0x" + "ab" * 16385):
+            with self.assertRaises(cli.Stop):
+                first_mod.validate_login({
+                    "requestSha256": "a" * 64,
+                    "controller": "0x" + "1" * 40,
+                    "issuedAt": 1767300000,
+                    "expiresAt": 1767300300,
+                    "signature": bad_sig,
+                })
+        with self.assertRaises(cli.Stop):
+            first_mod.validate_logout({"requestSha256": "a" * 64})
+        # Rendered first_run page uses MOSS popup protocol with zero window.ethereum and zero inline SIWE formatter
+        page_text = first_mod.PAGE.decode("utf-8")
+        self.assertNotIn("window.ethereum", page_text)
+        self.assertNotIn("personal_sign", page_text)
+        self.assertNotIn("wants you to sign in", page_text)
+        self.assertIn("pirate.web2-moss-window/1", page_text)
+        self.assertIn("pirate.web2-site-login-request/1", page_text)
 
 
 def interrupted(write):

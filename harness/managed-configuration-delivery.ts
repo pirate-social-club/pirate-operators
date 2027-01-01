@@ -1,7 +1,7 @@
 import { canonical, hashJson, hashText, insist } from '../packages/community/common.ts';
 
 const reviewedApplications = {
-  publishing: { digest: '0x2b7ff3331ee797e2aeacc5d9944220e6a4ac5727764b895c51c6fe8eba647aaf', name: 'Uat' },
+  publishing: { digest: '0x4a7614b2631f843464551d6a8f2397e7a73a636c57bc6838b7bfab3a9b14e7f8', name: 'Xat' },
   recognition: { digest: '0x261a0e117ba9d241419e83bd3aa68049836797b006b89a220fc0196c0ebb5415', name: '_5e' },
   'selected-recognition': { digest: '0x92cd172966545fa43f43bb61fb1b3cf7de0774e13fd2aa59a80d7922c2be148f', name: 'P5e' },
 } as const;

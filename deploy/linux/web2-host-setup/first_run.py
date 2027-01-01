@@ -32,6 +32,9 @@ LIFETIME = 30 * 60
 UNSAFE = "private_setup_ownership_unverified"
 INVALID = "private_setup_invalid"
 CLI = "web2-host-setup-cli.py"
+LOGIN_LIMIT = 40960
+SIGNATURE_RE = re.compile(r"0x(?:[0-9a-fA-F]{2}){65,16384}")
+SIGNING_ORIGIN_RE = re.compile(r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+")
 # Supported choices for the first ordinary-domain songs-only shared install.
 # Comments, Live, Dance, Study, Karaoke, and Rewards are not supplied by the
 # current shared service profile; keep full FEATURES in choices.py for other modes.
@@ -84,19 +87,16 @@ def validate_login(body):
             and type(ctrl) is str and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)
             and type(issued) is int and type(expires) is int and issued > 0
             and issued < expires <= issued + 300
-            and type(sig) is str and re.fullmatch("0x[0-9a-fA-F]{2,4096}", sig), INVALID)
+            and type(sig) is str and SIGNATURE_RE.fullmatch(sig), INVALID)
     return body
 
 
 def validate_logout(body):
-    if set(body) == {"requestSha256"}:
-        require(type(body["requestSha256"]) is str and re.fullmatch("[0-9a-f]{64}", body["requestSha256"]), INVALID)
-        return body
     closed(body, ("requestSha256", "controller", "issuedAt", "signature"))
     require(type(body["requestSha256"]) is str and re.fullmatch("[0-9a-f]{64}", body["requestSha256"])
             and type(body["controller"]) is str and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", body["controller"])
             and type(body["issuedAt"]) is int and body["issuedAt"] > 0
-            and type(body["signature"]) is str and re.fullmatch("0x[0-9a-fA-F]{2,4096}", body["signature"]), INVALID)
+            and type(body["signature"]) is str and SIGNATURE_RE.fullmatch(body["signature"]), INVALID)
     return body
 
 
@@ -110,9 +110,9 @@ def challenge_view(host, state):
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
             if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == ROOT_UID
-                    and not info.st_mode & 0o022 and info.st_size <= 8192):
+                    and not info.st_mode & 0o022 and info.st_size <= 16384):
                 return None
-            view = json.loads(stream.read(8193), object_pairs_hook=unique)
+            view = json.loads(stream.read(16385), object_pairs_hook=unique)
     except (OSError, ValueError, Stop, RecursionError):
         return None
     if (not isinstance(view, dict) or view.get("schema") != "pirate.web2-site-challenge-view/1"
@@ -120,15 +120,24 @@ def challenge_view(host, state):
             or view["request"].get("draft") != state["draft"]
             or view["request"].get("installationId") != state["installationId"]):
         return None
+    ctrl = view.get("controller")
+    if ctrl is not None and not (isinstance(ctrl, str) and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)):
+        return None
+    signing_origin = view.get("signingOrigin")
+    if signing_origin is not None and not (
+        isinstance(signing_origin, str) and SIGNING_ORIGIN_RE.fullmatch(signing_origin)
+        and signing_origin != view["request"].get("origin")
+    ):
+        return None
     return view
 
 
-def read(path, owner):
+def read(path, owner, limit=4096):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         s = os.fstat(stream.fileno())
         require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == owner
-                and not s.st_mode & (0o022 if owner == ROOT_UID else 0o077) and s.st_size <= 4096, UNSAFE)
-        return json.loads(stream.read(4097), object_pairs_hook=unique)
+                and not s.st_mode & (0o022 if owner == ROOT_UID else 0o077) and s.st_size <= limit, UNSAFE)
+        return json.loads(stream.read(limit + 1), object_pairs_hook=unique)
 
 
 def write(path, row):
@@ -255,7 +264,8 @@ fieldset{border:1px solid #555;border-radius:.5rem}fieldset label{display:inline
 <button>Save draft</button></form>
 <section id="verify" hidden><h2>Verify your domain</h2><p id="verify-note"></p>
 <div id="dns-box" hidden><p>Add these DNS records at your registrar:</p><pre id="dns-text"></pre></div>
-<button id="signin" type="button" hidden>Sign in with wallet</button>
+<button id="signin" type="button" hidden>Sign in with MOSS</button>
+<button id="switch-account" type="button" hidden>Switch MOSS account</button>
 <button id="signout" type="button" hidden>Sign out</button></section>
 <section id="handoff" hidden><h2>Continue in your SSH terminal</h2>
 <p>Run this trusted command in your SSH terminal to verify your domain and approve installation:</p>
@@ -266,62 +276,46 @@ the setup Wizard will guide you through launch. Never enter a server password he
 const form=document.forms[0], note=document.querySelector('#note'), key='pirate-setup'
 const verify=document.querySelector('#verify'), verifyNote=document.querySelector('#verify-note')
 const dnsBox=document.querySelector('#dns-box'), dnsText=document.querySelector('#dns-text')
-const signinBtn=document.querySelector('#signin'), signoutBtn=document.querySelector('#signout')
+const signinBtn=document.querySelector('#signin'), switchBtn=document.querySelector('#switch-account'), signoutBtn=document.querySelector('#signout')
 const handoff=document.querySelector('#handoff'), handoffCmd=document.querySelector('#handoff-cmd')
-let currentChallenge=null
+const MOSS_PROTOCOL='pirate.web2-moss-window/1', SITE_LOGIN_SCHEMA='pirate.web2-site-login-request/1'
+let currentChallenge=null, currentStage='draft', activeSigning=null
 const code=location.hash.slice(1)
 history.replaceState(null,'','/')
-function keccak256Hex(ascii){
-  const M=0xffffffffffffffffn,R=[[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],[28,55,25,21,56],[27,20,39,8,14]]
-  const C=[0x1n,0x8082n,0x800000000000808an,0x8000000080008000n,0x808bn,0x80000001n,0x8000000080008081n,0x8000000000008009n,
-    0x8an,0x88n,0x80008009n,0x8000000an,0x8000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,
-    0x8000000000008002n,0x8000000000000080n,0x800an,0x800000008000000an,0x8000000080008081n,0x8000000000008080n,0x80000001n,0x8000000080008008n]
-  const rot=(v,n)=>((v<<BigInt(n))|(v>>BigInt(64-n)))&M
-  const b=new Uint8Array(136); for(let i=0;i<ascii.length;i++) b[i]=ascii.charCodeAt(i)
-  b[ascii.length]=0x01; b[135]|=0x80
-  const s=Array.from({length:25},()=>0n)
-  for(let i=0;i<17;i++){let v=0n;for(let j=0;j<8;j++)v|=BigInt(b[i*8+j])<<BigInt(8*j);s[i]=v}
-  for(let r=0;r<24;r++){
-    const c=Array.from({length:5},(_,x)=>s[x]^s[x+5]^s[x+10]^s[x+15]^s[x+20])
-    const d=Array.from({length:5},(_,x)=>c[(x+4)%5]^rot(c[(x+1)%5],1))
-    for(let i=0;i<25;i++) s[i]^=d[i%5]
-    const t=Array(25)
-    for(let x=0;x<5;x++)for(let y=0;y<5;y++) t[y+5*((2*x+3*y)%5)]=rot(s[x+5*y],R[x][y])
-    for(let x=0;x<5;x++)for(let y=0;y<5;y++) s[x+5*y]=t[x+5*y]^((~t[(x+1)%5+5*y]&M)&t[(x+2)%5+5*y])
-    s[0]^=C[r]
-  }
-  let out=''
-  for(let i=0;i<4;i++)for(let j=0;j<8;j++) out+=Number((s[i]>>BigInt(8*j))&0xffn).toString(16).padStart(2,'0')
-  return out
+function canonicalJson(v){
+  if(v===null||typeof v!=='object') return JSON.stringify(v)
+  if(Array.isArray(v)) return '['+v.map(canonicalJson).join(',')+']'
+  return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+canonicalJson(v[k])).join(',')+'}'
 }
-function checksumAddress(raw){
-  const s=String(raw)
-  if(!/^0x[0-9a-fA-F]{40}$/.test(s)||/^0x0{40}$/.test(s)) throw Error('invalid address')
-  const hex=s.slice(2).toLowerCase(), h=keccak256Hex(hex)
-  let out='0x'
-  for(let i=0;i<40;i++) out+=parseInt(h[i],16)>=8?hex[i].toUpperCase():hex[i]
-  return out
+function randomHex32(){
+  const buf=new Uint8Array(32)
+  do{crypto.getRandomValues(buf)}while(buf.every(b=>b===0))
+  return '0x'+Array.from(buf,b=>b.toString(16).padStart(2,'0')).join('')
 }
-function signInMessage(origin,address,nonce,issuedAtMs,chainId=6343){
-  const url=new URL(origin), issued=new Date(issuedAtMs).toISOString(), expires=new Date(issuedAtMs+300000).toISOString()
-  return url.host+' wants you to sign in with your Ethereum account:\\n'+checksumAddress(address)+'\\n\\n'+
-    'Sign in to this community. This does not join, create a creator wallet or authorize spending.\\n\\n'+
-    'URI: '+origin+'\\nVersion: 1\\nChain ID: '+chainId+'\\nNonce: '+nonce+'\\nIssued At: '+issued+'\\nExpiration Time: '+expires
+async function sha256Hex(text){
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))
+  return '0x'+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('')
 }
 function renderChallenge(challenge,loginSubmitted,stage,inspectOnly){
   currentChallenge=challenge||null
+  currentStage=stage||'draft'
   if(!challenge||(stage!=='draft'&&stage!=='pending')||inspectOnly){verify.hidden=true;return}
   verify.hidden=false
   if(challenge.dns){
     dnsBox.hidden=false
     dnsText.textContent='A    '+challenge.request.draft.hostname+' -> '+challenge.dns.ipv4+'\\nTXT  '+challenge.dns.name+' -> '+challenge.dns.value
   } else { dnsBox.hidden=true; dnsText.textContent='' }
-  signinBtn.hidden=false
-  signoutBtn.hidden=!loginSubmitted&&!challenge.controller
-  verifyNote.textContent=challenge.expired?'Your login expired while DNS, HTTPS, or server preparation was running. Sign in again to resume without changing your DNS record.':
+  const hasOrigin=typeof challenge.signingOrigin==='string'&&/^https:\\/\\/[a-z0-9.-]+$/.test(challenge.signingOrigin)
+  const bound=typeof challenge.controller==='string'&&/^0x(?!0{40})[0-9a-f]{40}$/.test(challenge.controller)
+  const canSignIn=hasOrigin&&(stage==='draft'||bound)
+  signinBtn.hidden=!canSignIn
+  switchBtn.hidden=!(hasOrigin&&stage==='draft'&&!bound)
+  signoutBtn.hidden=!(hasOrigin&&stage==='draft'&&bound)
+  verifyNote.textContent=!hasOrigin?'Operator signing origin is not configured yet. Run the SSH terminal command to refresh setup state.':
+    challenge.expired?'Your MOSS login expired while DNS, HTTPS, or server preparation was running. Sign in again with the same MOSS account without changing your DNS record.':
     challenge.status==='awaiting_dns'?'DNS instructions are ready. Add the records above, then continue in your SSH terminal.':
-    loginSubmitted?'Wallet sign-in saved. Continue in your SSH terminal to verify DNS and HTTPS.':
-    'Sign in with the controller wallet to get your DNS verification record.'
+    loginSubmitted?'MOSS sign-in saved. Continue in your SSH terminal to verify DNS and HTTPS.':
+    'Sign in with your MOSS controller account to get your DNS verification record.'
 }
 async function send(path,body) {
   try {
@@ -343,43 +337,103 @@ async function send(path,body) {
     renderChallenge(challenge,loginSubmitted,stage,Boolean(inspectOnly))
     if(draft&&handoffCommand&&stage==='draft'&&!readOnly){handoff.hidden=false;handoffCmd.textContent=handoffCommand}
     else{handoff.hidden=true;handoffCmd.textContent=''}
-    note.textContent=stage==='pending'&&(challenge&&challenge.expired)?'Your login expired while setup prepared this server. Sign in again below without changing your DNS record, then resume in your SSH terminal.':
+    note.textContent=stage==='pending'&&(challenge&&challenge.expired)?'Your MOSS login expired while setup prepared this server. Sign in again below without changing your DNS record, then resume in your SSH terminal.':
       stage==='pending'?'Site confirmed in the terminal. Setup is preparing your server for the Wizard.':
       stage==='wizard'?'Continue in the setup Wizard with its private link. This page cannot issue it.':
       readOnly?'Read only. Reconnect when the shared service is available.':
-      challenge?'Draft saved. Complete wallet sign-in and DNS verification below, then run the SSH terminal command.':
+      challenge?'Draft saved. Complete MOSS sign-in and DNS verification below, then run the SSH terminal command.':
       draft?'Draft saved. Run the SSH terminal command below to start domain verification and sign in.':'Choose a web address. You can edit this draft before approval.'
   } catch {
     form.hidden=true; verify.hidden=true; handoff.hidden=true
     note.textContent='Reconnect over SSH and reload, or open a fresh private link if the session ended.'
   }
 }
-signinBtn.onclick=async()=>{
-  if(!currentChallenge||!window.ethereum){verifyNote.textContent='Open this page in a browser with a wallet to sign in.';return}
-  try{
-    const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
-    const controller=String(raw).toLowerCase()
-    const issuedAt=Math.floor(Date.now()/1000)
-    const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.request.nonce,issuedAt*1000,currentChallenge.request.chainId)
-    const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
-    await send('/login',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,expiresAt:issuedAt+300,signature})
-  }catch{verifyNote.textContent='Wallet sign-in did not finish. Try again.'}
-}
-signoutBtn.onclick=async()=>{
-  if(!currentChallenge) return
-  if(window.ethereum){
-    try{
-      const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
-      const controller=String(raw).toLowerCase()
-      const issuedAt=Math.floor(Date.now()/1000)
-      const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.requestSha256,issuedAt*1000,currentChallenge.request.chainId)
-      const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
-      await send('/logout',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,signature})
-      return
-    }catch{}
+function openMossSiteLogin(action,disconnect){
+  if(!currentChallenge||activeSigning) return
+  const signingOrigin=currentChallenge.signingOrigin
+  if(typeof signingOrigin!=='string'||!/^https:\\/\\/[a-z0-9.-]+$/.test(signingOrigin)){
+    verifyNote.textContent='Operator signing origin is unavailable.'; return
   }
-  send('/logout',{requestSha256:currentChallenge.requestSha256})
+  const stage=currentStage
+  const bound=typeof currentChallenge.controller==='string'&&/^0x(?!0{40})[0-9a-f]{40}$/.test(currentChallenge.controller)?currentChallenge.controller:null
+  if(action==='login'&&stage!=='draft'&&stage!=='pending') return
+  if(action==='login'&&stage==='pending'&&!bound) return
+  if(action==='logout'&&(stage!=='draft'||!bound)) return
+  const expectedController=action==='logout'?bound:(bound||null)
+  const useDisconnect=Boolean(disconnect&&action==='login'&&stage==='draft'&&expectedController===null)
+  const data={
+    schema:SITE_LOGIN_SCHEMA,
+    scope:'local-installer',
+    action,
+    stage,
+    origin:currentChallenge.request.origin,
+    requestSha256:currentChallenge.requestSha256,
+    ...(action==='login'?{nonce:currentChallenge.request.nonce}:{}),
+    ...(useDisconnect?{disconnect:true}:{}),
+  }
+  const popup=window.open(signingOrigin+'/operator-signing?openerOrigin='+encodeURIComponent(location.origin),'_blank','popup,width=480,height=720')
+  if(!popup){verifyNote.textContent='Allow the MOSS signing popup and try again.';return}
+  const channel=randomHex32()
+  const requestSha256=currentChallenge.requestSha256
+  let settled=false, sent=false, requestDigest=null, readyTimer=null, pollTimer=null
+  const cleanup=()=>{
+    if(readyTimer) clearTimeout(readyTimer)
+    if(pollTimer) clearInterval(pollTimer)
+    window.removeEventListener('message',onMessage)
+    try{if(!popup.closed) popup.close()}catch{}
+    if(activeSigning===cleanup) activeSigning=null
+  }
+  const finish=(msg)=>{if(settled)return; settled=true; cleanup(); if(msg) verifyNote.textContent=msg}
+  const digestPromise=sha256Hex(canonicalJson({channel,data,expectedController,network:'testnet',openerOrigin:location.origin,purpose:'site-login',signingOrigin}))
+    .then(d=>{requestDigest=d; return d})
+  const onMessage=async(event)=>{
+    if(settled||event.source!==popup||event.origin!==signingOrigin) return
+    const v=event.data
+    if(!v||typeof v!=='object'||v.protocol!==MOSS_PROTOCOL) return
+    if(v.kind==='ready'){
+      if(sent) return
+      sent=true
+      if(readyTimer){clearTimeout(readyTimer); readyTimer=null}
+      try{
+        const d=requestDigest||await digestPromise
+        if(settled||popup.closed) return
+        popup.postMessage({protocol:MOSS_PROTOCOL,kind:'request',channel,requestDigest:d,purpose:'site-login',expectedController,network:'testnet',data},signingOrigin)
+      }catch{finish('MOSS sign-in request failed. Try again.')}
+      return
+    }
+    if(v.kind!=='response'||!sent) return
+    const d=requestDigest||await digestPromise
+    if(v.channel!==channel||v.requestDigest!==d||v.purpose!=='site-login'||v.network!=='testnet') return
+    if(v.status==='cancelled'){finish(action==='logout'?'MOSS sign-out cancelled.':'MOSS sign-in cancelled.'); return}
+    if(v.status==='error'){
+      const code=typeof v.code==='string'&&/^web2_wallet_[a-z_]{1,80}$/.test(v.code)?v.code:'web2_wallet_unavailable'
+      finish('MOSS signing failed ('+code+'). Try again.'); return
+    }
+    if(v.status!=='signed') return
+    if(typeof v.address!=='string'||!/^0x(?!0{40})[0-9a-f]{40}$/.test(v.address)
+      ||(expectedController!==null&&v.address!==expectedController)
+      ||typeof v.signature!=='string'||!/^0x(?:[0-9a-fA-F]{2}){65,16384}$/.test(v.signature)
+      ||!Number.isSafeInteger(v.issuedAt)||v.issuedAt<=0
+      ||!Number.isSafeInteger(v.expiresAt)||v.expiresAt!==v.issuedAt+300
+      ||Math.floor(Date.now()/1000)>=v.expiresAt){
+      finish('MOSS signing response was invalid or expired. Try again.'); return
+    }
+    finish()
+    if(action==='login'){
+      await send('/login',{requestSha256,controller:v.address,issuedAt:v.issuedAt,expiresAt:v.expiresAt,signature:v.signature})
+    } else {
+      await send('/logout',{requestSha256,controller:v.address,issuedAt:v.issuedAt,signature:v.signature})
+    }
+  }
+  activeSigning=cleanup
+  window.addEventListener('message',onMessage)
+  readyTimer=setTimeout(()=>finish('MOSS signing window did not respond. Try again.'),10000)
+  pollTimer=setInterval(()=>{if(!settled&&popup.closed) finish(action==='logout'?'MOSS sign-out cancelled.':'MOSS sign-in cancelled.')},250)
+  verifyNote.textContent=action==='logout'?'Confirm sign-out in the MOSS window…':'Confirm sign-in in the MOSS window…'
 }
+signinBtn.onclick=()=>openMossSiteLogin('login',false)
+switchBtn.onclick=()=>openMossSiteLogin('login',true)
+signoutBtn.onclick=()=>openMossSiteLogin('logout',false)
 if(/^[A-Za-z0-9_-]{43}$/.test(code)) send('/pair',{code})
 else if(sessionStorage.getItem(key)) send('/session',{})
 form.onsubmit=e=>{
@@ -425,7 +479,7 @@ class Browser(BaseHTTPRequestHandler):
             return self.reply(403)
         try:
             length, = self.headers.get_all("Content-Length", [])
-            limit = 4096 if self.path in ("/login", "/logout") else 2048
+            limit = LOGIN_LIMIT if self.path in ("/login", "/logout") else 2048
             if ("Transfer-Encoding" in self.headers or not 0 < int(length) <= limit
                     or self.headers.get_all("Content-Type") != ["application/json"]):
                 return self.reply(400)
@@ -470,18 +524,24 @@ class Browser(BaseHTTPRequestHandler):
                 if self.path == "/login":
                     # Permit login refresh during stage == "pending" ONLY when root published
                     # a matching challenge for the unchanged installation & draft (slow setup).
+                    bound_ctrl = challenge.get("controller") if challenge is not None else None
                     require(not server.inspect and stage in ("draft", "pending") and challenge is not None
-                            and challenge.get("requestSha256") == body["requestSha256"], UNSAFE)
+                            and challenge.get("requestSha256") == body["requestSha256"]
+                            and (bound_ctrl is None or body["controller"] == bound_ctrl)
+                            and (stage != "pending" or bound_ctrl is not None), UNSAFE)
                     logout_file.unlink(missing_ok=True)
                     write(login_file, body)
                 elif self.path == "/logout":
-                    require(not server.inspect and stage == "draft", UNSAFE)
+                    bound_ctrl = challenge.get("controller") if challenge is not None else None
+                    require(not server.inspect and stage == "draft" and challenge is not None
+                            and challenge.get("requestSha256") == body["requestSha256"]
+                            and bound_ctrl is not None and body["controller"] == bound_ctrl, UNSAFE)
                     login_file.unlink(missing_ok=True)
                     write(logout_file, body)
                 login_submitted = False
                 if challenge is not None and login_file.is_file():
                     try:
-                        saved_login = read(login_file, os.getuid())
+                        saved_login = read(login_file, os.getuid(), limit=LOGIN_LIMIT)
                         login_submitted = saved_login.get("requestSha256") == challenge.get("requestSha256")
                     except (OSError, Stop, ValueError):
                         login_submitted = False

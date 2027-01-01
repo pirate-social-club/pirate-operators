@@ -16,7 +16,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign, X509Certificate } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -68,7 +69,11 @@ import {
 import {
   OPERATOR_SIGNING_CONTENT_SECURITY_POLICY,
   SUPPORTED_SIGNING_PURPOSES,
+  verifyOperatorSigningHelperPreflight,
 } from "../packages/community-setup/operator-signing-preflight.ts";
+import { checkedSigningRequest } from "../apps/community-wizard/src/web2-primary-signing.ts";
+import { createWeb2Wallet } from "../apps/community-wizard/src/web2-wallet.ts";
+import type { SiteLoginRequestData } from "../apps/community-wizard/src/web2-site-login.ts";
 import communityApplication, { type LinuxCommunityEnv } from "../services/linux-community.ts";
 import { operatorSigningClosureSha256, type OperatorSigningClosure } from "../services/managed-publishing-worker.ts";
 import { configuredDynamicRecognitionRuntime, type SharedRecognitionServicePolicy } from "../services/shared-recognition-configuration.ts";
@@ -305,12 +310,51 @@ test("deploy/linux/web2-network-profile re-exports the single packages/community
   assert.throws(() => hostNetworkProfile.selectedWeb2Network("mainnet"), /central_network_disabled/);
 });
 
+async function dropToCallerAndMakeRoot(): Promise<string> {
+  // Root CI runs this file under `sudo unshare --net` where uid is 0, while
+  // central/site-evidence/issuer.ts enforces uid > 0 and site.py enforces real
+  // caller file ownership. Drop to the ordinary sudo/checkout caller before
+  // creating temporary directories or spawning subprocesses (same pattern as
+  // test/web2-fresh-host-pipeline.test.ts).
+  let parent = tmpdir();
+  if (process.getuid?.() === 0) {
+    const caller = { uid: Number(process.env.SUDO_UID), gid: Number(process.env.SUDO_GID) };
+    const checkout = await lstat(dirname(import.meta.dirname));
+    const account = [caller, checkout].find(({ uid, gid }) =>
+      Number.isSafeInteger(uid) && uid > 0 && Number.isSafeInteger(gid) && gid > 0,
+    ) ?? { uid: 65534, gid: 65534 };
+    process.setgroups!([]);
+    process.setgid!(account.gid);
+    process.setuid!(account.uid);
+    assert.equal(process.getegid?.(), account.gid);
+    assert.equal(process.geteuid?.(), account.uid);
+    if (process.env.TEST_SHARD && process.env.PIRATE_TEST_RUN_PARENT?.startsWith("/run/pirate-root-tests.")) {
+      try { await access(parent, constants.R_OK | constants.W_OK | constants.X_OK); }
+      catch { parent = dirname(parent); }
+    }
+    try { await access(parent, constants.R_OK | constants.W_OK | constants.X_OK); }
+    catch { parent = "/tmp"; }
+    process.env.TMPDIR = parent;
+  }
+  assert.notEqual(process.getuid?.(), 0);
+  assert.notEqual(process.geteuid?.(), 0);
+  assert.notEqual(process.getgid?.(), 0);
+  assert.notEqual(process.getegid?.(), 0);
+  return mkdtemp(join(parent, "combined-stack-"));
+}
+
 test("combined host + central proof: Python slow-setup refresh & logout, host key agent application-release + readback/2, and provisioned first-grant delivery", { timeout: 120_000 }, async (t) => {
   const cleanups: Array<() => Promise<void> | void> = [];
   t.after(async () => {
     for (const fn of [...cleanups].reverse()) {
       await fn();
     }
+  });
+  const root = await dropToCallerAndMakeRoot();
+  const releaseRoot = join(root, "rel");
+  cleanups.push(async () => {
+    await thawDirTree(releaseRoot);
+    await rm(root, { recursive: true, force: true });
   });
 
   const noticeText = "Combined shared testnet community setup notice.";
@@ -746,12 +790,6 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   assert.equal(availCheck.status, 200, JSON.stringify({ status: availCheck.status, availRow }));
 
   // 3. Prepare host filesystem, real host identities, issuer, and service credential
-  const root = await mkdtemp(join(tmpdir(), "combined-stack-"));
-  const releaseRoot = join(root, "rel");
-  cleanups.push(async () => {
-    await thawDirTree(releaseRoot);
-    await rm(root, { recursive: true, force: true });
-  });
   const stateDir = join(root, "st");
   const keysDir = join(root, "k");
   const publicDir = join(root, "pub");
@@ -837,6 +875,14 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
       for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       const bodyBuf = Buffer.concat(chunks);
       const path = req.url || "/";
+      if (path.startsWith("/_signing/")) {
+        const signingPath = path.slice("/_signing".length);
+        const workerRes = await signingService.fetch(new Request(`${signingOrigin}${signingPath}`, { method: "GET" }));
+        const bytes = Buffer.from(await workerRes.arrayBuffer());
+        res.writeHead(workerRes.status, { "content-type": workerRes.headers.get("content-type") ?? "application/octet-stream" });
+        res.end(bytes);
+        return;
+      }
       if (path === "/v1/site-evidence/login") loginPostCount++;
       const workerReq = new Request(`${serviceOrigin}${path}`, {
         method: req.method ?? "POST",
@@ -887,6 +933,8 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   const serviceConfigForPy = {
     origin: serviceOrigin,
     trust: serviceIssuer.trust,
+    signingOrigin,
+    signingClosureSha256,
   };
 
   const runPySite = async (mode: "observe" | "refresh", expectedController?: string) => {
@@ -919,6 +967,13 @@ class BridgeHost:
             "now": lambda: now_val,
             "evidence_attempts": 1,
         }
+    def signing_preflight(self, origin, closure):
+        def fetch_from_signing_worker(url, *, limit):
+            assert url.startswith(origin)
+            rel = url[len(origin):]
+            with urllib.request.urlopen(bridge + "/_signing" + rel, timeout=10) as resp:
+                return resp.read(limit + 1)
+        return site_mod.verify_signing_helper_preflight(origin, closure, fetch_bytes=fetch_from_signing_worker)
     def site_evidence_post(self, _origin, path, body):
         raw = json.dumps(body, separators=(",", ":"), allow_nan=False).encode("utf-8")
         req = urllib.request.Request(bridge + path, data=raw, method="POST",
@@ -974,16 +1029,26 @@ except cli.Stop as err:
     return JSON.parse(stdout.trim()) as { ok: boolean; account?: string; error?: string; report?: Record<string, unknown> };
   };
 
-  // Step A1: First call publishes challenge view and stops with awaiting_site_login
+  // Verify TypeScript operator-signing preflight accepts the 6-purpose Worker manifest & closure
+  const preflightResult = await verifyOperatorSigningHelperPreflight({
+    signingOrigin,
+    expectedClosureSha256: signingClosureSha256,
+    openerOrigin: "http://localhost:8789",
+    fetch: (input, init) => signingService.fetch(input instanceof Request ? input : new Request(String(input), init)),
+  });
+  assert.ok(preflightResult.supportedPurposes.includes("site-login"));
+
+  // Step A1: First call verifies signing-worker.ts preflight in Python, publishes challenge view, and stops with awaiting_site_login
   const a1 = await runPySite("observe");
   assert.equal(a1.ok, false);
   assert.equal(a1.error, "awaiting_site_login");
   const view1 = JSON.parse(
     await readFile(join(pyLibDir, "site-challenge", hostInstallationId, "public-challenge.json"), "utf8"),
-  ) as { requestSha256: string; request: SiteRequest };
+  ) as { requestSha256: string; request: SiteRequest; signingOrigin?: string; controller?: string };
+  assert.equal(view1.signingOrigin, signingOrigin, "root public-challenge.json must carry authenticated signingOrigin");
 
-  // Extract and execute the ACTUAL rendered signInMessage from first_run.py's PAGE
-  // so login, slow-setup renewal, and logout are proven end-to-end with the real page JS!
+  // Execute the ACTUAL rendered first_run.py PAGE popup client in a faithful browser VM
+  // against a mock MOSS /operator-signing popup implementing INTERFACE.md + canonical ordinarySignInMessage!
   const { stdout: renderedHtml } = await runFile(
     "python3",
     [
@@ -999,56 +1064,267 @@ print(fr.PAGE.decode("utf-8"), end="")`,
     ],
     { cwd: join(import.meta.dirname, "..") },
   );
+  assert.ok(!renderedHtml.includes("window.ethereum"), "first_run.py must not retain injected window.ethereum path");
+  assert.ok(!renderedHtml.includes("wants you to sign in"), "first_run.py must not duplicate canonical SIWE formatter");
   const renderedScript = renderedHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
   assert(renderedScript, "first_run.py PAGE must contain inline script");
-  const pageFnSource = renderedScript.slice(
-    renderedScript.indexOf("function keccak256Hex("),
-    renderedScript.indexOf("function renderChallenge("),
-  );
-  const pageVm = vm.createContext({ URL, Date, BigInt, Uint8Array, Array, Number, String, Error, parseInt });
-  vm.runInContext(pageFnSource, pageVm);
-  const pageSignInMessage = pageVm.signInMessage as (
-    origin: string,
-    address: string,
-    nonce: string,
-    issuedAtMs: number,
-    chainId?: number,
-  ) => string;
-  const pageChecksumAddress = pageVm.checksumAddress as (raw: string) => string;
 
-  // Verify exact canonical SIWE match against packages/community/ordinary-sign-in.ts
-  const canonicalRef = ordinarySignInMessage(
-    "https://site.example",
-    getAddress("0x1111111111111111111111111111111111111111"),
-    "a".repeat(64),
-    1_800_000_000_000,
-  );
-  const renderedRef = pageSignInMessage(
-    "https://site.example",
-    "0x1111111111111111111111111111111111111111",
-    "a".repeat(64),
-    1_800_000_000_000,
-  );
-  assert.equal(renderedRef, canonicalRef);
-  assert.equal(renderedRef.length, 402);
-  assert.equal(pageChecksumAddress(controller.address.toLowerCase()), getAddress(controller.address));
-
-  // Step A2: Sign initial login using the ACTUAL rendered page's signInMessage (lowercase wallet address)
-  const iat1 = nowSec() - 1;
-  const sig1 = await controller.signMessage({
-    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.request.nonce, iat1 * 1000, view1.request.chainId),
+  const openerOrigin = "http://localhost:8789";
+  const makeEl = () => ({
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    value: "",
+    onclick: null as null | (() => void),
+    onsubmit: null as null | ((e: { preventDefault(): void }) => void),
+    elements: [] as unknown[],
+    querySelector: () => makeEl(),
+    querySelectorAll: () => [],
   });
-  await writeFile(
-    join(pyHomeDir, "login.json"),
-    JSON.stringify({
-      requestSha256: view1.requestSha256,
-      controller: lower(controller.address),
-      issuedAt: iat1,
-      expiresAt: iat1 + 240,
-      signature: sig1,
+  const els = new Map<string, ReturnType<typeof makeEl>>([
+    ["#note", makeEl()],
+    ["#verify", makeEl()],
+    ["#verify-note", makeEl()],
+    ["#dns-box", makeEl()],
+    ["#dns-text", makeEl()],
+    ["#signin", makeEl()],
+    ["#switch-account", makeEl()],
+    ["#signout", makeEl()],
+    ["#handoff", makeEl()],
+    ["#handoff-cmd", makeEl()],
+  ]);
+  const listeners = new Set<(event: { source: unknown; origin: string; data: unknown }) => void>();
+  const postedToServer: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const openedPopups: Array<{ url: string; posted: unknown[]; closed: boolean }> = [];
+  let activePopupHandler:
+    | ((req: Record<string, unknown>, popupObj: { closed: boolean; postMessage(d: unknown, o: string): void }) => Promise<void>)
+    | null = null;
+
+  const pageWindow = {
+    location: { origin: openerOrigin, hash: "" },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    addEventListener(type: string, fn: (event: { source: unknown; origin: string; data: unknown }) => void) {
+      if (type === "message") listeners.add(fn);
+    },
+    removeEventListener(type: string, fn: (event: { source: unknown; origin: string; data: unknown }) => void) {
+      if (type === "message") listeners.delete(fn);
+    },
+    open(url: string) {
+      const rec = { url, posted: [] as unknown[], closed: false, closeCb: null as null | (() => void) };
+      openedPopups.push(rec);
+      const popupObj = {
+        get closed() {
+          return rec.closed;
+        },
+        close() {
+          rec.closed = true;
+          rec.closeCb?.();
+        },
+        postMessage(data: unknown, targetOrigin: string) {
+          assert.equal(targetOrigin, signingOrigin);
+          rec.posted.push(data);
+          if (activePopupHandler) void activePopupHandler(data as Record<string, unknown>, popupObj);
+        },
+      };
+      // Mock popup announces ready asynchronously right after synchronous window.open
+      setTimeout(() => {
+        for (const fn of [...listeners]) {
+          fn({ source: popupObj, origin: signingOrigin, data: { protocol: "pirate.web2-moss-window/1", kind: "ready" } });
+        }
+      }, 5);
+      return popupObj;
+    },
+    document: {
+      forms: [makeEl()],
+      querySelector: (sel: string) => els.get(sel) ?? makeEl(),
+    },
+    fetch: async (path: string, init?: { body?: string }) => {
+      postedToServer.push({ path, body: JSON.parse(init?.body ?? "{}") });
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          draft: pyState.draft,
+          readOnly: false,
+          inspectOnly: false,
+          stage: "draft",
+          challenge: view1,
+          loginSubmitted: path === "/login",
+          handoffCommand: null,
+        }),
+      };
+    },
+    crypto: {
+      getRandomValues(arr: Uint8Array) {
+        const raw = randomBytes(arr.length);
+        for (let i = 0; i < arr.length; i++) arr[i] = raw[i]!;
+        return arr;
+      },
+      subtle: {
+        async digest(alg: string, data: Uint8Array) {
+          assert.equal(alg, "SHA-256");
+          const h = createHash("sha256").update(Buffer.from(data)).digest();
+          return h.buffer.slice(h.byteOffset, h.byteOffset + h.byteLength);
+        },
+      },
+    },
+    TextEncoder: globalThis.TextEncoder,
+    URL,
+    Date: { now: () => nowSec() * 1000 },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  (pageWindow as unknown as Record<string, unknown>).window = pageWindow;
+  const pageCtx = vm.createContext(pageWindow);
+  vm.runInContext(renderedScript, pageCtx);
+
+  // Wire the ACTUAL e940766b3 operator signing-window validator + wallet.signSiteLogin
+  // backed by a mock @megaeth-labs/wallet-sdk provider!
+  let mossDisconnectCalls = 0;
+  let mossConnectArgs: Array<unknown> = [];
+  const joinedMossWallet = createWeb2Wallet(
+    async () => ({
+      initialise: async () => undefined,
+      async connect(opts?: { address?: string }) {
+        mossConnectArgs.push(opts ?? null);
+        return {
+          status: "connected" as const,
+          address: lower(controller.address),
+          network: "testnet" as const,
+        };
+      },
+      async disconnect() {
+        mossDisconnectCalls++;
+        return { status: "disconnected" as const };
+      },
+      async signData() {
+        return { status: "cancelled" as const };
+      },
+      async signMessage(message: string) {
+        const signature = await controller.signMessage({ message });
+        return { status: "success" as const, signature };
+      },
     }),
-    { mode: 0o600 },
+    () => nowSec() * 1000,
   );
+
+  const runRenderedMossPopup = async (
+    challengeObj: Record<string, unknown>,
+    stage: "draft" | "pending",
+    button: "#signin" | "#switch-account" | "#signout",
+    options?: {
+      tamperResponse?: (resp: Record<string, unknown>) => Record<string, unknown>;
+      spoofOrigin?: string;
+    },
+  ) => {
+    const prevPosts = postedToServer.length;
+    const prevPopups = openedPopups.length;
+    let capturedRequest: Record<string, unknown> | null = null;
+    let doneResolve!: () => void;
+    let doneReject!: (err: unknown) => void;
+    const done = new Promise<void>((resolve, reject) => {
+      doneResolve = resolve;
+      doneReject = reject;
+    });
+
+    activePopupHandler = async (rawReq, popupObj) => {
+      try {
+        const req = JSON.parse(JSON.stringify(rawReq)) as Record<string, unknown>;
+        capturedRequest = req;
+        // Run the ACTUAL e940766b3 popup validator (checkedSigningRequest) and wallet.signSiteLogin!
+        const checked = checkedSigningRequest(req, openerOrigin, signingOrigin);
+        assert.equal(checked.purpose, "site-login");
+        const signed = await joinedMossWallet.signSiteLogin({
+          channel: checked.channel,
+          openerOrigin,
+          signingOrigin,
+          expectedController: checked.expectedController,
+          requestDigest: checked.requestDigest,
+          data: checked.data as SiteLoginRequestData,
+        });
+        assert.equal(signed.status, "success", JSON.stringify(signed));
+        let response: Record<string, unknown> = {
+          protocol: "pirate.web2-moss-window/1",
+          kind: "response",
+          channel: checked.channel,
+          requestDigest: checked.requestDigest,
+          purpose: "site-login",
+          network: "testnet",
+          status: "signed",
+          address: signed.address,
+          signature: signed.signature,
+          issuedAt: signed.issuedAt,
+          expiresAt: signed.expiresAt,
+        };
+        if (options?.tamperResponse) response = options.tamperResponse(response);
+        const sendOrigin = options?.spoofOrigin ?? signingOrigin;
+        for (const fn of [...listeners]) {
+          fn({ source: popupObj, origin: sendOrigin, data: response });
+        }
+        setTimeout(doneResolve, 30);
+      } catch (err) {
+        doneReject(err);
+      }
+    };
+
+    (pageCtx as unknown as { renderChallenge: (c: unknown, l: boolean, s: string, i: boolean) => void }).renderChallenge(
+      challengeObj,
+      false,
+      stage,
+      false,
+    );
+    const btn = els.get(button)!;
+    assert.equal(btn.hidden, false, `button ${button} must be visible in stage=${stage}`);
+    // Click triggers synchronous window.open BEFORE any await!
+    btn.onclick!();
+    assert.equal(openedPopups.length, prevPopups + 1, "window.open must execute synchronously inside click handler");
+    const currentPopupRec = openedPopups.at(-1)! as { url: string; posted: unknown[]; closed: boolean; closeCb?: (() => void) | null };
+    currentPopupRec.closeCb = () => setTimeout(doneResolve, 10);
+    assert.equal(
+      currentPopupRec.url,
+      `${signingOrigin}/operator-signing?openerOrigin=${encodeURIComponent(openerOrigin)}`,
+    );
+    await done;
+    if (!currentPopupRec.closed) {
+      currentPopupRec.closed = true;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return {
+      request: capturedRequest!,
+      posted: postedToServer.slice(prevPosts),
+      popupClosed: currentPopupRec.closed,
+      note: els.get("#verify-note")!.textContent,
+    };
+  };
+
+  // Refuse spoofed origin, wrong channel, and oversized (>16,384B) signature without posting /login!
+  const badOrigin = await runRenderedMossPopup(view1, "draft", "#signin", { spoofOrigin: "https://evil.example" });
+  assert.equal(badOrigin.posted.length, 0);
+  const badSig = await runRenderedMossPopup(view1, "draft", "#signin", {
+    tamperResponse: (r) => ({ ...r, signature: "0x" + "ab".repeat(16385) }),
+  });
+  assert.equal(badSig.posted.length, 0);
+  assert.equal(badSig.popupClosed, true);
+
+  // Switch-account button sends disconnect: true in draft with expectedController: null and invokes real mega.disconnect()
+  const switchAttempt = await runRenderedMossPopup(view1, "draft", "#switch-account");
+  assert.equal(switchAttempt.request.expectedController, null);
+  assert.equal((switchAttempt.request.data as { disconnect?: boolean }).disconnect, true);
+  assert.equal(mossDisconnectCalls, 1);
+  assert.equal(switchAttempt.posted.length, 1);
+
+  // Step A2: First-time MOSS login through actual rendered popup -> write login.json -> real site.py & central!
+  const loginFlow1 = await runRenderedMossPopup(view1, "draft", "#signin");
+  assert.equal(loginFlow1.request.expectedController, null);
+  assert.equal((loginFlow1.request.data as { action: string; stage: string; disconnect?: boolean }).action, "login");
+  assert.equal((loginFlow1.request.data as { disconnect?: boolean }).disconnect, undefined);
+  assert.equal(loginFlow1.posted.length, 1);
+  assert.equal(loginFlow1.posted[0]!.path, "/login");
+  assert.equal(loginFlow1.popupClosed, true);
+  await writeFile(join(pyHomeDir, "login.json"), JSON.stringify(loginFlow1.posted[0]!.body), { mode: 0o600 });
   const a2 = await runPySite("observe");
   assert.equal(a2.ok, true, JSON.stringify({ a2, bridgeTrace }));
   assert.equal(a2.account, lower(controller.address));
@@ -1149,22 +1425,24 @@ print(fr.PAGE.decode("utf-8"), end="")`,
   assert.equal(a5Expired.report?.expired, true);
   assert.equal((a5Expired.report?.dns as { value?: string } | undefined)?.value, dns1);
 
-  // Bound controller signs a fresh login using the ACTUAL rendered page's signInMessage on the SAME request
-  const iat2 = nowSec() - 1;
-  const sig2 = await controller.signMessage({
-    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.request.nonce, iat2 * 1000, view1.request.chainId),
+  // Bound controller signs renewal in stage="pending" through the ACTUAL rendered MOSS popup!
+  const viewExpired = JSON.parse(
+    await readFile(join(pyLibDir, "site-challenge", hostInstallationId, "public-challenge.json"), "utf8"),
+  ) as { requestSha256: string; request: SiteRequest; signingOrigin?: string; controller?: string };
+  assert.equal(viewExpired.controller, lower(controller.address), "public-challenge.json must keep bound controller on expiry");
+  assert.equal(viewExpired.signingOrigin, signingOrigin);
+  // Mismatched controller returned from popup is refused in pending renewal
+  const wrongCtrl = await runRenderedMossPopup(viewExpired, "pending", "#signin", {
+    tamperResponse: (r) => ({ ...r, address: lower(foreignController.address) }),
   });
-  await writeFile(
-    join(pyHomeDir, "login.json"),
-    JSON.stringify({
-      requestSha256: view1.requestSha256,
-      controller: lower(controller.address),
-      issuedAt: iat2,
-      expiresAt: iat2 + 240,
-      signature: sig2,
-    }),
-    { mode: 0o600 },
-  );
+  assert.equal(wrongCtrl.posted.length, 0);
+  const renewalFlow = await runRenderedMossPopup(viewExpired, "pending", "#signin");
+  assert.equal(renewalFlow.request.expectedController, lower(controller.address));
+  assert.equal((renewalFlow.request.data as { stage: string; disconnect?: boolean }).stage, "pending");
+  assert.equal((renewalFlow.request.data as { disconnect?: boolean }).disconnect, undefined);
+  assert.equal(renewalFlow.posted.length, 1);
+  assert.equal(renewalFlow.posted[0]!.path, "/login");
+  await writeFile(join(pyHomeDir, "login.json"), JSON.stringify(renewalFlow.posted[0]!.body), { mode: 0o600 });
   const a5Refreshed = await runPySite("refresh", lower(controller.address));
   assert.equal(a5Refreshed.ok, true, JSON.stringify(a5Refreshed));
   assert.equal(a5Refreshed.account, lower(controller.address));
@@ -1185,21 +1463,19 @@ print(fr.PAGE.decode("utf-8"), end="")`,
   };
   assert.equal(JSON.stringify(verifiedSettings2.services), servicesJson1, "services bytes must stay identical across delayed refresh and restart");
 
-  // Step A6: Signed logout using the ACTUAL rendered page's signInMessage ends authorization for POST /v1/host-settings!
-  const logoutAt = nowSec() - 1;
-  const logoutSig = await controller.signMessage({
-    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.requestSha256, logoutAt * 1000, view1.request.chainId),
-  });
-  await writeFile(
-    join(pyHomeDir, "logout.json"),
-    JSON.stringify({
-      requestSha256: view1.requestSha256,
-      controller: lower(controller.address),
-      issuedAt: logoutAt,
-      signature: logoutSig,
-    }),
-    { mode: 0o600 },
-  );
+  // Step A6: Signed logout through the ACTUAL rendered MOSS popup (stage="draft", expectedController bound, no nonce)
+  // ends authorization to obtain POST /v1/host-settings!
+  const viewBound = JSON.parse(
+    await readFile(join(pyLibDir, "site-challenge", hostInstallationId, "public-challenge.json"), "utf8"),
+  ) as { requestSha256: string; request: SiteRequest; signingOrigin?: string; controller?: string };
+  assert.equal(viewBound.controller, lower(controller.address));
+  const logoutFlow = await runRenderedMossPopup(viewBound, "draft", "#signout");
+  assert.equal(logoutFlow.request.expectedController, lower(controller.address));
+  assert.equal((logoutFlow.request.data as { action: string; stage: string; nonce?: string }).action, "logout");
+  assert.equal((logoutFlow.request.data as { nonce?: string }).nonce, undefined);
+  assert.equal(logoutFlow.posted.length, 1);
+  assert.equal(logoutFlow.posted[0]!.path, "/logout");
+  await writeFile(join(pyHomeDir, "logout.json"), JSON.stringify(logoutFlow.posted[0]!.body), { mode: 0o600 });
   const a6Logout = await runPySite("observe");
   assert.equal(a6Logout.ok, false);
   assert.equal(a6Logout.error, "awaiting_site_login");
