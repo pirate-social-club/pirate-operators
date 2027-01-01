@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 
 // The first publishing grant ends while the community runs. New approvals and
 // posts check that window themselves. Ways this can fail: the owner loses the
