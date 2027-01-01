@@ -26,7 +26,7 @@ import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../deploy/linux/paired-operator.ts";
 import { OPERATOR_SESSION_TTL_MS, PAIRING_CODE_TTL_MS, PAIRING_LOCKOUT_MS } from "../deploy/linux/paired-operator-session.ts";
 import { startUnattendedPairingRenewal } from "../deploy/linux/web2-service.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";

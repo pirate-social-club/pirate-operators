@@ -10,7 +10,7 @@ import { gzipSync } from "node:zlib";
 import { CID } from "multiformats/cid";
 import { create as createDigest } from "multiformats/hashes/digest";
 import type { Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
@@ -43,6 +43,9 @@ import type { InstalledTarget } from "../deploy/linux/local-target-controller.ts
 import type { Web2SigningAdmission } from "../deploy/linux/managed-key-channel.ts";
 import type { PublicIngress } from "../deploy/linux/public-ingress.ts";
 import { sharedLeaf } from "./fixtures/shared-ingress.ts";
+import { installedAuthorityFixture } from "./quicknet-authority-fixture.ts";
+import { rewardProgramScope } from "../packages/rewards/validation.ts";
+import { songEngagementScope } from "../services/song-verification.ts";
 import { reviewWeb2Successor } from "../deploy/linux/web2-host-successor-issuer.ts";
 import { applyWeb2LiveToGraph, type Web2LivePolicySelection } from "../deploy/linux/web2-live-release.ts";
 import { giveUpLiveConsequenceDigest, type Web2GiveUpLiveTransition } from "../deploy/linux/web2-live-paid-state.ts";
@@ -503,7 +506,19 @@ interface SyntheticFixtureOptions {
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
+  /** A site with practice, a prize drawing and comments, whose keys are in this folder.
+   * The next release can lack the program for comments. */
+  practice?: { keys: string; operator: Hex; drawing: Hex; comments: "kept" | "lost" };
   allowAppendOnlyInApproval?: boolean;
+}
+
+const OPERATOR_MODULE = { content: Buffer.from("// operator\n"), mode: 0o444 };
+function practiceSelection({ keys, operator, drawing }: NonNullable<SyntheticFixtureOptions["practice"]>, stateBase: string) {
+  const { learning, profile } = installedAuthorityFixture(), address = (key: Hex) => privateKeyToAccount(key).address;
+  return { schema: "pirate.web2-private-practice-policy/1" as const,
+    learning: { ...learning, karaokeOperator: { ...learning.karaokeOperator, stateRoot: join(stateBase, "operator"),
+      address: address(operator), issuerAddress: OPERATOR_ACCOUNT.address, operatorKeyFile: join(keys, "operator.key") } },
+    rewards: { profile: { ...profile, drawingWallet: address(drawing).toLowerCase() as Hex }, drawingKeyFile: join(keys, "drawing.key") } };
 }
 
 async function createSyntheticFixture(
@@ -529,6 +544,7 @@ async function createSyntheticFixture(
   const priorLivePaid = Boolean(opts.priorLive && Object.hasOwn(opts.priorLive, "paidOwner"));
   const baseline = opts.priorLive
     ? { privateDance: true, studyGraderV5: true, liveAfterStudy: true, ...(priorLivePaid ? { livePaid: true } : {}) }
+    : opts.practice ? { privateDance: true, studyGraderV5: true, drawingAndComments: true }
     : { privateDance: liveAppend, studyGraderV5: liveAppend };
   const priorMigrationPlan = await loadMigrationAndSchemaPlan(
     "11".repeat(32),
@@ -561,6 +577,7 @@ async function createSyntheticFixture(
     priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
   if (opts.pages) for (const [path, entry] of opts.pages.current.entries) priorEntries.set(path, entry);
   else if (opts.listener?.prior) addListenerPage(priorEntries);
+  if (opts.practice) priorEntries.set("operator.mjs", OPERATOR_MODULE);
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -573,6 +590,9 @@ async function createSyntheticFixture(
     candidateEntries.set("source/deploy/linux/web2-bee-" + mod + ".ts",
       { content: Buffer.from("// packaged " + mod + "\n"), mode: 0o444 });
   }
+  if (opts.practice) candidateEntries.set("operator.mjs", OPERATOR_MODULE);
+  if (opts.practice?.comments === "kept") for (const name of ["linux-discussion-policy", "linux-song-engagement"])
+    candidateEntries.set("source/services/" + name + ".ts", { content: Buffer.from("// packaged " + name + "\n"), mode: 0o444 });
   if (opts.notes?.candidate !== undefined)
     candidateEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.candidate), mode: 0o444 });
   if (opts.pages) for (const [path, entry] of opts.pages.shipped.entries) candidateEntries.set(path, entry);
@@ -690,7 +710,7 @@ async function createSyntheticFixture(
     probePlanFile: join(nativeRuntimeDir, "probe-plan.json"),
     readbackKeyFile: join(nativeRuntimeDir, "readback.key"),
     queueConfiguration: { scope: DURABLE_SCOPE },
-    maintenanceConfiguration: opts.priorMaintenance ?? (priorLivePaid
+    maintenanceConfiguration: opts.priorMaintenance ?? (priorLivePaid || opts.practice
       ? { version: 1, scope: DURABLE_SCOPE, name: "maintenance", intervalSeconds: 60, retryDelaySeconds: 30, leaseMs: 120_000 }
       : { scope: DURABLE_SCOPE }),
     allowedOrigins: opts.priorLive
@@ -763,6 +783,16 @@ async function createSyntheticFixture(
   };
 
   const currentAdmissionFile = join(bindingDir, "web2-host-admission.json");
+  const practice = opts.practice && practiceSelection(opts.practice, stateBase);
+  if (practice) {
+    const { programId, veryAppId } = practice.rewards!.profile;
+    priorGraph.allowedOrigins.push("https://bridge.very.org", "https://verify.very.org");
+    priorGraph.applicationBindings.push({ name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify({
+      schema: "pirate.song-engagement/1", requested: true, purpose: "song-engagement", communityId: COMMUNITY_ID,
+      appId: "comments", scope: songEngagementScope(COMMUNITY_ID), rewardsAppId: veryAppId,
+      rewardsScope: rewardProgramScope(programId).externalNullifier,
+    }) });
+  }
   const priorPolicyBody: Web2RuntimeBindingPolicy = {
     schema: "pirate.web2-runtime-binding-policy/1",
     bootstrapArtifactDigest: priorBootstrapBody.artifactDigest,
@@ -785,6 +815,7 @@ async function createSyntheticFixture(
     bindingDirectory: bindingDir,
     nativeRuntimeDirectory: nativeRuntimeDir,
     ...(opts.priorLive ? { live: opts.priorLive } : {}),
+    ...(practice ? { privatePracticeTemplate: practice, preassignedCommunityKey: COMMUNITY_KEY } : {}),
     ...(opts.priorPolicyOverrides ?? {}),
   };
   if (opts.priorLive && priorGeneration > 1) {
@@ -989,6 +1020,10 @@ async function createSyntheticFixture(
     join(bindingDir, "web2-original.json"),
     JSON.stringify(signedOriginalPlan) + "\n",
   );
+  await writePrivateFile(join(bindingDir, "web2-start-intent.json"), JSON.stringify({
+    planId: originalPlanBody.planId, planDigest: canonicalDigest(originalPlanBody),
+    installationId: INSTALLATION_ID, targetDigest: originalPlanBody.targetDigest,
+  }) + "\n");
 
   if (writeCurrentAdmission) {
     const priorHostAdmission: Web2HostAdmission = {
@@ -2629,6 +2664,48 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }),
       /web2_prepare_append_only_migration_not_approved/,
     );
+  });
+
+  it("refuses before the stop what the update would refuse only after it", async (t) => {
+    const keys = await mkdtemp(join(tmpdir(), "practice-keys-"));
+    t.after(() => rm(keys, { recursive: true, force: true }));
+    const operator = generatePrivateKey(), drawing = generatePrivateKey(), another = generatePrivateKey();
+    const put = (name: string, key: string) => writePrivateFile(join(keys, name), key);
+    await put("operator.key", operator);
+    await put("drawing.key", drawing);
+    const site = async (comments: "kept" | "lost") => {
+      const fx = await createSyntheticFixture({ practice: { keys, operator, drawing, comments } });
+      t.after(() => fx.cleanup());
+      return { fx, prepare: () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME }) };
+    };
+    const { fx, prepare } = await site("kept");
+    const refused = async (reason: RegExp) => {
+      await assert.rejects(prepare(), (error: Error) => {
+        assert.match(String((error as { code?: string }).code ?? "") + " " + error.message, reason);
+        assert(!error.message.includes(another.slice(2)));
+        return true;
+      });
+      await assert.rejects(lstat(fx.config.outputs.outputDirectory), { code: "ENOENT" });
+    };
+
+    await put("operator.key", another);
+    await refused(/web2_upgrade_operator_signer_mismatch/);
+    await rm(join(keys, "operator.key"));
+    await refused(/ENOENT/);
+    await put("operator.key", operator);
+    await put("drawing.key", another);
+    await refused(/web2_drawing_key_mismatch/);
+    await put("drawing.key", drawing);
+
+    // One key reference cannot serve speech and the media vault.
+    const backendFile = join(dirname(fx.config.serviceConfigurationFile), "service-secrets/backend.json");
+    const installed = await readFile(backendFile, "utf8"), backend = JSON.parse(installed);
+    await writePrivateFile(backendFile, JSON.stringify({ ...backend, speech: backend.media }) + "\n");
+    await refused(/web2_prepare_service_speech_reserved_key_ref/);
+    await writePrivateFile(backendFile, installed);
+
+    await prepare(); // With every key back, the same site is prepared.
+    await assert.rejects((await site("lost")).prepare(), { code: "web2_upgrade_discussion_continuity_required" });
   });
 
   it("rejects stale successor signing admission generation and wrong legacy activation lineage generation", async (t) => {

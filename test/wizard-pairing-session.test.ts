@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../deploy/linux/paired-operator.ts";
 import {
   attachInteractivePairingTerminal,
   OPERATOR_SESSION_TTL_MS,

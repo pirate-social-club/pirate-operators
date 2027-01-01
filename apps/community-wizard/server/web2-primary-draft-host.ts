@@ -1,4 +1,4 @@
-import { startPairedOperator, type PairedOperatorInputs } from "../../../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator, type PairedOperatorInputs } from "../../../deploy/linux/paired-operator.ts";
 import { requireCanonicalTrust } from "../../../deploy/linux/primary-admission.ts";
 import { policyPrimary } from "../../../deploy/linux/shared-ingress.ts";
 import { CommunityError, insist } from "../../../packages/community/common.ts";

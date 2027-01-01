@@ -34,7 +34,7 @@ import {
   type Address,
   type Hex,
 } from "viem";
-import type { PairedOperatorRuntime } from "../deploy/linux/bootstrap-local-target.ts";
+import type { PairedOperatorRuntime } from "../deploy/linux/paired-operator.ts";
 import {
   canonicalDigest,
   signRecord,

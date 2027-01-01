@@ -9,7 +9,7 @@ import type { IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { syncDirectory } from "./backend-state.ts";
-import { startPairedOperator, type PairedOperatorInputs } from "./bootstrap-local-target.ts";
+import { startPairedOperator, type PairedOperatorInputs } from "./paired-operator.ts";
 import { forwardingOutput, sshForwardingHint } from "./operator-forwarding.ts";
 import { defaultPairedOperatorClock, type PairedOperatorClock } from "./paired-operator-session.ts";
 

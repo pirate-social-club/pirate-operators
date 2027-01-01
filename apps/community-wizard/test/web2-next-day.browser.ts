@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { startPairedOperator } from "../../../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../../../deploy/linux/paired-operator.ts";
 import { availablePorts } from "../../../test/fixtures/linux-web2-installation.ts";
 import { hostedOriginFixture } from "../../../test/fixtures/web2-hosted-origin.ts";
 import { createManualClock } from "../../../test/fixtures/wizard-pairing.ts";

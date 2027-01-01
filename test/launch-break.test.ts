@@ -87,6 +87,7 @@ async function staleWorkers(dir: string, primary: boolean) {
 // anything: nothing was deployed, and it begins again.
 // It may also outlive the program, and save its intent and outcome while the next
 // start already looks, or deploy later: then it only recovers. The killed command may have left the signing key in memory.
+// If it cannot look for one, it must say so before anything else, and still follow a registration that may be open.
 // The login to the approvals runs beside the deployment. It may fail once or for
 // good, or still run when the deployment fails: it must be named, must not hide or
 // repeat the deployment, and must have ended when the program stops.
@@ -113,7 +114,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   "deploy-unbegun", "deploy-killed", "deploy-planless", "deploy-late", "deploy-running", "close-slow", "close-lost", "close-redeploys", "setup", "setup-interrupted", "setup-late", "setup-changed",
   "setup-primary", "setup-primary-retained", "setup-primary-unknown", "setup-primary-refused", "setup-primary-planned",
   "setup-outage", "setup-offline", "setup-cut", "setup-sent", "setup-sent-soon", "setup-unsettled", "setup-lost-opening", "setup-no-opening", "setup-busy", "setup-given-up", "setup-planned", "setup-plan-unanswered",
-  "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown",
+  "lost-preparation", "lost-registration", "lost-recognition", "lost-seal", "seal-tomorrow", "sealed-tomorrow", "paste-tomorrow", "left-key", "left-key-late", "left-key-unknown", "unread-key",
   "absent-registration", "absent-recognition", "absent-seal", "safe-behind", "lost-attach", "login-once", "login-refused",
   "hand-primary", "hand-primary-after",
   ...Object.keys(forbidden)]) test("attended handoff / " + named, async t => {
@@ -233,7 +234,7 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   let activated = false, losses = 10, pastes = 0, observations = 0;
   let deployed!: () => void;
   const deployment = new Promise<void>(resolve => { deployed = resolve; });
-  let signed!: () => void, captures = 0, looks = 0;
+  let signed!: () => void, captures = 0, looks = 0, keyLooks = 0;
   const signatures = new Promise<void>(resolve => { signed = resolve; });
   let firstLook!: () => void, closedAgain!: () => void, redeployed = false;
   const looked = new Promise<void>(resolve => { firstLook = resolve; }), redeploy = new Promise<void>(resolve => { closedAgain = resolve; });
@@ -338,7 +339,10 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
         return ports.command("enrollment-origin-cli", ["arm-service", request, digest]);
       }, drop() { dropped = true; } };
     },
-    leftKey: () => clearLeftKey(memory),
+    leftKey: async () => {
+      if (scenario === "unread-key" && !keyLooks++) throw Object.assign(Error("EACCES: permission denied"), { code: "EACCES" });
+      return clearLeftKey(memory);
+    },
     approvals: async () => ({
       replace: async (at, value) => {
         assert.equal(scenario, "seal-tomorrow");
@@ -911,6 +915,10 @@ for (const named of ["normal", "songs-only", "lost", "next-day", "old-look", "be
   if (scenario === "setup-sent") assert(longest < 60_000);
   await assert.rejects(lstat(keyFolder), { code: "ENOENT" });
   if (scenario.startsWith("left-key")) assert(notices.some(line => line.includes("It is removed now")));
+  if (scenario === "unread-key") {
+    const said = notices.findIndex(line => line.includes("could not look for a signing key"));
+    assert(said >= 0 && said < notices.findIndex(line => line.startsWith("Starting registration")), notices.join("\n"));
+  }
   const before = events.slice();
   await run();
   assert.deepEqual(events, before);

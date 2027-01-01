@@ -360,7 +360,7 @@ test(
 
 test("paired Web2 setup keeps its destination, captured secret and actual private forwarder boundary", async (t) => {
   const { startPairedOperator, PairedOperatorStartupFailure } = await import(
-    "../deploy/linux/bootstrap-local-target.ts"
+    "../deploy/linux/paired-operator.ts"
   );
   const { acquireOperation } = await import("../deploy/linux/backend-state.ts");
   assert(process.env.TMPDIR);
@@ -557,7 +557,7 @@ test("paired Web2 setup keeps its destination, captured secret and actual privat
 });
 
 test("paired native installation replies can exceed thirty seconds without extending ordinary requests", { timeout: 65000 }, async (t) => {
-  const { startPairedOperator } = await import("../deploy/linux/bootstrap-local-target.ts");
+  const { startPairedOperator } = await import("../deploy/linux/paired-operator.ts");
   const { hostedWizardFixture } = await import("./fixtures/web2-hosted-wizard.ts");
   const fixture = await hostedWizardFixture();
   t.after(fixture.close);

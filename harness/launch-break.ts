@@ -32,6 +32,7 @@ const sections: Record<string, string> = {
   "attach-health": "Attach and check health",
 };
 
+const keyPlace = "/dev/shm/pirate-launch-signing";
 /** How long a signed registration may take to its block before the service is closed without it. */
 const SENT_MS = 20_000;
 
@@ -110,7 +111,7 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
     };
     // The last signing command may have been killed, also in a step that is done.
     const leftKey = async () => {
-      const found = await ports.leftKey(), at = "/dev/shm/pirate-launch-signing";
+      const found = await ports.leftKey(), at = keyPlace;
       if (found === "none") return;
       io.notice(found === "removed" ? "A start that was killed had left the signing key in memory at " + at + ". It is removed now." :
         found === "in-use" ? "A signing command of an earlier start still runs and may use the key at " + at +
@@ -119,7 +120,11 @@ export async function runBreak(file: string, pin: string, ports: Ports, lookFile
           "Look at it with the reviewer and remove it, then start again.");
       if (found !== "removed") throw new CommunityError("break_signing_key_left", 409);
     };
-    await leftKey().catch(() => {});
+    // Registration may be open, so this start goes on. The same check before signing refuses.
+    await leftKey().catch(error => {
+      if (error?.code !== "break_signing_key_left") io.notice("This start could not look for a signing key that a killed start " +
+        "may have left in memory at " + keyPlace + ". It goes on, and looks again before it signs.");
+    });
     const look = await recordLook(dir, rightsPin, lookFile, lookPin);
     const exists = async (name: string) => await lstat(path(name)).catch(e => { if (e.code !== "ENOENT") throw e; }) !== undefined;
     const ctx = { plan, io, step, dir, path, source, community, look, close };

@@ -198,7 +198,7 @@ function evalProviderView(check: "storage_provider" | "speech_provider", label: 
 }
 
 /** Only the paired proxy sets this header, and only after its own service
- * compared the two values at this start (bootstrap-local-target.ts). */
+ * compared the two values at this start (paired-operator.ts). */
 function evalServiceHome(indication: string | null): ProvisioningPreflightRow {
   const mk = (st: ProvisioningPreflightStatus, detail: string) => mkRow("paired_service", "signed_home", st, detail);
   if (indication === null) return mk("REFUSE_MISSING_EVIDENCE", "the paired service did not report a HOME comparison for this start");

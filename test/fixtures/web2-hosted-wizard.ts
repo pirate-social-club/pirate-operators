@@ -90,7 +90,7 @@ import {
   createManagedKeyClient,
 } from "../../deploy/linux/managed-key-channel.ts";
 import type { Web2BootstrapInputs } from "../../deploy/linux/web2-service.ts";
-import { startPairedOperator } from "../../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../../deploy/linux/paired-operator.ts";
 import {
   processIdentity,
   acquireOperation,

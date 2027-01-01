@@ -26,7 +26,7 @@ import {
   hash,
   processIdentity,
 } from "../deploy/linux/backend-state.ts";
-import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../deploy/linux/paired-operator.ts";
 import { type NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { createWeb2BootstrapInstallation } from "../deploy/linux/web2-service.ts";
 import { resolveWeb2ServiceBootCommand } from "../deploy/linux/web2-service-boot.ts";

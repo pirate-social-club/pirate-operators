@@ -32,7 +32,7 @@ import {
   verifyInstalledRelease,
   type FullRelease,
 } from "./installed-release.ts";
-import { createBootDirectory } from "./local-installation.ts";
+import { createBootDirectory } from "./boot-directory.ts";
 import {
   dropUnfinishedName,
   hash,

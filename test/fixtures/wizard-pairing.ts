@@ -10,7 +10,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { createWeb2DnsSetup } from "../../apps/community-wizard/server/web2-dns-setup.ts";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2WizardRuntime } from "../../apps/community-wizard/server/web2-runtime.ts";
-import { startPairedOperator } from "../../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../../deploy/linux/paired-operator.ts";
 import type { CommunitySpeechCredential } from "../../deploy/linux/community-speech-credential.ts";
 import { hashText } from "../../packages/community/common.ts";
 import {
