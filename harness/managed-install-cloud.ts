@@ -13,7 +13,7 @@ import { required, stack, preflightStack, type Stack } from "./managed-install-s
 import { every } from "./managed-install-host.ts";
 import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
 import { recognitionMigrations, type LoadedManagedWeb2Package, type ManagedWeb2DeploymentReadback } from "./managed-web2-operations.ts";
-import { acceptReceipt, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
+import { acceptReceipt, changesNothing, cleanReconciliation, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 interface Query { sql: string; params: string[] }
 export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
@@ -148,18 +148,7 @@ export function verifyMailboxVersion(selected: boolean, worker: { name: string; 
   // separate migration instructions belong to either Worker.
   const empty = (value: unknown) => value == null || (Array.isArray(value) && !value.length);
   insist(empty(version.containers) && Object.values(object(version.migrations ?? {})).every(empty), error, 409);
-  if (version.exports_reconciliation != null) {
-    const summary = object(version.exports_reconciliation);
-    // The summary is optional, but both diagnostic lists are required when present.
-    for (const diagnostics of [summary.warnings, summary.info])
-      insist(Array.isArray(diagnostics) && !diagnostics.length, error, 409);
-    for (const key of ["deleted", "renamed", "removable_entries", "transfer_pending", "transferred"])
-      insist(empty(summary[key]), error, 409);
-    for (const key of ["created", "updated"]) {
-      const names = summary[key];
-      insist(empty(names) || (selected && Array.isArray(names) && names.length === 1 && names[0] === "Mailbox"), error, 409);
-    }
-  }
+  insist(cleanReconciliation(version.exports_reconciliation, selected ? ["Mailbox"] : []), error, 409);
   insist(Array.isArray(version.bindings), error, 409);
   const matches = version.bindings.filter(b => b.name === "RECOGNITION_MAILBOX" || b.type === "durable_object_namespace");
   const classes = Object.entries(object(version.exports ?? {}))
@@ -212,6 +201,7 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
   const bundleSha256: `0x${string}` = updated ? `0x${updated.sha256}` : bundle.sha256;
   insist(data.id === versionId && module.name === data.main_module && "worker/" + module.name === bundle.path &&
     "0x" + hash(Buffer.from(module.content_base64, "base64")) === bundleSha256, "install_bundle_changed", 409);
+  if (versionId !== worker.versionId) insist(changesNothing(data.exports_reconciliation), "install_mailbox_version_changed", 409);
   const mailbox = verifyMailboxVersion(recognition && p.recognitionPolicy !== undefined, worker, data);
   const bindings = data.bindings;
   const binding = (key: string) => one<any>(bindings.filter((x: any) => x.name === key));

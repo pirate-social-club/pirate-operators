@@ -82,7 +82,7 @@ function costs() {
 /** With `runtime` the caller owns the community's database and files. `updated`
  * is a site after one finished update. Its records have the updater's formats,
  * and web2-collector-handshake-update.test.ts has them from the updater itself. */
-export async function collectorSong(t: TestContext, { runtime, updated = false }: { runtime?: Miniflare; updated?: boolean } = {}) {
+export async function collectorSong(t: TestContext, { runtime, updated = false, mailboxLeadMs }: { runtime?: Miniflare; updated?: boolean; mailboxLeadMs?: number } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "post-")));
   // Last opened, first closed: the folder goes after all that lives in it.
   const cleanup: Array<() => unknown> = [() => rm(root, { recursive: true, force: true })];
@@ -211,7 +211,7 @@ export async function collectorSong(t: TestContext, { runtime, updated = false }
 
   const slots = { original: service.sign(siteCollectorSelection(first)), practice: service.sign(siteCollectorSelection(second)) };
   mailbox = await postMailbox(t, site, { selected: true, registration, trust: service.trust,
-    expectedLearningRecords: second.learningRecords, collector: slots });
+    expectedLearningRecords: second.learningRecords, collector: slots }, mailboxLeadMs);
   const now = Math.floor(Date.now() / 1000), { publisherPolicy } = installed(config("policy", now, now + 60)).body;
   const { communityId: _, communityKey: __, installationId: ___, ...directoryDeployment } = deployment.directoryProfile;
   const { registrar, registrarRevision } = chain.original.plan;

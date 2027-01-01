@@ -27,6 +27,7 @@ const STATUS_LOOK_MS = 1_000;
 const underWay=(r:Pick<ReservationSnapshot,"state">)=>r.state==='queued'||r.state==='identification_unknown'||r.state==='enrollment_pending';
 
 export interface ReservationAttempt {
+  readonly publicationVerifiesPosting?:true;
   readonly authority:RecognitionAuthority;
   verifyIntent(jobId:string):Promise<AcceptedIntent>;
   verifyPosting(intent:AcceptedIntent,posting:unknown):Promise<PostingBinding>;
@@ -78,6 +79,32 @@ export const reservationActions:ReadonlyMap<string,RecognitionAction>=new Map<st
   ["/v1/reservations/commit", "intent_commit"],
   ["/v1/reservations/cancel", "intent_cancel"],
 ]);
+// Only a publication that proves both facts can replace the opening intent
+// and posting questions. Any mismatch takes the ordinary live path, including
+// a concurrent promotion between the job and reservation snapshots.
+async function boundCommit(s:ReservationStore,attempt:ReservationAttempt|null,a:RecognitionAuthority,jobId:string,claim:unknown) {
+  if(attempt?.publicationVerifiesPosting!==true||!claim||typeof claim!=="object"||Array.isArray(claim)) return null;
+  const row=await s.database.withSession("first-primary").prepare(`SELECT p.*,r.state AS recording_state,c.revision AS catalog_revision
+    FROM shared_recognition_reservations p JOIN shared_recognition_recordings r ON r.recording_id=p.recording_id AND r.namespace=p.namespace
+    JOIN shared_recognition_catalog_revision c ON c.namespace=p.namespace WHERE p.job_id=? AND p.namespace=? AND p.community_id=?`)
+    .bind(jobId,a.namespace,a.communityId).first<ReservationSnapshot>();
+  if(row?.state!=="committing"||row.recording_state!=="ready"||!row.posting_json||canonical(claim)!==row.posting_json) return null;
+  // Keep the parser import local to recognition. Publishing shares the
+  // configuration reader and pins its entire module initialization order.
+  const { canonicalPostingBinding }=await import("../packages/recognition/canonical-chain.ts");
+  let intent:AcceptedIntent,posting:PostingBinding;
+  try {
+    intent=acceptedIntent(JSON.parse(row.intent_json));
+    posting=canonicalPostingBinding(claim);
+  } catch { return null; }
+  if(canonical(posting)!==row.posting_json||canonical(intent)!==row.intent_json||hashJson(intent)!==row.intent_sha256||
+    intent.jobId!==jobId||intent.communityId!==a.communityId||intent.communityOrigin!==a.communityOrigin||
+    intent.configurationRevision!==a.configurationRevision||intent.namespace!==a.namespace||intent.profileSha256!==a.profileSha256||
+    reservationId(intent)!==row.reservation_id) return null;
+  const snapshot=await s.snapshot(row.reservation_id,a.communityId);
+  return snapshot&&canonical(snapshot)===canonical(row)?{intent,posting,snapshot}:null;
+}
+
 export function sharedReservationService(ports:SharedReservationPorts) {
   const profile=recognitionProfile(ports.profile), now=ports.now??Date.now,
     store=()=>new ReservationStore(ports.db,profile.namespace);
@@ -327,13 +354,15 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         // equal questions to the community. The receipt fence still asks the last
         // one, for exactly this intent, and until then nothing is written. A bind
         // compares it with the live one in the posting and again before its write.
-        const jobId=text(body.jobId,128),stored=action==='intent_status'||action==='intent_bind'?await s.pastRecognition(a.communityId,jobId):null,
+        const jobId=text(body.jobId,128),
+          bound=action==='intent_commit'?await boundCommit(s,attempt,a,jobId,body.posting):null,
+          stored=action==='intent_status'||action==='intent_bind'?await s.pastRecognition(a.communityId,jobId):null,
           past=action==='intent_bind'&&stored?.state==='committed'?null:stored;
         // A site no longer answers for a song it has ended. Its publisher signed
         // this request, and the intent is the one that was accepted here.
         const ended=cancelling?await s.acceptedJob(a.communityId,jobId)??("intent" in body?acceptedIntent(body.intent):null):null;
         insist(!cancelling||ended,"recognition_reservation_not_found",404);
-        const p=ended??acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
+        const p=ended??bound?.intent??acceptedIntent(past?JSON.parse(past.intent_json):await measure('intentMs',()=>readIntent(jobId)));
         insist(!cancelling||p.jobId===jobId,"recognition_reservation_conflict",409);
         insist(p.communityId===a.communityId&&p.communityOrigin===a.communityOrigin&&
           (cancelling?p.configurationRevision<=a.configurationRevision:p.configurationRevision===a.configurationRevision)&&
@@ -347,7 +376,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
           stage='reservation_write';
           writeStarted=true;
           r=await measure('writeMs',async()=>{const accepted=await s.accept(p);await ports.wake(id);return accepted;});
-        } else {stage='reservation_read';r=await s.snapshot(id,a.communityId);}
+        } else {stage='reservation_read';r=bound?.snapshot??await s.snapshot(id,a.communityId);}
         if((action==='intent_status'||cancelling)&&!r) {
           // A joined snapshot can disappear while a reservation still exists.
           // Check both original unique identities directly on a fresh primary.
@@ -375,7 +404,7 @@ export function sharedReservationService(ports:SharedReservationPorts) {
         insist(r?.intent_json===canonical(p),"recognition_reservation_conflict",409);
         if(action==='intent_bind'||action==='intent_commit') {
           stage='posting_verify';
-          const posting=await measure('verifyMs',()=>readPosting(p,body.posting));
+          const posting=bound?.posting??await measure('verifyMs',()=>readPosting(p,body.posting));
           if(action==='intent_bind') {
             stage='freshness';
             await measure('preWriteMs',()=>verifyFreshIntentAndAuthority(p));

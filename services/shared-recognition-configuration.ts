@@ -20,10 +20,16 @@ import type { CollectorSelection } from "../packages/recognition/collector-chann
 import type { CollectorRevisions } from "../packages/recognition/collector-selection.ts";
 import { recognitionRevisionRoute } from "./recognition-revision-route.ts";
 import type { Mailbox } from "./recognition-mailbox.ts";
-import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
+import { canonicalCommunityClient, type CanonicalClientInputs } from "../packages/recognition/canonical-transport.ts";
 import { sharedRecognitionRuntime } from "./shared-recognition-runtime.ts";
 import type { RecognitionWake } from "../packages/recognition/wake.ts";
 import type { CanonicalCommunity } from "../packages/recognition/canonical-community.ts";
+
+// This client's publication independently verifies both the signed posting
+// and the live intent, including on its attempt-scoped client.
+export function recognitionCommunityClient(inputs: CanonicalClientInputs): CanonicalCommunity {
+  return { ...canonicalCommunityClient(inputs), publicationVerifiesPosting: true };
+}
 
 /** Verified public configuration documents for this warm isolate only. */
 const configurationBytes = memoryIpfsCache({ entries: 64, bytes: 1024 * 1024 });
@@ -303,7 +309,7 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
         return route.transport(config, signer, send)(request);
       };
     }
-    communities.set(r.scope.communityId, canonicalCommunityClient({ signer, currentConfiguration, transport,
+    communities.set(r.scope.communityId, recognitionCommunityClient({ signer, currentConfiguration, transport,
       chain: { client, ownerVerification: { client, currentConfiguration, now: () => Math.floor(Date.now() / 1000),
         maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds) },
         posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) }, ipfs: communityIpfsTransport(d) } }));

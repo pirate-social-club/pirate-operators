@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { chmodSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import * as m from "./managed-worker-update.mjs"
-import { A, CANARY, NEW, OLD, P, R, ROLE, TOKEN, WID, clone, pack, pins, put, reply, root, uuid, world } from "./managed-worker-update.fixture.mjs"
+import { A, CANARY, MAIL, NEW, OLD, P, R, ROLE, TOKEN, WID, clone, pack, pins, put, reply, root, uuid, withMailbox, world } from "./managed-worker-update.fixture.mjs"
 globalThis.fetch = () => { throw Error("network_used") }
 
 let passed = 0, failed = 0
@@ -149,5 +149,87 @@ await t("the receipt says which zones were checked, and without zones none is re
   for (const [zoneIds, says] of [[["c".repeat(32)], ["c".repeat(32)]], [[], "no zone checked"]]) { const w = await planned({ target: { zoneIds } }); await w.run("update")
     assert.deepEqual(JSON.parse(readFileSync(join(w.state, "applied-1.json"))).zonesChecked, says); assert.equal(w.calls.some(c => c.includes("/zones/")), zoneIds.length > 0) } })
 await t("wrapper has every protection", async () => { const x = readFileSync(new URL("./managed-worker-update.sh", import.meta.url), "utf8"); for (const part of ["set +x", "umask 077", "ulimit -c 0", "coredump_filter", "MemorySwapMax=0", "env -i", "2>/dev/null", "$- == *p*"]) assert(x.includes(part), part); assert(x.split("\n").filter(l => /\bprintf\b/.test(l) && !l.startsWith("#")).every(l => l.includes("builtin printf") || l.includes("/usr/bin/printf"))); assert(!/env -i[^\n]*TOKEN/.test(x)) })
+
+// ---- a recognition Worker with a Mailbox, with every field of a real answer. An update must keep its namespace, because the waiting work is in there.
+const DECLARED = { Mailbox: { type: "durable-object", storage: "sqlite" } }, bound = v => v.bindings.find(b => b.name === "RECOGNITION_MAILBOX"), bodies = w => { const all = [], get = w.fetch; w.fetch = (u, o) => { if (o.method === "POST" && u.endsWith("/versions")) all.push([u.includes(WID.recognition) ? "recognition" : "publish", JSON.parse(o.body)]); return get(u, o) }; return all }
+await t("Mailbox: update, verify, rollback and a second update keep it, and only its own Worker declares it", async () => { const w = await planned(MAIL), sent = bodies(w), was = clone(bound(w.versionOf(R))); await w.run("update"); assert.equal((await w.run("verify")).serving, "new")
+  assert.deepEqual(sent.map(([role, b]) => [role, b.exports]), [["recognition", DECLARED], ["publish", undefined]]); assert.deepEqual(sent[0][1].bindings.find(b => b.name === was.name), { name: was.name, type: "inherit", version_id: uuid(2) })
+  assert.deepEqual(w.versionOf(R).exports, DECLARED); assert.deepEqual(bound(w.versionOf(R)), was); await w.run("rollback"); oldServes(w); assert.equal((await w.run("verify")).serving, "old"); await w.plan(); await w.run("update"); assert.deepEqual(bound(w.versionOf(R)), was) })
+for (const [name, change] of [["the state and the Worker's own name", v => { v.exports.Mailbox.state = "created"; v.exports.Mailbox.container = null; bound(v).script_name = R; bound(v).environment = null }], ["no report about the upload", v => { delete v.exports_reconciliation }]])
+  await t("Mailbox: the same one is recognised when the new version comes with " + name, async () => { const w = await planned(MAIL); w.hooks.upload = (v, n) => { if (n === R) change(v) }; await w.run("update"); assert.equal((await w.run("verify")).serving, "new"); await w.run("rollback"); oldServes(w) })
+await t("Mailbox: the report of the installation that created it is no obstacle", async () => { const w = world(MAIL); w.versionOf(R).exports_reconciliation = { created: ["Mailbox"], updated: [], info: [], warnings: [] }; await w.plan(); await w.run("update") })
+const others = { "another storage": v => v.exports.Mailbox.storage = "legacy-kv", "a second class": v => v.exports.Other = clone(v.exports.Mailbox), "another class": v => { v.exports.Other = v.exports.Mailbox; delete v.exports.Mailbox }, "a transfer": v => Object.assign(v.exports.Mailbox, { state: "expecting-transfer", transfer_from: "x" }), "a container": v => v.exports.Mailbox.container = "x",
+  "no declaration": v => delete v.exports, "no binding": v => v.bindings = v.bindings.filter(b => b.name !== "RECOGNITION_MAILBOX"), "a second binding": v => v.bindings.push({ ...bound(v), name: "OTHER" }), "a binding of another Worker": v => bound(v).script_name = "other", "a binding without namespace": v => delete bound(v).namespace_id, "a blank namespace": v => bound(v).namespace_id = " " }
+for (const [name, change] of Object.entries(others)) {
+  await t("Mailbox: refused before any write: " + name, async () => { let w = world(MAIL); change(w.versionOf(R)); await refuses(() => w.plan(), "mailbox_unexpected"); untouched(w); w = await planned(MAIL); change(w.versionOf(R)); await refuses(() => w.run("update"), "mailbox_unexpected"); untouched(w) })
+  await t("Mailbox: an upload that comes back with it never serves: " + name, async () => { const w = await planned(MAIL); w.hooks.upload = (v, n) => { if (n === R) change(v) }; await refuses(() => w.run("update"), "update_failed", e => { assert.equal(e.cause.code, "mailbox_unexpected"); assert.equal(e.rolledBack, true) }); assert(!w.writes.some(x => x.startsWith("deploy"))); oldServes(w) })
+}
+for (const [name, change, code] of [["created", v => v.exports_reconciliation.created = ["Mailbox"], "upload_changes_the_mailbox"], ["updated", v => v.exports_reconciliation.updated = ["Mailbox"], "upload_changes_the_mailbox"], ["deleted", v => v.exports_reconciliation.deleted = ["Mailbox"], "upload_changes_the_mailbox"],
+  ["warned about", v => v.exports_reconciliation.warnings = [{ scenario: "x" }], "upload_changes_the_mailbox"], ["put in another namespace", v => bound(v).namespace_id = "8".repeat(32), "new_version_changes_more_than_the_script"]])
+  await t("Mailbox: an upload never serves when the Mailbox was " + name, async () => { const w = await planned(MAIL); w.hooks.upload = (v, n) => { if (n === R) change(v) }; await refuses(() => w.run("update"), "update_failed", e => { assert.equal(e.cause.code, code); assert.equal(e.rolledBack, true) }); assert(!w.writes.some(x => x.startsWith("deploy"))); oldServes(w); w.hooks = {}; await w.plan(); await w.run("update") })
+// A real read of the version that had created its Mailbox carried no report at all.
+for (const [name, change] of [["created", { created: ["Mailbox"] }], ["updated", { updated: ["Mailbox"] }], ["deleted", { deleted: ["Mailbox"] }], ["warned about", { warnings: [{ scenario: "x" }] }], ["said to be something new", { recreated: ["Mailbox"] }], ["given an unknown empty list", { recreated: [] }]])
+  for (const [where, w] of [["only the answer to the upload", 1], ["only the later read", 2]]) await t(`Mailbox: ${where} says that it was ${name}: the upload is recorded, never serves and does not block the next one`, async () => { const x = await planned(MAIL)
+    x.hooks.upload = (v, n) => { if (n === R && w === 1) Object.assign(v.exports_reconciliation, change) }; x.hooks.uploaded = (n, v) => { if (n === R) { if (w === 1) delete v.exports_reconciliation; else Object.assign(v.exports_reconciliation, change) } }
+    await refuses(() => x.run("update"), "update_failed", e => { assert(["upload_changes_the_mailbox", ...(w === 2 ? ["mailbox_unexpected"] : [])].includes(e.cause.code), e.cause.code); assert.equal(e.rolledBack, true) }); assert.deepEqual(x.writes, ["upload recognition"]); oldServes(x)
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(x.state, "rolled-back-1.json"))).uploaded), ["recognition"]); x.hooks = {}; await x.plan(); await x.run("update"); assert.equal((await x.run("verify")).serving, "new") })
+await t("Mailbox: planning cannot adopt a substitute between the first inspection and the plan", async () => {
+  const w = world(MAIL), version = clone(w.versionOf(R))
+  version.id = uuid(78)
+  version.number++
+  w.workers[R].versions[version.id] = version
+  w.push(R, version.id)
+  await refuses(() => w.plan(), "original_version_unknown")
+  w.push(R, uuid(2))
+  delete w.workers[R].versions[version.id]
+  bound(w.versionOf(R)).namespace_id = "8".repeat(32)
+  await refuses(() => w.plan(), "mailbox_unexpected")
+  untouched(w)
+})
+for (const afterDeploy of [false, true]) await t("Mailbox: a single creation report " + (afterDeploy ? "after deployment rolls back" : "before deployment stops the upload"), async () => {
+  const w = await planned(MAIL)
+  let version, reads = 0
+  w.hooks.uploaded = (name, v) => { if (name === R) version = v }
+  w.hooks.before = (method, path) => {
+    if (version && path.includes("/versions/" + version.id) && (!afterDeploy || w.serving(R) === version.id)) {
+      if (++reads === 1) version.exports_reconciliation.created = ["Mailbox"]
+      else delete version.exports_reconciliation
+    }
+  }
+  await refuses(() => w.run("update"), "update_failed", e => {
+    assert.equal(e.cause.code, "upload_changes_the_mailbox")
+    assert.equal(e.rolledBack, true)
+  })
+  assert.equal(reads, 1)
+  assert(!w.files().includes("applied-1.json"))
+  assert.deepEqual(w.writes, afterDeploy ? ["upload recognition", "upload publish", "deploy recognition", "deploy recognition"] : ["upload recognition"])
+  oldServes(w)
+})
+await t("Mailbox: recovery cannot certify a version that reports an update", async () => {
+  const w = await planned(MAIL)
+  await w.run("update")
+  rmSync(join(w.state, "applied-1.json"))
+  w.versionOf(R).exports_reconciliation.updated = ["Mailbox"]
+  await refuses(() => w.run("verify"), "upload_changes_the_mailbox")
+  delete w.versionOf(R).exports_reconciliation
+  await refuses(() => w.run("verify"), "rollback_unfinished_run_rollback_again")
+  assert(!w.files().includes("applied-1.json"))
+  await w.run("rollback")
+  oldServes(w)
+})
+await t("Mailbox: the report of a first installation may name what it made, and nothing under a name that is new here", () => { const first = { created: ["Mailbox"], updated: [], warnings: [], info: [] }
+  for (const [more, clean] of [[{}, true], [{ recreated: [] }, true], [{ recreated: null }, true], [{ recreated: ["Mailbox"] }, false], [{ failed: true }, false]]) assert.equal(m.cleanReconciliation({ ...first, ...more }, ["Mailbox"]), clean, JSON.stringify(more)) })
+await t("Mailbox: neither answer has a report, and the update goes on", async () => { const w = await planned(MAIL); w.hooks.upload = v => { delete v.exports_reconciliation }; await w.run("update"); assert.equal((await w.run("verify")).serving, "new") })
+await t("Mailbox: another namespace only after the deployment brings the old version back", async () => { const w = await planned(MAIL); w.hooks.deployed = n => { if (n === R && w.serving(R) !== uuid(2)) bound(w.versionOf(R)).namespace_id = "8".repeat(32) }
+  await refuses(() => w.run("update"), "update_failed", e => { assert.equal(e.cause.code, "new_version_changes_more_than_the_script"); assert.equal(e.rolledBack, true) }); oldServes(w); assert(!w.writes.includes("deploy publish")) })
+await t("Mailbox: an upload that Cloudflare refuses changes nothing that serves", async () => { const w = await planned(MAIL); w.hooks.before = (method, path) => method === "POST" && path.endsWith("/versions") ? "refuse" : undefined; await refuses(() => w.run("update"), "update_failed", e => { assert.equal(e.cause.code, "provider_refused"); assert.equal(e.rolledBack, true) }); assert.deepEqual(w.writes, []); oldServes(w) })
+await t("Mailbox: a release cannot add or remove it, and the installed package must agree with what is live", async () => { for (const o of [{ old: OLD, next: MAIL.next }, { old: MAIL.old, next: NEW }, { old: MAIL.old, next: pack("other-policy", { extra: { recognitionPolicy: { kind: "hns-primary", issuerHash: "x" } } }) }]) await refuses(() => world(o).plan(), "release_changes_the_mailbox")
+  for (const [live, disk] of [[MAIL.old, OLD], [OLD, MAIL.old]]) { const w = world({ old: live, next: pack("next", disk.p.recognitionPolicy ? withMailbox : {}), target: { installed: disk.dir, running: disk.dir } }); w.versionOf(P).bindings.find(b => b.name === "SERVICE_PROFILE_HASH").text = disk.hash; await refuses(() => w.plan(), "install_is_not_the_installed_package", e => assert.equal(e.role, "recognition")); untouched(w) } })
+await t("Mailbox: the publishing Worker must not have one", async () => { const w = world(MAIL); w.versionOf(P).exports = clone(DECLARED); await refuses(() => w.plan(), "mailbox_unexpected", e => assert.equal(e.role, "publish")); untouched(w) })
+await t("Mailbox: guard sends only the unchanged declaration, only with its binding and only for the recognition Worker", async () => { const x = m.readTarget(world(MAIL).file), at = role => `/accounts/${A}/workers/workers/${WID[role]}/versions`, own = { name: "RECOGNITION_MAILBOX", type: "inherit", version_id: uuid(2) }, body = { modules: [{}], bindings: [own], exports: DECLARED }
+  m.guard(x, "POST", at("recognition"), body, true)
+  for (const [role, b] of [["publish", body], ["recognition", { ...body, exports: undefined }], ["recognition", { ...body, exports: {} }], ["recognition", { ...body, exports: { Mailbox: { type: "durable-object", state: "deleted" } } }], ["recognition", { ...body, exports: { ...DECLARED, Other: DECLARED.Mailbox } }], ["recognition", { ...body, bindings: [{ ...own, name: "K" }] }]])
+    assert.throws(() => m.guard(x, "POST", at(role), b, true), undefined, role + JSON.stringify(b)) })
+
 rmSync(root, { recursive: true, force: true })
 console.log(`${passed} passed, ${failed} failed`); process.exitCode = failed ? 1 : 0

@@ -141,12 +141,19 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
       return issued ? Response.json(issued, { headers: { "cache-control": "no-store" } }) : empty(429);
     }
     const hint = challengeHint(request.headers);
-    if (!hint || !await box.beginProof(target, hint.nonce, hint.expiresAt)) return empty(403);
+    const refuseProof = (step: "beginProof" | "verify" | "consume", status = 403) => {
+      if (verb === "open") {
+        try {
+          console.error(JSON.stringify({ verb, step, leadMs: hint ? hint.expiresAt - Date.now() - 10_000 : null }));
+        } catch { /* Diagnostics must not change the refusal. */ }
+      }
+      return empty(status);
+    };
+    if (!hint || !await box.beginProof(target, hint.nonce, hint.expiresAt)) return refuseProof("beginProof");
     const proof = await verifyCollectorProof(selection, path, request.headers);
-    if (!proof || proof.nonce !== hint.nonce || proof.expiresAt !== hint.expiresAt) return empty(403);
+    if (!proof || proof.nonce !== hint.nonce || proof.expiresAt !== hint.expiresAt) return refuseProof("verify");
     const admitted = await box.consume(target, proof.nonce, proof.expiresAt);
-    if (admitted === null) return empty(429);
-    if (!admitted) return empty(403);
+    if (!admitted) return refuseProof("consume", admitted === null ? 429 : 403);
     let config: CommunityConfig;
     try {
       if (path === "/collect" && request.headers.get("prefer") === "wait=5") {

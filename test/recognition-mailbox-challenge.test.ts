@@ -3,9 +3,78 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../packages/community/common.ts";
 import { signCanonicalRequest, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { collectorProof, collectorUrl, proofHeader, verifyCollectorProof } from "../packages/recognition/collector-channel.ts";
 import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
+import { collectorFetch } from "../services/shared-recognition-collector.ts";
 import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
 import { song } from "./fixtures/recognition-songs.ts";
+import { reservationSigner } from "./recognition-reservation-fixture.ts";
+
+test("only open proof refusals log the step and clock difference without proof material", async t => {
+  const selection = {
+    schema: "pirate.recognition-collector/1" as const, communityId: hashJson("community"),
+    configurationSha256: hashJson("config"), installationId: hashJson("installation"),
+    siteOrigin: "https://site.invalid", serviceOrigin: "https://recognition.invalid",
+    signer: reservationSigner.address.toLowerCase(), publisher: reservationSigner.address.toLowerCase(),
+  };
+  const now = Date.now(), lines: unknown[][] = [];
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(console, "error", (...args: unknown[]) => { lines.push(args); });
+  for (const [step, leadMs, status] of [
+    ["beginProof", -20, 403], ["verify", 5001, 403], ["consume", 100, 403], ["consume", 1, 429],
+  ] as const) {
+    const box = { beginProof: () => step !== "beginProof", consume: () => status === 429 ? null : false };
+    const namespace = { getByName: () => box } as unknown as Parameters<typeof collectorFetch>[1];
+    for (const path of ["/open", "/collect"]) {
+      const headers = new Headers();
+      headers.set(proofHeader, await collectorProof(selection, reservationSigner, path, headers,
+        { nonce: hashJson(crypto.randomUUID()), expiresAt: now + 10_000 + leadMs }));
+      const request = new Request(collectorUrl(selection, path), { method: "POST", headers });
+      const response = await collectorFetch(request, namespace, new Map([[selection.communityId, selection]]),
+        async () => assert.fail("unexpected configuration read"));
+      assert.equal(response.status, status);
+      assert.equal(await response.text(), "");
+    }
+    assert.deepEqual(lines.splice(0), [[JSON.stringify({ verb: "open", step, leadMs })]]);
+  }
+});
+
+test("open and cancel accept at most five seconds of Mailbox clock lead", async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const path of ["/open", "/cancel/" + hashJson(f.intent)]) {
+    for (const lead of [1, 100, 5_000, 5_001, -10_000, -10_001]) {
+      const challenge = { nonce: hashJson(crypto.randomUUID()), expiresAt: now + 10_000 + lead };
+      const headers = new Headers();
+      headers.set(proofHeader, await collectorProof(worker.selection, f.inputs.signer, path, headers, challenge));
+      assert.deepEqual(await verifyCollectorProof(worker.selection, path, headers),
+        lead > 0 && lead <= 5_000 ? challenge : null, path + " lead " + lead);
+    }
+    const wrong = await worker.site(f, 0, "site").proof(path);
+    assert.equal((await worker.raw(path, wrong)).status, 403);
+  }
+  const cancel = "/cancel/" + hashJson(f.intent);
+  const proof = await worker.proof(cancel);
+  assert.equal((await worker.raw(cancel, proof)).status, 204);
+  assert.equal((await worker.raw(cancel, proof)).status, 403);
+});
+
+test("a named site answers a signed read through a workerd Mailbox two seconds ahead", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 5_000, true, 2_000);
+  const stop = new AbortController();
+  const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, worker.send, stop.signal);
+  try {
+    const exited = site.then(() => assert.fail("collector exited early"));
+    assert.deepEqual((await Promise.race([worker.client.read(f.jobId), exited])).intent, f.intent);
+    assert.equal(f.offline.mock.callCount(), 0);
+  } finally {
+    stop.abort();
+    await site;
+  }
+});
 
 for (const mode of ["stall", "nonfinal chunk"]) {
   test("the short answer challenge releases a loop after a " + mode, { timeout: 30_000 }, async t => {
