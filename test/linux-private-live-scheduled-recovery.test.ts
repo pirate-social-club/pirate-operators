@@ -1923,7 +1923,9 @@ test("uploads that a round had to cut off go out once more and leave each segmen
     .bind(backlog.broadcast.id).first<string>("broadcast_json"))!) as { replayPending?: boolean }).replayPending;
   for (let i = 0; i < 5 && await pending(); i++) await round();
   assert.equal(await pending(), undefined);
-  assert.deepEqual([...counts].filter(([, count]) => count > 1), cutOff.map(path => [path, 2]), "only what was cut off goes out again");
+  // Parallel uploads arrive in any order.
+  assert.deepEqual([...counts].filter(([, count]) => count > 1).sort(([a], [b]) => a < b ? -1 : 1),
+    cutOff.map(path => [path, 2]), "only what was cut off goes out again");
   const settled = await rows();
   assert.deepEqual(settled.map(row => row.path), Array.from({ length: 25 }, (_, i) => `segment-${i + 1}.m4s`));
   for (const row of settled.slice(1)) {
