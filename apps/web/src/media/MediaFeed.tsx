@@ -642,8 +642,10 @@ export function MediaFeed(props: {
   function retry() {
     window.pirateAddressRetry?.();
     if (!stale()) return void read();
+    const msLeft = keptUntil - performance.now();
+    if (msLeft <= 0) return reload();
     settled();
-    void renew(Math.max(0, keptUntil - performance.now()));
+    void renew(msLeft);
   }
   function restartReads() {
     reads.abort();
@@ -669,6 +671,7 @@ export function MediaFeed(props: {
     cursor = undefined;
     missingLink = undefined;
     unlinked = true;
+    retried = false;
     setStale(false);
     setItems([]);
     setHasMore(true);
