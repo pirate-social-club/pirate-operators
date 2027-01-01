@@ -58,8 +58,8 @@ PARTS = {
     "supervisor": "65ba830588fb1f978b08d0f55ba92fffd9626e1d30680be8c9e77a8dca264505",
     "readiness": "4377319dda4b2a7e84e44c24e2df6dc692da10489512d8e2bb8fc53bbc106330",
     "host": "983c11ae0ca1cc7c8ba2d8417eb7f6a9632b014d0bd540dcb4d8aeca301e1545",
-    "first_run": "20cf9ca57168d145f4e2b71eb5794f15d0ac7a64b637b20e6a45b66851602110",
-    "site": "94163516c462daa3b5adc466133b03ed06f4faed88b9bf7f90568589884592e6",
+    "first_run": "3042e8052be74ae5c56ce9e8fd4f67bc878c8fec72fb16573cf764c053a22a1f",
+    "site": "799d0eb319f81b2b271dba9b6c7cd3a8f98bc2a2fdc4ad8c7a51593ffa4fa1db",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
