@@ -11,9 +11,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { canonical } from "../packages/community/common.ts";
+import { keccak256, stringToHex, type Address, type Hex } from "viem";
+import { web2ActivationProposal } from "../apps/community-wizard/server/web2-activation-setup.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { web2PrivatePracticeActivationBodyFor } from "../packages/community/web2-private-practice-activation.ts";
+import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
+import { digest } from "../packages/protocol/index.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
 import { inspectWeb2Host } from "../deploy/linux/web2-host-inspect.ts";
+import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
 import {
   verifyWeb2SetupActivation,
   verifyWeb2SetupAuthority,
@@ -387,6 +394,301 @@ test("unconfirmed Dance rev-2 activity stays activation_pending and refuses down
   await assert.rejects(
     verifyWeb2SetupActivation(fixture.installationFile, { ...fixture.expected, revision: 2 }),
     /activation_practice_slot_missing/,
+  );
+});
+
+test("Dance rev-2 distinguishes legitimate pending sidecar from malformed or tampered sidecars and settles cleanly", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "setup-activation-dance-settle-"));
+  const fixture = await createActivationFixture({ root, hostname: "dance-settle.community.example" });
+  t.after(async () => {
+    await fixture.close();
+    await thawDirTree(fixture.releaseRoot);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await fixture.writeInstalledPlanAndAdmission();
+  await fixture.runFirstGrantImport();
+  await fixture.writePublishingActivationApplied();
+
+  const learningAddr = "0x4444444444444444444444444444444444444444" as Address;
+  const danceAddr = "0x5555555555555555555555555555555555555555" as Address;
+  const captureAddr = "0x6666666666666666666666666666666666666666" as Address;
+  const cfg = fixture.plan.draft.configuration;
+  const danceDomain = {
+    chainId: 6343n,
+    verifier: danceAddr,
+    communityId: cfg.communityId as Hex,
+  };
+  const dancePin = {
+    directory: cfg.directory as Address,
+    directoryRuntimeHash: hashText("dir-runtime") as Hex,
+    learningRecords: learningAddr,
+    learningRecordsRuntimeHash: hashText("lr-runtime") as Hex,
+    posts: cfg.postsContract as Address,
+    postsRuntimeHash: hashText("posts-runtime") as Hex,
+    executionRule: keccak256(stringToHex("directory-current-publisher/1")),
+    deploymentBlock: 10n,
+    runtimeCodeHash: hashText("dv-runtime") as Hex,
+  };
+  const template: Web2PrivatePracticePolicySelection = {
+    schema: "pirate.web2-private-practice-policy/1",
+    learning: {
+      study: true,
+      karaoke: true,
+      contract: learningAddr,
+      releaseHash: digest({ release: "dance-settle-test" }),
+      speechAdmission: {
+        keyGeneration: "gen-1",
+        dailyUnits: 50,
+        websiteStudyReservedUnits: 10,
+        telegramTrialUnits: 0,
+      },
+      speechBudget: { service: "operator", className: "SpeechBudget" },
+      karaokeOperator: {
+        service: "operator",
+        stateRoot: join(fixture.stateDir, "operator"),
+        address: fixture.expected.controller as Address,
+        issuerAddress: fixture.expected.publisher as Address,
+        communityAddress: fixture.expected.controller as Address,
+        paymentChainId: 6343,
+        signatureChainId: 6343,
+        paymentToken: "0x0000000000000000000000000000000000000001" as Address,
+        rpcUrl: "https://rpc.example.test",
+        signerKeyFile: join(fixture.keysDir, "roles", "karaoke.key"),
+        operatorKeyFile: join(fixture.keysDir, "roles", "operator.key"),
+        quoteValidFrom: fixture.expected.nowSeconds - 3600,
+        quoteValidUntil: fixture.expected.nowSeconds + 3600,
+      },
+    },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice and review terms."),
+          publicityPolicyHash: hashText("unit-publicity/2"),
+          text: "Private practice and review terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm for the 7-second interval.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: {
+        schema: "pirate.dance-canonical-source/2",
+        domain: { chainId: "6343", verifier: danceAddr, communityId: cfg.communityId as Hex },
+        pin: { ...dancePin, deploymentBlock: "10" },
+        sourceHash: danceSourceHash(danceDomain, dancePin),
+        capturePolicy: captureAddr,
+        capturePolicyRuntimeHash: hashText("cp-runtime") as Hex,
+      },
+      rendererService: "dance-renderer",
+      rendererStateRoot: join(fixture.stateDir, "dance-renderer"),
+      publisherKeyFile: join(fixture.keysDir, "roles", "dance-pub.key"),
+    },
+  };
+
+  // Re-sign bindingPolicy with the Dance privatePracticeTemplate and update provision-receipt.
+  const backendRaw = JSON.parse(await readFile(fixture.backendFile, "utf8")) as Record<string, unknown>;
+  const signedPolicyWithDance = signRecord(
+    { ...fixture.bindingPolicy, privatePracticeTemplate: template },
+    fixture.hostIssuerTrust,
+    fixture.hostIssuerPkcs8,
+  );
+  backendRaw.bindingPolicy = signedPolicyWithDance;
+  await writeFile(fixture.backendFile, canonical(backendRaw) + "\n", { mode: 0o600 });
+
+  const provReceiptPath = join(fixture.provisionDir, `provision-receipt-${fixture.expected.commitment}.json`);
+  const provReceipt = JSON.parse(await readFile(provReceiptPath, "utf8")) as Record<string, unknown>;
+  provReceipt.bindingPolicyRecordDigest = canonicalDigest(signedPolicyWithDance);
+  await writeFile(provReceiptPath, canonical(provReceipt) + "\n", { mode: 0o600 });
+
+  // Build genuine rev-2 activation proposal, signed private-practice activation, and applied receipts.
+  const validFromSeconds = fixture.expected.nowSeconds - 60;
+  const txHash = ("0x" + "7".repeat(64)) as Hex;
+  const { sidecar } = await web2ActivationProposal(
+    fixture.plan.draft,
+    {
+      directoryAddress: cfg.directory as Address,
+      communityId: cfg.communityId as Hex,
+      learningRecords: learningAddr,
+      danceVerdicts: danceAddr,
+    },
+    validFromSeconds,
+  );
+  const ppActBody = web2PrivatePracticeActivationBodyFor({
+    plan: fixture.plan,
+    configurationRevision: 2,
+    configurationUri: sidecar.configurationUri,
+    configurationSha256: sidecar.configurationSha256,
+    activationTransactionHash: txHash,
+    danceOwnerContextExpiresAtSeconds: sidecar.expiresAtSeconds,
+    privatePractice: template,
+  });
+  const practiceDigest = canonicalDigest(ppActBody);
+  await writeFile(
+    join(fixture.stateDir, "admission", "web2-private-practice-activation.json"),
+    canonical(signRecord(ppActBody, fixture.hostIssuerTrust, fixture.hostIssuerPkcs8)) + "\n",
+    { mode: 0o600 },
+  );
+
+  // Update publishing applied receipt to carry privatePracticeActivationDigest as web2-local-installation.ts does.
+  const pubAppliedPath = join(fixture.stateDir, "plans", "web2-publishing-activation-applied.json");
+  const pubAppliedDoc = JSON.parse(await readFile(pubAppliedPath, "utf8")) as Record<string, unknown>;
+  await writeFile(
+    pubAppliedPath,
+    canonical({ ...pubAppliedDoc, privatePracticeActivationDigest: practiceDigest }) + "\n",
+    { mode: 0o600 },
+  );
+
+  const ppAppliedPath = join(fixture.stateDir, "plans", "web2-private-practice-activation-applied.json");
+  const restartElapsedMs = 420;
+  const ppAppliedDoc = {
+    schema: "pirate.web2-private-practice-activation-applied/1",
+    planId: fixture.plan.planId,
+    planDigest: fixture.planDigest,
+    activationDigest: practiceDigest,
+    configurationRevision: 2,
+    activationTransactionHash: txHash,
+    learningRecords: learningAddr,
+    danceVerdicts: danceAddr,
+    danceOwnerContextExpiresAtSeconds: sidecar.expiresAtSeconds,
+    restartElapsedMs,
+    publishingActivationDigest: fixture.activationDigest,
+    containers: fixture.containers,
+  };
+  const goodPpApplied = canonical(ppAppliedDoc) + "\n";
+  await writeFile(ppAppliedPath, goodPpApplied, { mode: 0o600 });
+
+  const sidecarPath = join(fixture.stateDir, "wizard", "web2-activation-sidecar.json");
+  const expectedRev2 = { ...fixture.expected, revision: 2 as const };
+
+  // 1. Write 1 (web2-activation-setup.ts:1375): legitimate pending sidecar across the post-apply window -> activation_pending.
+  const pendingSidecarDoc = {
+    ...sidecar,
+    transactionHash: txHash,
+    confirmedOnChain: true,
+    activationPending: true,
+    live: false,
+    restartElapsedMs: null,
+  };
+  await writeFile(sidecarPath, canonical(pendingSidecarDoc) + "\n", { mode: 0o600 });
+  const pendingResult = await verifyWeb2SetupActivation(fixture.installationFile, expectedRev2);
+  assert.deepEqual(pendingResult, {
+    schema: "pirate.web2-setup-activation/1",
+    status: "activation_pending",
+    proof: null,
+    paths: null,
+  });
+  const authRev2 = await verifyWeb2SetupAuthority(fixture.installationFile, expectedRev2);
+  assert.equal(authRev2.pending, false);
+
+  // 2. Malformed and tampered pending sidecars fail closed (never masquerade as pending).
+  await writeFile(
+    sidecarPath,
+    canonical({ ...pendingSidecarDoc, confirmedOnChain: false }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_sidecar_mismatch/,
+  );
+
+  await writeFile(
+    sidecarPath,
+    canonical({ ...pendingSidecarDoc, transactionHash: "0x" + "8".repeat(64) }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_sidecar_mismatch/,
+  );
+
+  await writeFile(
+    sidecarPath,
+    canonical({ ...pendingSidecarDoc, extraTamper: true }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_sidecar_mismatch/,
+  );
+
+  await writeFile(
+    sidecarPath,
+    canonical({ ...pendingSidecarDoc, live: true, restartElapsedMs }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_sidecar_mismatch/,
+  );
+
+  await writeFile(
+    sidecarPath,
+    canonical({ ...pendingSidecarDoc, activationPending: false, live: true, restartElapsedMs: null }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_applied_invalid/,
+  );
+
+  // Corrupted ppApplied fails closed even when sidecar is legitimately pending.
+  await writeFile(sidecarPath, canonical(pendingSidecarDoc) + "\n", { mode: 0o600 });
+  try {
+    await writeFile(
+      ppAppliedPath,
+      canonical({ ...ppAppliedDoc, activationDigest: "f".repeat(64) }) + "\n",
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+      /activation_practice_applied_invalid/,
+    );
+  } finally {
+    await writeFile(ppAppliedPath, goodPpApplied, { mode: 0o600 });
+  }
+
+  // 3. Write 2 (web2-activation-setup.ts:1393): sidecar settles -> confirmed rev-2 proof!
+  const settledSidecarDoc = {
+    ...sidecar,
+    transactionHash: txHash,
+    confirmedOnChain: true,
+    activationPending: false,
+    live: true,
+    restartElapsedMs,
+  };
+  await writeFile(sidecarPath, canonical(settledSidecarDoc) + "\n", { mode: 0o600 });
+  const confirmedRev2 = await verifyWeb2SetupActivation(fixture.installationFile, expectedRev2);
+  assert.equal(confirmedRev2.status, "confirmed");
+  assert.equal(confirmedRev2.proof.revision, 2);
+  assert.equal(confirmedRev2.proof.practiceDigest, practiceDigest);
+  assert.deepEqual(confirmedRev2.proof.authority, authRev2);
+
+  // 4. Tampered settled sidecars (mismatched restartElapsedMs or altered commandId) fail closed.
+  await writeFile(
+    sidecarPath,
+    canonical({ ...settledSidecarDoc, restartElapsedMs: restartElapsedMs + 1 }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_applied_invalid/,
+  );
+
+  await writeFile(
+    sidecarPath,
+    canonical({ ...settledSidecarDoc, commandId: "0x" + "9".repeat(64) }) + "\n",
+    { mode: 0o600 },
+  );
+  await assert.rejects(
+    verifyWeb2SetupActivation(fixture.installationFile, expectedRev2),
+    /activation_practice_sidecar_mismatch/,
   );
 });
 

@@ -591,14 +591,20 @@ export async function verifyWeb2SetupActivation(
     const ppApplied = object(ppAppliedParsed);
     const sidecarRow = object(sidecarParsed);
     const { validFromSeconds, restartElapsedMs } = sidecarRow;
+    const isPendingSidecar =
+      sidecarRow.activationPending === true &&
+      sidecarRow.live === false &&
+      restartElapsedMs === null;
     insist(
       ppActBody !== null &&
         typeof validFromSeconds === "number" &&
         Number.isSafeInteger(validFromSeconds) &&
-        typeof restartElapsedMs === "number" &&
-        Number.isSafeInteger(restartElapsedMs) &&
-        restartElapsedMs >= 0 &&
-        Boolean(ppActBody.danceVerdicts),
+        validFromSeconds > 0 &&
+        Boolean(ppActBody.danceVerdicts) &&
+        (isPendingSidecar ||
+          (typeof restartElapsedMs === "number" &&
+            Number.isSafeInteger(restartElapsedMs) &&
+            restartElapsedMs >= 0)),
       "activation_practice_applied_invalid",
       409,
     );
@@ -615,16 +621,7 @@ export async function verifyWeb2SetupActivation(
     insist(
       sidecar.configurationSha256 === ppActBody!.configurationSha256 &&
         sidecar.configurationUri === ppActBody!.configurationUri &&
-        sidecar.expiresAtSeconds === ppActBody!.danceOwnerContextExpiresAtSeconds &&
-        sidecarRaw ===
-          canonical({
-            ...sidecar,
-            transactionHash: ppActBody!.activationTransactionHash,
-            confirmedOnChain: true,
-            live: true,
-            restartElapsedMs,
-          }) +
-            "\n",
+        sidecar.expiresAtSeconds === ppActBody!.danceOwnerContextExpiresAtSeconds,
       "activation_practice_sidecar_mismatch",
       409,
     );
@@ -655,7 +652,45 @@ export async function verifyWeb2SetupActivation(
         ppApplied.learningRecords === ppActBody!.learningRecords &&
         ppApplied.danceVerdicts === ppActBody!.danceVerdicts &&
         ppApplied.danceOwnerContextExpiresAtSeconds === ppActBody!.danceOwnerContextExpiresAtSeconds &&
-        ppApplied.restartElapsedMs === restartElapsedMs,
+        typeof ppApplied.restartElapsedMs === "number" &&
+        Number.isSafeInteger(ppApplied.restartElapsedMs) &&
+        ppApplied.restartElapsedMs >= 0,
+      "activation_practice_applied_invalid",
+      409,
+    );
+    if (isPendingSidecar) {
+      insist(
+        sidecarRaw ===
+          canonical({
+            ...sidecar,
+            transactionHash: ppActBody!.activationTransactionHash,
+            confirmedOnChain: true,
+            activationPending: true,
+            live: false,
+            restartElapsedMs: null,
+          }) +
+            "\n",
+        "activation_practice_sidecar_mismatch",
+        409,
+      );
+      return pending();
+    }
+    insist(
+      sidecarRaw ===
+        canonical({
+          ...sidecar,
+          transactionHash: ppActBody!.activationTransactionHash,
+          confirmedOnChain: true,
+          activationPending: false,
+          live: true,
+          restartElapsedMs,
+        }) +
+          "\n",
+      "activation_practice_sidecar_mismatch",
+      409,
+    );
+    insist(
+      ppApplied.restartElapsedMs === restartElapsedMs,
       "activation_practice_applied_invalid",
       409,
     );
