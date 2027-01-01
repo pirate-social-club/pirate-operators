@@ -55,7 +55,7 @@ PARTS = {
     "local": "eb0472ba9377cf1d79e64c6e677120f603f3f6e0914be45ac1bd7acc41dd2fce",
     "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
-    "supervisor": "8bd0f55ce0adf01a1b44a792de68d641372eec4c630155ec744f0b30cca1d1d8",
+    "supervisor": "1b197bb499c66a43f5d27ae2d62b53aa15a2278009f382a5b079eaa28851d42f",
     "readiness": "4377319dda4b2a7e84e44c24e2df6dc692da10489512d8e2bb8fc53bbc106330",
     "host": "b44bd31adeb9f4fcf97525c9eb1319952d9068f4fbb1e081ee5bcfc7ee27d5e8",
     "first_run": "f806966288e81e8be59c95600f0cb18753ee4bfcdc6f942249c122a9dd4aa89f",

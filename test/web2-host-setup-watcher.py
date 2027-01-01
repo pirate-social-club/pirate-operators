@@ -822,47 +822,18 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
         fixture_root = self.home / "stock-fixture"
         fixture_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         clean_env = {k: v for k, v in os.environ.items() if k not in ("NODE_PATH", "NODE_OPTIONS")}
-        # Keep a signed pre-grant installation as well as the complete cutover fixture.
-        # The initial plan authorizes installation before the registrar has a receipt.
+        # Keep a real signed consumed-registration-before-topup snapshot as well as
+        # the reconciled, first-grant-imported, and applied cutover fixture.
         build_stages = r"""
 import { createActivationFixture } from "./test/web2-setup-activation-fixture.ts";
-import { canonicalDigest } from "./deploy/linux/installed-records.ts";
-import { cp, readFile, writeFile } from "node:fs/promises";
+import { cp } from "node:fs/promises";
 import { join } from "node:path";
 const f = await createActivationFixture(JSON.parse(process.argv[2]));
 try {
   await f.writeInstalledPlanAndAdmission();
-  const path = join(f.stateDir, "wizard/web2-wizard-original.json");
-  const journal = JSON.parse(await readFile(path));
-  const { draft, enrollment } = f.plan;
-  const saved = draft.enrollment;
-  const rpc = new URL(draft.deployment.rpcUrl);
-  if (rpc.hostname !== "127.0.0.1") throw Error("fixture_loopback_required");
-  const block = BigInt(enrollment.registrationBlock) - 1n;
-  const { result } = await (await fetch(rpc, {
-    method: "POST", redirect: "error", headers: {"content-type": "application/json"},
-    body: JSON.stringify({jsonrpc:"2.0", id:1, method:"eth_getBlockByNumber", params:["0x"+block.toString(16), false]})
-  })).json();
-  draft.enrollment = {...saved, operations: []};
-  draft.authorization = {enrollment: journal.prepared.enrollment, controllerSignature: journal.controllerSignature};
-  f.plan.enrollment = {
-    schema: "pirate.linux-web2-installation-authorization/1", enrollmentId: saved.enrollmentId,
-    controller: journal.request.controller, enrollmentSha256: canonicalDigest(journal.prepared.enrollment),
-    expiresAt: String(journal.prepared.expiresAt), includedBlock: String(block), includedBlockHash: result.hash,
-    observedAt: String(BigInt(result.timestamp)), configurationRevision: 1,
-    configurationSha256: enrollment.configurationSha256,
-  };
-  await f.writeInstalledPlanAndAdmission();
-  journal.installDraft = draft;
-  journal.installPlan.summary.registrationTransaction = null;
-  journal.installPlan.planDigest = journal.observation.planDigest = canonicalDigest(f.plan);
-  await writeFile(path, JSON.stringify(journal) + "\n");
   for (const dir of ["plans", "admission", "wizard", "first-grant"])
     await cp(join(f.stateDir, dir), join(f.root, dir), {recursive:true});
-  draft.enrollment = saved;
-  delete draft.authorization;
-  f.plan.enrollment = enrollment;
-  await f.writeInstalledPlanAndAdmission();
+  await f.exercisePublisherTopup(async () => {});
   await f.runFirstGrantImport();
   await f.writePublishingActivationRestarting();
   await f.writePublishingActivationApplied();
@@ -875,7 +846,8 @@ try {
         built = subprocess.run(
             [node_bin, "-e", build_stages, node_bin, json.dumps(dict(
                 root=str(fixture_root), hostname=hostname, serverIpv4=stock_draft["serverIpv4"],
-                nowSec=now_sec, emitSystemd=True, keepRuntimeDir=True))],
+                nowSec=now_sec, emitSystemd=True, keepRuntimeDir=True,
+                publisherTopup="consumed", installBeforeRegistration=True))],
             cwd=str(repo_root), env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
         )
         self.assertEqual(built.returncode, 0, f"fixture builder failed: {built.stderr}\n{built.stdout}")
@@ -1352,16 +1324,16 @@ try {
             wiz_mark.write_bytes(saved_wiz_mark)
             wiz_mark.chmod(0o600)
 
-        # Installation can be running before redemption, during dispatch and
-        # after registration settles, while the publisher is still at zero.
+        # Installation can be running before redemption, during dispatch, and
+        # after registration settles before top-up, while the publisher is still at zero.
         journal = json.loads(saved_wiz_orig)
         enrollment = journal["enrollment"]
         registration, = enrollment["operations"]
         self.assertEqual(registration["kind"], "registration")
         self.assertEqual(journal["phase"], "running")
         self.assertIsNone(journal["pending"])
-        # Verify the signed install and consumed receipt together before
-        # deriving the earlier journal snapshots and the lost top-up reply.
+        # Verify the real joined consumed-registration-before-topup status directly
+        # through stock Host.authority and watcher.tick() at zero publisher balance!
         self.assertEqual(registration["state"], "consumed")
         restored = watcher.setup()
         with start.locked(restored, watcher):
@@ -1369,6 +1341,11 @@ try {
         self.assertTrue(authority["pending"])
         self.assertEqual(authority["planDigest"], journal["installPlan"]["planDigest"])
         self.assertRegex(authority["registrationDigest"], r"^[0-9a-f]{64}$")
+        state_box.update(boot="7" * 32, attended="inactive")
+        clear_live_lease()
+        self.assertEqual(watcher.tick(), "confirmation_required")
+        self.assertEqual(state_box["attended"], "active")
+        self.assertEqual(state_box["web"], "inactive")
         dispatched = dict(enrollment, operations=[dict(registration, state="dispatched", receipt=None)])
         for boot, changes in (("4", dict(enrollment=None)), ("5", dict(enrollment=dispatched)),
                               ("6", dict(pending="topup", phase="unknown"))):
