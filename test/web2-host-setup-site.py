@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,15 @@ class Machine(cli.Host):
 
     def root(self, *args, **kwargs):
         raise AssertionError("unexpected host effect")
+
+
+def map_front(setup, home, front, other=None):
+    # Use stock port checks only on the fixture's ephemeral ports.
+    setup.release, setup.state = home / "release", home / "state"
+    setup.done["verify"] = dict(plans=str(setup.state / "plans"))
+    setup.writers = lambda: None
+    setup.c["ports"] = dict(setup.c["ports"], front=front)
+    setup.h.port_free = lambda port: port not in (front, other) or cli.Host.port_free(setup.h, port)
 
 
 class Joined(BASE["PrivateSetup"]):
@@ -211,7 +221,100 @@ class Joined(BASE["PrivateSetup"]):
         with self.assertRaisesRegex(cli.Stop, "registration_not_ready"):
             setup.attend()
         self.assertNotIn("attended", setup.done)
+        self.check_turnover(setup, bind)
+        setup = bind(resume=True)
+        setup.active = lambda unit: False
         self.check_wizard(setup, bind)
+
+    def check_turnover(self, setup, bind):
+        import web2_host_setup_start as start
+
+        host, identity = setup.h, setup.installer["installationId"]
+        journal = setup.root / "steps.json"
+        before = journal.read_bytes()
+        map_front(setup, self.home, self.port, self.public.getsockname()[1])
+        ports = setup.c["ports"]
+        home = self.home / ".pirate-private-setup"
+        pair = home / "pair.json"
+        link = json.loads(pair.read_bytes())
+
+        def check_session():
+            result = self.request("/session", {}, Authorization="Bearer " + self.token)
+            self.assertEqual(result["stage"], "pending")
+            self.assertTrue(result["readOnly"])
+
+        self.assertFalse(host.port_free(self.port))
+        with setup.site_lock():
+            # A stale pairing or a different installer must leave the listener alone.
+            for stale in (dict(inode=link["inode"] + 1), dict(installationId="0"*32),
+                          dict(pid=os.getpid()), dict(pid=float(link["pid"]))):
+                first.write(pair, dict(link, **stale))
+                with self.assertRaises(cli.Stop):
+                    setup.clear()
+                check_session()
+            first.write(pair, link)
+            # The stock check must still reject a different loopback listener.
+            with patch.dict(ports, front=self.public.getsockname()[1]):
+                with self.assertRaisesRegex(cli.Stop, "port_in_use"):
+                    setup.clear()
+                self.assertFalse(host.port_free(ports["front"]))
+                # Even a matching inode in the user's file is insufficient.
+                first.write(pair, dict(link, inode=os.fstat(self.public.fileno()).st_ino))
+                with self.assertRaisesRegex(cli.Stop, first.UNSAFE):
+                    setup.clear()
+                self.assertFalse(host.port_free(ports["front"]))
+                first.write(pair, link)
+            check_session()
+            with patch.object(setup, "writers", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    setup.clear()
+            check_session()
+            self.assertTrue(setup.clear())
+            check_session()
+        self.assertEqual(journal.read_bytes(), before)
+        self.invoke("--resume", identity)
+        self.assertFalse(self.pair()["inspectOnly"])
+
+        # Simulate the completed signing steps, then lose the host process
+        # between the durable review and arming the watcher.
+        host.system = self.home / "units"
+        drop = host.system / (setup.units["web"] + ".d/site.conf")
+        drop.parent.mkdir(parents=True)
+        drop.touch()
+        setup.saved = dict(review=dict(sourceHead="a"*40, artifactDigest="0x"+"9"*64, funding=[]))
+        setup.done.update(review="b"*64, consent="c"*64, signed=True, ready=True,
+                          identities=dict(identities=dict(communityId="0x"+"4"*64,
+                                                          addresses=dict(publisher="0x"+"2"*40))))
+        with self.assertRaises(InterruptedError), setup.site_lock():
+            setup.record_review(start)
+            self.assertTrue(host.port_free(self.port))
+            self.invoke("--resume", identity, fail=True)
+            raise InterruptedError
+        self.assertEqual(self.invoke(status=True)["installationId"], identity)
+        self.invoke("--resume", "0"*32, fail=True)
+        self.assertTrue(host.port_free(self.port))
+        self.invoke("--inspect", identity)
+        self.assertTrue(self.pair()["inspectOnly"])
+        self.save(DRAFT, 403)
+        with setup.site_lock():
+            draft = home / "draft.json"
+            state = json.loads(draft.read_bytes())
+            first.write(draft, dict(state, installationId="0"*32))
+            with self.assertRaisesRegex(cli.Stop, first.UNSAFE):
+                setup.record_review(start)
+            first.write(draft, state)
+            check_session()
+            setup.record_review(start)
+            with socket.socket() as wizard:
+                wizard.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                wizard.bind(("127.0.0.1", self.port))
+                wizard.listen()
+                self.assertFalse(host.port_free(self.port))
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual(bind(resume=True).fixed, setup.fixed)
+        self.invoke("--resume", identity)
+        self.assertFalse(self.pair()["inspectOnly"])
+        check_session()
 
     def check_wizard(self, setup, bind):
         import web2_host_setup_machine as machine
@@ -336,7 +439,6 @@ class ChallengeCaddy(BASE["PrivateSetup"]):
     def test_challenge_only_caddy_reuses_acme_state_resumes_expired_login_and_releases_ports(self):
         import hashlib
         import http.client
-        import socket
         import time
         import web2_host_setup_site as site_mod
 
@@ -745,6 +847,12 @@ if (action === "login") {
             self.assertEqual(continued, [signed2["challenges"]["controller"]])
             self.assertEqual(len(seen_nonces), 2)
             self.assertTrue((state_dir / "pending-request.json").exists())
+
+            # Exercise renewal with the same paired session after the real port check.
+            pending, = captured_setup
+            map_front(pending, self.home, self.port)
+            with pending.site_lock():
+                self.assertTrue(pending.clear())
 
             # Step 8 (EVIDENCE-LIFETIME.md): Simulate slow Docker/image-import delay (>60s DNS TTL
             # and past login expiry!) across a restart/resume BEFORE signing:

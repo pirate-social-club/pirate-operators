@@ -5,7 +5,7 @@ and pinned launcher. Only that driver may supply the observation transport
 and request confirmation. A draft or an owner link grants no host authority.
 """
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import http.client
@@ -1091,6 +1091,27 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
     """Propose, bind or reconstruct. Return a Setup for the trusted driver.
     No signing, service startup, privilege change or network implementation."""
     require(service and service.get("origin") and service.get("trust"), "shared_service_unavailable")
+    class PrivateSetup(Setup):
+        @contextmanager
+        def site_lock(self):
+            with super().site_lock(), ExitStack() as self.turnover:
+                yield
+
+        def clear(self):
+            with first.yield_front(self):
+                return super().clear()
+
+        def record_review(self, start):
+            super().record_review(start)
+            # Signing is durable. Exclude a concurrent launcher until the
+            # watcher owns reconnect, or release the lock on interruption.
+            if not os.path.lexists(self.h.setup / "watcher.json"):
+                self.turnover.enter_context(first.yield_front(self, retire=True))
+
+        def attend(self):
+            self.turnover.close()
+            return super().attend()
+
     host.check()
     owner = installer(dict(uid=uid, installationId=identity, shipmentSha256=pin))
     require(type(resume) is bool and not (resume and confirmation is not None), CONFLICT)
@@ -1113,7 +1134,7 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
     with first.draft_lock(home, uid, pin, url) as state:
         require(state and state["installationId"] == identity and state["draft"], first.UNSAFE)
         draft = state["draft"]
-        setup = Setup(host, draft)
+        setup = PrivateSetup(host, draft)
         require(all(body["files"].get(name) == expected for name, expected in setup.program().items()),
                 "setup_program_not_from_this_release")
         root = setup.root

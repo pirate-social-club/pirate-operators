@@ -12,8 +12,11 @@ from pathlib import Path
 import re
 import resource
 import secrets
+import select
 import shlex
 import signal
+import socket
+import struct
 from socketserver import TCPServer
 import stat
 import tempfile
@@ -603,9 +606,96 @@ class Listener(TCPServer):
         pass
 
 
+def control_address(home, identity):
+    # Linux abstract socket. No root access to a user-supplied socket path.
+    return b"\0pirate-draft-" + hashlib.sha256(os.fsencode(home) + b"\0" + identity.encode()).hexdigest().encode()
+
+
+def listener_binding(state, inode, port):
+    return hashlib.sha256(json.dumps([state, inode, port], sort_keys=True).encode()).digest()
+
+
+@contextmanager
+def yield_front(setup, *, retire=False):
+    """Serialize reconnect with the stock port check and final watcher handoff."""
+    ctx = setup.site_context
+    expected, home = ctx["state"], ctx["home"]
+    with draft_lock(home, ctx["uid"], expected["shipmentSha256"], expected["service"]) as state:
+        require(state == expected, UNSAFE)
+        port = setup.c["ports"]["front"]
+        rows = [row for row in tcp() if row[0] == port]
+        if not rows or not (home / "pair.json").exists():
+            yield
+            return
+        link = read(home / "pair.json", ctx["uid"])
+        inode = link["inode"]
+        require(type(inode) is int and inode > 0 and type(link["pid"]) is int and link["pid"] > 1, UNSAFE)
+        if (len(rows) != 1 or rows[0][1] != inode or rows[0][3] != ctx["uid"]
+                or not rows[0][2].startswith("0100007F:") or link["installationId"] != state["installationId"]):
+            # Leave any unrelated listener to the unchanged stock checks.
+            yield
+            return
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+            channel.settimeout(8)
+            channel.connect(control_address(home, state["installationId"]))
+            pid, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            require(uid == ctx["uid"] and pid == link["pid"] and f"socket:[{inode}]" in descriptors(pid), UNSAFE)
+            channel.sendall((b"retire" if retire else b"pause") + listener_binding(state, inode, port))
+            require(channel.recv(64) == b"released", BUSY)
+            try:
+                yield
+            finally:
+                if not retire:
+                    channel.shutdown(socket.SHUT_WR)
+                    require(channel.recv(64) == b"resumed", BUSY)
+
+
+def handoff(server, channel):
+    """Only the bound host driver can ask this process to close its own socket."""
+    from web2_host_setup_local import peer_uid
+    home, host, pin, service = server.context
+    try:
+        if peer_uid(channel) != ROOT_UID:
+            return
+        channel.settimeout(5)
+        request = channel.recv(64)
+        state = read(home / "draft.json", os.getuid())
+        link = read(server.link, os.getuid())
+        inode = os.fstat(server.fileno()).st_ino
+        require(state["installationId"] == server.identity == link["installationId"]
+                and state["uid"] == os.getuid() and state["shipmentSha256"] == pin and state["service"] == service
+                and link["pid"] == os.getpid() and link["inode"] == inode and evidence(host, state) == ([], "pending")
+                and request[:-32] in (b"pause", b"retire")
+                and secrets.compare_digest(request[-32:], listener_binding(state, inode, PORT)), UNSAFE)
+    except (OSError, Stop, KeyError, TypeError, ValueError):
+        return
+    server.server_close()
+    if request.startswith(b"retire"):
+        return True
+    # A lost driver also closes the channel. Keep the existing browser token
+    # and inspection mode for slow login renewal after the preflight.
+    try:
+        channel.settimeout(None)
+        channel.sendall(b"released")
+        channel.recv(1)
+    except OSError:
+        pass
+    Listener.__init__(server, ("127.0.0.1", PORT), Browser)
+    write(server.link, dict(link, inode=os.fstat(server.fileno()).st_ino))
+    try:
+        channel.sendall(b"resumed")
+    except OSError:
+        pass
+
+
 def detach(server):
+    # Publish a link only after the detached process owns both listeners.
+    ready_read, ready_write = os.pipe()
     pid = os.fork()
     if pid:
+        os.close(ready_write)
+        with os.fdopen(ready_read, "rb") as ready:
+            require(ready.read(1) == b"1", BUSY)
         return pid
     try:
         os.setsid()
@@ -613,7 +703,7 @@ def detach(server):
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         for name in os.listdir("/proc/self/fd"):
             fd = int(name)
-            if fd != server.fileno():
+            if fd not in (server.fileno(), ready_write):
                 try:
                     os.close(fd)
                 except OSError:
@@ -621,8 +711,21 @@ def detach(server):
         for _ in range(3):
             os.open(os.devnull, os.O_RDWR)
         signal.alarm(LIFETIME)
-        while server.link.parent.is_dir():
-            server.handle_request()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
+            control.bind(control_address(server.link.parent, server.identity))
+            control.listen()
+            os.write(ready_write, b"1")
+            os.close(ready_write)
+            while server.link.parent.is_dir():
+                ready = select.select([server, control], [], [], server.timeout)[0]
+                if control in ready:
+                    with control.accept()[0] as channel:
+                        if handoff(server, channel):
+                            control.close()
+                            channel.sendall(b"released")
+                            break
+                elif server in ready:
+                    server.handle_request()
     finally:
         os._exit(0)
 
