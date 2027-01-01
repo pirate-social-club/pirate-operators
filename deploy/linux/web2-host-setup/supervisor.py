@@ -114,6 +114,10 @@ class Supervisor:
             if prior is None:
                 require(callable(getattr(manager, "register", None)), "host_join_unavailable")
                 manager.register(pin)
+            else:
+                require(prior == pin, "watcher_binding_changed")
+                require(callable(getattr(manager, "reconcile", None)), "host_join_unavailable")
+                manager.reconcile(pin)
             watcher.read()
             require(view(setup, watcher, review, before_attend=True) == current, "host_changed")
 

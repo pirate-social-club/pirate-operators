@@ -36,7 +36,7 @@ class Machine(Fixture, module["Supervisor"]):
         self.local.CHANNEL = str(folder / "run/reopen.sock")
         self.review["installer"]["uid"] = os.getuid()
         self.boot = "1"*32
-        self.registration, self.calls, self.lost = None, 0, False
+        self.registration, self.calls, self.reconcile_calls, self.lost = None, 0, 0, False
         self.enabled = "disabled"
         self.setup_manager = self
         self.system, self.proc, self.groups = (folder / name for name in ("system", "proc", "groups"))
@@ -110,6 +110,10 @@ class Machine(Fixture, module["Supervisor"]):
         self.registration = binding
         if self.lost:
             raise InterruptedError()
+
+    def reconcile(self, binding):
+        self.reconcile_calls += 1
+        assert self.registration == binding
 
     def handlers(self):
         return advance, reopen, self.observe, self.local
@@ -205,6 +209,7 @@ class Supervision(unittest.TestCase):
             h.arm()
         h.arm()
         self.assertEqual(h.calls, 1)
+        self.assertEqual(h.reconcile_calls, 1)
         self.assertEqual(h.watcher().tick(), "permanent_ready")
         self.assertEqual(h.watcher().tick(), "permanent_ready")
         self.assertEqual(h.effects, ["stop", "start"])

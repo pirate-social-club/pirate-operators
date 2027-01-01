@@ -72,6 +72,7 @@ class SystemdWatcherManager:
         path = self.unit_path()
         if not os.path.lexists(path):
             return None
+        require(not os.path.lexists(path.parent / (self.unit_name + ".d")), "watcher_binding_changed")
         try:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
                 info = os.fstat(stream.fileno())
@@ -82,17 +83,78 @@ class SystemdWatcherManager:
         except (OSError, UnicodeDecodeError):
             raise Stop("watcher_binding_changed") from None
         header = re.search(r"^# pirate-watcher-pin: ([0-9a-f]{64})$", text, re.M)
-        exec_match = re.search(
-            r"^ExecStart=/usr/bin/python3 -I -B \S+ --setup-watcher ([0-9a-f]{64})$", text, re.M,
-        )
-        require(header is not None and exec_match is not None and header[1] == exec_match[1],
-                "watcher_binding_changed")
+        require(header is not None and text == self.render_unit(header[1]), "watcher_binding_changed")
         return header[1]
+
+    def _unit_state(self):
+        _, out = self.host.root([
+            "/usr/bin/systemctl", "show",
+            "--property=LoadState,UnitFileState,ActiveState,NeedDaemonReload,FragmentPath,DropInPaths",
+            self.unit_name,
+        ])
+        state = {}
+        for line in out.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                state[key] = value
+        drop_ins = state.get("DropInPaths", "").strip()
+        fragment = state.get("FragmentPath", "").strip()
+        require(not drop_ins and (not fragment or fragment == str(self.unit_path())), "watcher_binding_changed")
+        return state
+
+    def _unit_ready(self, state):
+        return (
+            state.get("LoadState") == "loaded"
+            and state.get("NeedDaemonReload") == "no"
+            and state.get("FragmentPath") == str(self.unit_path())
+            and state.get("UnitFileState") == "enabled"
+            and state.get("ActiveState") == "active"
+        )
+
+    def _ensure_active(self, pin):
+        require(self.registered() == pin, "watcher_binding_changed")
+        state = self._unit_state()
+        if self._unit_ready(state):
+            return
+        if (state.get("LoadState") != "loaded"
+                or state.get("NeedDaemonReload") != "no"
+                or state.get("FragmentPath") != str(self.unit_path())):
+            self.host.root(["/usr/bin/systemctl", "daemon-reload"])
+            state = self._unit_state()
+            require(
+                state.get("LoadState") == "loaded"
+                and state.get("NeedDaemonReload") == "no"
+                and state.get("FragmentPath") == str(self.unit_path()),
+                "watcher_binding_changed",
+            )
+            if self._unit_ready(state):
+                return
+        if state.get("UnitFileState") != "enabled" and state.get("ActiveState") != "active":
+            self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])
+        elif state.get("UnitFileState") != "enabled":
+            self.host.root(["/usr/bin/systemctl", "enable", self.unit_name])
+        elif state.get("ActiveState") != "active":
+            self.host.root(["/usr/bin/systemctl", "start", self.unit_name])
+        require(self._unit_ready(self._unit_state()), "watcher_not_running")
+
+    def reconcile(self, pin):
+        pinned(pin)
+        self._ensure_active(pin)
 
     def register(self, pin):
         pinned(pin)
-        text = self.render_unit(pin)
         path = self.unit_path()
+        require(not os.path.lexists(path) and not os.path.lexists(path.parent / (self.unit_name + ".d")),
+                "watcher_binding_changed")
+        state = self._unit_state()
+        require(
+            state.get("LoadState") == "not-found"
+            and not state.get("FragmentPath", "").strip()
+            and not state.get("DropInPaths", "").strip()
+            and state.get("ActiveState") in ("", "inactive"),
+            "watcher_binding_changed",
+        )
+        text = self.render_unit(pin)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".watcher-unit-")
         try:
@@ -109,8 +171,7 @@ class SystemdWatcherManager:
                 os.close(dfd)
         finally:
             Path(temp).unlink(missing_ok=True)
-        self.host.root(["/usr/bin/systemctl", "daemon-reload"])
-        self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])
+        self._ensure_active(pin)
 
 
 class Host(Supervisor):

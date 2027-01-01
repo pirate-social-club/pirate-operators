@@ -522,6 +522,13 @@ class StockHostWatcherActivationTests(unittest.TestCase):
 
         orig_run = cli.Host.run
 
+        watcher_unit_state = dict(
+            loaded=False,
+            need_reload=True,
+            enabled=False,
+            active=False,
+        )
+
         def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
             if user:
                 script_name = next((os.path.basename(a) for a in argv if a.endswith(".ts")), "")
@@ -533,9 +540,30 @@ class StockHostWatcherActivationTests(unittest.TestCase):
                 # Execute REAL web2-setup-activation-cli.ts, web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts!
                 return orig_run(stock, argv, user=True, allow=allow, seconds=seconds, out=out, feed=feed, heard=heard)
             if argv == ["/usr/bin/systemctl", "daemon-reload"]:
+                if stock.setup_manager.unit_path().is_file():
+                    watcher_unit_state["loaded"] = True
+                    watcher_unit_state["need_reload"] = False
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "enable"]:
+                if stock.setup_manager.unit_name in argv:
+                    watcher_unit_state["enabled"] = True
+                    if "--now" in argv:
+                        watcher_unit_state["active"] = True
                 return 0, ""
+            if argv == ["/usr/bin/systemctl", "start", stock.setup_manager.unit_name]:
+                watcher_unit_state["active"] = True
+                return 0, ""
+            if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == stock.setup_manager.unit_name:
+                loaded = watcher_unit_state["loaded"]
+                rows = dict(
+                    LoadState="loaded" if loaded else "not-found",
+                    UnitFileState="enabled" if watcher_unit_state["enabled"] else ("disabled" if loaded else ""),
+                    ActiveState="active" if watcher_unit_state["active"] else "inactive",
+                    NeedDaemonReload="no" if (loaded and not watcher_unit_state["need_reload"]) else "yes",
+                    FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
+                    DropInPaths="",
+                )
+                return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
             if argv == ["/usr/bin/systemctl", "is-enabled", web_unit]:
                 return 1, "disabled"
             if argv[:3] == ["/usr/bin/systemctl", "show", "--all"]:

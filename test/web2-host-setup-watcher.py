@@ -98,6 +98,7 @@ class SimulatedHost(cli.Host):
         self.now = 150
         self.registration = None
         self.register_calls = 0
+        self.reconcile_calls = 0
         self.lost_register = False
         self.fault = None
         self.effects = []
@@ -170,6 +171,11 @@ class SimulatedHost(cli.Host):
         self.registration = pin
         if self.lost_register:
             raise InterruptedError("lost_manager_reply")
+
+    def reconcile(self, pin):
+        self.reconcile_calls += 1
+        if self.registration != pin:
+            raise cli.Stop("watcher_binding_changed")
 
     def verified(self, s):
         return self.review
@@ -519,6 +525,7 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         with redirect_stdout(io.StringIO()):
             resumed.main()
         self.assertEqual(host.register_calls, 1)  # Reconciled by readback, never registered twice.
+        self.assertEqual(host.reconcile_calls, 1)
         self.assertEqual(host.effects, ["start-agent", "attend"])
         self.assertEqual(host.attended_state, "active")
 
@@ -1120,6 +1127,16 @@ try {
         publisher = dict(name="publisher", address=exp["publisher"], minimumWei="100000000000000",
                          balanceWei="0", funded=False, chainId=6343)
 
+        watcher_unit_state = dict(
+            loaded=False,
+            need_reload=True,
+            enabled=False,
+            active=False,
+            reloads=0,
+            enables=0,
+            starts=0,
+        )
+
         def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
             if user:
                 script_name = next((os.path.basename(a) for a in argv if a.endswith(".ts")), "")
@@ -1133,11 +1150,35 @@ try {
                 # Run REAL web2-setup-activation-cli.ts, web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts!
                 return orig_run(stock, argv, user=True, allow=allow, seconds=seconds, out=out, feed=feed, heard=heard)
             if argv == ["/usr/bin/systemctl", "daemon-reload"]:
+                if stock.setup_manager.unit_path().is_file():
+                    watcher_unit_state["reloads"] += 1
+                    watcher_unit_state["loaded"] = True
+                    watcher_unit_state["need_reload"] = False
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "enable"]:
                 if "pirate-web2-setup-watcher.service" in argv:
                     state_box["enabled_watcher"] = True
+                    watcher_unit_state["enables"] += 1
+                    watcher_unit_state["enabled"] = True
+                    if "--now" in argv:
+                        watcher_unit_state["starts"] += 1
+                        watcher_unit_state["active"] = True
                 return 0, ""
+            if argv == ["/usr/bin/systemctl", "start", "pirate-web2-setup-watcher.service"]:
+                watcher_unit_state["starts"] += 1
+                watcher_unit_state["active"] = True
+                return 0, ""
+            if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == "pirate-web2-setup-watcher.service":
+                loaded = watcher_unit_state["loaded"]
+                rows = dict(
+                    LoadState="loaded" if loaded else "not-found",
+                    UnitFileState="enabled" if watcher_unit_state["enabled"] else ("disabled" if loaded else ""),
+                    ActiveState="active" if watcher_unit_state["active"] else "inactive",
+                    NeedDaemonReload="no" if (loaded and not watcher_unit_state["need_reload"]) else "yes",
+                    FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
+                    DropInPaths="",
+                )
+                return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
             if argv == ["/usr/bin/systemctl", "is-enabled", WEB]:
                 return 1, "disabled"
             if argv[:3] == ["/usr/bin/systemctl", "show", "--all"]:
@@ -1282,11 +1323,16 @@ try {
             setup.main()
         self.assertTrue((setup.root / "review.json").is_file())
         self.assertTrue(state_box["enabled_watcher"])
+        self.assertEqual((watcher_unit_state["reloads"], watcher_unit_state["enables"], watcher_unit_state["starts"]), (1, 1, 1))
         unit_file = stock.system / "pirate-web2-setup-watcher.service"
         self.assertTrue(unit_file.is_file())
         pin = stock.setup_manager.registered()
         self.assertRegex(pin, r"^[0-9a-f]{64}$")
         self.assertIn(f"--setup-watcher {pin}", unit_file.read_text())
+        # Working retry of arm_setup_start preserves the active watcher with zero reload/enable/start calls.
+        with setup.site_lock():
+            stock.arm_setup_start(setup, saved_compose, start.advance, start.reopen, machine.snapshot, local)
+        self.assertEqual((watcher_unit_state["reloads"], watcher_unit_state["enables"], watcher_unit_state["starts"]), (1, 1, 1))
 
         # 1. Pre-registration: hide wizard files -> stock Host.activation() returns confirmation_required,
         #    even if bogus control/activation-*.json files are planted (zero dependence on them!).
@@ -1427,6 +1473,470 @@ try {
         stopper.join(timeout=5)
         self.assertEqual(cli_rc.get("rc"), 0)
         self.assertIn('"watcher": "permanent_ready"', cli_out.getvalue())
+
+    def test_interrupted_watcher_registration_reconciles_and_reconnects(self):
+        """Interrupted registration between unit sync and enablement must reconcile on
+        matching retry, refuse foreign/altered units, keep inspection read-only, avoid
+        duplicate/unnecessary starts on working retries, and restore browser reconnect."""
+        folder = self.home / "retry-reconcile"
+        stock = cli.Host()
+        stock.system = folder / "system"
+        stock.setup = folder / "host"
+        stock.library = folder / "library"
+        stock.runtime = folder / "run"
+        stock.commands = folder / "commands"
+        for d in (stock.system, stock.setup, stock.library, stock.runtime, stock.commands):
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o755)
+
+        manager = stock.setup_manager
+        pin = "a" * 64
+        other_pin = "b" * 64
+        unit_path = manager.unit_path()
+
+        systemd = dict(
+            loaded=False,
+            need_reload=True,
+            enabled=False,
+            active=False,
+            drop_ins="",
+            fragment=None,
+            fail_reload=False,
+            fail_enable=False,
+            fail_start=False,
+            calls=[],
+        )
+
+        def fake_root(argv, **kw):
+            systemd["calls"].append(list(argv))
+            if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == manager.unit_name:
+                loaded = systemd["loaded"]
+                frag = systemd["fragment"] if systemd["fragment"] is not None else (str(unit_path) if loaded else "")
+                rows = dict(
+                    LoadState="loaded" if loaded else "not-found",
+                    UnitFileState="enabled" if systemd["enabled"] else ("disabled" if loaded else ""),
+                    ActiveState="active" if systemd["active"] else "inactive",
+                    NeedDaemonReload="no" if (loaded and not systemd["need_reload"]) else "yes",
+                    FragmentPath=frag,
+                    DropInPaths=systemd["drop_ins"],
+                )
+                return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
+            if argv == ["/usr/bin/systemctl", "daemon-reload"]:
+                if systemd["fail_reload"]:
+                    raise cli.Stop("command_failed", command="systemctl", exit=1)
+                if unit_path.is_file():
+                    systemd["loaded"] = True
+                    systemd["need_reload"] = False
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "enable", "--now", manager.unit_name]:
+                if systemd["fail_enable"]:
+                    if systemd.get("partial_enable"):
+                        systemd["enabled"] = True
+                    raise cli.Stop("command_failed", command="systemctl", exit=1)
+                systemd["enabled"] = True
+                systemd["active"] = True
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "enable", manager.unit_name]:
+                if systemd["fail_enable"]:
+                    raise cli.Stop("command_failed", command="systemctl", exit=1)
+                systemd["enabled"] = True
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "start", manager.unit_name]:
+                if systemd["fail_start"]:
+                    raise cli.Stop("command_failed", command="systemctl", exit=1)
+                systemd["active"] = True
+                return 0, ""
+            raise AssertionError(f"unexpected systemctl call: {argv}")
+
+        self.enterContext(patch.object(stock, "root", side_effect=fake_root))
+
+        # 1. Fail during daemon-reload right after unit file sync: file exists, neither enabled nor active.
+        systemd["fail_reload"] = True
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            manager.register(pin)
+        self.assertTrue(unit_path.is_file())
+        self.assertFalse(systemd["enabled"])
+        self.assertFalse(systemd["active"])
+        saved_unit_bytes = unit_path.read_bytes()
+        # Read-only inspection performs ZERO systemctl calls and ZERO file writes.
+        systemd["calls"].clear()
+        self.assertEqual(manager.registered(), pin)
+        self.assertEqual(systemd["calls"], [])
+
+        # 2. Retry after daemon-reload clears, then fail during enable --now: unit loads, still not enabled/active.
+        systemd["fail_reload"] = False
+        systemd["fail_enable"] = True
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            manager.reconcile(pin)
+        self.assertTrue(systemd["loaded"])
+        self.assertFalse(systemd["need_reload"])
+        self.assertFalse(systemd["enabled"])
+        self.assertFalse(systemd["active"])
+        self.assertEqual(unit_path.read_bytes(), saved_unit_bytes)
+
+        # 3. Retry after enable clears: reconciles WITHOUT repeating daemon-reload, enables & starts once!
+        systemd["fail_enable"] = False
+        systemd["calls"].clear()
+        manager.reconcile(pin)
+        mutating = [c for c in systemd["calls"] if c[1] != "show"]
+        self.assertEqual(mutating, [["/usr/bin/systemctl", "enable", "--now", manager.unit_name]])
+        self.assertTrue(systemd["enabled"] and systemd["active"])
+
+        # 4. Working retry performs ZERO mutating calls (no daemon-reload, no enable, no start, no restart).
+        systemd["calls"].clear()
+        manager.reconcile(pin)
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
+
+        # 5. Enabled-but-inactive reconciles with start only; active-but-disabled reconciles with enable only (no restart).
+        systemd["active"] = False
+        systemd["calls"].clear()
+        manager.reconcile(pin)
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
+                         [["/usr/bin/systemctl", "start", manager.unit_name]])
+        systemd["enabled"] = False
+        systemd["calls"].clear()
+        manager.reconcile(pin)
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
+                         [["/usr/bin/systemctl", "enable", manager.unit_name]])
+
+        # 6. Foreign or altered units, drop-ins, shadowed fragments, or mismatched pins are strictly refused!
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.reconcile(other_pin)
+        systemd["drop_ins"] = "/etc/systemd/system/pirate-web2-setup-watcher.service.d/override.conf"
+        systemd["calls"].clear()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.reconcile(pin)
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
+        systemd["drop_ins"] = ""
+        systemd["fragment"] = "/run/systemd/system/pirate-web2-setup-watcher.service"
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.reconcile(pin)
+        systemd["fragment"] = None
+
+        altered = saved_unit_bytes + b"ExecStartPre=/bin/true\n"
+        unit_path.write_bytes(altered)
+        systemd["calls"].clear()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.registered()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.reconcile(pin)
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.register(pin)
+        self.assertEqual(unit_path.read_bytes(), altered)
+        self.assertEqual(systemd["calls"], [])
+
+        # 6b. Pre-existing foreign systemd unit or drop-in directory is refused BEFORE writing any unit file!
+        unit_path.unlink()
+        systemd.update(loaded=False, need_reload=True, enabled=False, active=False, drop_ins="", fragment="/run/systemd/system/" + manager.unit_name, calls=[])
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.register(pin)
+        self.assertFalse(os.path.lexists(unit_path))
+        systemd["fragment"] = None
+        drop_dir = unit_path.parent / (manager.unit_name + ".d")
+        drop_dir.mkdir()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.register(pin)
+        self.assertFalse(os.path.lexists(unit_path))
+        drop_dir.rmdir()
+
+        # 7. Full Supervisor.arm_setup_start retry: interrupted between unit sync and enablement
+        #    (failed daemon-reload, failed enable --now, and partial enable without start),
+        #    reconciled on matching retry without earlier or duplicate starts, and reconnect channel opens cleanly!
+        systemd.update(loaded=False, need_reload=True, enabled=False, active=False,
+                       fail_reload=True, fail_enable=False, partial_enable=False, fail_start=False, calls=[])
+        keys = SITE_TEST["issue"]()
+        draft_dir = self.home / ".pirate-private-setup"
+        probe_host = cli.Host()
+        files = cli.Setup(probe_host, DRAFT).program()
+        files["service-interface.json"] = BASE["digest"](
+            runpy.run_path(str(LINUX.parents[1] / "installer/fixture.py"))["SERVICE"])
+        body = json.dumps(dict(sourceHead=SOURCE_HEAD, files=files)).encode()
+        (self.inbox / "bootstrap-body.json").write_bytes(body)
+        index = json.loads((self.inbox / "shipment.json").read_bytes())
+        index["files"]["bootstrap-body.json"] = dict(size=len(body), sha256=BASE["digest"](body))
+        for name in index["files"]:
+            (self.inbox / name).touch()
+        data = json.dumps(index).encode()
+        (self.inbox / "shipment.json").write_bytes(data)
+        for file in self.inbox.iterdir():
+            file.chmod(0o600)
+        self.pin = BASE["digest"](data)
+
+        self.invoke()
+        self.pair()
+        self.save(DRAFT)
+        install_id = self.invoke(status=True)["installationId"]
+        installer_info = dict(uid=os.getuid(), installationId=install_id, shipmentSha256=self.pin)
+        self.enterContext(patch.object(first, "ROOT_UID", os.getuid()))
+        self.enterContext(patch.object(first, "listeners", lambda: []))
+        self.enterContext(patch.object(cli, "SHARED_SERVICE", dict(origin="https://service.example", trust=keys["trust"])))
+
+        controller_box = {}
+        def observe_site(request):
+            signed = SITE_TEST["issue"](request=request, keys=keys, change={})
+            controller_box["controller"] = signed["body"]["controller"]
+            return signed
+
+        host = SimulatedHost(self.home / "retry-machine", installer_info, PUBLISHER)
+        host.system = stock.system
+        host.setup_manager = type(manager)(host)
+        host.site_evidence = observe_site
+        with self.assertRaises(cli.Stop) as proposed:
+            cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE)
+        self.assertEqual(str(proposed.exception), "awaiting_site_consent")
+        host.controller_addr = controller_box["controller"]
+        host.current_authority["controller"] = controller_box["controller"]
+        setup = cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE,
+                                 confirmation=proposed.exception.report["confirmation"])
+
+        site_root = setup.root
+        services_file = site_root / "shared-services.json"
+        services_file.write_text('{"songEngagement":{"requested":true,"veryAppId":"app-1"}}')
+        services_sha = hashlib.sha256(services_file.read_bytes()).hexdigest()
+        host_cfg = host.folder / "host-cfg"
+        host_cfg.mkdir(parents=True, exist_ok=True)
+        identities = dict(communityId=COMMUNITY, addresses=dict(publisher=PUBLISHER))
+        saved_compose = dict(
+            review=dict(
+                installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
+                sourceHead=SOURCE_HEAD, artifactDigest=ARTIFACT, addresses=identities["addresses"],
+                features=["telegram"], issuerDigest=ISSUER_DIGEST, servicesSha256=services_sha,
+                provisionSha256=PROVISION_SHA,
+                funding=[dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000")],
+                serverIpv4="203.0.113.9", signingOrigin="https://community.example",
+            ),
+            files={"provision.json": PROVISION_SHA},
+        )
+        host.saved = saved_compose
+        with setup.site_lock():
+            setup.recorded(adopt=False)
+            setup.done.update(
+                shipment=self.pin,
+                verify=dict(action="verify", shipmentSha256=self.pin,
+                            release=str(host.release_dir), plans=str(host.state_dir / "plans")),
+                clear=True, tools=str(host.release_dir), image=True, folders=True,
+                engine=dict(gid=1001),
+                issuer=dict(issuerDigest=ISSUER_DIGEST),
+                identities=dict(identities=identities),
+                measure=True, install=True,
+                recognition=dict(servicesSha256=services_sha, checkedSha256=PROVISION_SHA),
+                prepare=dict(host=str(host_cfg), commitment=COMMITMENT),
+                review=COMMITMENT,
+                signed=True,
+                temporary_agent=["--agent"],
+                provisioned=dict(unitName=WEB, emittedUnitPath=str(host.emitted_web),
+                                 unitSha256=hashlib.sha256(host.web_unit_bytes).hexdigest(),
+                                 installation=str(host.state_dir / "service/install.json")),
+                credential=dict(ref="service-auth"),
+                agent_unit=dict(unitName=AGENT, emittedUnitPath=str(host.emitted_agent),
+                                unitSha256=hashlib.sha256(host.agent_unit_bytes).hexdigest()),
+                ready=True,
+            )
+            setup.saved = saved_compose
+            setup.shared_proof = setup.done["recognition"]
+            setup.shared_settings(None)
+            with self.assertRaises(cli.Stop) as consent_stop:
+                setup.shared_consent(COMMITMENT)
+            self.assertEqual(str(consent_stop.exception), "awaiting_setup_consent")
+            consent_digest = setup.done["consent"]
+            setup.save("ready", True)
+            setup.sync_steps()
+
+        drop_bytes = f"[Service]\nEnvironment=HOME={host.state_dir}\n".encode()
+        host.review = dict(
+            installer=installer_info, installationId=SITE, origin="https://community.example",
+            controller=controller_box["controller"], commitment=COMMITMENT, consent=consent_digest,
+            communityId=COMMUNITY, publisher=PUBLISHER, releaseSourceHead=SOURCE_HEAD,
+            releaseArtifactDigest=ARTIFACT, dropSha256=hashlib.sha256(drop_bytes).hexdigest(),
+            funding=saved_compose["review"]["funding"], signedReviewSha256=start.digest(saved_compose),
+        )
+        attached = dict(activationDigest=ACTIVATION_DIGEST, handbackDigest=RECEIPT_HEX, sealDigest=RECEIPT_HEX)
+        host.receipt = dict(
+            installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
+            releaseSourceHead=SOURCE_HEAD, releaseArtifactDigest=ARTIFACT,
+            publisher=PUBLISHER, controller=controller_box["controller"], commitment=COMMITMENT,
+            chainId=6343, revision=1, planDigest=PLAN_DIGEST, activationDigest=ACTIVATION_DIGEST,
+            practiceDigest=None, grant=dict(validFrom=100, expiresAt=200),
+            delivery=host.readback, attached=attached, healthy=attached,
+            authority=host.current_authority.copy(),
+        )
+        host.funding_rows[0].update(balanceWei="2000000000000000", funded=True)
+        host.activation_state = "confirmed"
+
+        orig_root = SimulatedHost.root
+        def routed_root(argv, **kw):
+            if argv[0] == "/usr/bin/systemctl" and (
+                (argv[1] == "daemon-reload" and unit_path.is_file())
+                or manager.unit_name in argv
+            ):
+                return fake_root(argv, **kw)
+            return orig_root(host, argv, **kw)
+
+        def fake_node(self_setup, script, *args, **kwargs):
+            if script == "web2-host-agent-cli.ts" and "verify-unit" in args:
+                return dict(self_setup.done["agent_unit"])
+            if script == "web2-host-compose-cli.ts" and "funding" in args:
+                return host.funding_rows
+            if script == "web2-host-inspect-cli.ts":
+                active_pid = 51 if host.attended_state == "active" else 61 if host.web_state == "active" else None
+                op = "web2-service-" + ("a" if host.attended_state == "active" else "b") * 36
+                lease = (dict(present=True, ownerKind="web2-service", installationIdMatch=True, operationId=op,
+                              holder=dict(lifetime="alive", uid=1000, hostPid=active_pid))
+                         if active_pid else dict(present=False))
+                ops = [dict(installationIdMatch=True, operationId=op, holder=lease["holder"])] if active_pid else []
+                return dict(
+                    schema="pirate.web2-host-inspect/1", readOnly=True,
+                    installation=dict(origin="https://community.example", installationId=SITE,
+                                      communityId=COMMUNITY, releaseSourceHead=SOURCE_HEAD,
+                                      releaseArtifactDigest=ARTIFACT, generation=1,
+                                      configurationRevision=dict(activeRevision=1, planRevision=1, source="web2-original.json")),
+                    publisher=dict(address=PUBLISHER),
+                    policy=dict(activeAtInspection=True, admission=dict(activeAtInspection=True)),
+                    journals=dict(
+                        upgradeJournal=dict(present=False), restoreJournal=dict(present=False),
+                        wizardOriginal=dict(present=True, initializedMarkerPresent=True, markerValid=True,
+                                            phase="running", registrationState="consumed", hasReselection=False),
+                    ),
+                    leases=dict(controlLock=lease, operationLeases=ops, maintenanceGuard=dict(present=False)),
+                    ownerWindow=dict(activationGrant=dict(present=True, status="active",
+                                                          managedProfileGeneration=1, validFrom=100, expiresAt=200)),
+                    application=dict(status="no_open_stop" if active_pid else "not_running", failure=None),
+                )
+            if script == "web2-managed-delivery-cli.ts":
+                return host.readback
+            raise AssertionError(f"unexpected node call: {script} {args}")
+
+        self.enterContext(patch.object(host, "root", side_effect=routed_root))
+        self.enterContext(patch.object(cli.Setup, "node", fake_node))
+        self.enterContext(patch.object(cli.Setup, "state_owner", lambda self_setup: SITE))
+        self.enterContext(patch.object(cli.Setup, "owned", lambda self_setup, adopt=True: None))
+        def fake_compose(self_setup):
+            self_setup.host = host_cfg
+            return saved_compose
+        self.enterContext(patch.object(cli.Setup, "compose", fake_compose))
+        self.enterContext(patch.object(cli.Setup, "space", lambda self_setup: None))
+        self.enterContext(patch.object(cli.Setup, "together", lambda self_setup, *a: None))
+        self.enterContext(patch.object(cli.Setup, "check_names", lambda self_setup: None))
+        self.enterContext(patch.object(cli.Setup, "ens", lambda self_setup: None))
+        self.enterContext(patch.object(host.updates, "write_rules", lambda *a: None))
+        self.enterContext(patch.object(host.updates, "release", lambda *a: None))
+        orig_snapshot = machine.snapshot
+        self.enterContext(patch.object(machine, "snapshot", lambda s: host.snapshot_for(s, orig_snapshot)))
+        channel_path = self.home / "retry-reconnect/reopen.sock"
+        self.enterContext(patch.object(local, "CHANNEL", str(channel_path)))
+        self.enterContext(patch.object(Path, "home", classmethod(lambda cls: self.home)))
+
+        # Attempt 1: unit file synced, then daemon-reload fails! Neither enabled nor active, zero host starts.
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            with redirect_stdout(io.StringIO()):
+                setup.main()
+        self.assertTrue((host.setup / "watcher.json").is_file())
+        self.assertTrue(unit_path.is_file())
+        self.assertFalse(systemd["enabled"])
+        self.assertFalse(systemd["active"])
+        self.assertEqual(host.effects, [])
+        # Absent watcher listener strands browser reconnect (--resume) while watcher.json exists.
+        with self.assertRaisesRegex(cli.Stop, first.UNSAFE):
+            first.private_setup(["--private-setup", str(self.inbox), self.pin, SERVICE, "--resume", install_id], host)
+
+        # Attempt 2: daemon-reload succeeds, enable --now fails before enablement! Still zero host starts.
+        systemd["fail_reload"] = False
+        systemd["fail_enable"] = True
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            with redirect_stdout(io.StringIO()):
+                cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+        self.assertTrue(systemd["loaded"] and not systemd["enabled"] and not systemd["active"])
+        self.assertEqual(host.effects, [])
+
+        # Attempt 3: enable --now enables the symlink then fails before starting the watcher! Still zero host starts.
+        systemd["partial_enable"] = True
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            with redirect_stdout(io.StringIO()):
+                cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+        self.assertTrue(systemd["enabled"] and not systemd["active"])
+        self.assertEqual(host.effects, [])
+
+        # Attempt 4: retry reconciles with start ONLY (no duplicate daemon-reload or enable), starts agent+attended ONCE!
+        systemd["fail_enable"] = False
+        systemd["partial_enable"] = False
+        systemd["calls"].clear()
+        with redirect_stdout(io.StringIO()):
+            cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
+                         [["/usr/bin/systemctl", "start", manager.unit_name]])
+        self.assertTrue(systemd["enabled"] and systemd["active"])
+        self.assertEqual(host.effects, ["start-agent", "attend"])
+        self.assertEqual(host.attended_state, "active")
+
+        # Attempt 5 (working retry): ZERO mutating systemctl calls and ZERO duplicate attended starts!
+        systemd["calls"].clear()
+        with redirect_stdout(io.StringIO()):
+            cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
+        self.assertEqual(host.effects, ["start-agent", "attend"])
+
+        # Read-only watcher inspection performs ZERO systemctl calls.
+        systemd["calls"].clear()
+        watcher = cli.setup_watcher(host)
+        self.assertEqual(watcher.read()["review"]["installationId"], SITE)
+        self.assertEqual(systemd["calls"], [])
+
+        # Reconciled watcher serves local.CHANNEL so real first_run status and browser reconnect succeed!
+        orig_owner_request = local.owner_request
+        def deliver_owner(program, request):
+            program.RUN = host.setup / "open"
+            program.own = lambda path: path.mkdir(parents=True, exist_ok=True)
+            program.write = lambda path, text, *args: path.write_text(text)
+
+            def send(port):
+                self.assertEqual(port, 8789)
+                row = json.loads((program.RUN / SITE / "request.json").read_bytes())
+                host.links.append(row)
+                return dict(codeSha256=row["codeSha256"], localhost=True, expiresAt=(host.now + 60) * 1000)
+
+            return orig_owner_request(program, request, send)
+
+        self.enterContext(patch.object(local, "owner_request", deliver_owner))
+        real_peer_uid = local.peer_uid
+        def client_request(mode, pin_arg, installation):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+                channel.settimeout(10)
+                channel.connect(local.CHANNEL)
+                self.assertEqual(real_peer_uid(channel), os.getuid())
+                channel.sendall(json.dumps([mode, pin_arg, installation]).encode())
+                data = channel.recv(4097)
+                if not (0 < len(data) <= 4096):
+                    raise cli.Stop("pending_operation_conflict")
+                answer = json.loads(data)
+                return json.dumps(answer) if mode == local.STATUS else answer
+
+        self.enterContext(patch.object(local, "request", client_request))
+        reader, writer = os.pipe()
+        results = Queue()
+        def run_serve():
+            try:
+                cli.setup_watcher(host).serve(reader, results.put)
+            except Exception as error:
+                results.put(error)
+
+        thread = threading.Thread(target=run_serve, daemon=True)
+        thread.start()
+        try:
+            self.assertEqual(results.get(timeout=10), "permanent_ready")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(first.private_setup(["--private-setup-status", str(self.inbox), self.pin, SERVICE], host), 0)
+            self.assertEqual(json.loads(buf.getvalue())["installationId"], install_id)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(first.private_setup(["--private-setup", str(self.inbox), self.pin, SERVICE, "--resume", install_id], host), 0)
+            self.assertRegex(buf.getvalue().strip(), r"^http://localhost:8789/#[A-Za-z0-9_-]{43}$")
+        finally:
+            os.close(writer)
+            thread.join(timeout=10)
+            os.close(reader)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(os.path.lexists(channel_path))
 
 
 if __name__ == "__main__":
