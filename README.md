@@ -86,4 +86,10 @@ The root check runs TypeScript, root integration tests, Solidity tests, and the 
 
 Alchemy.run owns selected managed Cloudflare resources; Infisical is the service-secret source. Use `cf` for diagnostics only where it does not change Alchemy-owned resources. Do not add Wrangler configuration.
 
-PROVENANCE.json records copied source provenance. There is no runtime dependency on api-next or the previous React application. No license grant has been added to this repository.
+PROVENANCE.json records copied source provenance. There is no runtime dependency on api-next or the previous React application.
+
+## License
+
+Pirate operators is licensed under the [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`). Third-party code keeps its own license. Those texts are in `deploy/linux/UPSTREAM-LICENSE-MIT`, `deploy/linux/WORKERD-LICENSE` and `apps/web/src/wallet/established/LICENSE.upstream`.
+
+The Solidity files are under the same license, although their first line says `SPDX-License-Identifier: UNLICENSED`. That line is part of what the compiler hashes into the bytecode, and setup compares the deployed contracts with those hashes, so changing it would break the check.
