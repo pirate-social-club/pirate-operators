@@ -150,6 +150,9 @@ export function LiveWatchPage(props: {
   let disposed = false;
   let reading = false;
   let retryRequested = false;
+  const link = () => props.slug ?? props.postId;
+  /** The link whose replay has run out, which is final. */
+  let expiredLink: string | undefined;
 
   const notePlaybackFailure = (network = false) => {
     if (disposed) return;
@@ -174,6 +177,7 @@ export function LiveWatchPage(props: {
       return;
     }
     reading = true;
+    const asked = link();
     try {
       const current = await readCurrent();
       if (disposed) return;
@@ -198,6 +202,7 @@ export function LiveWatchPage(props: {
         current.state === "ended" && replayLeft !== undefined && replayLeft <= 0
           ? "expired"
           : current.replayPending ? "preparing" : "ready";
+      expiredLink = nextState === "expired" ? asked : undefined;
       if (
         nextState === "ready" &&
         !explicit &&
@@ -261,10 +266,15 @@ export function LiveWatchPage(props: {
   });
   void readBroadcast(true);
   const sampleIntervalMs = 2_000;
+  /** Nobody waits for news of a replay that has run out, or in a hidden page
+   * that stands still. One that lost its player may have been heard. */
+  const wantsNews = () => link() !== expiredLink &&
+    (document.visibilityState !== "hidden" || state() === "unavailable" ||
+      (!!video && !video.paused && !video.ended));
   const metadataTimer = setInterval(() => {
     // Not after the read, which can hang or fail while the chat still comes in.
     noteBehindLive();
-    void readBroadcast();
+    if (wantsNews()) void readBroadcast();
   }, sampleIntervalMs);
 
   const publishMeasurements = (next: { firstPictureMs?: number; cameraDelayMs?: number; stalls?: number; playbackError?: string }) => {
@@ -518,7 +528,8 @@ export function LiveWatchPage(props: {
         if (retriablePlaylist && !disposed) {
           // A level error follows a loaded manifest, and hls.js has only stopped loading.
           // Restart this player: a rebuild would fetch the same playlist but lose the
-          // buffer, the position and a user pause. Both kinds of retry share one limit.
+          // buffer, the position and a user pause. Both kinds of retry share one limit,
+          // which starts anew once a playlist is read.
           const restartInPlace = data.details.startsWith("levelLoad");
           setPlayerLost(true);
           clearTimeout(retryTimer);
@@ -595,6 +606,7 @@ export function LiveWatchPage(props: {
       media.addEventListener("seeking", restoreHole, true);
       media.addEventListener("timeupdate", checkFinalRange);
       player.on(Hls.Events.LEVEL_UPDATED, () => {
+        attachAttempt = 0;
         setPlayerLost(false);
         checkFinalRange();
       });

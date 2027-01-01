@@ -233,6 +233,8 @@ export function VeryClaimPresentation(props: GetAppProps & {
   verifierOpened?: boolean;
   /** Very was asked to open, and nothing opened. */
   notOpened?: boolean;
+  /** The app had opened, and the member is back from it. */
+  returned?: boolean;
   /** Native: an app link, which may lead nowhere. */
   onOpenVerifier?: (native: boolean, event: Event) => void;
   onCheck: () => void;
@@ -248,6 +250,8 @@ export function VeryClaimPresentation(props: GetAppProps & {
     if (safeLaunchUrl() && !deviceRunsVerifierApp()) return "code";
     return props.verifierOpened !== false || !safeLaunchUrl() ? "waiting" : "ready";
   };
+  /** Opened once already, or asked to. */
+  const again = () => view().step === "notOpened" || view().step === "waiting";
   /** The store whose code stands in place of the scan's. */
   const appCode = () => (state() === "code" ? props.gettingApp : null);
   const view = (): View => {
@@ -290,7 +294,7 @@ export function VeryClaimPresentation(props: GetAppProps & {
         <Show when={view().step === "notOpened"}>
           <StoreLink locale={locale()} main onGetApp={props.onGetApp} />
         </Show>
-        <Show when={state() === "ready" ? safeLaunchUrl() : null}>
+        <Show when={state() === "ready" || (state() === "waiting" && props.returned) ? safeLaunchUrl() : null}>
           {(href) => {
             const native = () => isNativeVerifierScheme(href());
             return (
@@ -300,11 +304,11 @@ export function VeryClaimPresentation(props: GetAppProps & {
                 rel={native() ? undefined : "noopener noreferrer"}
                 onClick={(event) => props.onOpenVerifier?.(native(), event)}
                 class={cn(
-                  buttonVariants({ variant: view().step === "notOpened" ? "outline" : "default" }),
+                  buttonVariants({ variant: again() ? "outline" : "default" }),
                   "inline-flex h-12 w-full items-center justify-center",
                 )}
               >
-                {t(view().step === "notOpened" ? "openAgain" : "openVery")}
+                {t(again() ? "openAgain" : "openVery")}
               </a>
             );
           }}

@@ -185,6 +185,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     [verifyingCreditId, setVerifyingCreditId] = createSignal<string | null>(null),
     [verifierOpened, setVerifierOpened] = createSignal(false),
     [notOpened, setNotOpened] = createSignal(false),
+    // Back from the app, and the scan is known to wait still: it can be opened again.
+    [returned, setReturned] = createSignal(false),
     [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null),
     [scanProblem, setScanProblem] = createSignal<ScanProblem | null>(null),
     [qr, setQr] = createSignal(""),
@@ -215,6 +217,10 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     // ends is nothing to tell them.
     fetchingApp: VerifierAppStore | null = null,
     codeEnded = false,
+    // The app had opened since it was last asked for.
+    appOpened = false,
+    // Only the newest check counts.
+    checkSerial = 0,
     readRequest: AbortController | undefined,
     codeRequest: AbortController | undefined,
     pendingPopup: Window | null = null,
@@ -238,10 +244,22 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   // An app that opens covers this page. When the page stays in view, the app
   // did not open, and the sheet says so and keeps offering it.
   const covered = () => {
-    if (document.visibilityState !== "hidden" || !deviceRunsVerifierApp()) return;
+    if (!deviceRunsVerifierApp()) return;
+    if (document.visibilityState !== "hidden") {
+      // The phone may have stopped the checks, and the scan may be over.
+      const current = intent(),
+        creditId = verifyingCreditId();
+      if (appOpened && current && creditId)
+        void poll(current.intent_id, creditId, verificationSerial);
+      return;
+    }
     clearTimeout(openTimer);
     // Here it is the store that covers the page.
-    if (intent() && !fetchingApp) setVerifierOpened(true);
+    if (intent() && !fetchingApp) {
+      setVerifierOpened(true);
+      setReturned(false);
+      appOpened = true;
+    }
   };
   const scanState = () => (fetchingApp ? { [GETTING_APP]: fetchingApp } : null);
   function markFetchingApp(store: VerifierAppStore | null) {
@@ -257,6 +275,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   function askedForApp() {
     clearTimeout(openTimer);
     setVerifierOpened(true);
+    setReturned(false);
+    appOpened = false;
     openTimer = setTimeout(() => {
       setVerifierOpened(false);
       setNotOpened(true);
@@ -567,10 +587,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (!currentVerification(serial)) return;
     clearTimeout(timer);
     timer = undefined;
+    const check = ++checkSerial;
     let next: VerificationIntent;
     try {
       next = await answered(data.poll(id));
     } catch (error) {
+      if (check !== checkSerial) return;
       if (currentVerification(serial) && rewardAuthorityLost(error)) {
         loseAuthority();
         return;
@@ -599,7 +621,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
             timer = setTimeout(() => void poll(id, creditId, serial), 3000);
           return;
         }
-        // No answer says nothing about the scan, so the sheet stays as it is.
+        // No answer says nothing about the scan, so the sheet goes on waiting.
+        setReturned(false);
         const failures = failedPolls() + 1;
         setFailedPolls(failures);
         if (failures >= MISSED_CHECKS) return;
@@ -607,7 +630,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       }
       return;
     }
-    if (!currentVerification(serial)) return;
+    if (!currentVerification(serial) || check !== checkSerial) return;
     if (next.state === "opening") {
       endScan(creditId, "noCode");
       return;
@@ -653,6 +676,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     }
     const url = safeVerifierLaunchUrl(next.launch_url);
     if (url && !qr()) void showCode(url, serial);
+    setReturned(appOpened && document.visibilityState !== "hidden");
     if (currentVerification(serial))
       timer = setTimeout(() => void poll(id, creditId, serial), 3000);
   }
@@ -705,12 +729,13 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     }
     const serial = invalidateVerification();
     pendingPopup = handoffWindow;
-    codeEnded = false;
+    codeEnded = appOpened = false;
     setFailedPolls(0);
     setIntent(null);
     setVerifyingCreditId(creditId);
     setVerifierOpened(false);
     setNotOpened(false);
+    setReturned(false);
     setQr("");
     clearNotice();
     // Verification owns a fresh busy ticket, including when started inside run().
@@ -990,7 +1015,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       return null;
     }
   }
-  /** A new code in place of one that ended while the member got the app. */
+  /** A new code in place of one that ended before the app was opened with it. */
   function renewCode(creditId: string) {
     history.replaceState(null, "", "/wallet");
     setPromptCreditId(creditId);
@@ -1034,6 +1059,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),
     verifierOpened: () => active() && verifierOpened(),
     notOpened: () => active() && notOpened(),
+    returned: () => active() && returned(),
     gettingApp: () => (active() ? gettingApp() : null),
     /** The store or its code is shown. The scan stays, and the sheet is at its start. */
     getApp(store: VerifierAppStore) {
@@ -1054,7 +1080,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     markVerifierOpened(native: boolean, event?: Event) {
       if (!active() || !intent()) return;
       const creditId = verifyingCreditId();
-      const renew = fetchingApp && codeOver() && creditId;
+      const renew = codeOver() && creditId;
       if (fetchingApp) markFetchingApp(null);
       if (renew) {
         event?.preventDefault();

@@ -47,6 +47,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
   type Scan = Awaited<ReturnType<typeof import("./song-scan.ts").songScan>>;
   const [waiting, setWaiting] = createSignal<undefined | {
     cancel: () => void; VerifySheet: Sheet; scan?: Scan; signal: AbortSignal; current: () => boolean;
+    whenKnown: (act: () => void) => void;
   }>(undefined, { ownedWrite: true }); // Leaving the page during a scan closes it from a cleanup.
   let stop: (() => void) | undefined;
   onCleanup(() => stop?.());
@@ -58,6 +59,14 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
     // The question under way. A newer one takes its place, and its late answer counts for nothing.
     let asking: AbortController | undefined;
     let missed = 0;
+    // Whether the scan is known to wait still, and what is held until it is. An
+    // answer from before the page was left, or none at all, does not tell.
+    let known = true, held: (() => void) | undefined;
+    const whenKnown = (act: () => void) => {
+      if (known) return act();
+      held = act;
+      if (!asking) void ask();
+    };
     // The submitting tap owns the deadline, including lazy loading and readback.
     let cancelTimer: ReturnType<typeof setTimeout> | undefined;
     let cancelUntil = Infinity;
@@ -156,8 +165,14 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         const over = body?.error === "verification_changed", refused = body?.error === "verification_refused";
         return fail(over || refused ? new ScanEnded(refused) : new Error("Verification unavailable"));
       }
+      asking = undefined;
       missed = pending ? 0 : missed + 1;
       poll = setTimeout(() => void ask(), Math.min(askEvery * 2 ** missed, askAtMost));
+      known = pending && document.visibilityState !== "hidden";
+      if (!known) return;
+      const act = held;
+      held = undefined;
+      act?.();
     };
     const open = async () => {
       if (!await ensureMarker(controller.signal)) {
@@ -182,10 +197,14 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
       const scan = source === "member" ? await memberScan(result.launchUrl)
         : await presentation?.songScan(result.launchUrl, source.device);
       if (controller.signal.aborted || !scope.current()) return;
-      setWaiting({ cancel, VerifySheet, scan, signal: controller.signal, current: scope.current });
+      setWaiting({ cancel, VerifySheet, scan, signal: controller.signal, current: scope.current, whenKnown });
       // A phone that comes back from Very.org, or online again, asks at once.
       const again = () => {
-        if (document.visibilityState === "hidden") return;
+        if (document.visibilityState === "hidden") {
+          known = false;
+          held = undefined;
+          return;
+        }
         missed = 0;
         void ask();
       };
@@ -199,8 +218,9 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
 
   const Sheet = () => (
     <Show when={waiting()} keyed>
-      {({ VerifySheet, cancel, scan, signal, current }) => {
+      {({ VerifySheet, cancel, scan, signal, current, whenKnown }) => {
         const [step, setStep] = createSignal<"scan" | "waiting" | "notOpened">(scan ? "scan" : "waiting");
+        const [returned, setReturned] = createSignal(false);
         const [gettingApp, setGettingApp] = createSignal<VerifierAppStore | null>(null);
         const launch = source === "member" ? (url: string) => location.assign(url) : source.simulateOpenApp;
         // `asked`: for Very.org, and for no store since. `opening`: until the page stayed in view.
@@ -209,15 +229,21 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         const openApp = () => {
           if (!scan || scan.device === "desktop" || !launch || opening || signal.aborted || !current()) return;
           opening = asked = true;
+          setReturned(false);
           setStep("waiting");
-          unopened = setTimeout(() => { opening = false; setStep("notOpened"); }, appOpenLimit);
-          try { launch(scan.url); } catch { cancel(); }
+          whenKnown(() => {
+            unopened = setTimeout(() => { opening = false; setStep("notOpened"); }, appOpenLimit);
+            try { launch(scan.url); } catch { cancel(); }
+          });
         };
-        // Also after a system question that took longer to answer.
+        // Also after a system question that took longer to answer. Whoever comes
+        // back can open the app again, once the scan is known to wait still.
         const covered = () => {
-          if (document.visibilityState !== "hidden" || !asked) return;
+          if (!asked) return;
+          if (document.visibilityState !== "hidden") return whenKnown(() => setReturned(true));
           clearTimeout(unopened);
-          opening = true;
+          opening = false;
+          setReturned(false);
           setStep("waiting");
         };
         document.addEventListener("visibilitychange", covered, { signal });
@@ -227,7 +253,7 @@ export function createSongVerification(source: "member" | SongVerificationFixtur
         };
         return (
           <VerifySheet device={scan?.device ?? fixture?.device ?? "desktop"} qrSrc={scan?.qrSrc}
-            locale={liveStatusLocale()} state={{ step: step(), method: "palm" }}
+            locale={liveStatusLocale()} state={{ step: step(), method: "palm", returned: returned() }}
             gettingApp={gettingApp()} onGetApp={getApp}
             onClose={cancel} onCancel={cancel} onBack={() => gettingApp() ? setGettingApp(null) : cancel()}
             onChoose={cancel} onRetry={cancel} onOpenApp={openApp} />

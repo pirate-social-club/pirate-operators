@@ -229,6 +229,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
             retrying={wallet.checksMissed()}
             verifierOpened={wallet.verifierOpened()}
             notOpened={wallet.notOpened()}
+            returned={wallet.returned()}
             gettingApp={wallet.gettingApp()}
             onGetApp={wallet.getApp}
             onBack={wallet.leaveStore}

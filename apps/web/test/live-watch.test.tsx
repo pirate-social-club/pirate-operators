@@ -278,6 +278,60 @@ test("restarts stop at the shared limit, then the next metadata read rebuilds th
   expect(players[0]!.starts).toBe(29);
 });
 
+test("a playlist that came back starts the limit anew, however long the live", async () => {
+  const ui = await watch();
+  for (let blip = 1; blip <= 40; blip++) {
+    fail(players[0]!, "levelLoadError", true);
+    await advance(750);
+    expect(players[0]!.starts).toBe(blip);
+    players[0]!.emit(FakeHls.Events.LEVEL_UPDATED);
+    await advance(5_000);
+    expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  }
+  expect(players).toHaveLength(1);
+  expect(players[0]!.destroyed).toBe(false);
+});
+
+test("the page stops asking once a replay has run out, until it shows another post", async () => {
+  const ui = await watch();
+  ui.serve({ state: "ended", replayUntilMs: 1 });
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("expired");
+  const asked = vi.mocked(fetch).mock.calls.length;
+  await advance(60_000);
+  expect(vi.mocked(fetch).mock.calls).toHaveLength(asked);
+  ui.serve({ state: "live", replayUntilMs: Number.MAX_SAFE_INTEGER });
+  ui.showPost(secondPost);
+  await advance(2_000);
+  expect(ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players.at(-1)!.source).toBe(playlist(secondPost));
+});
+
+// A tab in the background can still be heard. Only one that stands still is idle.
+test("a hidden page asks only while it plays or has lost its player", async () => {
+  const viewer = await hiddenViewer("hls");
+  const asked = async (ms: number) => {
+    const before = vi.mocked(fetch).mock.calls.length;
+    await advance(ms);
+    return vi.mocked(fetch).mock.calls.length - before;
+  };
+  viewer.hide();
+  expect(await asked(10_000)).toBe(5);
+  fail(players[0]!, "bufferAppendError", true, "mediaError");
+  await advance();
+  expect(viewer.ui.attribute("data-live-watch-state")).toBe("unavailable");
+  await advance(2_000);
+  expect(viewer.ui.attribute("data-live-watch-state")).toBe("ready");
+  expect(players).toHaveLength(2);
+  // The new picture stands still until somebody looks.
+  expect(viewer.ui.video()!.paused).toBe(true);
+  expect(await asked(60_000)).toBe(0);
+  viewer.ui.serve({ state: "ended", replayUntilMs: 1 });
+  await viewer.return();
+  await advance(2_000);
+  expect(viewer.ui.attribute("data-live-watch-state")).toBe("expired");
+});
+
 test.each(manifestErrors)("a fatal %s rebuilds the player after 750 ms", async details => {
   const ui = await watch();
   fail(players[0]!, details, true);

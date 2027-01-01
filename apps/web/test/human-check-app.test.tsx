@@ -173,6 +173,91 @@ for (const [label, agent, touch, url, logo] of [
   });
 }
 
+test("a phone back from Very.org without a scan can open it again, with the same code", async () => {
+  clock();
+  device(IPHONE, 5);
+  const f = server();
+  await claim(wallet(f.data));
+  const visible = vi.spyOn(document, "visibilityState", "get");
+  const show = async (state: "visible" | "hidden") => {
+    visible.mockReturnValue(state);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(500);
+  };
+  await press("Open Very.org app");
+  await says("Waiting for Very.org");
+  expect(named("Open again")).toBeUndefined();
+  for (let again = 1; again <= 2; again++) {
+    await show("hidden");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await show("visible");
+    await says("Waiting for Very.org");
+    expect(named("Cancel")).toBeDefined();
+    await press("Open again");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(named("Open again")).toBeUndefined();
+  }
+  expect(followed).toEqual(Array(3).fill("veros://verify?sessionId=intent-code-1"));
+  expect(f.codes()).toBe(1);
+  await vi.advanceTimersByTimeAsync(2_500);
+  await says("The app didn’t open");
+});
+
+test("a phone back from Very.org can open it again only once the scan is known to wait", async () => {
+  clock();
+  device(IPHONE, 5);
+  const f = server();
+  let online = true;
+  await claim(wallet({
+    ...f.data,
+    poll: async (id: string) => {
+      if (!online) throw new TypeError("Failed to fetch");
+      return f.data.poll(id);
+    },
+  }));
+  const visible = vi.spyOn(document, "visibilityState", "get");
+  const show = async (state: "visible" | "hidden") => {
+    visible.mockReturnValue(state);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await press("Open Very.org app");
+  await show("hidden");
+  await vi.advanceTimersByTimeAsync(5_000);
+  online = false;
+  await show("visible");
+  await vi.advanceTimersByTimeAsync(4_000);
+  await says("Waiting for Very.org");
+  expect(named("Open again")).toBeUndefined();
+  online = true;
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(named("Open again")).toBeDefined();
+  // The phone stops the page's timers while the app is in front.
+  await show("hidden");
+  vi.setSystemTime(Date.now() + CODE_LIFE);
+  await show("visible");
+  await says("Scan timed out");
+  expect(named("Open again")).toBeUndefined();
+  expect(followed).toEqual(["veros://verify?sessionId=intent-code-1"]);
+});
+
+test("a code that ended after the app did not open is not opened again, but a new one", async () => {
+  clock();
+  device(IPHONE, 5);
+  const f = server();
+  await claim(wallet(f.data));
+  await press("Open Very.org app");
+  await vi.advanceTimersByTimeAsync(2_500);
+  await says("The app didn’t open");
+  followed = [];
+  // Before the next check.
+  vi.setSystemTime(Date.now() + CODE_LIFE);
+  await press("Open again");
+  await says("Waiting for Very.org");
+  expect(followed).toEqual(["veros://verify?sessionId=intent-code-2"]);
+  expect(f.codes()).toBe(2);
+});
+
 for (const reloads of [false, true]) {
   test(`a code that ends after the store stays quiet, and the next tap asks for a new one${reloads ? ", also when the page was loaded again" : ""}`, async () => {
     clock();
