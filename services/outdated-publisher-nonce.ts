@@ -54,6 +54,18 @@ import type { PostingPorts } from "../packages/community/publication-posting.ts"
 export const OUTDATED_SONG = "publication_configuration_outdated";
 /** The same bytes go out again after two to four minutes at the earliest. */
 const RESEND_MS = 120_000;
+/** One row for each hash and interval in which its bytes may go out. */
+const RESENDS = "outdated-resend:";
+
+/** Only the present interval and the one before it are ever read. */
+const dropOldResends = (db: D1Database, now: number) =>
+  db
+    .prepare(
+      `DELETE FROM transaction_guards WHERE guard_id>=?1 AND guard_id<?2
+       AND CAST(substr(guard_id,?3) AS INTEGER)<?4`,
+    )
+    .bind(RESENDS, "outdated-resend;", RESENDS.length + "0x".length + 64 + ":".length + 1, Math.floor(now / RESEND_MS) - 1)
+    .run();
 /** Posts looked up on the chain in one run. The next run goes on after them. */
 const POSTS_PER_RUN = 20;
 /** Dance holds no fee. This is the bound its commands are signed under. */
@@ -568,7 +580,7 @@ export async function resendStored(
   }
   // Written before the send, so neither a restart nor a second worker
   // sends it again in the same interval.
-  const mark = `outdated-resend:${tx.hash}:`;
+  const mark = `${RESENDS}${tx.hash}:`;
   const slot = Math.floor(now / RESEND_MS);
   const claimed = await db
     .prepare(
@@ -682,6 +694,7 @@ export async function freeOutdatedNonce(
   const errors: unknown[] = [];
   const posts: { post: StoredPost; tx: StoredTransaction }[] = [];
   await markPostedSongs(ports).catch((error: unknown) => errors.push(error));
+  await dropOldResends(ports.db, clock()).catch((error: unknown) => errors.push(error));
   for (const post of await outdatedPosts(ports)) {
     try {
       const tx = await stored(post, ports, danceVerifier);
