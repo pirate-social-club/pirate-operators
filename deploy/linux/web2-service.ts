@@ -38,13 +38,13 @@ import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
 import { assertSharedDirectories, manualEntrance, policyPrimary } from "./shared-ingress.ts";
-import { requireBootParent } from "./local-installation.ts";
+import { requireBootParent } from "./boot-directory.ts";
 import {
   startPairedOperator,
   PairedOperatorStartupFailure,
   type PairedOperatorRuntime,
   type PairedOperatorInputs,
-} from "./bootstrap-local-target.ts";
+} from "./paired-operator.ts";
 import {
   attachInteractivePairingTerminal,
   type PairingRenewalState,

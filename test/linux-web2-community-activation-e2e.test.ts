@@ -139,7 +139,7 @@ import { openInstalledCommunityStorage } from "../deploy/linux/community-release
 import { mineAfterInclusion } from "./fixtures/anvil-confirmation.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
 import type { Web2WizardView } from "../apps/community-wizard/server/web2-setup.ts";
-import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../deploy/linux/paired-operator.ts";
 import { pairStagingWizard, stagingApprovals } from "../harness/staging-wizard.ts";
 import { stagingEnrollment } from "../harness/staging-enrollment.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";

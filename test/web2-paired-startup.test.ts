@@ -7,7 +7,7 @@ import test from "node:test";
 import { createWeb2Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { createWeb2WizardRuntime } from "../apps/community-wizard/server/web2-runtime.ts";
 import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
-import { startPairedOperator, PairedOperatorStartupFailure } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator, PairedOperatorStartupFailure } from "../deploy/linux/paired-operator.ts";
 import { resumeWithWeb2Journal } from "../deploy/linux/web2-service.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { h } from "./fixtures/web2-directory.ts";

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import {mkdtemp,chmod,lstat,realpath} from "node:fs/promises";
-import {join,relative,isAbsolute} from "node:path";
+import {lstat,realpath} from "node:fs/promises";
+import {relative,isAbsolute} from "node:path";
 import {pathToFileURL} from "node:url";
 import {randomBytes} from "node:crypto";
-import {privateDirectory,syncDirectory} from "./backend-state.ts";
+import {privateDirectory} from "./backend-state.ts";
 import {canonicalDigest,readPrivateJSON,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
 import {verifyInstalledRelease,installedExecutionPaths,type FullRelease} from "./installed-release.ts";
 import {linuxCreateRuntimeProfileFrom,type LinuxCreateRuntimeProfile} from "./create-runtime-profile.ts";
@@ -13,20 +13,6 @@ import type {InstalledLinuxCreateInputs} from "../../apps/community-wizard/serve
 export interface LocalInstallationConfiguration {
   schema:"pirate.local-installation/1";
   release:SignedRecord<FullRelease>;trust:TrustAnchor;runtimeProfileFile:string;
-}
-export function requireBootParentPath(parent:string) {
-  assert(parent.startsWith("/run/") && !parent.split("/").includes(".."),"private_run_parent_required");
-}
-export async function requireBootParent(parent:string) {
-  requireBootParentPath(parent);
-  await privateDirectory(parent);
-}
-/** Scratch is private and fresh on EVERY boot. Persistent roots, installation
- * IDs, leases, pending operations and journals are never created/replaced here. */
-export async function createBootDirectory(parent:string) {
-  await requireBootParent(parent);
-  const path=await mkdtemp(join(parent,"boot-"));await chmod(path,0o700);
-  await privateDirectory(path);await syncDirectory(parent);return path;
 }
 export function assertCreateRuntimeSelection(release:FullRelease,runtime:LinuxCreateRuntimeProfile) {
   const execution=installedExecutionPaths(release);

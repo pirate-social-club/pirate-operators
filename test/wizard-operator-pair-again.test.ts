@@ -176,7 +176,7 @@ async function temporary(t: TestContext, name: string) {
 }
 
 test("real Chromium pairs again after the real pairing service restarts, in the same tab", headed, async (t) => {
-  const { startPairedOperator } = await import("../deploy/linux/bootstrap-local-target.ts");
+  const { startPairedOperator } = await import("../deploy/linux/paired-operator.ts");
   const nonces = await temporary(t, "operator-nonces-");
   const [frontPort, innerPort] = await allocateDistinctLoopbackPorts(2) as [number, number];
   const origin = "http://127.0.0.1:" + frontPort;

@@ -63,7 +63,7 @@ import {
   privateDirectory,
   processIdentity,
 } from "../deploy/linux/backend-state.ts";
-import { startPairedOperator } from "../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../deploy/linux/paired-operator.ts";
 import {
   canonicalDigest,
   evidenceId,

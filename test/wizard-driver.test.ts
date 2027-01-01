@@ -266,7 +266,7 @@ test("real paired Wizard runtime proof: fresh UI steps and returning mismatch mu
   }
   assert(scratchDir && dist);
   const externalTmp = await validateExternalTmpdir(EXTERNAL_TMPDIR);
-  const { startPairedOperator } = await import("../deploy/linux/bootstrap-local-target.ts");
+  const { startPairedOperator } = await import("../deploy/linux/paired-operator.ts");
   const { wizardInputs } = await import("./fixtures/web2-wizard-inputs.ts");
   const { createWeb2WizardRuntime } = await import("../apps/community-wizard/server/web2-runtime.ts");
   const { createWeb2DnsSetup } = await import("../apps/community-wizard/server/web2-dns-setup.ts");

@@ -45,7 +45,7 @@ import {
   hash,
   processIdentity,
 } from "../../deploy/linux/backend-state.ts";
-import { startPairedOperator } from "../../deploy/linux/bootstrap-local-target.ts";
+import { startPairedOperator } from "../../deploy/linux/paired-operator.ts";
 import { openInstalledCommunityDanceRenderer } from "../../deploy/linux/community-dance-renderer-bootstrap.ts";
 import type { NativeGraph } from "../../deploy/linux/full-native-config.ts";
 import {

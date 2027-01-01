@@ -13,7 +13,7 @@ import {verifyInstalledRelease,type FullRelease} from "./installed-release.ts";
 import {readPrivateJSON,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
 import {processIdentity,sameProcess,privateDirectory,syncDirectory} from "./backend-state.ts";
 import {renderFullNativeConfig} from "./full-native-config.ts";
-import {createBootDirectory} from "./local-installation.ts";
+import {createBootDirectory} from "./boot-directory.ts";
 import {assertStartAllowed} from "./maintenance-guard.ts";
 import {validateOriginal, type ProfileAdmission} from "./full-profile-authority.ts";
 import {canonicalDigest} from "./installed-records.ts";

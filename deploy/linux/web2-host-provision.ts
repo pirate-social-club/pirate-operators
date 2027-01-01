@@ -1,6 +1,6 @@
 /** Fresh-host provisioning library for Linux Web2 installations.
  * Composes backend-production-web2.ts, web2-production-bootstrap.ts,
- * bootstrap-local-target.ts, and managed-key-channel.ts with zero import side
+ * paired-operator.ts, and managed-key-channel.ts with zero import side
  * effects. Never manufactures signatures or overwrites failed attempts. */
 import assert from "node:assert/strict";
 import { verifyBeeShipment } from "./web2-bee-shipment.ts";
@@ -21,7 +21,7 @@ import {
   syncDirectory,
   type OperationLease,
 } from "./backend-state.ts";
-import type { PairedOperatorInputs } from "./bootstrap-local-target.ts";
+import type { PairedOperatorInputs } from "./paired-operator.ts";
 import { linuxCreateRuntimeProfileFrom } from "./create-runtime-profile.ts";
 import {
   canonicalDigest,
@@ -37,7 +37,7 @@ import {
   type InstalledArtifactVerificationScope,
   type Web2BootstrapRelease,
 } from "./installed-release.ts";
-import { requireBootParentPath } from "./local-installation.ts";
+import { requireBootParentPath } from "./boot-directory.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
 import { hasManualEntrance, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";

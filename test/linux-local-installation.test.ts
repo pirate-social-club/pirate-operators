@@ -7,7 +7,8 @@ import {mkdtemp,mkdir,writeFile,readFile,chmod,readdir,rm,symlink,unlink} from "
 import {join,dirname} from "node:path";
 import {canonicalDigest,signRecord} from "../deploy/linux/installed-records.ts";
 import {verifyInstalledRelease,installedExecutionPaths,type FullRelease} from "../deploy/linux/installed-release.ts";
-import {assertCreateRuntimeSelection,createBootDirectory} from "../deploy/linux/local-installation.ts";
+import {assertCreateRuntimeSelection} from "../deploy/linux/local-installation.ts";
+import {createBootDirectory} from "../deploy/linux/boot-directory.ts";
 import {linuxCreateRuntimeProfileFrom} from "../deploy/linux/create-runtime-profile.ts";
 
 const sha=(bytes:Uint8Array|string)=>createHash("sha256").update(bytes).digest("hex");
