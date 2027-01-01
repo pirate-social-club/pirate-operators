@@ -8,6 +8,8 @@ export const WEB2_NETWORKS = {
     enabled: true,
     label: "MegaETH testnet",
     faucetUrl: "https://testnet.megaeth.com",
+    sharedRegistrarRevision: "10",
+    registrarValidUntil: 2112969986,
   },
   mainnet: {
     stage: "mainnet",
@@ -16,6 +18,8 @@ export const WEB2_NETWORKS = {
     enabled: false,
     label: "MegaETH mainnet",
     faucetUrl: null,
+    sharedRegistrarRevision: null,
+    registrarValidUntil: null,
   },
 } as const;
 

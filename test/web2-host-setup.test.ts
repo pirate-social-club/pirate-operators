@@ -423,8 +423,11 @@ test("a returned site keeps what the lessons and takes of the lost one name", as
 // a first setup did; a first setup asks for less than the services file says.
 test("a return asks the publisher for enough to post, and a first setup for the first amount", async t => {
   const { compose } = await composed(t, []);
-  const asked = async (publisherMinimumWei: string, facts = {}) =>
-    (await compose({ funding: { publisherMinimumWei } }, facts)).funding.accounts[0]!.minimumWei;
+  const asked = async (publisherMinimumWei: string, facts = {}) => {
+    const out = await compose({ funding: { publisherMinimumWei } }, facts);
+    assert.equal(out.provision.publisherMinimumWei, out.funding.accounts[0]!.minimumWei);
+    return out.funding.accounts[0]!.minimumWei;
+  };
   assert.equal(await asked("10000000000000000"), "10000000000000000");
   assert.equal(await asked("10000000000000000", { returning: true }), "100000000000000");
   assert.equal(await asked("1000", { returning: true }), "1000");
@@ -1016,13 +1019,20 @@ test("funding is read from the right chain and never sent", async t => {
   const read = () => run(process.execPath, [join(linux, "web2-host-compose-cli.ts"), "--action", "funding", "--request", request]);
   assert.deepEqual(JSON.parse((await read()).stdout).map((r: { balanceWei: string; funded: boolean }) => [r.balanceWei, r.funded]),
     [["100", true], ["99", false]]);
-  assert.deepEqual([...methods].sort(), ["eth_chainId", "eth_getBalance"]);
+  assert.deepEqual([...methods].sort(), ["eth_chainId", "eth_getBalance", "eth_getBlockByNumber"]);
   chain = "0x1";
   await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
 });
 
-function sharedFixture(services: Awaited<ReturnType<typeof hostServicesFixture>>,
+function sharedFixture(baseServices: Awaited<ReturnType<typeof hostServicesFixture>>,
   identities: Awaited<ReturnType<typeof createHostIdentities>>, facts: HostFacts) {
+  const services = {
+    ...baseServices,
+    enrollment: {
+      ...baseServices.enrollment,
+      policy: { ...baseServices.enrollment.policy, registrarRevision: "10" },
+    },
+  };
   const keys = generateKeyPairSync("ed25519");
   const trust = { keyId: "offline-settings", spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const key = keys.privateKey.export({ type: "pkcs8", format: "der" });
@@ -1041,7 +1051,7 @@ function sharedFixture(services: Awaited<ReturnType<typeof hostServicesFixture>>
     return issue({ schema: "pirate.web2-host-settings/1", requestSha256: hash(text), issuedAt, expiresAt: issuedAt + 120,
       services, recognition });
   };
-  return { input, issue, sign, recognition, key };
+  return { input, issue, sign, recognition, key, services };
 }
 
 // A shared reply can be unsigned, expired, addressed to another installation,
@@ -1062,8 +1072,25 @@ test("shared setup authenticates the exact request and provider evidence before 
     return Response.json(change(sign(String(options?.body))));
   });
   const good = await verify(record => prior = record);
-  assert.deepEqual(JSON.parse(good.services), services);
-  assert.equal(good.recognition.profileSha256, services.recognition.sha256);
+  assert.deepEqual(JSON.parse(good.services), fixture.services);
+  assert.equal(good.recognition.profileSha256, fixture.services.recognition.sha256);
+  // Stale registrar revision 9 must be refused for new shared installations.
+  await assert.rejects(
+    sharedSettings(input, async (_, options) => {
+      const record = sign(String(options?.body));
+      return Response.json(fixture.issue({
+        ...record.body,
+        services: {
+          ...fixture.services,
+          enrollment: {
+            ...fixture.services.enrollment,
+            policy: { ...fixture.services.enrollment.policy, registrarRevision: "9" },
+          },
+        },
+      }));
+    }),
+    /shared_settings_mismatch/,
+  );
   await assert.rejects(sharedSettings(input, async () => new Response(null, { status: 503 })), /shared_settings_unavailable/);
   await assert.rejects(sharedSettings(input, async () => Response.json(prior)), /shared_request_mismatch/);
   const discussion = { ...input, intent: { ...input.intent, discussion: true } };
@@ -1071,7 +1098,7 @@ test("shared setup authenticates the exact request and provider evidence before 
     /shared_discussion_mismatch/);
   const enabled = await sharedSettings(discussion, async (_, options) => {
     const record = sign(String(options?.body));
-    return Response.json(fixture.issue({ ...record.body, services: { ...services,
+    return Response.json(fixture.issue({ ...record.body, services: { ...fixture.services,
       songEngagement: { requested: true, veryAppId: "offline" } } }));
   });
   assert.equal(JSON.parse(enabled.services).songEngagement.veryAppId, "offline");
@@ -1095,7 +1122,7 @@ for (const bound of [false, true]) test(bound
   ? "shared setup opens registration with a zero publisher after verified settings and consent"
   : "shared setup resumes review with fresh proof and keeps one approval across an interruption after approval", async t => {
   const { base, services, identities, facts, bootstrap } = await composed(t, []);
-  const { input, recognition, key } = sharedFixture(services, identities, facts);
+  const { input, recognition, key, services: sharedServices } = sharedFixture(services, identities, facts);
   const { trust, origin } = input;
   const file = join(base, "choices.json"), site = join(base, facts.installationId);
   await folders(base, facts.installationId + "/requests", facts.installationId + "/inbox", facts.installationId + "/public");
@@ -1111,7 +1138,7 @@ globalThis.fetch = async (url, options) => {
   const issuedAt = Math.floor(Date.now() / 1000);
   return Response.json(signRecord({ schema: "pirate.web2-host-settings/1",
     requestSha256: createHash("sha256").update(options.body).digest("hex"),
-    issuedAt, expiresAt: issuedAt + 120, services: ${JSON.stringify(services)}, recognition: ${JSON.stringify(recognition)}
+    issuedAt, expiresAt: issuedAt + 120, services: ${JSON.stringify(sharedServices)}, recognition: ${JSON.stringify(recognition)}
   }, ${JSON.stringify(trust)}, Buffer.from("${key.toString("base64")}", "base64")));
 };`, { mode: 0o600 });
   const choice = { controller: services.controller, discussion: false };

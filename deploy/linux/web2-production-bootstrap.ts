@@ -1257,9 +1257,7 @@ export async function createProductionWeb2BootstrapInputs(
         const requiredPublisherWei =
           cfg.publisherMinimumWei !== undefined
             ? BigInt(cfg.publisherMinimumWei)
-            : BigInt(policy.publisherInitialWei) > 0n
-              ? BigInt(policy.publisherInitialWei)
-              : undefined;
+            : undefined;
         const checkPaidStepBalance =
           requiredPublisherWei !== undefined
             ? async (req: {

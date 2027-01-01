@@ -84,6 +84,8 @@ export interface HostFacts {
   playback?: { writerHost: string; gatewayHost: string; paidOwner: string; privateWriter: PrivateWriter };
   /** The Swarm writer on this same server, as its own installer reported it. */
   writer?: { writerHost: string; gatewayHost: string; paidOwner: string; siteNetwork: string };
+  /** Digest of the host's gen-1 service-auth credential bound for readback/2 on shared installs. */
+  serviceCredentialSha256?: string;
 }
 export interface HostIssuer { issuerDigest: string; trust: { keyId: string; spki: string } }
 export interface HostFiles {
@@ -542,6 +544,15 @@ export async function composeHost(input: {
     ingress.tls.placement = { ipv4: facts.serverIpv4, ipv6: null, hostFingerprint };
   requireCanonicalTrust(ingress);
   const scope = identities.durableScope;
+  const serviceCredentialSha256 = facts.serviceCredentialSha256;
+  if (serviceCredentialSha256 !== undefined) {
+    insist(
+      typeof serviceCredentialSha256 === "string" &&
+        /^0x[0-9a-f]{64}$/.test(serviceCredentialSha256) &&
+        !/^0x0+$/.test(serviceCredentialSha256),
+      "host_setup_credential_digest_invalid",
+    );
+  }
   const binding = {
     schema: "pirate.web2-runtime-binding-policy/1", installationId, generation: 1,
     bootstrapArtifactDigest: bootstrap.artifactDigest, bootstrapSourceDigest: bootstrap.sourceDigest,
@@ -558,6 +569,7 @@ export async function composeHost(input: {
       applicationBindings: [
         { name: "APPLICATION_PROFILE_HASH", text: hashJson(applicationProfile) },
         { name: "RECOGNITION_PROFILE_JSON", text: JSON.stringify(services.recognition) },
+        ...(serviceCredentialSha256 ? [{ name: "SERVICE_CREDENTIAL_SHA256", text: serviceCredentialSha256 }] : []),
         ...(ensMirror ? [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(ensMirror.mirrors) }] : []),
         ...(songEngagement ? [{ name: "SONG_ENGAGEMENT_PROFILE_JSON", text: JSON.stringify(songEngagement) }] : []),
         ...(reportUrl ? [{ name: "PUBLIC_REPORT_URL", text: reportUrl }] : []),
@@ -596,6 +608,8 @@ export async function composeHost(input: {
   const socket = join(channel, "socket", "agent"), temporary = join(channel, "socket", "temporary");
   const canonicalCa = await realpath(paths.canonicalCa);
   const managedInputsFile = join(service, "service-secrets", "managed-inputs.json");
+  const first = BigInt(services.publisherMinimumWei);
+  const publisherMinimumWei = String(facts.returning && first > RETURN_PUBLISHER_WEI ? RETURN_PUBLISHER_WEI : first);
   const provision = {
     schema: "pirate.linux-web2-host-provision/1", installationId, issuerDigest: issuer.issuerDigest, trust: issuer.trust,
     managedInputsTrust: services.trust,
@@ -617,6 +631,7 @@ export async function composeHost(input: {
     },
     runtime: { frontPort: ports.front, innerPort: ports.inner },
     ...(ensMirror?.admissionFile ? { ensMirrorAdmissionFile: ensMirror.admissionFile } : {}),
+    publisherMinimumWei,
     wizard: {
       controller: services.controller, notice: services.notice, policy,
       deployment: { ...deployment, rpcUrl: services.rpcUrl },
@@ -641,8 +656,6 @@ export async function composeHost(input: {
     capturedRoots: [paths.state, release],
     systemd: { unitName: facts.units.agent, systemDirectory: paths.systemd, serviceUser: facts.serviceUser },
   } satisfies Web2HostAgentConfig;
-  const first = BigInt(services.publisherMinimumWei);
-  const publisherMinimumWei = String(facts.returning && first > RETURN_PUBLISHER_WEI ? RETURN_PUBLISHER_WEI : first);
   const lifetimes: Json = { hostProvisionConfig: provision, hostAdmission: { issuedAt, expiresAt },
     ownerPublishingGrant: services.window, ...(danceWindow ? { danceOwnerWindow: danceWindow } : {}) };
   assert(socket.length < 104 && temporary.length < 104, "host_setup_socket_path_too_long");

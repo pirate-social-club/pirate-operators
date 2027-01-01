@@ -163,6 +163,7 @@ export interface Web2HostProvisionConfig {
   };
   runtime: { frontPort: number; innerPort: number };
   ensMirrorAdmissionFile?: string;
+  publisherMinimumWei?: string;
   wizard: { controller?: string; notice: string; deployment: unknown; configuration: unknown; policy: unknown };
   bootstrapBody: Web2BootstrapRelease;
   bindingPolicyBody: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt"> & {
@@ -990,6 +991,13 @@ async function preflight(
 ) {
   assert(cfg && cfg.schema === "pirate.linux-web2-host-provision/1", "web2_provision_schema_invalid");
   assert(installationReference(cfg.installationId), "web2_provision_installation_id_invalid");
+  if (cfg.publisherMinimumWei !== undefined) {
+    assert(
+      typeof cfg.publisherMinimumWei === "string" &&
+        /^[1-9][0-9]{0,30}$/.test(cfg.publisherMinimumWei),
+      "web2_provision_publisher_minimum_wei_invalid",
+    );
+  }
   screenProvisionConfig(cfg);
   validateBeeSelection(cfg.bindingPolicyBody);
   await verifyPaidLiveRelease(cfg.bindingPolicyBody, cfg.bootstrapBody);
@@ -1353,6 +1361,7 @@ async function preflight(
       bindingPolicyCandidateDigest,
       tlsBindingDigest,
       runtimeBindingDigest,
+      ...(cfg.publisherMinimumWei !== undefined ? { publisherMinimumWei: cfg.publisherMinimumWei } : {}),
     });
     return { systemdSpec, runtimeBindingDigest, commitmentDigest };
   }
@@ -1815,6 +1824,7 @@ export async function runWeb2HostProvision(
     dns: cfg.dns,
     canonicalIngress: { port: cfg.tls.canonicalIngressPort, caFile: cfg.tls.canonicalIngressCaFile },
     ...(cfg.ensMirrorAdmissionFile ? { ensMirrorAdmissionFile: cfg.ensMirrorAdmissionFile } : {}),
+    ...(cfg.publisherMinimumWei !== undefined ? { publisherMinimumWei: cfg.publisherMinimumWei } : {}),
     wizard: cfg.wizard,
   };
   await validateProductionWeb2BootstrapConfiguration(backendConfig);

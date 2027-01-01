@@ -1,5 +1,20 @@
 import {refusalOf, refused} from "./key-service-refusal.ts";
 import {verifyAttendedRole, type AttendedGate} from "./web2-attended-import.ts";
+import {CommunityError} from "../../packages/community/common.ts";
+import {
+  executeFirstGrantOperation,
+  FIRST_GRANT_DELIVERY_IPC_LIMIT_BYTES,
+  validateFirstGrantClientDeliveryResult,
+  validateFirstGrantClientOfferResult,
+  validateFirstGrantDeliveryInput,
+  validateFirstGrantOfferInput,
+  validateFirstGrantTransportConfig,
+  type FirstGrantDeliveryInput,
+  type FirstGrantDeliveryResult,
+  type FirstGrantOfferInput,
+  type FirstGrantOfferResult,
+  type FirstGrantTransportConfig,
+} from "./web2-grant-transport.ts";
 import {keccak256, type Hex} from "viem";
 import {verifyWeb2PlanForSigning, type RegisteredPlanPolicy} from "./web2-plan-signing.ts";
 import assert from "node:assert/strict";
@@ -57,7 +72,7 @@ export interface ManagedKeyChannelClock {
 }
 const mac=(key:Uint8Array,body:unknown)=>createHmac("sha256",key).update(JSON.stringify(body)).digest("hex");
 function authentic(a:string,b:string) { return /^[0-9a-f]{64}$/.test(a) && timingSafeEqual(Buffer.from(a,"hex"),Buffer.from(b,"hex")); }
-async function exchange(socket:Socket, request?:unknown, clock?:ManagedKeyChannelClock):Promise<any> {
+async function exchange(socket:Socket, request?:unknown, clock?:ManagedKeyChannelClock, maxBytes=65536):Promise<any> {
   const schedule=clock?.setTimeout??((cb:()=>void,ms:number)=>setTimeout(cb,ms));
   const cancel=clock?.clearTimeout??((handle:unknown)=>clearTimeout(handle as ReturnType<typeof setTimeout>));
   return await new Promise((resolve,reject)=>{
@@ -65,7 +80,7 @@ async function exchange(socket:Socket, request?:unknown, clock?:ManagedKeyChanne
     const stop=(error?:Error)=>{if(done)return;done=true;cancel(timer);if(error){socket.destroy();reject(error);} };
     const timer=schedule(()=>stop(new Error("key_channel_timeout")),MANAGED_KEY_CHANNEL_TIMEOUT_MS);
     socket.on("error",e=>stop(e));socket.on("data",(b:Buffer)=>{
-      size+=b.length;if(size>65536){stop(new Error("key_channel_limit"));return;} chunks.push(b);
+      size+=b.length;if(size>maxBytes){stop(new Error("key_channel_limit"));return;} chunks.push(b);
       if(b.includes(10)) {
         try { const all=Buffer.concat(chunks);assert(all[all.length-1]===10 && all.indexOf(10)===all.length-1);
           const value=JSON.parse(all.toString("utf8"));stop();resolve(value);
@@ -188,7 +203,10 @@ export async function createManagedKeyClient(input:{socket:string; installationI
       await socketParentIdentity(input.socket)===pin.parent,"key_agent_changed");
     attached=candidate;
   }
-  async function call(action:"key"|"attest-import"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
+  async function call(
+    action:"key"|"attest-import"|"sign-profile"|"sign-web2-record"|"first-grant-offer"|"first-grant-deliver",
+    ref:string,generation:number,body?:unknown,maxResponseBytes?:number
+  ) {
     assert(!disposed);await input.lease.assertHeld();
     if(reattach) {
       // Concurrent callers share one proof.
@@ -197,14 +215,17 @@ export async function createManagedKeyClient(input:{socket:string; installationI
     } else {
       const current=await lstat(input.socket);assert(current.dev===expected.dev && current.ino===expected.ino,"key_agent_changed");
     }
-    return send(action,ref,generation,body);
+    return send(action,ref,generation,body,maxResponseBytes);
   }
-  async function send(action:"attach"|"key"|"attest-import"|"sign-profile"|"sign-web2-record",ref:string,generation:number,body?:unknown) {
+  async function send(
+    action:"attach"|"key"|"attest-import"|"sign-profile"|"sign-web2-record"|"first-grant-offer"|"first-grant-deliver",
+    ref:string,generation:number,body?:unknown,maxResponseBytes?:number
+  ) {
     const request={installationId:input.installationId,action,ref,generation,body:body??null,
       nonce:randomBytes(24).toString("hex"),expiresAt:now()+MANAGED_KEY_CHANNEL_TIMEOUT_MS};
     const socket=connect(input.socket);
     try {
-      const response=await exchange(socket,{request,mac:mac(key,request)},input.clock);
+      const response=await exchange(socket,{request,mac:mac(key,request)},input.clock,maxResponseBytes);
       assert(response.requestNonce===request.nonce && response.installationId===input.installationId &&
         response.expiresAt>=now() && response.expiresAt<=request.expiresAt &&
         authentic(response.mac,mac(key,{requestNonce:response.requestNonce,installationId:response.installationId,
@@ -222,6 +243,18 @@ export async function createManagedKeyClient(input:{socket:string; installationI
   return {
     withSecret,
     attestImport:(approval:Hex):Promise<string>=>call("attest-import","service-auth",1,approval),
+    async firstGrantOffer(offerInput:FirstGrantOfferInput):Promise<FirstGrantOfferResult> {
+      const validated=validateFirstGrantOfferInput(offerInput);
+      const value=await call("first-grant-offer","service-auth",1,validated);
+      await input.lease.assertHeld();
+      return validateFirstGrantClientOfferResult(value);
+    },
+    async firstGrantDeliver(deliveryInput:FirstGrantDeliveryInput):Promise<FirstGrantDeliveryResult> {
+      const validated=validateFirstGrantDeliveryInput(deliveryInput);
+      const value=await call("first-grant-deliver","service-auth",1,validated,FIRST_GRANT_DELIVERY_IPC_LIMIT_BYTES);
+      await input.lease.assertHeld();
+      return validateFirstGrantClientDeliveryResult(value,validated.commitment);
+    },
     async withKey<T>(ref:string,generation:number,action:(key:Uint8Array)=>Promise<T>) {
       return withSecret(ref,generation,async key=>{assert(key.length===32);return action(key);});
     },
@@ -255,12 +288,39 @@ export async function startManagedKeyAgent(input:{
   /** Independent installed admission for Web2 issuer records. Absent refuses
    * every Web2 record; admission never lives in mutable backend JSON. */
   web2Signing?:{directory:string;admissions:readonly Web2SigningAdmission[];bootstrapDigest?:string;beforeSign?:(generation:number,body:Record<string,unknown>)=>Promise<void>};
+  /** Optional narrowly scoped first-grant transport for generation-1 attended
+   * installations before import completes. Absent keeps the path closed. */
+  firstGrant?:FirstGrantTransportConfig;
   capturedRoots:string[];
   clock?:ManagedKeyChannelClock;
 }) {
   const now=input.clock?.now??Date.now;
   await privateDirectory(input.directory);assert(input.socket.startsWith(input.directory+"/") && input.authenticationKey.byteLength===32);
   for(const path of [input.directory,input.signingKeyFile,...input.keys.map(x=>x.path)])assert(input.capturedRoots.every(r=>path!==r && !path.startsWith(r+"/") && !r.startsWith(path+"/")),"managed_key_material_inside_cohort");
+  let firstGrant:
+    | {
+        evidenceRecord:FirstGrantTransportConfig["evidence"];
+        timeoutMs:number;
+        send:FirstGrantTransportConfig["send"];
+        verifySafeSettlement:FirstGrantTransportConfig["verifySafeSettlement"];
+        beforeRequest:FirstGrantTransportConfig["beforeRequest"];
+      }
+    | undefined;
+  if(input.firstGrant!==undefined) {
+    const serviceAuth=input.keys.find(x=>x.ref==="service-auth" && x.generation===1);
+    if(!serviceAuth || serviceAuth.bytes!==43 || !serviceAuth.attended)
+      throw new CommunityError("first_grant_bootstrap_invalid",409);
+    const validated=await validateFirstGrantTransportConfig(input.firstGrant,input.trust,{
+      installationId:input.installationId,attended:serviceAuth.attended,now,
+    });
+    firstGrant={
+      evidenceRecord:validated.evidenceRecord,
+      timeoutMs:validated.timeoutMs,
+      send:input.firstGrant.send,
+      verifySafeSettlement:input.firstGrant.verifySafeSettlement,
+      beforeRequest:input.firstGrant.beforeRequest,
+    };
+  }
   const web2=input.web2Signing;
   if(web2){
     await privateDirectory(web2.directory);
@@ -383,6 +443,36 @@ export async function startManagedKeyAgent(input:{
         r.body.generation===r.generation && input.permittedProfileDigests.has(canonicalDigest(r.body.profile)),"profile_signing_denied");
       proceed();const file=await privateFile(input.signingKeyFile,8192);const bytes=await file.readFile();await file.close();
       try {proceed();value=signRecord(r.body,input.trust,bytes);} finally {bytes.fill(0);}
+    } else if(r.action==="first-grant-offer"||r.action==="first-grant-deliver") {
+      if(!firstGrant)throw new CommunityError("first_grant_transport_unavailable",503);
+      assert(r.ref==="service-auth" && r.generation===1,"key_ref_denied");
+      const selected=input.keys.find(x=>x.ref==="service-auth" && x.generation===1);
+      assert(selected && selected.bytes===43 && selected.attended,"key_ref_denied");
+      value=await executeFirstGrantOperation({
+        operation:r.action==="first-grant-offer"?"offer":"deliver",
+        rawBody:r.body,
+        evidenceRecord:firstGrant.evidenceRecord,
+        send:firstGrant.send,
+        verifySafeSettlement:firstGrant.verifySafeSettlement,
+        beforeRequest:firstGrant.beforeRequest,
+        timeoutMs:firstGrant.timeoutMs,
+        trust:input.trust,
+        installationId:input.installationId,
+        attended:selected.attended,
+        lease:input.lease,
+        proceed,
+        stopSignal:stop.signal,
+        clock:input.clock,
+        readSecret:async use=>{
+          proceed();await input.lease.assertHeld();
+          const file=await privateFile(selected.path,8192);
+          const bytes=await file.readFile().finally(()=>file.close());
+          try {
+            assert(bytes.length===43,"first_grant_credential_changed");
+            return await use(bytes);
+          } finally {bytes.fill(0);}
+        },
+      });
     } else {
       assert(r.action==="sign-web2-record" && r.ref==="host-issuer" && web2,"web2_record_signing_denied");
       const envelope=r.body as Record<string,unknown>;

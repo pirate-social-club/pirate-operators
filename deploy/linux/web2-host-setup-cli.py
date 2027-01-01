@@ -47,7 +47,7 @@ PARTS = {
     "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
-    "compose": "938d6e8fcc2d55ac00feaab15ce1b94ba2a33407c9105b8da50de65ad18fd63f",
+    "compose": "5c8df498f90c0ff5a5a36b11898c3d2fd6d576c55328b91742168d370f4ae90a",
     "approval": "7e7fc0ca01c59f4b108db87e6d5ad2ecef08fe9deedf956b134023ffeb728dd9",
     "units": "ba55b0cc228fab9d226715afb9150b7e41224daae4fea9ee0495b2a2accab21e",
     "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
@@ -272,6 +272,7 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
         self.ens()  # Before the pause, so a name with a key stops here early.
         if "shared" in self.c:
             self.shared_settings(SHARED_SERVICE)
+            self.step("credential", self.credential)
         elif "services" not in self.c:
             shown = {**public["identities"], "issuer": self.done["issuer"]}
             if "drawing" in public:

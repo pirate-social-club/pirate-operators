@@ -100,7 +100,10 @@ class Offline(setup.Setup):
         return True
 
     def step(self, name, action):
-        if name in ("temporary_agent", "provisioned", "credential", "agent_unit", "units", "ready"):
+        if name == "credential":
+            self.done[name] = {"ref": "service-auth", "generation": 1, "sha256": "0x" + "5" * 64}
+            return self.done[name]
+        if name in ("temporary_agent", "provisioned", "agent_unit", "units", "ready"):
             self.done[name] = {"installation": "/config"} if name == "provisioned" else True
             return self.done[name]
         return super().step(name, action)

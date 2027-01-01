@@ -35,7 +35,16 @@ import {
 } from "./installed-records.ts";
 import { installedExecutionPaths, verifyWeb2BootstrapRelease, type InstalledArtifactVerificationScope, type Web2BootstrapRelease } from "./installed-release.ts";
 import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.ts";
-import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
+import { startManagedKeyAgent, type ManagedKeyChannelClock, type Web2SigningAdmission } from "./managed-key-channel.ts";
+import {
+  validateFirstGrantTransportConfig,
+  type FirstGrantTransportConfig,
+} from "./web2-grant-transport.ts";
+import { selectedWeb2Network } from "./web2-network-profile.ts";
+import { CommunityError } from "../../packages/community/common.ts";
+import { address } from "../../packages/community/manifest-core.ts";
+import { directoryInstanceId, sharedBytes32 } from "../../packages/community/shared-identity.ts";
+import type { Hex } from "viem";
 import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
 import type { RegisteredPlanPolicy } from "./web2-plan-signing.ts";
 import { manualEntrance, requireCanonicalTrust } from "./shared-ingress.ts";
@@ -585,12 +594,14 @@ export async function resolveWeb2HostAgentConfig(
   });
 
   const bootstrapDigest = canonicalDigest(bootstrapRaw);
+  const bindingPolicyDigest = canonicalDigest(policyRaw);
   const { pendingAtOpen, beforeSign } = await upgradeSigningGuard(cfg, policy, now, bootstrapDigest);
   if (!pendingAtOpen) admissions = admissions.filter(a => a.generation === 1);
 
   return {
     beforeSign,
     bootstrapDigest,
+    bindingPolicyDigest,
     configFile,
     cfg,
     issuerDigest,
@@ -608,14 +619,24 @@ export async function resolveWeb2HostAgentConfig(
   };
 }
 
+export interface StartWeb2HostAgentOptions {
+  notifyReady?: () => Promise<void>;
+  /** The signal ends the start only while it still reads and checks files. */
+  signal?: AbortSignal;
+  /** Optional verified first-grant transport binding for generation-1 attended
+   * installations before import completes. Never read from configFile and never
+   * uses ambient network fetch; omitted keeps the first-grant path closed. */
+  firstGrant?: FirstGrantTransportConfig;
+  clock?: ManagedKeyChannelClock;
+}
+
 /** Start the persistent managed key agent on its dedicated private control
  * lease. Takes over the lock and socket of a killed agent, refuses any other
  * pre-existing socket without deleting it, signals optional Type=notify
  * readiness once listening, and handles partial failure cleanly. */
 export async function startWeb2HostAgent(
   configFile: string,
-  /** The signal ends the start only while it still reads and checks files. */
-  options: { notifyReady?: () => Promise<void>; signal?: AbortSignal } = {},
+  options: StartWeb2HostAgentOptions = {},
 ): Promise<{
   installationId: string;
   socket: string;
@@ -623,11 +644,79 @@ export async function startWeb2HostAgent(
   admissionsCount: number;
   close(): Promise<void>;
 }> {
-  const resolved = await resolveWeb2HostAgentConfig(configFile, { signal: options.signal }).catch((error) => {
+  const now = options.clock?.now ?? Date.now;
+  const resolved = await resolveWeb2HostAgentConfig(configFile, {
+    ...(options.clock?.now ? { now: options.clock.now } : {}),
+    signal: options.signal,
+  }).catch((error) => {
     options.signal?.throwIfAborted();
     throw error;
   });
   options.signal?.throwIfAborted();
+  let firstGrant: FirstGrantTransportConfig | undefined;
+  if (options.firstGrant !== undefined) {
+    const serviceAuth = resolved.validatedKeys.find(
+      (k) => k.ref === "service-auth" && k.generation === 1 && k.bytes === 43 && k.attended,
+    );
+    if (
+      resolved.cfg.upgrade !== undefined ||
+      resolved.policy.generation !== 1 ||
+      !resolved.policy.publisherCustody ||
+      resolved.policy.publisherCustody.keyReference !== "publisher" ||
+      resolved.policy.publisherCustody.generation !== 1 ||
+      !serviceAuth?.attended
+    ) {
+      throw new CommunityError("first_grant_bootstrap_invalid", 409);
+    }
+    const expectedCommunityId =
+      resolved.policy.preassignedCommunityKey !== undefined
+        ? (directoryInstanceId(
+            selectedWeb2Network("testnet").chainId,
+            sharedBytes32(resolved.policy.preassignedCommunityKey),
+          ).toLowerCase() as Hex)
+        : undefined;
+    const validated = await validateFirstGrantTransportConfig(
+      options.firstGrant,
+      resolved.cfg.trust,
+      {
+        installationId: resolved.cfg.installationId,
+        attended: serviceAuth.attended,
+        bindingPolicyDigest: resolved.bindingPolicyDigest,
+        siteOrigin: resolved.policy.origin,
+        publisher: address(resolved.policy.publisherCustody.publisher),
+        ...(expectedCommunityId ? { communityId: expectedCommunityId } : {}),
+        allowedOrigins: resolved.policy.graph.allowedOrigins,
+        policyWindow: {
+          issuedAt: resolved.policy.issuedAt,
+          expiresAt: resolved.policy.expiresAt,
+        },
+        now,
+      },
+    );
+    const callerBeforeRequest = options.firstGrant.beforeRequest;
+    firstGrant = {
+      ...options.firstGrant,
+      evidence: validated.evidenceRecord,
+      beforeRequest: async () => {
+        const at = now();
+        assert(
+          resolved.policy.issuedAt <= at && at < resolved.policy.expiresAt,
+          "web2_agent_policy_window_inactive",
+        );
+        const currentPolicy = await readPrivateJSON<unknown>(resolved.cfg.bindingPolicyFile, 16 * 1024 ** 2);
+        assert(
+          canonicalDigest(currentPolicy) === resolved.bindingPolicyDigest,
+          "web2_agent_policy_binding_mismatch",
+        );
+        const currentBootstrap = await readPrivateJSON<unknown>(resolved.cfg.bootstrapFile, 16 * 1024 ** 2);
+        assert(
+          canonicalDigest(currentBootstrap) === resolved.bootstrapDigest,
+          "web2_agent_bootstrap_changed",
+        );
+        await callerBeforeRequest?.();
+      },
+    };
+  }
   const control = await acquireWeb2ServiceControl(resolved.controlDirectory, resolved.cfg.installationId, {
     ownerKind: "web2-host-agent",
     // An upgrade needs this agent to sign while its maintenance guard is held.
@@ -678,6 +767,8 @@ export async function startWeb2HostAgent(
       trust: resolved.cfg.trust,
       permittedProfileDigests: new Set(),
       web2Signing: { directory: resolved.web2SigningDirectory, admissions: resolved.admissions, beforeSign: resolved.beforeSign, bootstrapDigest: resolved.bootstrapDigest },
+      ...(firstGrant ? { firstGrant } : {}),
+      ...(options.clock ? { clock: options.clock } : {}),
       capturedRoots: resolved.capturedRoots,
     });
     authBytes.fill(0);

@@ -623,6 +623,8 @@ class ComposeSteps(WriterSteps):
             facts["memberSha256"] = self.done["member"]["digest"]
         elif "memberSha256" in self.done.get("ens", {}):
             facts["memberSha256"] = self.done["ens"]["memberSha256"]
+        if "shared" in self.c and isinstance(self.done.get("credential"), dict) and "sha256" in self.done["credential"]:
+            facts["serviceCredentialSha256"] = self.done["credential"]["sha256"]
         services, text = self.root / "requests" / "services.json", self.services()
         # The file can have been named, or changed, after the copy was put in place.
         if "returning" in self.c:

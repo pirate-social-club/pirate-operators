@@ -46,7 +46,9 @@ export async function sharedSettings({ origin, trust, intent }: SettingsRequest,
   refusePlaceholders(body.services);
   const { row, policy, controller, recognition, songEngagement } = hostServices(body.services, intent.features,
     { rewardsProgramId: intent.rewardsProgramId });
-  assert(policy.deployment.chainId === network.chainId && policy.serviceOrigin === origin &&
+  assert(policy.deployment.chainId === network.chainId &&
+    policy.registrarRevision === network.sharedRegistrarRevision &&
+    policy.serviceOrigin === origin &&
     row.communityId === intent.communityId && controller === intent.controller, "shared_settings_mismatch");
   assert(intent.discussion === true ? songEngagement && Object.hasOwn(songEngagement, "requested") :
     intent.discussion === false && !songEngagement, "shared_discussion_mismatch");
