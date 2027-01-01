@@ -8,12 +8,12 @@ import { collectorSongService } from "./fixtures/web2-collector-song-service.ts"
 
 // The fixture's host admission is signed for 180 seconds. On a busy computer two
 // songs do not fit into that, so each has its own server.
-async function packaged(t: TestContext, updated: boolean) {
+async function packaged(t: TestContext, updated: boolean, mailboxLeadMs = 0) {
   const workerd = await releaseWorkerd();
   process.env.TMPDIR = runFolder;
   const runtime = packagedStorage();
   t.after(() => runtime.dispose());
-  return collectorSongService(t, { runtime, updated, application: packagedApplication(workerd, runtime) });
+  return collectorSongService(t, { runtime, updated, mailboxLeadMs, application: packagedApplication(workerd, runtime) });
 }
 
 for (const [updated, site] of [[false, ""], [true, ", on a site after a finished update"]] as const) {
@@ -41,3 +41,11 @@ test("the packaged application posts after a refused answer" + site, { timeout: 
   await close();
 });
 }
+
+test("the packaged application publishes once with the Mailbox 100 ms ahead", { timeout: 240_000 }, async t => {
+  const { state, start, post, close } = await packaged(t, false, 100);
+  start();
+  await post();
+  assert.deepEqual(state.reasons, []);
+  await close();
+});

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { build } from "esbuild";
+import { mailboxClock } from "./mailbox-clock.ts";
 import { Miniflare, Response as LocalResponse } from "miniflare";
 import { canonical, hashJson } from "../../packages/community/common.ts";
 import { canonicalPath, signCanonicalRequest, type CanonicalWireRequest } from "../../packages/recognition/canonical-protocol.ts";
@@ -14,12 +15,12 @@ type Site = Awaited<ReturnType<typeof web2FirstSongFixture>>;
 
 // The existing Worker fixture asks its registry for the settled configuration.
 // Only the signed successor is installed in its SQLite mailbox.
-export async function postMailbox(t: TestContext, site: Site, slots: Parameters<typeof recognitionRevisionRoute>[0]) {
+export async function postMailbox(t: TestContext, site: Site, slots: Parameters<typeof recognitionRevisionRoute>[0], mailboxLeadMs = 0) {
   const route = recognitionRevisionRoute(slots);
   const current = site.application.configuration(), selected = slots.collector.practice!;
   const built = await build({ entryPoints: ["test/fixtures/recognition-mailbox-worker.ts"],
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
-    external: ["cloudflare:workers", "node:*"] });
+    plugins: mailboxClock(mailboxLeadMs), external: ["cloudflare:workers", "node:*"] });
   let direct = 0, polls = 0, audio = 0, answers = 0;
   const runtime = new Miniflare({
     cf: false, modules: true, script: built.outputFiles[0]!.text, compatibilityDate: "2026-08-06",

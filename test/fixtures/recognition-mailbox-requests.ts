@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { build } from "esbuild";
+import { mailboxClock } from "./mailbox-clock.ts";
 import { generateKeyPairSync } from "node:crypto";
 import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
 import { signRecord } from "../../deploy/linux/installed-records.ts";
@@ -43,19 +44,14 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     entryPoints: ["test/fixtures/recognition-mailbox-worker.ts"],
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
     external: ["cloudflare:workers", "node:*"],
-    // Give only the Durable Object a different clock, including at consumption.
+    // Clock overrides are scoped to the bundled modules. The site keeps its own time.
     plugins: typeof mailboxLeadMs === "object" ? [{ name: "fixed-clocks", setup(build) {
       build.onLoad({ filter: /\/(recognition-mailbox|shared-recognition-collector|collector-channel|canonical-protocol)\.ts$/ }, async ({ path }) => {
         const role = path.endsWith("/recognition-mailbox.ts") ? "mailbox" : "worker";
         const clock = `import { env as clocks } from "cloudflare:workers"; const Date = { now: () => clocks.${role} };\n`;
         return { loader: "ts", contents: clock + await readFile(path, "utf8") };
       });
-    } }] : mailboxLeadMs ? [{ name: "mailbox-clock", setup(build) {
-      build.onLoad({ filter: /\/recognition-mailbox\.ts$/ }, async ({ path }) => ({
-        loader: "ts",
-        contents: `const Date = { now: () => globalThis.Date.now() + ${mailboxLeadMs} };\n` + await readFile(path, "utf8"),
-      }));
-    } }] : [],
+    } }] : mailboxClock(mailboxLeadMs),
   });
   const root = await mkdtemp(join(process.cwd(), ".local/recognition-requests-"));
   const start = (mode?: "disabled" | "tampered", clocks = mailboxLeadMs) => new Miniflare({
@@ -135,7 +131,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       const response = await post("/collect");
       if (response.status === 204) return;
       assert.equal(response.status, 200);
-      return await response.json() as Claim;
+      return await response.json() as Claim & { leaseUntil: number };
     }
     async function collect() {
       const until = Date.now() + 5_000;
