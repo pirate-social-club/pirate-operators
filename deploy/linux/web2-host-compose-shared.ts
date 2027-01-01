@@ -7,6 +7,7 @@ import { hash } from "./backend-state.ts";
 import { verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { canonicalProfile } from "./profile-canonical.ts";
 import { hostServices, refusePlaceholders, type HostFacts } from "./web2-host-compose.ts";
+import { selectedWeb2Network } from "./web2-network-profile.ts";
 import { serviceInterfaceBytes } from "./web2-service-interface.ts";
 
 interface SettingsRequest {
@@ -23,9 +24,10 @@ interface SettingsRequest {
 export async function sharedSettings({ origin, trust, intent }: SettingsRequest, send = fetch) {
   assert(new URL(origin).origin === origin && origin.startsWith("https://") && trust?.spki && trust.keyId,
     "shared_service_unavailable");
+  const network = selectedWeb2Network("testnet");
   assert(intent.serviceInterfaceSha256 === hash(serviceInterfaceBytes), "shared_interface_mismatch");
-  const request = JSON.stringify({ ...intent, schema: "pirate.web2-host-settings-request/1", network: "testnet",
-    chainId: 6343, audience: origin, nonce: randomBytes(32).toString("hex") });
+  const request = JSON.stringify({ ...intent, schema: "pirate.web2-host-settings-request/1", network: network.stage,
+    chainId: network.chainId, audience: origin, nonce: randomBytes(32).toString("hex") });
   const response = await send(origin + "/v1/host-settings", {
     method: "POST", body: request, redirect: "error", credentials: "omit", cache: "no-store",
     headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(20_000),
@@ -44,7 +46,7 @@ export async function sharedSettings({ origin, trust, intent }: SettingsRequest,
   refusePlaceholders(body.services);
   const { row, policy, controller, recognition, songEngagement } = hostServices(body.services, intent.features,
     { rewardsProgramId: intent.rewardsProgramId });
-  assert(policy.deployment.chainId === 6343 && policy.serviceOrigin === origin &&
+  assert(policy.deployment.chainId === network.chainId && policy.serviceOrigin === origin &&
     row.communityId === intent.communityId && controller === intent.controller, "shared_settings_mismatch");
   assert(intent.discussion === true ? songEngagement && Object.hasOwn(songEngagement, "requested") :
     intent.discussion === false && !songEngagement, "shared_discussion_mismatch");

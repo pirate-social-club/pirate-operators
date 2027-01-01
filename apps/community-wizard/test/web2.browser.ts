@@ -352,7 +352,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     await expect(page.getByRole("button")).toHaveCount(0);
     releaseAttach();
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     await shot("live-mobile");
     await expect(page.getByRole("link", { name: "Open community" })).toHaveAttribute("href", (await f.state()).selection!.origin);
     await page.setViewportSize({ width: 1280, height: 720 });
@@ -361,7 +361,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
     expect(signedTypes).toEqual(["HostedEnrollment","HostedEnrollment","HostedEnrollment","InstallationPlan","OwnerPublishingAuthorization"]);
     const before = f.broadcasts();
     await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     expect(f.broadcasts()).toBe(before);
 
     // A lost reconcile reply while the server still awaits its hosted answer:
@@ -415,7 +415,7 @@ test("actual hosted Web2 enrollment installs before registration and resumes in 
       ),
     ).toBe(false);
     await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     expect(await f.preparationCount()).toBe(1);
     expect(f.broadcasts()).toBe(before);
     await page.screenshot({

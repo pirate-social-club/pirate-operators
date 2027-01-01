@@ -290,17 +290,22 @@ export async function connectBrowser(input: {
         const connected = await click("telegram-connect", "Save");
         assert.equal(connected.telegram?.state, "connected");
         assert.equal(connected.telegram?.username, "@" + input.bot.username);
-        await page.getByRole("heading", { name: "Your community is live", exact: true }).waitFor();
+        await page.getByRole("heading", { name: "Check your community", exact: true }).waitFor();
         await page.getByRole("button", { name: "Settings", exact: true }).click();
         await page.getByRole("button", { name: new RegExp("^Telegram.*" + input.bot.username) }).waitFor();
         assert.ok(!(await page.content()).includes(input.bot.credential));
         await page.getByRole("button", { name: "Back", exact: true }).click();
       }
-      await page.getByRole("heading", { name: "Your community is live", exact: true }).waitFor();
+      await page.getByRole("heading", { name: "Check your community", exact: true }).waitFor();
+      assert.equal(await page.getByRole("heading", { name: "Your community is live", exact: true }).count(), 0);
       if (failure) throw failure;
       assert.equal(unexpected, 0, "unexpected_nonfixture_request");
       assert.equal(opened, 5);
       assert.ok(sent);
+      assert.equal(view.activation?.transactionHash, sent);
+      assert.equal(view.activation?.confirmedOnChain, true);
+      assert.equal(view.activation?.pending, false);
+      assert.equal(view.activation?.live, true);
       assert.deepEqual(signed, ["enrollment", "installation-plan", "owner-authorization"]);
       const expected = [
         "storage-save", "speech-save", "signing-preflight", "prepare", "authorize", "installation-prepare",
@@ -314,7 +319,7 @@ export async function connectBrowser(input: {
         if (action === "signing-preflight" && counts.get(action) === 2) continue;
         assert.equal(counts.get(action), 1, action);
       }
-      console.log(JSON.stringify({ event: "paired-wizard-browser-live", opened, signed, transactionHash: sent }));
+      console.log(JSON.stringify({ event: "paired-wizard-browser-checkpoint", opened, signed, transactionHash: sent }));
       return { view, transactionHash: sent };
     },
   };

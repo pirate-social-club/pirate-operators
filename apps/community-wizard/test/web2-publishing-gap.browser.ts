@@ -66,13 +66,18 @@ test("the owner can leave after registration, and the page notices when publishi
 
     // The registration is recorded and publishing is not delivered.
     await expect(heading("Waiting for publishing")).toBeVisible({ timeout: 15_000 });
-    await expect(text("Your server operator turns it on. You can leave this page.")).toBeVisible();
+    await expect(text("Your community is registered. This page checks automatically for publishing access.")).toBeVisible();
     await expect(approve).toHaveCount(0);
     await expect(page).toHaveTitle(ordinaryTitle);
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await page.setViewportSize({ width, height });
       expect(await page.evaluate(setupLayoutProblems, { rail: false }), `gap at ${width}`).toEqual([]);
     }
+
+    await context.clock.fastForward(61_000);
+    await expect(text("Publishing access is still missing. Reopen setup later on this server. You won’t need to register again.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
+    await expect(approve).toHaveCount(0);
 
     // A reload keeps the page. It then only reads: not before 1 second, and
     // at once when the tab is shown again. Pause the clock across reload so
@@ -99,7 +104,7 @@ test("the owner can leave after registration, and the page notices when publishi
     await expect(text("Reconnecting. Your setup is saved.")).toBeVisible();
     await expect(heading("Waiting for publishing")).toBeVisible();
     await nextRead(tick);
-    await expect(text("Your server operator turns it on. You can leave this page.")).toBeVisible();
+    await expect(text("Your community is registered. This page checks automatically for publishing access.")).toBeVisible();
 
     // A delivery that cannot be authenticated is not ready.
     delivery = "invalid";
@@ -111,7 +116,7 @@ test("the owner can leave after registration, and the page notices when publishi
     await page.route("**/api/web2/state", (route) => route.fulfill({ status: 401, body: "Unavailable" }), { times: 1 });
     await nextRead(() => show("visible"));
     await expect(heading("Setup session ended")).toBeVisible();
-    await expect(text("Ask your server operator to restart setup.")).toBeVisible();
+    await expect(text("Reload to reconnect. If your session has expired, use a fresh setup link from this server.")).toBeVisible();
     await expect(page).toHaveTitle(ordinaryTitle);
     const ended = stateReads;
     await context.clock.fastForward(30_000);
@@ -132,6 +137,7 @@ test("the owner can leave after registration, and the page notices when publishi
     await expect(heading("Waiting for publishing")).toBeVisible();
     await expect(approve).toHaveCount(0);
 
+    await expect(page.getByText(/^Publishing access starts /)).toBeVisible();
     // Publishing becomes ready while the page is open.
     await expect(page).toHaveTitle(ordinaryTitle);
     await nextRead(tick);

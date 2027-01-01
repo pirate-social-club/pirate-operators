@@ -286,7 +286,7 @@ test("setup waits with steps show the time of the running one, reset on kind and
     expect(web2Requests).toBe(requestsBeforeActivatingTick);
 
     releaseRestart();
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 15_000 });
     await expect(page.locator("[data-wait-elapsed]")).toHaveCount(0);
   } finally {
     await f.close();

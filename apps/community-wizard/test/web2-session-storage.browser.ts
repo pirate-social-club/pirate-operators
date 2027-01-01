@@ -128,7 +128,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       const appliesBefore = f.applies();
       await w.open();
       await button("Skip").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
 
       await expect(settingsRow(page, "Storage")).toContainText("Connected");
@@ -253,7 +253,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
         });
       });
       await w.open();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       const badge = page.locator("[data-session-badge]");
       await expect(page.locator("[data-session-remaining]")).toHaveAttribute("data-session-remaining", /^35\d\d$/);
       await expect(badge).toHaveCount(0);
@@ -275,7 +275,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       });
 
       await w.open();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await expect(badge).toBeVisible();
       await expect(badge).toContainText(/Session \d+s/);
       await checkSessionHeaderNoOverlap(page, "live-with-short-session-badge");
@@ -287,7 +287,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
 
       // Wait for local expiry without triggering any new network polling.
       await expect(heading("Setup session ended")).toBeVisible({ timeout: 8_000 });
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(page.getByRole("button", { name: "Reload", exact: true })).toBeVisible();
       await expect(badge).toHaveCount(0);
@@ -307,7 +307,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
       );
       await w.open();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
     } finally {
       await f.close();
     }
@@ -322,7 +322,7 @@ test.describe("Wizard session timer, expiry and live Filebase storage row", () =
     const { f, heading } = w;
     try {
       await w.open();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(page.locator("[data-session-badge], [data-session-remaining]")).toHaveCount(0);
       // Without a saved Filebase token, Check again stays disabled.

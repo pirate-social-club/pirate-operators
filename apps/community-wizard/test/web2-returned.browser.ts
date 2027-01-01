@@ -259,9 +259,9 @@ test("a returned community completes setup on the page alone from speech through
     await button("Save").click();
 
     // 5. Community is live; reload stays live and Settings shows all three reconnected.
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 15_000 });
     await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     await openSettings(page);
     await expect(settingsRow(page, "ElevenLabs")).toContainText("Connected");
     await expect(settingsRow(page, "Storage")).toContainText("Connected");
@@ -272,7 +272,7 @@ test("a returned community completes setup on the page alone from speech through
     await button("Disconnect").click();
     await expect(heading("Settings")).toBeVisible();
     await page.reload();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
 
     expect(signedTypes).toEqual(["InstallationPlan"]);
     expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -350,7 +350,7 @@ test("installation-prepare refusals open speech when missing and show owner word
     await page.reload();
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole("alert")).toContainText(
-      "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+      "Setup stopped. Check the server log for web2_future_unknown_code",
     );
     await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
     await expect(page.locator('[data-error-code="web2_future_unknown_code"]')).toBeVisible();
@@ -358,7 +358,7 @@ test("installation-prepare refusals open speech when missing and show owner word
     await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole("alert")).toContainText(
-      "توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: web2_future_unknown_code",
+      "توقّف الإعداد. ابحث في سجلّ الخادم عن web2_future_unknown_code",
     );
     await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
 

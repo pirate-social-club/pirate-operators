@@ -534,7 +534,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.ok(err2 instanceof Error);
   assert.equal((err2 as { status?: number }).status, 409);
   assert.equal((err2 as { code?: string }).code, "web2_custom_invariant_failed");
-  assert.equal(err2.message, "This step didn’t finish. Try again. If this message returns, ask the administrator.");
+  assert.equal(err2.message, "This step didn’t finish. Try again. If this message returns, check the setup log on this server.");
 
   // 3. Snake-case *_unavailable AssertionError -> coded 503.
   mode = "unavailable-assertion";
@@ -550,8 +550,8 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
 
   // A refusal of the key service names its code to the owner, and says whether trying again can help.
   for (const [next, code, text] of [["key-service-lasting", "install_handover_required", /Trying again won’t help\./],
-    ["key-service-plan", "web2_plan_policy_changed", /Trying again won’t help\. Give the administrator/],
-    ["key-service-return", "web2_plan_return_not_permitted", /Trying again won’t help\. Give the administrator/],
+    ["key-service-plan", "web2_plan_policy_changed", /Trying again won’t help\. Check the server log/],
+    ["key-service-return", "web2_plan_return_not_permitted", /Trying again won’t help\. Check the server log/],
     ["key-service-expired", "web2_plan_evidence_expired", /Try again\. If this message returns/],
     ["key-service-other", "web2_custom_refusal", /Try again\. If this message returns/]] as const) {
     mode = next;
@@ -605,7 +605,7 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   assert.equal(res5.status, 502);
   const body5 = (await res5.json()) as { code?: string; error: string };
   assert.equal(body5.code, undefined);
-  assert.equal(body5.error, "This step didn’t finish. Try again. If this message returns, ask the administrator.");
+  assert.equal(body5.error, "This step didn’t finish. Try again. If this message returns, check the setup log on this server.");
 
   // 6. Coded CommunityError 409 behaves identically.
   mode = "community-409";

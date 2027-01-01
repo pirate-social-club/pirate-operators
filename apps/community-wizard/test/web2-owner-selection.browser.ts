@@ -208,7 +208,7 @@ test("fresh-install publishing approval omits editable owner input and binds con
     release();
     await signing;
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 15000 });
     expect(prepareBodies).toHaveLength(1);
     expect(authorizations).toEqual([expect.objectContaining({
       revision: reviewed.revision, requestDigest: reviewed.publishing!.requestDigest, reviewed: true,
@@ -351,7 +351,7 @@ test("two tabs on Approval 3 prepare one thing and ask for one signature each", 
     expect(saved.publishing).toMatchObject({ authorized: true, selection: { grant: terms } });
     expect(signed).toEqual([saved.publishing!.typedData]);
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 15_000 });
 
     // The tab left behind moves on without asking for a second signature.
     const posts: string[] = [];
@@ -728,7 +728,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     expect(asked).toHaveLength(looks + 2);
     expect(context.pages()).toHaveLength(1);
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 15_000 });
     await openSettings(page);
 
     // The wallet that pays for posts, as the real server reads it on this chain.
@@ -1137,7 +1137,8 @@ for (const scenario of ["slow", "denied", "changed", "driver denied", "driver dr
       if (scenario === "changed") await expect(heading("Setup stopped")).toBeVisible();
       if (scenario === "slow") {
         expect(outcome.exitCode).toBe(0);
-        await expect(heading("Your community is live")).toBeVisible();
+        expect(events.at(-1)).toMatchObject({ event: "complete", step: "health" });
+        await expect(heading("Check your community")).toBeVisible();
       } else expect(outcome.exitCode).not.toBe(0);
       await expect.poll(() => child.isClosed()).toBe(true);
       const spent = reached || scenario === "failed commit";
@@ -1202,7 +1203,7 @@ for (const skewMinutes of [-2, 2] as const) {
       await expect(approve).toBeEnabled();
       await initiateWindow("Approve");
       await skipTelegramStep(page);
-      await expect(heading("Your community is live")).toBeVisible({ timeout: 15_000 });
+      await expect(heading("Check your community")).toBeVisible({ timeout: 15_000 });
       expect((await f.state()).publishing).toMatchObject({
         authorized: true,
         attached: true,
@@ -1254,7 +1255,7 @@ test("Approval 3 expired unauthorized preparation shows honest expired refusal o
     const postsBeforeReload = posts.length;
     await page.reload();
     await expect(heading("Publishing has expired")).toBeVisible();
-    await expect(page.getByRole("alert")).toContainText("Ask your server operator to renew it.");
+    await expect(page.getByRole("alert")).toContainText("Publishing access needs renewal on this server. Check again after it’s renewed.");
     await expect(approve).toHaveCount(0);
     const main = page.getByRole("main");
     await expect(main.getByText("Songs", { exact: true })).toHaveCount(0);

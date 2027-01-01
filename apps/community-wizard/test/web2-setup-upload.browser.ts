@@ -1042,7 +1042,7 @@ test("replacing with a key whose storage fills up after rev 1 keeps the old key 
   const addsBefore = f.filebase.adds;
 
   const posts = await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await shown(heading(page, "Settings"));
   await page.getByRole("button", { name: /Storage/ }).click();
@@ -1084,7 +1084,7 @@ test("replacing with a key whose storage fills up after rev 1 keeps the old key 
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
 
   await page.reload();
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
 
   // Try TOKEN_2 again (still full on rev 2 -> rev 1 is NOT uploaded twice), then free space and click Try again.
@@ -1116,7 +1116,7 @@ test("returned site with oldStorageGone on a full bucket repeats cleanly with Tr
   await f.stageReturnedLiveWithoutKey([rev1Cid]);
 
   await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1156,7 +1156,7 @@ test("returned site with oldStorageGone on a full bucket shows Needs attention i
   await f.stageReturnedLiveWithoutKey([rev1Cid]);
 
   await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1197,7 +1197,7 @@ test("a storage save and reconcile timeout still offers Change storage key on Se
   await f.stageLive();
 
   await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1220,7 +1220,7 @@ test("when the server stays busy after a lost storage reply, polling continues u
   await f.stageLive();
 
   await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1252,7 +1252,7 @@ test("a 409 storage generation conflict never overwrites, empties the field, sho
   await f.stageLive();
 
   const posts = await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1304,7 +1304,7 @@ test("retrying a failed storage save after another window rotated storage refuse
   await f.stageLive();
 
   await openWizard(page, f.setup, "ar");
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1343,7 +1343,7 @@ test("on a live site a lost storage reply that reloads to not-saved reopens Conn
   await f.stageLive();
 
   const posts = await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1374,7 +1374,7 @@ test("on a live site a lost storage reply that reloads to not-saved reopens Conn
   // Reloading runs lostSave reconcile -> server says not-saved -> Connect storage opens with the error.
   await page.reload();
   await shown(heading(page, "Connect storage"));
-  await expect(heading(page, "Your community is live")).toHaveCount(0);
+  await expect(heading(page, "Check your community")).toHaveCount(0);
   await expect(page.getByText("Not saved. Enter the key again.", { exact: true })).toBeVisible();
   await expect(page.getByLabel("Filebase key")).toHaveValue("");
 
@@ -1390,7 +1390,7 @@ test("on a live site a lost storage reply that reloads to not-saved reopens Conn
   f.filebase.key(TOKEN_2, TOKEN_TAB2);
   await page.getByLabel("Filebase key").fill(TOKEN_2);
   await button(page, "Save").click();
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(4);
 });
 
@@ -1415,7 +1415,7 @@ test("live site refuses another bucket naming the current bucket without Old sto
   await f.stageLive();
 
   await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
@@ -1460,7 +1460,7 @@ test("live site refuses another bucket naming the current bucket without Old sto
   const opaqueAdds = opaque.filebase.adds;
   opaque.filebase.key(keyB);
   await openWizard(page, opaque.setup);
-  await shown(heading(page, "Your community is live"));
+  await shown(heading(page, "Check your community"));
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();

@@ -174,4 +174,4 @@ export const Activating: Story = {
   name: "activating",
   render: () => <WaitPage kind="activating" />,
 };
-export const Live: Story = { name: "live", render: () => <StatusPage domain={domain} kind="live" /> };
+export const Live: Story = { name: "live", render: () => <StatusPage domain={domain} kind="check-site" /> };

@@ -19,6 +19,7 @@ import { canonicalDigest, canonicalPublicKeyIdentity, readPrivateJSON, readPriva
 import type { Web2HostProvisionConfig } from "./web2-host-provision.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
 import { composeHost, composeLayout, drawingRelease, measuredHostFingerprint, type Funding, type HostFacts, type HostIssuer } from "./web2-host-compose.ts";
+import { readVerifiedFundingBalances } from "./web2-direct-balance.ts";
 import {
   createDrawingSender, createHostIdentities, createRedirectLeaf, createServiceCredential, hostRedirect, redirectRecords, type HostIdentities,
 } from "./web2-host-keys.ts";
@@ -249,18 +250,9 @@ async function playbackAttempt(path: string) {
   return { ...id, dockerSocketGid, starts, provisionSha256: hash(text) };
 }
 
-/** Reads balances. Nothing in setup can send a transaction. */
+/** Reads verified non-reorged balances. Nothing in setup can send a transaction. */
 async function fundingStatus({ rpcUrl, accounts }: Funding) {
-  const client = createPublicClient({ transport: http(rpcUrl, { timeout: 20_000, retryCount: 2 }) });
-  try {
-    assert(await client.getChainId() === 6343);
-    return await Promise.all(accounts.map(async row => {
-      const balance = await client.getBalance({ address: row.address as Address });
-      return { ...row, chainId: 6343, balanceWei: String(balance), funded: balance >= BigInt(row.minimumWei) };
-    }));
-  } catch {
-    throw new Error("host_setup_funding_unreadable"); // An RPC error can quote its address.
-  }
+  return readVerifiedFundingBalances({ rpcUrl, accounts });
 }
 
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {

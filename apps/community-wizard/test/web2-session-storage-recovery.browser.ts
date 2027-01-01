@@ -129,7 +129,7 @@ test.describe("Session expiry recovery across interrupted approval, install, and
       await proxyLate403AfterRealAction(page, "authorize");
       await approveInPopup();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
 
       await repairAndReload();
       await expect(heading("Install on this server")).toBeVisible({ timeout: 15_000 });

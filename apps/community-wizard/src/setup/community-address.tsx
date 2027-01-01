@@ -34,7 +34,7 @@ export function addressCorrection(code?: string) {
     case "web2_name_verification_invalid":
       return "Couldn’t confirm that this wallet controls the name. Check the wallet, then try again.";
     case "web2_name_clock_skew":
-      return "The clocks of this server, the name verifier and the observer differ. Ask the administrator to sync them.";
+      return "The clocks used to verify this name disagree. Check the time on this server, then try again.";
     case "web2_name_verifier_unavailable":
       return "Couldn’t check the name. Try again later.";
     case "web2_origin_already_reserved":
@@ -42,7 +42,7 @@ export function addressCorrection(code?: string) {
     case "web2_origin_issuer_unavailable":
       return "Couldn’t get your web address. Try again.";
     case "web2_origin_allocation_invalid":
-      return "Your web address couldn’t be confirmed. Ask the administrator.";
+      return "Your web address couldn’t be confirmed. Check your domain settings before trying again.";
     case "web2_original_selection_changed":
       return "This server already has a community in setup. Reload the page.";
   }

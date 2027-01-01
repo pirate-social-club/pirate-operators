@@ -34,7 +34,7 @@ export async function goLive(f: WizardFixture) {
 /** From the finished page to the rows behind its Settings button. */
 export async function openSettings(page: Page) {
   const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
-  await expect(heading("Your community is live")).toBeVisible();
+  await expect(heading("Check your community")).toBeVisible();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await expect(heading("Settings")).toBeVisible();
 }

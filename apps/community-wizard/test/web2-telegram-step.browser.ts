@@ -109,7 +109,7 @@ async function wizard(page: Page, context: BrowserContext, telegram = true) {
     async expectStillConnecting(message: string) {
       await expect(page.getByText(message, { exact: true })).toBeVisible();
       await expect(heading("Connect Telegram")).toBeVisible();
-      await expect(heading("Your community is live")).toHaveCount(0);
+      await expect(heading("Check your community")).toHaveCount(0);
       await expect(heading("Setup session ended")).toHaveCount(0);
     },
     async expectNoTokenShown() {
@@ -140,7 +140,7 @@ test.describe("Telegram step", () => {
     try {
       await goLive(w.f);
       await w.open();
-      await expect(w.heading("Your community is live")).toBeVisible();
+      await expect(w.heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(page.getByText(/Telegram/)).toHaveCount(0);
       await expect(page.getByLabel("Bot token")).toHaveCount(0);
@@ -185,7 +185,7 @@ test.describe("Telegram step", () => {
       await w.approve();
 
       await expect(heading("Connect Telegram")).toBeVisible({ timeout: 15_000 });
-      await expect(heading("Your community is live")).toHaveCount(0);
+      await expect(heading("Check your community")).toHaveCount(0);
       await expect(button("Skip")).toBeVisible();
       await expect(button("Back")).toHaveCount(0);
       await expect(page.getByText("Create a bot with BotFather, then copy its token.")).toBeVisible();
@@ -201,7 +201,7 @@ test.describe("Telegram step", () => {
       const broadcasts = f.broadcasts();
 
       await w.save(bot.token);
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
       expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
@@ -211,7 +211,7 @@ test.describe("Telegram step", () => {
 
       // A connected bot is never asked for again.
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
       expect(w.signed).toEqual(signed);
@@ -285,7 +285,7 @@ test.describe("Telegram step", () => {
 
       // Saving the same token again connects it.
       await w.save(bot.token);
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
       expect((await f.state()).telegram?.username).toBe("@harborlightsbot");
@@ -313,7 +313,7 @@ test.describe("Telegram step", () => {
       await w.save(bot.token);
       await w.expectStillConnecting("Token saved. Couldn’t finish connecting.");
       await button("Check again").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
       expect(w.actions).toEqual(["telegram-connect", "telegram-check"]);
@@ -348,9 +348,9 @@ test.describe("Telegram step", () => {
       await expectUnknown();
       // Leaving the page does not answer the save either.
       await button("Skip").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await settingsRow(page, "Telegram").click();
       await expectUnknown();
@@ -444,10 +444,10 @@ test.describe("Telegram step", () => {
       await w.save(bot.token);
       await w.expectStillConnecting(tokenSaved);
       await button("Skip").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
 
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(heading("Connect Telegram")).toHaveCount(0);
       expect((await f.state()).telegram?.state).toBe("pending");
@@ -518,7 +518,7 @@ test.describe("Telegram step", () => {
       // A token left in the field is not saved by skipping.
       await page.getByLabel("Bot token").fill(bot.token);
       await button("Skip").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await expect(page.getByRole("link", { name: "Open community", exact: true })).toHaveAttribute(
         "href",
         (await f.state()).selection!.origin,
@@ -532,7 +532,7 @@ test.describe("Telegram step", () => {
       // The setup server remembers it, so a tab that knows nothing is not asked again.
       await page.evaluate(() => sessionStorage.clear());
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await settingsRow(page, "Telegram").click();
       await expect(heading("Connect Telegram")).toBeVisible();
@@ -605,7 +605,7 @@ test.describe("Telegram step", () => {
         await w.checkLayout(`telegram-in-use-${lang}`, (name) => info.outputPath(name));
 
         await takeOverBtn.click();
-        await expect(heading("Your community is live")).toBeVisible();
+        await expect(heading("Check your community")).toBeVisible();
         expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
         await w.expectNoTokenShown();
       } finally {

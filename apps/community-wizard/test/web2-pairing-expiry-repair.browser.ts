@@ -275,7 +275,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await settingsRow(page, "Storage").click();
       await expect(storageSection).toContainText("Connected");
@@ -302,7 +302,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await page.clock.fastForward(half);
 
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(button("Reload")).toBeVisible();
       await expect(session).toHaveCount(0);
       expect(observedRequests.length).toBe(requestsBeforeExpiry);
@@ -341,7 +341,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       await settingsRow(page, "Storage").click();

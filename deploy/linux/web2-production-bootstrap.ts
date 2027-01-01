@@ -5,7 +5,9 @@ import { readBackupCopy } from "./community-copy-status.ts";
 import { readPostRoom } from "./community-post-room.ts";
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
-import { policyMaintenance } from "./web2-maintenance-transition.ts";
+import { policyMaintenance, policySpeechUnits } from "./web2-maintenance-transition.ts";
+import { resolveWeb2BootstrapSpeechDecision } from "./web2-production-speech.ts";
+import { verifyDirectPaidStepBalance } from "./web2-direct-balance.ts";
 import { verifyBeeShipment } from "./web2-bee-shipment.ts";
 import { validateBeeSelection } from "./web2-bee-pack.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -95,6 +97,7 @@ interface Configuration {
   dns: { serverIpv4: string };
   canonicalIngress: { port: number; caFile: string };
   ensMirrorAdmissionFile?: string;
+  publisherMinimumWei?: string;
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration" | "controller"> & { policy: unknown };
 }
 
@@ -314,9 +317,17 @@ export async function validateProductionWeb2BootstrapConfiguration(
     "keyAuthenticationFile", "keyAgent", "managedInputsFile", "managedInputsTrust", "rpcTransportUrl", "signingOrigin", "wizardDirectory",
     "media", "speech", "dns", "canonicalIngress", "wizard",
     ...(Object.hasOwn(cfg, "ensMirrorAdmissionFile") ? ["ensMirrorAdmissionFile"] : []),
+    ...(Object.hasOwn(cfg, "publisherMinimumWei") ? ["publisherMinimumWei"] : []),
   ];
   exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
+  if (cfg.publisherMinimumWei !== undefined) {
+    assert(
+      typeof cfg.publisherMinimumWei === "string" &&
+        /^[1-9][0-9]{0,30}$/.test(cfg.publisherMinimumWei),
+      "production_web2_publisher_minimum_wei_invalid",
+    );
+  }
   if (cfg.ensMirrorAdmissionFile !== undefined) {
     assert(
       selectHostedOrigin === undefined,
@@ -390,6 +401,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     if (reason) reportRedirectDisabled(ingress.hnsRedirect!.hnsHostname, reason);
   }
   policyMaintenance(bindingPolicy);
+  policySpeechUnits(bindingPolicy);
   policyDockerBinary(bindingPolicy);
   validateLiveTarget(bindingPolicy);
   await verifyPaidLiveRelease(bindingPolicy, bootstrapBody);
@@ -449,6 +461,8 @@ export async function validateProductionWeb2BootstrapConfiguration(
       "web2_dance_renderer_upstream_url_forbidden_in_production",
     );
   }
+  const speechDecision = resolveWeb2BootstrapSpeechDecision(bindingPolicy);
+  const speechRequired = speechDecision.required;
   const policy = parsePolicyDocument(cfg.wizard.policy);
   assert(policy.deployment.chainId === 6343, "production_wrong_application_chain");
   let hostedOrigin: Web2SetupInputs["hostedOrigin"];
@@ -470,7 +484,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     }
     assertIndependentTrustAnchors(issuer.trust, verifier.trust);
   }
-  return { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin };
+  return { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, speechRequired, speechDecision, hostedOrigin };
 }
 
 export async function createProductionWeb2BootstrapInputs(
@@ -488,7 +502,7 @@ export async function createProductionWeb2BootstrapInputs(
     "web2_address_mode_conflict",
   );
   const raw = await readPrivateJSON<unknown>(configurationFile, 16 * 1024 ** 2);
-  const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, hostedOrigin: named } =
+  const { cfg, bootstrapBody, bindingPolicy, policy, wizardManagedTelegram, danceRendererEnabled, speechRequired, hostedOrigin: named } =
     await validateProductionWeb2BootstrapConfiguration(raw, selectHostedOrigin);
   const control = await acquireWeb2BootstrapControl(
     cfg.controlDirectory, cfg.installationId, bindingPolicy.target.maintenanceDirectory, start,
@@ -1082,12 +1096,16 @@ export async function createProductionWeb2BootstrapInputs(
           });
         },
         publisherKey: { reference: custodyBinding.keyReference, generation: custodyBinding.generation } },
-      communitySpeech: {
-        channel,
-        keyRef: cfg.speech.keyRef,
-        keyGeneration: cfg.speech.keyGeneration,
-        ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
-      },
+      ...(speechRequired
+        ? {
+            communitySpeech: {
+              channel,
+              keyRef: cfg.speech.keyRef,
+              keyGeneration: cfg.speech.keyGeneration,
+              ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
+            },
+          }
+        : {}),
       ...(wizardManagedTelegram
         ? {
             communityTelegram: {
@@ -1158,9 +1176,8 @@ export async function createProductionWeb2BootstrapInputs(
         const mediaStorage = input.mediaStorage ?? await openCommunityMediaVault({ stateRoot: input.directory, lease, channel,
           keyRef: cfg.media.keyRef, keyGeneration: cfg.media.keyGeneration, installationId: cfg.installationId,
           ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
-        const speechCredential =
-          input.speechCredential ??
-          await openCommunitySpeechVault({
+        const openSpeechVault = () =>
+          openCommunitySpeechVault({
             stateRoot: input.directory,
             lease,
             channel,
@@ -1169,6 +1186,11 @@ export async function createProductionWeb2BootstrapInputs(
             installationId: cfg.installationId,
             ...(proofSeam.speechTransport ? { send: proofSeam.speechTransport } : {}),
           });
+        const speechCredential =
+          input.speechCredential ??
+          (speechRequired || existsSync(join(input.directory, "community-speech-vault"))
+            ? await openSpeechVault()
+            : undefined);
         assert(
           wizardManagedTelegram || !input.telegram,
           "web2_telegram_wizard_managed_policy_required",
@@ -1225,12 +1247,58 @@ export async function createProductionWeb2BootstrapInputs(
         confirmedPins = collectorPins(input.directory, () => pins, getPins, mediaStorage);
         const speechService =
           input.speechService ??
-          ((request: Request) =>
-            fetchCommunitySpeechSocket(
-              communitySpeechSocket(bindingPolicy.graph.readbackKeyFile),
-              request,
-            ));
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+          (speechRequired
+            ? (request: Request) =>
+                fetchCommunitySpeechSocket(
+                  communitySpeechSocket(bindingPolicy.graph.readbackKeyFile),
+                  request,
+                )
+            : undefined);
+        const requiredPublisherWei =
+          cfg.publisherMinimumWei !== undefined
+            ? BigInt(cfg.publisherMinimumWei)
+            : BigInt(policy.publisherInitialWei) > 0n
+              ? BigInt(policy.publisherInitialWei)
+              : undefined;
+        const checkPaidStepBalance =
+          requiredPublisherWei !== undefined
+            ? async (req: {
+                role: "publisher";
+                payer: `0x${string}`;
+                communityId: `0x${string}`;
+                installationId: `0x${string}`;
+                controller: `0x${string}`;
+                publisher: `0x${string}`;
+              }) => {
+                insist(
+                  req.publisher.toLowerCase() === custodyBinding.publisher.toLowerCase() &&
+                    req.payer.toLowerCase() === custodyBinding.publisher.toLowerCase() &&
+                    (!cfg.wizard.controller ||
+                      req.controller.toLowerCase() === cfg.wizard.controller.toLowerCase()),
+                  "web2_balance_payer_mismatch",
+                  409,
+                );
+                const verified = await verifyDirectPaidStepBalance({
+                  client,
+                  expectedChainId: policy.deployment.chainId,
+                  directory: policy.deployment.directory,
+                  communityId: req.communityId,
+                  controller: req.controller,
+                  publisher: custodyBinding.publisher,
+                  payer: custodyBinding.publisher,
+                  role: "publisher",
+                  minimumWei: requiredPublisherWei,
+                  maxSafeBlockAgeSeconds: policy.maxSafeBlockAgeSeconds,
+                });
+                return {
+                  payer: verified.payer,
+                  chainId: verified.chainId,
+                  minimumWei: String(verified.minimumWei),
+                  balanceWei: String(verified.effectiveWei),
+                };
+              }
+            : undefined;
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechRequired, speechCredential, speechService, ...(checkPaidStepBalance ? { checkPaidStepBalance } : {}), telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           primaryChoice: wizardPrimaryChoice(bindingPolicy, cfg.installationId),
           ...(policyPrimary(bindingPolicy) ? { primaryIngress: bindingPolicy.ingress } : {}),
           // Only this start's guard can supply the comparison. Missing evidence fails closed.

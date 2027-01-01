@@ -95,9 +95,9 @@ import {
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
 import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
-import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
+import { PublishingWaitPage, StatusPage, WaitPage, type FundingHelp } from "./setup/setup-states.tsx";
 import { ConnectHandshakePage, HandshakePage, type HandshakeConnectRecord } from "./setup/handshake-pages.tsx";
-import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { afterStorage, openingScreen, setupSteps } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
@@ -338,6 +338,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     media()?.observation?.outcome !== "declined" &&
     !media()?.configurationMissing;
   const speech = () => view()?.speechCredential;
+  const speechRequired = () => view()?.speechRequired !== false;
+  const beforeWallet = (): Screen => (speechRequired() ? "speech" : "addresses");
   const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
     saved: speech,
@@ -674,6 +676,33 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       data: data as TypedDataDefinition,
     }));
   }
+  // A lost POST reply can hide a saved approval. Continue only on a matching
+  // readback. A refusal or an uncertain install still takes the recovery path.
+  async function submitApproval(
+    action: "authorize" | "install" | "publishing-authorize",
+    input: Record<string, unknown>,
+    current: Web2Snapshot,
+  ) {
+    try {
+      return await api.send(action, input, current);
+    } catch (error) {
+      if (!isWeb2TransportError(error) || error.status !== undefined) throw error;
+      const fresh = await api.state();
+      const v = fresh.view;
+      requireSameSetup(current.view, v);
+      if (!v.busy) {
+        if (action === "authorize" && v.controllerAuthorized) return fresh;
+        if (action === "install" && v.installationApproved && !v.installationUnconfirmed &&
+            v.installPlan && v.installPlan.planId === input.planId && v.installPlan.planDigest === input.planDigest &&
+            v.observation?.state === "running" && v.observation.planId === v.installPlan.planId &&
+            v.observation.planDigest === v.installPlan.planDigest &&
+            v.observation.installationId === v.installPlan.installationId) return fresh;
+        if (action === "publishing-authorize" && v.publishing?.authorized &&
+            v.publishing.requestDigest === input.requestDigest) return fresh;
+      }
+      throw error;
+    }
+  }
   /** Approval 3. Nothing is sent before the owner presses Approve. The press
    * reserves the signing window, fixes the limits unless another tab already
    * did, and stops before the signature if they are not the ones shown here. */
@@ -780,7 +809,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     const current = await read();
     if (current.view.publishing?.authorized) return current;
     requireCurrentPublishing(approved!, current.view, now());
-    return api.send("publishing-authorize", {
+    return submitApproval("publishing-authorize", {
       signature, requestDigest: approved!.publishing!.requestDigest, reviewed: true,
     }, current);
   }
@@ -828,7 +857,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           return fresh;
         }
         if (readback) throw Object.assign(
-          Error("We couldn’t match this approval. Stop and ask the administrator."),
+          Error("We couldn’t match this approval. Stop and check the setup log on this server."),
           { status: 409, code: "web2_activation_approval_mismatch" },
         );
       }
@@ -898,6 +927,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         ? dns()?.selection?.name === communityName() ? "verified" : "none"
         : dns()?.selection ? "unverified" : "none",
       speech: speechKey.accepted() && !speechKey.pending(),
+      speechRequired: speechRequired() || (speech() != null && speechKey.pending() !== null),
     });
   };
   createEffect(
@@ -953,8 +983,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     speech: "speech",
   };
   const nav = {
+    get steps() {
+      return setupSteps(speechRequired());
+    },
     open: (step: SetupStep) => {
       if (view()?.primaryDraftStage || step === "approve" || busy() || view()?.busy) return;
+      if (step === "speech" && !speechRequired()) return;
       if (continuation()) {
         speechKey.clear();
         if (step === "storage") {
@@ -971,7 +1005,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       go(rail[step]);
     },
     canOpen: (step: SetupStep) =>
-      !view()?.primaryDraftStage && (continuation() ? step === "storage" || step === "speech" : step !== "approve"),
+      !view()?.primaryDraftStage &&
+      (step !== "speech" || speechRequired()) &&
+      (continuation() ? step === "storage" || step === "speech" : step !== "approve"),
   };
 
   // Domain records -------------------------------------------------------
@@ -1064,7 +1100,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   async function leaveAddresses() {
     // Keep an existing hostname and its proof when the saved name changes.
     const selection = dns()?.selection;
-    const next = speechKey.accepted() ? "wallet" : "speech";
+    const next = !speechRequired() || speechKey.accepted() ? "wallet" : "speech";
     if (view()?.primaryChoice || supportedDraft()) return go(next);
     if (!dnsVerified()) return;
     if (selection && communityName() !== selection.name)
@@ -1091,6 +1127,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         afterStorage({
           address: Boolean(view()?.primaryChoice || supportedDraft()) || (dnsVerified() && dns()?.selection?.name === communityName()),
           speech: speechKey.accepted(),
+          speechRequired: speechRequired(),
         }),
       );
   };
@@ -1882,7 +1919,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       }
     | { page: "publishing-gap" }
     | { page: "publishing-stopped"; kind: "expired" | "unavailable" }
-    | { page: "cant-continue" }
+    | { page: "cant-continue"; detail?: string }
     | { page: "live"; origin: string };
   const stage = (): Stage => {
     const v = view()!;
@@ -1937,13 +1974,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         kind: "register",
         expired: v.approvalExpired,
         approve: async () => {
-          const next = await send("authorize", { signature: await sign(v.challenge) });
+          const next = await submitApproval("authorize", { signature: await sign(v.challenge) }, snapshot()!);
           // A new approval starts the steps after it again.
           resetAttempts();
           return next;
         },
       };
-    if (!v.installationAvailable) return { page: "cant-continue" };
+    if (!v.installationAvailable)
+      return { page: "cant-continue", detail: "Installation is unavailable on this server. Check setup on the server, then reload." };
     const registration = operations("registration")[0];
     // Installing registers at once, so neither starts unless the registrar is
     // known to be open. The page only reads state here, and goes on when it is.
@@ -1984,12 +2022,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         const installationSignature = current.installationApproved ? undefined : await sign(current.installationChallenge);
         setInstalling(true);
         try {
-          return await send("install", {
+          return await submitApproval("install", {
             planId: current.installPlan!.planId,
             planDigest: current.installPlan!.planDigest,
             approved: true,
             ...(installationSignature === undefined ? {} : { installationSignature }),
-          });
+          }, snapshot()!);
         } finally {
           setInstalling(false);
         }
@@ -2084,8 +2122,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           {
             every: OBSERVE_MS,
             budget: ACTIVATION_SAFE_BLOCK_BUDGET_MS,
-            unsettled: "Registration was not confirmed.",
-            retry: () => sendChecked("redeem"),
+            unsettled: "Registration is still pending. Try again checks the network before resuming the same registration.",
+            retry: async () => {
+              // It may have settled while this tab was stopped. Only resume
+              // the exact transaction the owner chose to retry.
+              const status = await send("registration-status");
+              const saved = status.view.enrollment?.operations.find((op) => op.kind === "registration");
+              if (!saved || !registration.transactionHash || saved.transactionHash !== registration.transactionHash)
+                throw Error("Registration changed.");
+              if (saved.state !== "dispatched" || status.view.busy) return status;
+              return api.send("redeem", {}, status);
+            },
           },
         ],
       };
@@ -2113,7 +2160,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       if (shown === "expired" || shown === "unavailable") return { page: "publishing-stopped", kind: shown };
       // This server has no publishing to turn on.
       const terms = publishingTerms(v);
-      if (!publishing && !terms) return { page: "cant-continue" };
+      if (!publishing && !terms)
+        return { page: "cant-continue", detail: "Publishing isn’t set up on this server. Reload after publishing is configured." };
       return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
     // A community that comes back has its permission, but no site here yet.
@@ -2122,7 +2170,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
       const action = publishing.pending ? "publishing-reconcile" : "publishing-attach";
-      return { page: "wait", kind: "activating", auto: [action, () => send(action)] };
+      return {
+        page: "wait",
+        kind: "activating",
+        line: publishing.activationPending ? "Publishing access is saved. Waiting for your community to restart." : undefined,
+        auto: [action, () => send(action)],
+      };
     }
     if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
     if (!installRunning()) return installStage();
@@ -2246,8 +2299,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     continuation() &&
     stage().page !== "live" &&
     !recoveringEffect() &&
-    (view()?.approvalBlock === "web2_speech_check_required" || !speechKey.accepted() || speechKey.pending() !== null);
-  // While setup waits for the operator or for a new approval, or offers an
+    (view()?.approvalBlock === "web2_speech_check_required" ||
+      (speechRequired() && (!speechKey.accepted() || speechKey.pending() !== null)) ||
+      (speech() != null && speechKey.pending() !== null));
+  // While setup waits for a service or a new approval, or offers an
   // approval that can still be withdrawn, only read state: on a timer, and at once when the tab is
   // shown again. One lost read keeps the page and tries again.
   const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
@@ -2256,7 +2311,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     snapshot() && continuation() && !storageDetour() && !storageNeedsReturn() && !speechDetour() && !speechNeedsRepair()
       ? stage()
       : undefined;
-  const operatorWait = createMemo(() => {
+  const serviceWait = createMemo(() => {
     // An approval that was not finished stays on offer.
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
@@ -2268,7 +2323,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     return page?.page === "wait" && (page.kind === "registration-closed" || page.kind === "registration-outdated")
       ? "registration" : undefined;
   });
-  createEffect(operatorWait, (waiting) => {
+  createEffect(serviceWait, (waiting) => {
     if (!waiting) return;
     if (waiting === "publishing") setSawPublishingGap(true);
     // A registration step that found the registrar closed runs again.
@@ -2616,10 +2671,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
             </section>
           </Match>
           <Match when={!view()?.primaryDraftStage && media() === null && (!continuation() || storageDetour())}>
-            <StatusPage kind="cant-continue" />
+            <StatusPage kind="cant-continue" detail="Storage is unavailable on this server. Check setup on the server, then reload." />
           </Match>
-          <Match when={!view()?.primaryDraftStage && speech() === null && (!continuation() || speechDetour())}>
-            <StatusPage kind="cant-continue" />
+          <Match when={!view()?.primaryDraftStage && speechRequired() && speech() === null && (!continuation() || speechDetour())}>
+            <StatusPage kind="cant-continue" detail="Speech is unavailable on this server. Check setup on the server, then reload." />
           </Match>
           <Match when={failure()?.kind === "stopped"}>
             {(() => {
@@ -2652,9 +2707,41 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   },
                 };
               };
+              const formatTestEth = (weiText: string): string => {
+                const wei = BigInt(weiText);
+                const whole = wei / 10n ** 18n;
+                const frac = (wei % 10n ** 18n).toString().padStart(18, "0").slice(0, 6).replace(/0+$/, "");
+                return `${whole}${frac ? "." + frac : ""} test ETH`;
+              };
+              const fundingHelp = (): FundingHelp | undefined => {
+                const v = view();
+                const current = f();
+                const shortfall = v?.publisherFundingShortfall;
+                const topupStopped =
+                  current.message === "Network fees didn’t arrive." ||
+                  (Boolean(v?.fundingAvailable) &&
+                    registrationConsumed() &&
+                    (current.code === "hosted_request_refused" ||
+                      current.code === "hosted_status_unavailable" ||
+                      current.code === "funder_disabled" ||
+                      current.code === "funding_unavailable"));
+                if (current.code !== "insufficient_publisher_balance" && !shortfall && !topupStopped)
+                  return undefined;
+                const address =
+                  shortfall?.address ?? v?.serverPublisher?.address ?? v?.selection?.publisher;
+                if (!address) return undefined;
+                const chainId = shortfall?.chainId ?? v?.policy.chainId;
+                const testnet = chainId === 6343;
+                return {
+                  address,
+                  network: testnet ? "MegaETH testnet" : chainId ? `Chain ${chainId}` : "Testnet",
+                  ...(testnet ? { faucetUrl: "https://testnet.megaeth.com" } : {}),
+                  ...(shortfall ? { needed: formatTestEth(shortfall.minimumWei), balance: formatTestEth(shortfall.balanceWei) } : {}),
+                };
+              };
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} secondaryAction={secondaryAction()} />
+                  <StatusPage code={f().code} detail={f().detail} fundingHelp={fundingHelp()} kind="stopped" onAction={tryAgain} secondaryAction={secondaryAction()} />
                 </div>
               );
             })()}
@@ -2663,7 +2750,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
             {(files) => <StorageLeftPage files={files()} onContinue={() => setStorageLeft(undefined)} />}
           </Match>
           <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
-            <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Ask the administrator." onAction={tryAgain} />
+            <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Check the setup log on this server." onAction={tryAgain} />
           </Match>
           <Match when={!continuation() || storageDetour() || storageNeedsReturn() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
             <Switch>
@@ -2758,7 +2845,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 )}
               </Match>
               <Match when={activeScreen() === "addresses" && !dns()}>
-                <StatusPage kind="cant-continue" />
+                <StatusPage kind="cant-continue" detail="Domain checks are unavailable on this server. Check setup on the server, then reload." />
               </Match>
               <Match when={activeScreen() === "addresses" || (activeScreen() === "handshake-records" && !handshake())}>
                 <AddressesPage
@@ -2816,13 +2903,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               <Match when={activeScreen() === "wallet"}>
                 <Switch>
                   <Match when={!view()!.serverPublisher}>
-                    <StatusPage kind="cant-continue" />
+                    <StatusPage kind="cant-continue" detail="Publishing is unavailable on this server. Check setup on the server, then reload." />
                   </Match>
                   <Match when={networkWaiting()}>
                     <SetupShell step="approve">
                       <SetupHeading
                         line="This wallet controls your community."
-                        onBack={() => go("speech")}
+                        onBack={() => go(beforeWallet())}
                         title="Connect your wallet"
                       />
                       <div class="flex flex-col items-center gap-4 py-8" role="status">
@@ -2839,7 +2926,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                         busy={busy() || Boolean(view()?.busy)}
                         connected={connected()}
                         required={view()!.requiredController}
-                        onBack={() => go("speech")}
+                        onBack={() => go(beforeWallet())}
                         onUseAnother={() => void connectAndPrepare(true)}
                       />
                     )}
@@ -2855,7 +2942,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                           ? "checking"
                           : signingPreflight()
                       }
-                      onBack={() => go("speech")}
+                      onBack={() => go(beforeWallet())}
                       onConnect={() => void connectAndPrepare()}
                       onRetryPreflight={() => void checkSigningPreflight()}
                     />
@@ -2935,7 +3022,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
             )}
           </Match>
           <Match when={stage().page === "publishing-gap"}>
-            <PublishingWaitPage reconnecting={reconnecting()} />
+            <PublishingWaitPage
+              reconnecting={reconnecting()}
+              startsAt={review() === "not-started"
+                ? view()?.publishing?.authorization.validFrom ?? view()?.publishingTerms?.validFrom
+                : undefined}
+            />
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}
@@ -2947,8 +3039,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               </div>
             )}
           </Match>
-          <Match when={stage().page === "cant-continue"}>
-            <StatusPage kind="cant-continue" />
+          <Match when={stage().page === "cant-continue" && (stage() as Extract<Stage, { page: "cant-continue" }>)}>
+            {(s) => <StatusPage kind="cant-continue" detail={s().detail} />}
           </Match>
           <Match when={stage().page === "live" && (stage() as Extract<Stage, { page: "live" }>)}>
             {(s) => (
@@ -2963,7 +3055,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                         <StatusPage
                           domain={new URL(s().origin).host}
                           href={s().origin}
-                          kind="live"
+                          kind="check-site"
                           onSettings={() => setSettingsOpen(true)}
                         />
                       </Show>

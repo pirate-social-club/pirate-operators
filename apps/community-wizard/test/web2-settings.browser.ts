@@ -16,7 +16,7 @@ import { routeFirst } from "./route-first.ts";
 const GB = 1024 ** 3;
 const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
 const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
-const finished = (page: Page) => expect(heading(page, "Your community is live")).toBeVisible();
+const finished = (page: Page) => expect(heading(page, "Check your community")).toBeVisible();
 const settings = (page: Page) => expect(heading(page, "Settings")).toBeVisible();
 
 const ens = {
@@ -179,9 +179,9 @@ const waits: [string, () => Partial<Web2WizardView>, string, string, string][] =
   ["not even a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2, low: true, live: true } }), "Room for new posts", "Full", "Full. Nobody can post or set up a new live."],
   ["only a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2 + 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["no song fits any more", () => ({ postRoom: { left: 100 * 1024 ** 2 - 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
-  ["the backup copy is older than two days", () => ({ backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true } }), "Backup copy", "2026-12-22 14:30 UTC", "No backup for two days. Ask your server operator."],
-  ["no backup copy has left after two days", () => ({ backupCopy: { overdue: true } }), "Backup copy", "None yet", "No backup for two days. Ask your server operator."],
-  ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check the last backup. Ask your server operator."],
+  ["the backup copy is older than two days", () => ({ backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true } }), "Backup copy", "2026-12-22 14:30 UTC", "No backup for two days. Check the backup log on this server."],
+  ["no backup copy has left after two days", () => ({ backupCopy: { overdue: true } }), "Backup copy", "None yet", "No backup for two days. Check the backup log on this server."],
+  ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check the last backup. Check the backup log on this server."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
   ["community files are missing from active storage", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 }, configurationMissing: true } }), "Storage", "Needs attention", "Community files aren’t confirmed in this storage yet."],

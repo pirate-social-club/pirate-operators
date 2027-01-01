@@ -73,13 +73,20 @@ test("the page waits for a closed registrar and continues without the owner", as
     await page.reload();
     await expect(waiting).toBeVisible();
     expect((await f.state()).installPlan).not.toBeNull();
-    await expect(page.getByText("Leave this page open. Setup continues by itself.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Registration is unavailable. This page checks automatically. You can reopen setup later.", { exact: true })).toBeVisible();
     await expect(approve).toHaveCount(0);
     for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await page.setViewportSize({ width, height });
       expect(await page.evaluate(setupLayoutProblems, { rail: false }), `wait at ${width}`).toEqual([]);
     }
     actions = 0;
+    // A long wait changes guidance, never requests another approval or install.
+    await context.clock.fastForward(61_000);
+    await expect(page.getByText("Registration is still unavailable. Reopen setup later on this server. Your approval is saved.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
+    await page.reload();
+    await expect(waiting).toBeVisible();
+    expect(actions).toBe(0);
     // From here the page is never loaded again.
     await page.evaluate(() => { (globalThis as { sameDocument?: boolean }).sameDocument = true; });
     // A service without the check is not one that will open soon.
@@ -87,6 +94,7 @@ test("the page waits for a closed registrar and continues without the owner", as
       ? Promise.resolve(Response.json({ error: "not_found" }, { status: 404 })) : forward());
     await tick();
     await expect(heading("The registration service needs an update")).toBeVisible();
+    await expect(page.getByText("Setup can’t register this community until the service is updated. Reopen setup later.")).toBeVisible();
     await expect(approve).toHaveCount(0);
     f.interceptHosted((_path, forward) => forward());
     await tick();
@@ -128,9 +136,22 @@ test("the page waits for a closed registrar and continues without the owner", as
     await expect(heading("Registering your community")).toBeVisible();
     await expect.poll(() => f.redeemDeliveries()).toBe(1);
     await expect(heading("Setup stopped")).toHaveCount(0);
+    // The network can confirm after the page times out. Check the existing
+    // transaction before another send, even if the owner presses Try again.
+    await expect(page.getByText("Waiting for the network to confirm", { exact: true })).toBeVisible();
+    await context.clock.fastForward(901_000);
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Registration is still pending. Try again checks the network before resuming the same registration.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
     await f.mine();
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect.poll(async () => (await f.state()).enrollmentStep, { timeout: 15_000 }).toBe("registered");
+    expect(f.redeemDeliveries()).toBe(1);
     expect(f.broadcasts()).toBe(1);
+    // This installation has no publishing service. Registration alone is never live.
+    await expect(heading("This server isn’t ready")).toBeVisible();
+    await expect(page.getByText("Publishing isn’t set up on this server. Reload after publishing is configured.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
   } finally {
     await f.close();
     process.chdir(previous);
@@ -183,7 +204,8 @@ test("an approval given just as the registrar closes is kept and registers witho
     wallet.cancel = false;
     await page.route("**/api/web2/install", async (route) => {
       f.closeRegistrar();
-      await route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      await route.abort("failed");
     });
     await clickApprove();
     await expect(waiting).toBeVisible();

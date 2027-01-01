@@ -12,6 +12,7 @@ export type WaitKind =
   | "approval-renewal"
   | "registration-closed"
   | "registration-outdated"
+  | "publishing-gap"
   | "registering"
   | "activating"
   | "activating-activities"
