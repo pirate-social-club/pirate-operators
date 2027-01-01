@@ -1,0 +1,1 @@
+CREATE TABLE hosted_primary(installation_id TEXT NOT NULL,enrollment_id TEXT NOT NULL REFERENCES hosted_enrollments(id),sequence INTEGER NOT NULL CHECK(sequence>=0),request_hash TEXT NOT NULL UNIQUE,record TEXT NOT NULL,PRIMARY KEY(installation_id,sequence));

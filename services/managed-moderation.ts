@@ -68,7 +68,7 @@ export interface ManagedEnv {
   ACRCLOUD_HOST: string;
   ACRCLOUD_ACCESS_KEY: string;
   ACRCLOUD_ACCESS_SECRET: string;
-  OPENAI_API_KEY: string;
+  OPENAI_API_KEY?: string;
   MODERATION_SIGNER_PRIVATE_KEY: string;
   RELEASE_GRANT_JSON?: string;
   FILEBASE_IPFS_TOKEN?: string;
@@ -170,7 +170,7 @@ function configuration(env: ManagedEnv): ManagedService {
       accessKey: env.ACRCLOUD_ACCESS_KEY,
       accessSecret: env.ACRCLOUD_ACCESS_SECRET,
     },
-    openAiKey: env.OPENAI_API_KEY,
+    openAiKey: env.OPENAI_API_KEY ?? "",
     signer: privateKeyToAccount(
       env.MODERATION_SIGNER_PRIVATE_KEY as `0x${string}`,
     ),

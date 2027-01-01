@@ -146,13 +146,12 @@ export function decide(o: Observation, now: number): Decision {
   if (r.state === "identification_unknown") {
     if (r.recording_id !== null || r.disposition_sha256 !== null) return blocked("evidence_invalid");
     if (call.state === "unknown") return now - call.started_at >= UNANSWERED_AFTER_MS ? resolvable("identification_unanswered") : automatic("identification_in_flight");
-    let answer: ReturnType<typeof identificationAnswer>, repeat: ReturnType<typeof lookupRepeat>, code: unknown, outdated: boolean;
+    let answer: ReturnType<typeof identificationAnswer>, repeat: ReturnType<typeof lookupRepeat>, outdated: boolean;
     try {
       const receipt = JSON.parse(call.receipt_json!) as ProviderResponse;
       answer = identificationAnswer(receipt);
       repeat = lookupRepeat(call, now, o.revision ?? call.catalog_revision);
       outdated = outdatedAnswer(receipt, call, o.revision ?? call.catalog_revision);
-      if (answer === "conclusive") code = object(object(JSON.parse(receipt.body)).status).code;
     } catch { return blocked("evidence_invalid"); }
     if (answer === "invalid") return blocked("evidence_invalid");
     if (answer === "inconclusive") return resolvable("identification_inconclusive");
@@ -165,7 +164,7 @@ export function decide(o: Observation, now: number): Decision {
     // A match or a no-match about this catalog is evidence about the song. Only
     // the service may act on it.
     if (call.catalog_revision !== o.revision) return blocked("evidence_invalid");
-    return code === 0 && now - call.started_at >= UNANSWERED_AFTER_MS ? blocked("match_unresolved") : automatic("identification_answered");
+    return now - call.started_at >= UNANSWERED_AFTER_MS ? blocked("match_unresolved") : automatic("identification_answered");
   }
   if (r.state !== "enrollment_pending" || !o.recording || o.recording.recording_id !== r.recording_id) return blocked("evidence_invalid");
   if (o.recording.state === "failed") {

@@ -79,6 +79,9 @@ export interface HostedRuntime {
   };
   /** A listed origin can only use its configured private verifier. */
   readInstallation?: typeof fetch;
+  /** Opt-in bounded one-time publisher top-up for verified open registrations. */
+  openPublisherTopup?: boolean;
+  authorizeOpenTopup?: (e: Enrollment) => Promise<void>;
 }
 interface TransferIntent {
   to: Address;
@@ -374,7 +377,7 @@ export async function reconcileHostedOperation(
   }
   insist(safe, "hosted_safe_view_unavailable", 503);
   assertFreshBlock(safe, r.policy, r.now());
-  await settleOperation(r.db, r.policy, e, op, tx.to, cost, outcome, evidence);
+  await settleOperation(r.db, r.policy, e, op, tx.to, cost, outcome, evidence, r.openPublisherTopup === true);
   return (await getOperation(r.db, op.id))!;
 }
 export async function executeHostedOperation(
@@ -491,7 +494,7 @@ export async function executeHostedOperation(
       attempts: 0,
       last_dispatch: null,
     };
-    await reserveOperation(r.db, r.policy, e, provisional, spec.to, r.now());
+    await reserveOperation(r.db, r.policy, e, provisional, spec.to, r.now(), r.openPublisherTopup === true);
   }
   if (!op)
     op = await createOperation(
@@ -517,7 +520,7 @@ export async function executeHostedOperation(
         blockTag: "pending",
       }),
     );
-  await reserveOperation(r.db, r.policy, e, op, spec.to, r.now());
+  await reserveOperation(r.db, r.policy, e, op, spec.to, r.now(), r.openPublisherTopup === true);
   if (op.state === "planned") {
     await requireActive(r.db, e, r.now());
     const raw = await signer.signTransaction(unsignedOperation(op));

@@ -7,6 +7,7 @@ import {
   verifyEnrollmentProof,
   policyHash,
   assertFreshBlock,
+  wei,
 } from "../packages/community/hosted-enrollment.ts";
 import {
   allOperations,
@@ -44,11 +45,25 @@ export function createHostedFundingService(input: HostedRuntime) {
         "hosted_policy_changed",
         409,
       );
-      insist(
-        e.inviteId !== null && e.allowanceId !== null,
-        "hosted_topup_allowance_required",
-        409,
-      );
+      const openPublisher =
+        r.openPublisherTopup === true &&
+        e.inviteId === null &&
+        e.allowanceId === null;
+      if (openPublisher) {
+        insist(
+          wei(r.policy.controllerInitialWei) === 0n &&
+            wei(r.policy.publisherInitialWei) > 0n &&
+            e.plan.config.publisher !== e.plan.config.controller,
+          "hosted_topup_allowance_required",
+          409,
+        );
+      } else {
+        insist(
+          e.inviteId !== null && e.allowanceId !== null,
+          "hosted_topup_allowance_required",
+          409,
+        );
+      }
       insist(Array.isArray(body.recipientProofs), "recipient_proofs_required");
       // Reconstruct proofs before any further await; no caller object is reused.
       const proofs = body.recipientProofs.map((value) => {
@@ -119,6 +134,10 @@ export function createHostedFundingService(input: HostedRuntime) {
         );
       }
       assertFreshBlock(safe, r.policy, r.now());
+      if (openPublisher) {
+        insist(typeof r.authorizeOpenTopup === "function", "hosted_topup_allowance_required", 409);
+        await r.authorizeOpenTopup(e);
+      }
       for (const recipient of recipients)
         await executeHostedOperation(r, e, "topup", recipient.address);
       return hostedResponse(await publicHostedStatus(r, e));

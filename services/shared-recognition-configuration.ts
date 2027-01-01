@@ -167,14 +167,28 @@ export interface SharedRecognitionConfiguration {
    * It is not saved anywhere, so the next deployment can change it. */
   dailySongs?: number;
   collector?: CollectorRevisions;
+  /** Shared service only. Each community has one authenticated installation. */
+  collectors?: Record<Hex, CollectorRevisions>;
   communities: SignedRecord<ManagedPublishingRegistration>[];
+}
+export interface SharedRecognitionServicePolicy {
+  schema: "pirate.shared-recognition-service-policy/1";
+  profile: RecognitionProfile;
+  binding: ManagedCatalogBinding;
+  journal: { epoch: Hex; restoreAnchorSha256: Hex };
+  quotas: { service: number; community: number };
+  dailySongs?: number;
+  publishingOrigin: string;
+  publishingJournal: { epoch: Hex; restoreAnchorSha256: Hex };
+  maxCommunities?: number;
 }
 export interface SharedRecognitionEnv {
   DB: D1Database;
   ADMISSION_DB: D1Database;
-  MANAGED_PUBLISHING_CONFIGURATION_JSON: string;
+  MANAGED_PUBLISHING_CONFIGURATION_JSON?: string;
   JOBS: Queue<RecognitionWake>;
-  RECOGNITION_CONFIGURATION_JSON: string;
+  RECOGNITION_CONFIGURATION_JSON?: string;
+  RECOGNITION_SERVICE_POLICY_JSON?: string;
   SERVICE_CONFIGURATION_TRUST_JSON: string;
   RECOGNITION_SIGNER_PRIVATE_KEY: string;
   ACRCLOUD_HOST: string;
@@ -187,13 +201,23 @@ export interface SharedRecognitionEnv {
 // the successor digest, so the route verifies both slots again at dispatch.
 export function checkRecognitionRecords(c: SharedRecognitionConfiguration, trust: TrustAnchor) {
   exact(object(c), ["schema", "profile", "binding", "journal", "quotas", "communities",
-    ...["dailySongs", "collector"].filter(key => Object.hasOwn(c, key))]);
-  if (!Object.hasOwn(c, "collector")) return;
-  const slots = c.collector;
-  insist(slots && Array.isArray(c.communities) && c.communities.length === 1, "collector_selection_required", 409);
+    ...["dailySongs", "collector", "collectors"].filter(key => Object.hasOwn(c, key))]);
+  const single = Object.hasOwn(c, "collector"), shared = Object.hasOwn(c, "collectors");
+  if (!single && !shared) return;
+  insist(single !== shared && Array.isArray(c.communities) && c.communities.length > 0 &&
+    c.communities.length <= (single ? 1 : 100), "collector_selection_required", 409);
+  if (shared) exact(object(c.collectors), c.communities.map(r => r.body.scope.communityId));
+  for (const { body } of c.communities) {
+    const slots = single ? c.collector : c.collectors![body.scope.communityId];
+    insist(slots, "collector_selection_required", 409);
+    checkCollectorRecords(slots, body, c.profile, trust);
+  }
+}
+function checkCollectorRecords(slots: CollectorRevisions, registration: ManagedPublishingRegistration,
+  profile: RecognitionProfile, trust: TrustAnchor) {
   exact(object(slots), Object.hasOwn(slots, "practice") ? ["original", "practice"] : ["original"]);
-  const { scope, configurationSha256, registrationOriginal } = c.communities[0]!.body;
-  insist(canonical(parsePlan(registrationOriginal.plan).config.policies.recognition) === canonical(c.profile),
+  const { scope, configurationSha256, registrationOriginal } = registration;
+  insist(canonical(parsePlan(registrationOriginal.plan).config.policies.recognition) === canonical(profile),
     "recognition_profile_changed", 403);
   for (const [slot, record] of Object.entries(slots)) {
     exact(object(record), ["schema", "keyId", "body", "signature"]);
@@ -202,7 +226,7 @@ export function checkRecognitionRecords(c: SharedRecognitionConfiguration, trust
     insist((slot === "original") === (digest === configurationSha256) && canonical(body) === canonical({
       schema: "pirate.recognition-collector/1", communityId: scope.communityId, installationId: scope.installationId,
       configurationSha256: digest, publisher: scope.publisher, siteOrigin: scope.origin,
-      serviceOrigin: c.profile.origin, signer: c.profile.signer,
+      serviceOrigin: profile.origin, signer: profile.signer,
     }), "collector_installation_changed", 409);
   }
 }
@@ -238,8 +262,9 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
   insist(typeof env.RECOGNITION_CONFIGURATION_JSON === "string" && env.RECOGNITION_CONFIGURATION_JSON.length <= 1024 * 1024 &&
     typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" && env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
     "recognition_configuration_unavailable", 503);
+  const rawConfig = env.RECOGNITION_CONFIGURATION_JSON;
   const trust: TrustAnchor = JSON.parse(env.SERVICE_CONFIGURATION_TRUST_JSON),
-    record: SignedRecord<SharedRecognitionConfiguration> = JSON.parse(env.RECOGNITION_CONFIGURATION_JSON),
+    record: SignedRecord<SharedRecognitionConfiguration> = JSON.parse(rawConfig),
     c = trustedRecognitionConfiguration(record, trust), signer = requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), c.communities[0]!.body.deployment.rpcUrl),
     credentials = { host: text(env.ACRCLOUD_HOST, 256), accessKey: text(env.ACRCLOUD_ACCESS_KEY, 1024), accessSecret: text(env.ACRCLOUD_ACCESS_SECRET, 8192) },
     catalogToken = text(env.ACRCLOUD_CATALOG_TOKEN, 8192);
@@ -254,30 +279,29 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     grants = new Map<string, ActiveGrantWindow>();
   const transportFor = typeof transports === "function" ? transports(trust) : undefined;
   const managed = typeof transports === "object" ? transports : undefined;
-  if (!managed) insist(!c.collector, "collector_selection_unexpected", 409);
+  if (!managed) insist(!c.collector && !c.collectors, "collector_selection_unexpected", 409);
   // Status may read retained evidence. Every actual question still needs a
   // fresh installation, active grant and attached registration in effect mode.
   const current = (id: string) => (purpose === "effect" ? runtime :
     configuredRecognitionRuntime(env, "effect", managed)).collectorConfiguration(id);
-  let collect: ((request: Request) => Promise<Response>) | undefined;
+  const routes = new Map<string, (request: Request) => Promise<Response>>();
   for (const signed of c.communities) {
     requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), signed.body.deployment.rpcUrl);
     const r = authenticatedManagedRegistration(signed, trust), d = r.deployment;
     const selected = publishing.registrations.find(value => value.body.admissionReference === r.admissionReference);
     if (selected) insist(canonical(selected) === canonical(signed), "recognition_admission_changed", 503);
     if (purpose === "effect") insist(selected, "recognition_admission_changed", 503);
+    const expectedLearningRecords = managedPrivatePracticeTarget(publishing, r.scope.communityId);
     const admitted = async () => {
       await admissions.registration(r, purpose === "effect");
       insist((await admissions.observation(r, selectionFor(r).selectionDigest)).state === "attached", "recognition_admission_unattached", 503);
       if (purpose === "effect") requireOwnerGrantTime(r.grant);
     };
     const currentConfiguration = async () => {
-      insist(env.RECOGNITION_CONFIGURATION_JSON === canonical(record) || canonical(JSON.parse(env.RECOGNITION_CONFIGURATION_JSON)) === canonical(record),
+      insist(env.RECOGNITION_CONFIGURATION_JSON === canonical(record) || canonical(JSON.parse(env.RECOGNITION_CONFIGURATION_JSON ?? "")) === canonical(record),
         "recognition_configuration_changed", 409);
       await admitted();
-      const config = await readPinnedManagedCommunity(r, {
-        expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId),
-      });
+      const config = await readPinnedManagedCommunity(r, { expectedLearningRecords });
       await admitted();
       insist(canonical(config.policies.recognition) === canonical(c.profile), "recognition_profile_changed", 403);
       return config;
@@ -297,11 +321,11 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     const client = megaethReadClient(undefined, d.rpcUrl);
     let transport = transportFor?.(r.scope, signer, c.profile);
     if (managed) {
-      insist(c.collector && managed.mailbox, "collector_selection_required", 409);
-      const route = recognitionRevisionRoute({ selected: true, registration: signed, trust, collector: c.collector,
-        expectedLearningRecords: managedPrivatePracticeTarget(publishing, r.scope.communityId) });
+      const collector = c.collector ?? c.collectors?.[r.scope.communityId];
+      insist(collector && managed.mailbox, "collector_selection_required", 409);
+      const route = recognitionRevisionRoute({ selected: true, registration: signed, trust, collector, expectedLearningRecords });
       const send = (request: Request) => route.fetch(request, managed.mailbox, current);
-      collect = send;
+      routes.set(r.scope.communityId, send);
       transport = async request => {
         request.signal.throwIfAborted();
         const config = await current(r.scope.communityId);
@@ -318,5 +342,294 @@ export function configuredRecognitionRuntime(env: SharedRecognitionEnv, purpose:
     catalogToken, communities, grants, quotas: c.quotas, dailySongs: c.dailySongs, journal: c.journal,
     async withdrawal() { throw new Error("recognition_withdrawal_not_supported"); },
   });
-  return collect ? { ...runtime, collect } : runtime;
+  if (!managed) return runtime;
+  // The path is only a lookup hint. The installation route checks the signed
+  // slot, full URL, challenge, proof and fresh configuration before delivery.
+  return { ...runtime, async collect(request: Request) {
+    const send = routes.get(new URL(request.url).pathname.split("/")[3]);
+    return send ? send(request) : new Response(null, { status: 403, headers: { "cache-control": "no-store" } });
+  } };
+}
+
+export function trustedRecognitionServicePolicy(
+  record: SignedRecord<SharedRecognitionServicePolicy>,
+  trust: TrustAnchor,
+): SharedRecognitionServicePolicy {
+  exact(object(record), ["schema", "keyId", "body", "signature"]);
+  const p = structuredClone(verifyRecord(record, trust));
+  exact(object(p), [
+    "schema", "profile", "binding", "journal", "quotas", "publishingOrigin", "publishingJournal",
+    ...["dailySongs", "maxCommunities"].filter((key) => Object.hasOwn(p, key)),
+  ]);
+  exact(object(p.journal), ["epoch", "restoreAnchorSha256"]);
+  exact(object(p.publishingJournal), ["epoch", "restoreAnchorSha256"]);
+  exact(object(p.quotas), ["service", "community"]);
+  insist(p.schema === "pirate.shared-recognition-service-policy/1", "recognition_configuration_unavailable", 503);
+  const profile = recognitionProfile(p.profile);
+  managedDigest(p.journal.epoch);
+  managedDigest(p.journal.restoreAnchorSha256);
+  managedDigest(p.publishingJournal.epoch);
+  managedDigest(p.publishingJournal.restoreAnchorSha256);
+  integer(p.quotas.service, 1, RECOGNITION_QUOTA_MAXIMUM);
+  integer(p.quotas.community, 1, p.quotas.service);
+  if (p.dailySongs !== undefined) integer(p.dailySongs, 1, 1_000_000);
+  if (p.maxCommunities !== undefined) integer(p.maxCommunities, 1, 10_000);
+  const originUrl = new URL(p.publishingOrigin);
+  insist(originUrl.protocol === "https:" && originUrl.origin === p.publishingOrigin, "recognition_configuration_unavailable", 503);
+  insist(canonical(profile) === canonical(p.profile), "recognition_community_configuration_changed", 503);
+  return p;
+}
+
+/** Explicit provisioning for the signed shared recognition service policy. */
+export async function provisionSharedRecognitionPolicy(
+  db: D1Database,
+  record: SignedRecord<SharedRecognitionServicePolicy>,
+  trust: TrustAnchor,
+) {
+  const p = trustedRecognitionServicePolicy(record, trust);
+  await db
+    .prepare("INSERT INTO shared_recognition_installation(namespace,profile_sha256,journal_epoch,restore_anchor_sha256) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")
+    .bind(p.profile.namespace, p.profile.sha256, p.journal.epoch, p.journal.restoreAnchorSha256)
+    .run();
+  const row = await db
+    .withSession("first-primary")
+    .prepare("SELECT * FROM shared_recognition_installation WHERE namespace=?")
+    .bind(p.profile.namespace)
+    .first<{ profile_sha256: string; journal_epoch: string; restore_anchor_sha256: string }>();
+  insist(
+    row?.profile_sha256 === p.profile.sha256 &&
+      row.journal_epoch === p.journal.epoch &&
+      row.restore_anchor_sha256 === p.journal.restoreAnchorSha256,
+    "recognition_restore_or_installation_unqualified",
+    503,
+  );
+}
+
+export interface DynamicRecognitionOptions {
+  /** Optional custom HTTPS transport (e.g. for offline proofs). */
+  httpsTransport?: import("./shared-recognition-collector.ts").CollectorTransports;
+  /** Optional Mailbox DO binding for communities that carry a signed collector record. */
+  mailbox?: DurableObjectNamespace<Mailbox>;
+  /** Optional per-community signed collector lookup (returns undefined for ordinary HTTPS sites). */
+  collectorFor?: (communityId: Hex) => Promise<CollectorRevisions | undefined>;
+  /** Optional ACRCloud / catalog runtime overrides for offline proofs. */
+  runtimeOverrides?: Partial<Pick<Parameters<typeof sharedRecognitionRuntime>[0], "providerTransport" | "providerTimer" | "now">>;
+}
+
+/** Dynamic DB-backed shared recognition runtime.
+ * Keeps one signed service policy in RECOGNITION_SERVICE_POLICY_JSON and reads
+ * individually signed ManagedPublishingRegistration records from ADMISSION_DB
+ * on request, queue, and scheduled paths. Ordinary HTTPS communities run direct
+ * HTTPS collectors with no Mailbox; communities with signed collector records
+ * use Mailbox and fail closed if the binding is absent. */
+export async function configuredDynamicRecognitionRuntime(
+  env: SharedRecognitionEnv,
+  purpose: "read" | "effect" = "effect",
+  options?: DynamicRecognitionOptions,
+): Promise<ReturnType<typeof sharedRecognitionRuntime> & { collect?(request: Request): Promise<Response> }> {
+  insist(
+    typeof env.RECOGNITION_SERVICE_POLICY_JSON === "string" &&
+      env.RECOGNITION_SERVICE_POLICY_JSON.length <= 128 * 1024 &&
+      typeof env.SERVICE_CONFIGURATION_TRUST_JSON === "string" &&
+      env.SERVICE_CONFIGURATION_TRUST_JSON.length <= 8192,
+    "recognition_configuration_unavailable",
+    503,
+  );
+  const trust: TrustAnchor = JSON.parse(env.SERVICE_CONFIGURATION_TRUST_JSON);
+  const policyRecord: SignedRecord<SharedRecognitionServicePolicy> = JSON.parse(env.RECOGNITION_SERVICE_POLICY_JSON);
+  const policy = trustedRecognitionServicePolicy(policyRecord, trust);
+  const credentials = {
+    host: text(env.ACRCLOUD_HOST, 256),
+    accessKey: text(env.ACRCLOUD_ACCESS_KEY, 1024),
+    accessSecret: text(env.ACRCLOUD_ACCESS_SECRET, 8192),
+  };
+  const catalogToken = text(env.ACRCLOUD_CATALOG_TOKEN, 8192);
+  insist(
+    credentials.accessKey.length > 0 && credentials.accessSecret.length > 0 && catalogToken.length > 0,
+    "recognition_credentials_unavailable",
+    503,
+  );
+  validateProviderBinding(policy.binding, policy.profile, credentials);
+  insist(
+    env.DB && typeof env.DB.withSession === "function" &&
+      env.ADMISSION_DB && typeof env.ADMISSION_DB.withSession === "function" &&
+      env.JOBS && typeof env.JOBS.send === "function",
+    "recognition_installation_inputs_unavailable",
+    503,
+  );
+
+  // Verify the publishing DB installation identity before trusting any row.
+  const pubInst = await env.ADMISSION_DB.withSession("first-primary")
+    .prepare("SELECT epoch, restore_anchor_sha256 FROM managed_publishing_installation WHERE origin=?")
+    .bind(policy.publishingOrigin)
+    .first<{ epoch: string; restore_anchor_sha256: string }>();
+  insist(
+    pubInst?.epoch === policy.publishingJournal.epoch &&
+      pubInst.restore_anchor_sha256 === policy.publishingJournal.restoreAnchorSha256,
+    "managed_installation_unqualified",
+    503,
+  );
+
+  // Read verified community registrations directly from ADMISSION_DB.
+  const limit = policy.maxCommunities ?? 1000;
+  const rows = await env.ADMISSION_DB.withSession("first-primary")
+    .prepare(
+      purpose === "effect"
+        ? "SELECT admission_reference, record_json, state FROM managed_publishing_registrations WHERE state='active' ORDER BY admission_reference LIMIT ?"
+        : "SELECT admission_reference, record_json, state FROM managed_publishing_registrations WHERE state IN ('active','superseded','revoked') ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'superseded' THEN 1 ELSE 2 END, admission_reference LIMIT ?",
+    )
+    .bind(limit + 1)
+    .all<{ admission_reference: string; record_json: string; state: string }>();
+  insist(rows.success && rows.results.length <= limit, "recognition_configuration_unavailable", 503);
+
+  const registrations: { signed: SignedRecord<ManagedPublishingRegistration>; r: ManagedPublishingRegistration; state: string }[] = [];
+  const seenCommunities = new Set<string>();
+  for (const row of rows.results) {
+    const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(row.record_json);
+    const r = authenticatedManagedRegistration(signed, trust);
+    insist(
+      row.admission_reference === r.admissionReference && r.serviceOrigin === policy.publishingOrigin,
+      "recognition_admission_changed",
+      503,
+    );
+    if (seenCommunities.has(r.scope.communityId)) {
+      // In read mode keep the highest-priority (active before superseded/revoked) record per community;
+      // in effect mode duplicate active registrations for one community are a conflict.
+      insist(purpose === "read", "recognition_community_configuration_changed", 503);
+      continue;
+    }
+    seenCommunities.add(r.scope.communityId);
+    registrations.push({ signed, r, state: row.state });
+  }
+
+  // Validate signer key against the first community RPC if any exist, or non-local default otherwise.
+  const firstRpc = registrations[0]?.r.deployment.rpcUrl ?? "https://carrot.megaeth.com/rpc";
+  const signer = requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), firstRpc);
+  insist(signer.address.toLowerCase() === policy.profile.signer, "recognition_credentials_unavailable", 503);
+  for (const { r } of registrations) {
+    requireDedicatedManagedSigner(bytes32(env.RECOGNITION_SIGNER_PRIVATE_KEY), r.deployment.rpcUrl);
+  }
+
+  const transportFor = options?.httpsTransport?.(trust);
+  const mailbox = options?.mailbox;
+  const communities = new Map<string, CanonicalCommunity>();
+  const grants = new Map<string, ActiveGrantWindow>();
+  const routes = new Map<string, (request: Request) => Promise<Response>>();
+
+  const current = async (id: string) => {
+    const target = purpose === "effect"
+      ? runtime
+      : await configuredDynamicRecognitionRuntime(env, "effect", options);
+    return target.collectorConfiguration(id);
+  };
+
+  for (const { signed, r } of registrations) {
+    const d = r.deployment;
+    const publishingConfig: ManagedPublishingConfiguration = {
+      schema: "pirate.managed-publishing-service/1",
+      origin: policy.publishingOrigin,
+      journal: policy.publishingJournal,
+      registrations: [signed],
+      disabledAdmissionReferences: [],
+    };
+    const admissions = new ManagedPublishingJournal(env.ADMISSION_DB, publishingConfig);
+    const admitted = async () => {
+      await admissions.registration(r, purpose === "effect");
+      insist(
+        (await admissions.observation(r, selectionFor(r).selectionDigest)).state === "attached",
+        "recognition_admission_unattached",
+        503,
+      );
+      if (purpose === "effect") requireOwnerGrantTime(r.grant, options?.runtimeOverrides?.now ? Math.floor(options.runtimeOverrides.now() / 1000) : undefined);
+    };
+    const currentConfiguration = async () => {
+      insist(
+        env.RECOGNITION_SERVICE_POLICY_JSON === canonical(policyRecord) ||
+          canonical(JSON.parse(env.RECOGNITION_SERVICE_POLICY_JSON!)) === canonical(policyRecord),
+        "recognition_configuration_changed",
+        409,
+      );
+      await admitted();
+      const config = await readPinnedManagedCommunity(r);
+      await admitted();
+      insist(canonical(config.policies.recognition) === canonical(policy.profile), "recognition_profile_changed", 403);
+      return config;
+    };
+    grants.set(r.scope.communityId, {
+      validFrom: r.grant.validFrom,
+      expiresAt: r.grant.expiresAt,
+      ...(r.grant.earlySupersession
+        ? {
+            earlySupersedes: {
+              validFrom: r.grant.earlySupersession.priorValidFrom,
+              expiresAt: r.grant.earlySupersession.priorExpiresAt,
+            },
+          }
+        : {}),
+    });
+
+    const collector = options?.collectorFor ? await options.collectorFor(r.scope.communityId) : undefined;
+    let transport = transportFor?.(r.scope, signer, policy.profile);
+    if (collector) {
+      checkCollectorRecords(collector, r, policy.profile, trust);
+      insist(mailbox, "collector_selection_required", 409);
+      const route = recognitionRevisionRoute({ selected: true, registration: signed, trust, collector });
+      const send = (request: Request) => route.fetch(request, mailbox, current);
+      routes.set(r.scope.communityId, send);
+      transport = async (request) => {
+        request.signal.throwIfAborted();
+        const config = await current(r.scope.communityId);
+        request.signal.throwIfAborted();
+        return route.transport(config, signer, send)(request);
+      };
+    }
+    const client = megaethReadClient(undefined, d.rpcUrl);
+    communities.set(
+      r.scope.communityId,
+      recognitionCommunityClient({
+        signer,
+        currentConfiguration,
+        transport,
+        chain: {
+          client,
+          ownerVerification: {
+            client,
+            currentConfiguration,
+            now: () => (options?.runtimeOverrides?.now ? Math.floor(options.runtimeOverrides.now() / 1000) : Math.floor(Date.now() / 1000)),
+            maxSafeBlockAgeSeconds: BigInt(d.freshness.maxSafeBlockAgeSeconds),
+          },
+          posts: { ...d.posts, deploymentBlock: BigInt(d.posts.deploymentBlock) },
+          ipfs: communityIpfsTransport(d),
+        },
+      }),
+    );
+  }
+
+  const runtime = sharedRecognitionRuntime({
+    db: env.DB,
+    queue: env.JOBS,
+    profile: policy.profile,
+    signer,
+    credentials,
+    binding: policy.binding,
+    catalogToken,
+    communities,
+    grants,
+    quotas: policy.quotas,
+    dailySongs: policy.dailySongs,
+    journal: policy.journal,
+    async withdrawal() {
+      throw new Error("recognition_withdrawal_not_supported");
+    },
+    ...options?.runtimeOverrides,
+  });
+
+  if (routes.size === 0) return runtime;
+  return {
+    ...runtime,
+    async collect(request: Request) {
+      const send = routes.get(new URL(request.url).pathname.split("/")[3]);
+      return send ? send(request) : new Response(null, { status: 403, headers: { "cache-control": "no-store" } });
+    },
+  };
 }
