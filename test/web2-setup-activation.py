@@ -595,6 +595,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
                     FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
                     DropInPaths="",
                     User="root" if loaded else "",
+                    Type="exec" if loaded else "",
                     ExecStart=exec_str,
                     MainPID=str(watcher_unit_state["pid"] if active else 0),
                     ControlGroup="/system.slice/" + stock.setup_manager.unit_name if active else "",

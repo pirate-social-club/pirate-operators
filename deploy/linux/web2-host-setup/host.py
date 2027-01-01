@@ -25,7 +25,7 @@ UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of 
 WATCHER_UNIT = "pirate-web2-setup-watcher.service"
 WATCHER_FIELDS = (
     "Id", "LoadState", "UnitFileState", "ActiveState", "NeedDaemonReload",
-    "FragmentPath", "DropInPaths", "User", "ExecStart", "MainPID", "ControlGroup", "Job",
+    "FragmentPath", "DropInPaths", "User", "Type", "ExecStart", "MainPID", "ControlGroup", "Job",
 )
 
 
@@ -66,7 +66,7 @@ class SystemdWatcherManager:
             "After=network-online.target local-fs.target\n"
             "\n"
             "[Service]\n"
-            "Type=simple\n"
+            "Type=exec\n"
             "User=root\n"
             f"ExecStart={' '.join(argv)}\n"
             "Restart=always\n"
@@ -167,6 +167,7 @@ class SystemdWatcherManager:
             and state["ActiveState"] == "active"
             and not state["Job"]
             and state["User"] in ("", "root")
+            and state["Type"] == "exec"
         ):
             return False
         require(self._exec_argv(state) == self.expected_argv(pin), "watcher_binding_changed")
@@ -195,6 +196,7 @@ class SystemdWatcherManager:
                 and state["NeedDaemonReload"] == "no"
                 and state["FragmentPath"] == str(self.unit_path())
                 and state["User"] in ("", "root")
+                and state["Type"] == "exec"
                 and self._exec_argv(state) == self.expected_argv(pin),
                 "watcher_binding_changed",
             )
@@ -208,7 +210,8 @@ class SystemdWatcherManager:
             if self._unit_ready(state, pin):
                 return
         else:
-            require(state["User"] in ("", "root") and self._exec_argv(state) == self.expected_argv(pin),
+            require(state["User"] in ("", "root") and state["Type"] == "exec"
+                    and self._exec_argv(state) == self.expected_argv(pin),
                     "watcher_binding_changed")
         if state["UnitFileState"] != "enabled" and state["ActiveState"] != "active":
             self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])

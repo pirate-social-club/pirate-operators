@@ -1210,6 +1210,7 @@ try {
                     FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
                     DropInPaths="",
                     User="root" if loaded else "",
+                    Type="exec" if loaded else "",
                     ExecStart=exec_str,
                     MainPID=str(watcher_unit_state["pid"] if active else 0),
                     ControlGroup="/system.slice/pirate-web2-setup-watcher.service" if active else "",
@@ -1614,6 +1615,7 @@ try {
                     FragmentPath=frag,
                     DropInPaths=systemd["drop_ins"],
                     User=user_val,
+                    Type="exec" if loaded else "",
                     ExecStart=exec_str,
                     MainPID=str(systemd["live_pid"] if active_str == "active" else (systemd["live_pid"] if systemd["cgroup_procs_override"] == "nonzero" else 0)),
                     ControlGroup=cg,
@@ -2137,6 +2139,208 @@ try {
             os.close(reader)
         self.assertFalse(child_box["thread"].is_alive())
         self.assertFalse(os.path.lexists(channel_path))
+
+    def test_watcher_service_type_exec_avoids_pre_exec_race_and_rejects_failures(self):
+        """A manager modeling systemd Type=simple returns after fork before Python exec,
+        exposing pre-exec launcher identity; Type=exec defers completion until exec
+        succeeds while still rejecting unsuccessful exec and mismatched active processes."""
+        folder = self.home / "type-exec-race"
+        stock = cli.Host()
+        stock.system = folder / "system"
+        stock.setup = folder / "host"
+        stock.library = folder / "library"
+        stock.runtime = folder / "run"
+        stock.commands = folder / "commands"
+        sim_proc = folder / "proc"
+        sim_groups = folder / "groups"
+        for d in (stock.system, stock.setup, stock.library, stock.runtime, stock.commands, sim_proc, sim_groups):
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o755)
+
+        manager = stock.setup_manager
+        manager.proc = sim_proc
+        manager.groups = sim_groups
+        pin = "c" * 64
+        other_pin = "d" * 64
+        unit_path = manager.unit_path()
+
+        state = dict(
+            loaded=False,
+            need_reload=True,
+            enabled=False,
+            active_state="inactive",
+            unit_type="",
+            exec_argv=None,
+            live_exe=None,
+            live_cmdline=None,
+            pid=882,
+            exec_fail=False,
+            silent_exec_fail=False,
+            exec_completed=False,
+            calls=[],
+        )
+
+        def write_proc():
+            grp = sim_groups / manager.unit_name
+            grp.mkdir(parents=True, exist_ok=True)
+            pdir = sim_proc / str(state["pid"])
+            pdir.mkdir(parents=True, exist_ok=True)
+            if state["active_state"] == "active":
+                (grp / "cgroup.procs").write_text(str(state["pid"]) + "\n")
+                (pdir / "exe").unlink(missing_ok=True)
+                (pdir / "exe").symlink_to(state["live_exe"])
+                (pdir / "cmdline").write_bytes(state["live_cmdline"])
+                uid, gid = str(os.geteuid()), str(os.getegid())
+                (pdir / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n")
+            else:
+                (grp / "cgroup.procs").write_text("")
+
+        def start_unit():
+            if state["unit_type"] == "simple":
+                # Type=simple completes right after fork while child still holds systemd launcher identity.
+                state["active_state"] = "active"
+                state["live_exe"] = "/usr/lib/systemd/systemd"
+                state["live_cmdline"] = b"(sd-exec)\x00"
+                state["exec_completed"] = False
+                write_proc()
+                return
+            if state["unit_type"] == "exec":
+                # Type=exec defers completion until execve finishes (or fails).
+                if state["exec_fail"]:
+                    state["active_state"] = "failed"
+                    state["live_exe"] = None
+                    state["live_cmdline"] = None
+                    state["exec_completed"] = False
+                    write_proc()
+                    raise cli.Stop("command_failed", command="systemctl", exit=1)
+                if state["silent_exec_fail"]:
+                    state["active_state"] = "failed"
+                    state["live_exe"] = None
+                    state["live_cmdline"] = None
+                    state["exec_completed"] = False
+                    write_proc()
+                    return
+                state["active_state"] = "active"
+                state["live_exe"] = state["exec_argv"][0]
+                state["live_cmdline"] = ("\0".join(state["exec_argv"]) + "\0").encode()
+                state["exec_completed"] = True
+                write_proc()
+                return
+            raise AssertionError(f"unexpected unit Type: {state['unit_type']!r}")
+
+        def fake_root(argv, **kw):
+            state["calls"].append(list(argv))
+            if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == manager.unit_name:
+                loaded = state["loaded"]
+                active = state["active_state"] == "active"
+                exec_argv = state["exec_argv"]
+                exec_str = (
+                    "{ path=" + exec_argv[0] + " ; argv[]=" + " ".join(exec_argv) + " ; ignore_errors=no ; }"
+                    if (loaded and exec_argv) else ""
+                )
+                rows = dict(
+                    Id=manager.unit_name,
+                    LoadState="loaded" if loaded else "not-found",
+                    UnitFileState="enabled" if state["enabled"] else ("disabled" if loaded else ""),
+                    ActiveState=state["active_state"],
+                    NeedDaemonReload="no" if (loaded and not state["need_reload"]) else "yes",
+                    FragmentPath=str(unit_path) if loaded else "",
+                    DropInPaths="",
+                    User="root" if loaded else "",
+                    Type=state["unit_type"] if loaded else "",
+                    ExecStart=exec_str,
+                    MainPID=str(state["pid"] if active else 0),
+                    ControlGroup="/system.slice/" + manager.unit_name if active else "",
+                    Job="",
+                )
+                props = next(a.split("=", 1)[1].split(",") for a in argv if a.startswith("--property="))
+                return 0, "\n".join(f"{k}={rows[k]}" for k in props) + "\n"
+            if argv == ["/usr/bin/systemctl", "daemon-reload"]:
+                if unit_path.is_file():
+                    text = unit_path.read_text()
+                    m_type = re.search(r"^Type=(\S+)$", text, re.M)
+                    state["unit_type"] = m_type[1] if m_type else "simple"
+                    state["loaded"] = True
+                    state["need_reload"] = False
+                    state["exec_argv"] = manager.expected_argv(manager.registered())
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "enable", "--now", manager.unit_name]:
+                state["enabled"] = True
+                start_unit()
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "enable", manager.unit_name]:
+                state["enabled"] = True
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "start", manager.unit_name]:
+                start_unit()
+                return 0, ""
+            raise AssertionError(f"unexpected systemctl call: {argv}")
+
+        self.enterContext(patch.object(stock, "root", side_effect=fake_root))
+
+        # 1. Fresh registration must render Type=exec so start completion includes exec (no pre-exec identity race),
+        #    without requiring local.CHANNEL to exist yet (listener lock wait happens inside Python).
+        channel_path = folder / "reopen.sock"
+        self.enterContext(patch.object(local, "CHANNEL", str(channel_path)))
+        manager.register(pin)
+        unit_text = unit_path.read_text()
+        self.assertIn("Type=exec\n", unit_text)
+        self.assertNotIn("Type=simple\n", unit_text)
+        self.assertEqual(state["unit_type"], "exec")
+        self.assertTrue(state["exec_completed"])
+        self.assertFalse(os.path.lexists(channel_path))
+
+        # 2. A Type=simple unit file on disk is rejected by read-only registered() without touching systemd.
+        saved_exec_unit = unit_path.read_bytes()
+        unit_path.write_text(unit_text.replace("Type=exec\n", "Type=simple\n", 1))
+        state["calls"].clear()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.registered()
+        self.assertEqual(state["calls"], [])
+        unit_path.write_bytes(saved_exec_unit)
+
+        # 3. Unsuccessful exec (both systemctl error and failed ActiveState) fails closed and recovers on retry!
+        state.update(active_state="inactive", exec_fail=True, silent_exec_fail=False, exec_completed=False, calls=[])
+        write_proc()
+        with self.assertRaisesRegex(cli.Stop, "command_failed"):
+            manager.reconcile(pin)
+        self.assertEqual(state["active_state"], "failed")
+
+        state.update(exec_fail=False, silent_exec_fail=True, calls=[])
+        with self.assertRaisesRegex(cli.Stop, "watcher_not_running"):
+            manager.reconcile(pin)
+        self.assertEqual(state["active_state"], "failed")
+
+        state.update(silent_exec_fail=False, calls=[])
+        manager.reconcile(pin)
+        self.assertEqual([c for c in state["calls"] if c[1] != "show"],
+                         [["/usr/bin/systemctl", "start", manager.unit_name]])
+        self.assertEqual(state["active_state"], "active")
+        self.assertTrue(state["exec_completed"])
+
+        # 4. Mismatched active identity (foreign or pre-exec process already active) is NEVER waited out or replaced!
+        for bad_exe, bad_cmd in (
+            ("/usr/lib/systemd/systemd", b"(sd-exec)\x00"),
+            ("/usr/bin/python3", ("\0".join(manager.expected_argv(other_pin)) + "\0").encode()),
+            ("/bin/sleep", b"/bin/sleep\x00999\x00"),
+        ):
+            state.update(active_state="active", live_exe=bad_exe, live_cmdline=bad_cmd, calls=[])
+            write_proc()
+            with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+                manager.reconcile(pin)
+            self.assertEqual([c for c in state["calls"] if c[1] != "show"], [])
+            self.assertEqual(state["live_exe"], bad_exe)
+            self.assertEqual(state["live_cmdline"], bad_cmd)
+
+        # 5. Explicitly prove a Type=simple unit loaded in systemd memory is rejected (never adopted).
+        state.update(active_state="active", unit_type="simple",
+                     live_exe=state["exec_argv"][0],
+                     live_cmdline=("\0".join(state["exec_argv"]) + "\0").encode(),
+                     calls=[])
+        write_proc()
+        with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+            manager.reconcile(pin)
+        self.assertEqual([c for c in state["calls"] if c[1] != "show"], [])
 
 
 if __name__ == "__main__":
