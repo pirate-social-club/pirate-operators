@@ -638,6 +638,7 @@ if (action === "login") {
                 rc, done_report = run_cli("--confirm-site", confirmation)
             self.assertEqual(rc, 0)
             self.assertEqual(continued, [signed2["challenges"]["controller"]])
+            self.assertEqual(len(seen_nonces), 2)
             self.assertTrue((state_dir / "pending-request.json").exists())
 
             # Step 8 (EVIDENCE-LIFETIME.md): Simulate slow Docker/image-import delay (>60s DNS TTL
@@ -666,7 +667,7 @@ if (action === "login") {
             stable_settings = '{"ok":true}'
             def fake_settings_node(self_s, script, *a, **kw):
                 self.assertEqual(script, "web2-host-compose-cli.ts")
-                if len(seen_nonces) < 4:
+                if len(seen_nonces) < 3:
                     raise cli.Stop("command_failed", command=script, exit=1, reason="site_not_approved")
                 return {"services": stable_settings, "recognition": {"ok": True}, "expiresAt": now_box[0] + 60}
 

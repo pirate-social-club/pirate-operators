@@ -331,8 +331,20 @@ signinBtn.onclick=async()=>{
     await send('/login',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,expiresAt:issuedAt+300,signature})
   }catch{verifyNote.textContent='Wallet sign-in did not finish. Try again.'}
 }
-signoutBtn.onclick=()=>{
-  if(currentChallenge) send('/logout',{requestSha256:currentChallenge.requestSha256})
+signoutBtn.onclick=async()=>{
+  if(!currentChallenge) return
+  if(window.ethereum){
+    try{
+      const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
+      const controller=String(raw).toLowerCase()
+      const issuedAt=Math.floor(Date.now()/1000)
+      const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.requestSha256,issuedAt*1000)
+      const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
+      await send('/logout',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,signature})
+      return
+    }catch{}
+  }
+  send('/logout',{requestSha256:currentChallenge.requestSha256})
 }
 if(/^[A-Za-z0-9_-]{43}$/.test(code)) send('/pair',{code})
 else if(sessionStorage.getItem(key)) send('/session',{})

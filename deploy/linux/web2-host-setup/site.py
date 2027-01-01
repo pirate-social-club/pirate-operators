@@ -333,7 +333,8 @@ def pending_site_request(host, service, state, *, reset=False):
                 require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
                         and not info.st_mode & 0o077 and info.st_size <= 8192, INVALID)
                 saved = json.loads(stream.read(8193), object_pairs_hook=first.unique)
-            if set(saved) <= {"stateDigest", "request", "controller", "dns"} and {"stateDigest", "request", "controller"} <= set(saved):
+            if (set(saved) <= {"stateDigest", "request", "controller", "dns", "challenges", "loginAccepted"}
+                    and {"stateDigest", "request", "controller"} <= set(saved)):
                 req = saved["request"]
                 ctrl = saved["controller"]
                 expected_base = site_request(service, state)
@@ -364,15 +365,47 @@ def pending_dns(host, hostname):
         return None
 
 
-def save_pending_request(host, service, state, request, controller_address, *, dns=None):
+def _login_accepted_record(user_login):
+    return {
+        "requestSha256": user_login["requestSha256"],
+        "controller": user_login["controller"],
+        "issuedAt": user_login["issuedAt"],
+        "signatureSha256": hashlib.sha256(user_login["signature"].encode("ascii")).hexdigest(),
+    }
+
+
+def pending_accepted_challenges(host, hostname, user_login, request):
+    path = pending_request_path(host, hostname)
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077 and info.st_size <= 8192):
+                return None
+            saved = json.loads(stream.read(8193), object_pairs_hook=first.unique)
+            if saved.get("loginAccepted") != _login_accepted_record(user_login):
+                return None
+            raw = saved.get("challenges")
+            if raw is None:
+                return None
+            return parse_site_challenges(raw, request)
+    except (OSError, ValueError, Stop, TypeError, KeyError):
+        return None
+
+
+def save_pending_request(host, service, state, request, controller_address, *, dns=None, challenges=None, login_accepted=None):
     path = pending_request_path(host, state["draft"]["hostname"])
     state_digest = digest([service["origin"], state]).hex()
-    _write_pending_request(path, {
+    row = {
         "stateDigest": state_digest,
         "request": json.loads(json.dumps(request)),
         "controller": controller_address,
         "dns": dns,
-    })
+    }
+    if challenges is not None and login_accepted is not None:
+        row["challenges"] = challenges
+        row["loginAccepted"] = login_accepted
+    _write_pending_request(path, row)
 
 
 def sign_out_site_evidence(host, service, state, logout_payload):
@@ -717,6 +750,7 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
                  {"schema": "pirate.web2-site-logout/1", **logout})
         clear_pending_request(host, hostname)
         (Path(home) / "logout.json").unlink(missing_ok=True)
+        (Path(home) / "login.json").unlink(missing_ok=True)
 
     request, saved_controller = pending_site_request(host, service, state)
     req_sha = digest(request).hex()
@@ -745,19 +779,38 @@ def observe_from_private_setup(host, service, state, *, setup, home, uid):
                    **({"dns": prior_dns} if prior_dns else {}),
                    prompt="Sign in with the controller wallet on the private setup page, then run this command again.")
 
-    login_payload = {
-        "schema": "pirate.web2-site-login/1",
-        "request": request,
-        "controller": user_login["controller"],
-        "issuedAt": user_login["issuedAt"],
-        "expiresAt": user_login["expiresAt"],
-        "signature": user_login["signature"],
-    }
-    raw_challenges = post(service["origin"], "/v1/site-evidence/login", login_payload)
-    require(raw_challenges is not None, "site_evidence_unavailable")
-    challenges = parse_site_challenges(raw_challenges, request)
+    cached_challenges = pending_accepted_challenges(host, hostname, user_login, request)
+    if cached_challenges is not None and now() < cached_challenges["expiresAt"]:
+        challenges = cached_challenges
+    else:
+        login_payload = {
+            "schema": "pirate.web2-site-login/1",
+            "request": request,
+            "controller": user_login["controller"],
+            "issuedAt": user_login["issuedAt"],
+            "expiresAt": user_login["expiresAt"],
+            "signature": user_login["signature"],
+        }
+        raw_challenges = post(service["origin"], "/v1/site-evidence/login", login_payload)
+        if raw_challenges is None and saved_controller is not None and prior_dns is not None:
+            publish_challenge_view(host, hostname, {
+                "schema": "pirate.web2-site-challenge-view/1",
+                "status": "login_expired",
+                "requestSha256": req_sha,
+                "request": request,
+                "controller": saved_controller,
+                "expired": True,
+                "dns": prior_dns,
+            })
+            raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=prior_dns,
+                       prompt="Sign in again on the private setup page with a fresh wallet signature without changing your DNS record.")
+        require(raw_challenges is not None, "site_evidence_unavailable")
+        challenges = parse_site_challenges(raw_challenges, request)
     dns_info = {**challenges["dns"], "ipv4": server_ipv4}
-    save_pending_request(host, service, state, request, challenges["controller"], dns=dns_info)
+    save_pending_request(
+        host, service, state, request, challenges["controller"],
+        dns=dns_info, challenges=challenges, login_accepted=_login_accepted_record(user_login),
+    )
     publish_challenge_view(host, hostname, {
         "schema": "pirate.web2-site-challenge-view/1",
         "status": "awaiting_dns",
