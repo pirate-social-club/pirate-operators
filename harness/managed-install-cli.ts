@@ -7,6 +7,7 @@ import { saveWorkerBuild, workerSources } from "./managed-worker-prebundle.ts";
 import { runInstallation, type InstallConfig } from "./managed-install.ts";
 import { deliver, type Recipient } from "./managed-install-host.ts";
 import { cloud } from "./managed-install-cloud.ts";
+import { loadManagedWeb2Package } from "./managed-web2-operations.ts";
 
 async function main() {
   const {values: args} = parseArgs({ options: {
@@ -29,9 +30,11 @@ async function main() {
     (action === "package" && workers && sha256)), "install_arguments_required");
   const commitment = args.commitment === undefined ? undefined : managedDigest(args.commitment);
   if (action === "package") {
-    const input = await readPrivateJSON<{directory: string; inputs: Parameters<typeof managedWeb2ServicesPackage>[0]}>(config);
+    const input = await readPrivateJSON<{directory: string; inputs: Parameters<typeof managedWeb2ServicesPackage>[0];
+      installed?: {packageDir: string; profileHash: string}}>(config);
     insist(!input.inputs.operatorSigning, "install_signing_stack_separate");
-    const pkg = await managedWeb2ServicesPackage(input.inputs, "owned", workers && sha256 ? { path: workers, sha256 } : undefined);
+    const installed = input.installed && await loadManagedWeb2Package(input.installed.packageDir, managedDigest(input.installed.profileHash));
+    const pkg = await managedWeb2ServicesPackage(input.inputs, "owned", workers && sha256 ? { path: workers, sha256 } : undefined, installed?.profile);
     await writeManagedWeb2ServicesPackage(input.directory, pkg);
     return {action, profileHash: pkg.profileHash, registrationDigest: hashJson(pkg.profile.publishing.registrations[0]),
       bindingDigest: hashJson(pkg.profile.recognition.body.binding)};

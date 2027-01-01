@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../packages/community/common.ts";
-import { signCanonicalRequest } from "../packages/recognition/canonical-protocol.ts";
+import { authorizeCanonicalRequest, signCanonicalRequest, verifyCanonicalResponse } from "../packages/recognition/canonical-protocol.ts";
 import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
 import { fullRecording, prepareSong, sealSong } from "./fixtures/recognition-songs.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
@@ -13,6 +13,30 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
   const f = await prepareSong(service.apps[0]!.f);
   return { ...f, service, ...await workerMailbox(t, service, f, lease) };
 }
+
+test("a question from a clock five seconds ahead crosses collect and the site once", { timeout: 60_000 }, async t => {
+  const f = await fixture(t);
+  assert.equal(await f.poll(), undefined);
+  const config = f.host.configuration, now = Math.floor(Date.now() / 1000);
+  const wire = await signCanonicalRequest(f.inputs.signer, config, "read", { jobId: f.jobId }, now + 5);
+  assert.equal(wire.payload.expiresAt, now + 65);
+  for (const at of [now - 1, wire.payload.expiresAt])
+    await assert.rejects(authorizeCanonicalRequest(wire, config, at), { code: "canonical_request_scope_changed" });
+  assert.deepEqual(await authorizeCanonicalRequest(wire, config, now), wire);
+
+  const pending = f.ask(wire);
+  const claim = await f.collect();
+  assert.deepEqual(claim.wire, wire);
+  // The Worker has already checked the question at collection. Hold the site at the exact boundary.
+  t.mock.method(Date, "now", () => now * 1000);
+  const reply = await f.produce(claim);
+  assert.equal(await f.answer(claim, reply), 204);
+  const result = await pending;
+  assert.equal(result.status, 200);
+  await verifyCanonicalResponse(JSON.parse(result.headers.get("x-pirate-canonical-receipt")!), wire, config,
+    new Uint8Array(await result.arrayBuffer()));
+  assert.equal((await f.ask(wire)).status, 409);
+});
 
 test("open Worker requests receive reversed site replies only in the signed community", { timeout: 60_000 }, async t => {
   const a = await fixture(t, 5_000, true);
