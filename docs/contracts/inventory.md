@@ -77,10 +77,9 @@ journals needed to verify or reconcile existing state. Historical verification
 is distinct from offering predecessor deployment as normal community setup.
 Do not reinterpret an older name, result or authorization as a newer version.
 
-The `megaeth:records` command and `harness/megaeth/deploy-results-v2.ts` are
-historical testnet measurement/rehearsal tools, not the current learning setup.
-Use the V4 rollout's reviewed `/2` profile rather than substituting a new ABI or
-contract name into these older scripts.
+The `megaeth:records` command is a historical testnet measurement tool, not the
+current learning setup. Use the V4 rollout's reviewed `/2` profile rather than
+substituting a new ABI or contract name into this older script.
 
 ## Testnet helpers and exclusions
 

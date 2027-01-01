@@ -145,13 +145,10 @@ packaged operator bootstrap or proof of a Linux full-app installation:
 ```sh
 npm ci
 npm run check
-npm start
 ```
 
 Run them only in their owning package under the assigned execution scope. None
-of these commands was executed for this documentation proposal. The historical scaffold
-provisions a setup-page recipe; its URL and success state cannot qualify
-the required full application. The real installed Linux command/address must
+of these commands was executed for this documentation proposal. The real installed Linux command/address must
 come from its qualified package. Do not invent an entrypoint or reuse an old
 preview as current acceptance.
 

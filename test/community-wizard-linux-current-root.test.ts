@@ -60,14 +60,12 @@ test("authentication failure and old model responses never become an unavailable
   state:{version:1},capabilities:{version:1}}),{headers:{"content-type":"application/json"}}));
  await assert.rejects(old.state(),/shared v2/);
 });
-test("current package command and main mount are connected; old app and theme remain present",async()=>{
+test("current package command, main mount and theme are connected",async()=>{
  const main=await readFile("apps/community-wizard/src/main.tsx","utf8"),style=await readFile("apps/community-wizard/src/style.css","utf8");
  const manifest=JSON.parse(await readFile("apps/community-wizard/package.json","utf8"));
- assert.match(main,/WizardEntry cloudflare/);assert.match(main,/function App\(\)/);
- assert.match(main,/Deploy infrastructure/);assert.match(main,/LearningSetup/);assert.match(main,/ManagedServices/);
+ assert.match(main,/render\(\(\) => <WizardEntry \/>/);
  assert.match(style,/\.wizard-modes/);assert.match(style,/\.linux-setup \.field select/);
- assert.equal(manifest.scripts.start,"tsx server/start.ts");assert.equal(manifest.scripts["start:linux"],"node --import tsx server/start-linux.ts");
- assert.equal(manifest.scripts["start:operator"],"node --import tsx server/start-operator.ts");
+ assert.equal(manifest.scripts["start:linux"],"node --import tsx server/start-linux.ts");
 });
 test("Linux launch parses only explicit private composition identity without importing or starting it",()=>{
  assert.deepEqual(linuxLaunchOptions(["--composition","/private/installed.mjs","--sha256","a".repeat(64)]),

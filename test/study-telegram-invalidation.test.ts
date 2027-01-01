@@ -16,7 +16,10 @@ import { accounts, keys } from "../harness/runtime.ts";
 import type { ResultStore } from "../services/learning-transactions.ts";
 import type { Env } from "../services/runtime.ts";
 import { studyOperatorRoute } from "../services/study-operator.ts";
-import type { StudyOperatorPorts } from "../services/study-operator-client.ts";
+import {
+  bindManagedStudy,
+  type StudyOperatorPorts,
+} from "../services/study-operator-client.ts";
 import { telegramStudyDenied } from "../services/study-telegram-publication.ts";
 import { TelegramGrants } from "../services/telegram-grants.ts";
 import { telegramCommunityRoutes } from "../services/telegram-http.ts";
@@ -25,6 +28,7 @@ import {
   telegramPublicationAuthority,
 } from "../services/telegram-publication-authority.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { boot, linkedFixture, source } from "./learning-linked-withdrawal-fixture.ts";
 import { account, actor, linkFixture } from "./telegram-fixture.ts";
 
 const communityId = bytes32(actor.communityId);
@@ -177,6 +181,120 @@ test("unlink waits for a signed operator denial and failed acknowledgments leave
     ),
     false,
   );
+});
+
+test("a signed bind refuses the original offer after its bot generation was replaced and keeps its binding", async (t) => {
+  const f = await linkFixture(),
+    linked = linkedFixture();
+  t.after(f.dispose);
+  t.after(linked.close);
+  const target = { chainId: 6343, version: 4, contract } as const;
+  // The chat and the operator share one clock, in seconds for the operator.
+  const store = Object.assign(linked.store(), {
+    now: () => Math.floor(f.now() / 1000),
+    linkedWithdrawalSource: () => ({ ...source, communityId, target }),
+  });
+  const env = {
+    COMMUNITY_ID: communityId,
+    PAYMENT_CHAIN_ID: "6343",
+    RESULTS_V4_CONTRACT: contract,
+    OPERATOR_ADDRESS: accounts[2].address,
+    ISSUER: accounts[1].address,
+    // Even a resolver that still allows the grant cannot pass the tombstone.
+    STUDY_TELEGRAM_AUTHORITY: {
+      async fetch(_url: string, init?: RequestInit) {
+        resolved++;
+        const { fence, context } = JSON.parse(String(init?.body));
+        return Response.json({
+          schema: "pirate.study.telegram-fence-observation/1",
+          hash: fence.hash,
+          contextHash: digest(context),
+          allowed: true,
+        });
+      },
+    },
+  } as unknown as Env;
+  let resolved = 0;
+  const ports: StudyOperatorPorts = {
+    authority: {
+      chainId: 6343,
+      communityId,
+      operator: env.OPERATOR_ADDRESS,
+      contract,
+    },
+    issuerKey: keys[1],
+    now: f.now,
+    binding: {
+      async fetch(url, init) {
+        try {
+          return (await studyOperatorRoute(new Request(url, init), env, store))!;
+        } catch (error) {
+          const { code, message, status } = error as Error & {
+            code?: string;
+            status?: number;
+          };
+          return Response.json(
+            { error: code ?? message },
+            { status: status ?? 409 },
+          );
+        }
+      },
+    } as Fetcher,
+  };
+  const configure = (generation: number) => {
+    const registration = { ...actor, enabled: true, generation };
+    return configureTelegramPublicationScope(
+      f.grants,
+      registration,
+      TelegramManagedPublication.create({
+        grants: f.grants,
+        registration,
+        ports,
+        scheduleWork: async () => {},
+      }),
+    );
+  };
+  const original = linked.binding(1);
+  const offer = {
+    ...original.offer,
+    startedAt: f.now() - 60_000,
+    telegramFence: boundFence("original-grant"),
+  };
+  const key = `studyBinding:${offer.lessonId}`;
+  store.set(key, {
+    ...original,
+    offer,
+    offerHash: digest(offer),
+    target,
+    authorization: { ...original.authorization, target },
+  });
+  const before = digest(store.get(key));
+  await boot(store);
+  await configure(actor.generation + 1);
+  assert.equal(telegramStudyDenied(store, offer.telegramFence), true);
+  await assert.rejects(
+    bindManagedStudy(ports, offer),
+    /study_telegram_grant_withdrawn/,
+  );
+  assert.equal(resolved, 0, "the tombstone is checked before the resolver");
+  assert.equal(digest(store.get(key)), before);
+
+  // A new offer of the current generation passes this check and is asked about.
+  const current = {
+    ...offer,
+    lessonId: "linked_lesson_current_2",
+    telegramFence: boundFence(
+      "original-grant",
+      account.authorityVersion,
+      actor.generation + 1,
+    ),
+  };
+  await assert.rejects(bindManagedStudy(ports, current), (error: Error) => {
+    assert.doesNotMatch(error.message, /study_telegram_grant_withdrawn/);
+    return true;
+  });
+  assert.equal(resolved, 1);
+  assert.equal(digest(store.get(key)), before);
 });
 
 // Scope validation/lost-ack/restart coverage is now in telegram-managed-transitions.test.ts.

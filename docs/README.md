@@ -1,6 +1,6 @@
 # Pirate operators documentation
 
-This index is the reading entry point. Documents in the active surface are either current contracts or current implementation/runbook references. Documents under `deferred/` are approved or retained future work and must not be read as pilot scope. Documents under `archive/` are point-in-time evidence, lane handoffs, superseded designs, repair notes, and review records; they are preserved for provenance and are not maintained as current documentation.
+This index is the reading entry point. Documents in the active surface are either current contracts or current implementation/runbook references. Documents under `deferred/` are approved or retained future work and must not be read as pilot scope. Documents under `archive/` are point-in-time evidence, lane handoffs, and superseded designs that current documents or source comments still cite; they are preserved for provenance and are not maintained as current documentation.
 
 Spaces are deferred beyond the MVP; Nostr is not product scope. Historical documents in the archive may mention them because they record earlier exploration; those mentions do not describe the current product.
 
@@ -83,7 +83,7 @@ The remaining files in `docs/contracts/` are narrower specifications for retaine
 
 ## Archive
 
-[archive/README.md](archive/README.md) indexes the archived CI records, lane handoffs, implementation contracts, incident notes, superseded designs, Telegram lanes, study coordination records, and unselected proposals. Archive documents are preserved read-only as history. Do not update them to look current and do not treat their status claims as present-tense product truth.
+[archive/README.md](archive/README.md) indexes the archived lane handoffs, implementation contracts, and superseded designs. Archive documents are preserved read-only as history. Do not update them to look current and do not treat their status claims as present-tense product truth.
 
 ## Maintenance rules
 

@@ -364,8 +364,7 @@ The alarm that drives this settlement is armed on every request only for the
 learning profiles (`pirate-karaoke-testnet-v2` and
 `pirate-learning-testnet-v3`), and re-arms itself every thirty seconds while
 any journal row is unmined. The deployed speech operator runs under
-`pirate-learning-testnet-v3` (`harness/study-operator-live.ts`, checked by
-`harness/study-operator-readonly-adapter.ts`), so its alarm runs. Once a
+`pirate-learning-testnet-v3`, so its alarm runs. Once a
 withheld row is settled the alarm no longer re-arms for it, so the ten-minute
 re-check of a superseded row runs only when the alarm runs for other work.
 

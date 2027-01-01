@@ -27,12 +27,7 @@ import { curatedCloudContext } from "../harness/curated-release-plan.ts";
 import { nativeTransport } from "../harness/enrollment-bootstrap-alchemy.ts";
 import { originProviderCustodyAndToken } from "../harness/enrollment-origin-provider.ts";
 import { managedServiceCloudflareToken } from "../harness/managed-service.ts";
-import {
-  makeLiveOperatorPorts,
-  managedOperatorReferences,
-} from "../harness/study-operator-live.ts";
 import type { Scope } from "../harness/enrollment-bootstrap.ts";
-import type { OperatorProfile } from "../harness/study-operator-profile.ts";
 
 const PROJECT_ID = "43d2261a-f739-428f-92f2-5f907db24c07";
 const CURATED_ACCOUNT_ID = "08a4c22cf52e2ecae883e36f80a33f4a";
@@ -370,7 +365,7 @@ test("runnerCloudflareToken performs least-read on default path and fails closed
   }
 });
 
-test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_TOKEN without leaking credentials", async (t) => {
+test("all seven harness callers enforce verified staging /runner CLOUDFLARE_API_TOKEN without leaking credentials", async (t) => {
   const prevTmpdir = process.env.TMPDIR;
   if (!prevTmpdir) process.env.TMPDIR = tmpdir();
   t.after(() => {
@@ -387,9 +382,6 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
     registrarReference: "HOSTED_REGISTRAR_PRIVATE_KEY",
     rpcUrl: "https://carrot.megaeth.com/rpc",
   };
-  const studyProfile = {
-    worker: { accountId: CURATED_ACCOUNT_ID },
-  } as unknown as OperatorProfile;
 
   type CallerCase = {
     name: string;
@@ -455,23 +447,9 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
       invoke: (ports) =>
         managedServiceCloudflareToken(PROJECT_ID, CURATED_ACCOUNT_ID, safeEnv, undefined, ports),
     },
-    {
-      name: "harness/study-operator-live.ts",
-      accountId: CURATED_ACCOUNT_ID,
-      invoke: async (ports) => {
-        assert.equal(managedOperatorReferences.state.projectId, PROJECT_ID);
-        const livePorts = makeLiveOperatorPorts(process.cwd(), ports);
-        const cloud = (await livePorts.loadCloudCredential(studyProfile)) as {
-          token: string;
-          accountId: string;
-        };
-        assert.equal(cloud.accountId, CURATED_ACCOUNT_ID);
-        return cloud.token;
-      },
-    },
   ];
 
-  assert.equal(callers.length, 8);
+  assert.equal(callers.length, 7);
 
   for (const caller of callers) {
     // (a) Missing staging /runner CLOUDFLARE_API_TOKEN fails closed with zero leak

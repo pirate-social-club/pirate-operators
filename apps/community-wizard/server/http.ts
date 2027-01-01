@@ -8,7 +8,6 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { SetupError } from "./model.ts";
-import type { Setup } from "./setup.ts";
 import type { LinuxSetup } from "./linux-setup.ts";
 import type { Web2Setup } from "./web2-setup.ts";
 import type { Web2UpgradeApprovalView } from "../../../deploy/linux/web2-upgrade-approval-view.ts";
@@ -19,7 +18,7 @@ import { CommunityError } from "../../../packages/community/common.ts";
 import { STATE_WRITER_CODE, stateWriterMessage } from "../../../packages/community-setup/state-writer-conflicts.ts";
 import { LinuxInputError } from "../../../packages/community-setup/shared-linux-profile.ts";
 
-async function body(req: IncomingMessage, limit = 24_576) {
+async function body(req: IncomingMessage, limit: number) {
   if (req.headers["content-type"] !== "application/json")
     throw new SetupError("Use application/json.", 415);
   if (Number(req.headers["content-length"] ?? 0) > limit)
@@ -46,13 +45,9 @@ async function body(req: IncomingMessage, limit = 24_576) {
   }
 }
 export function createWizardServer(
-  setup: Setup | undefined,
+  _cloudflareSetup: undefined,
   dist: string,
-  capabilities: {
-    infisical: boolean;
-    cloudflare: boolean;
-    stateProtection?: boolean;
-  },
+  _cloudflareCapabilities: { infisical: boolean; cloudflare: boolean },
   integrations: {
     web2?: Web2Setup;
     authorizeWeb2?: (request: IncomingMessage, action: "read" | "write") => Promise<void>;
@@ -128,13 +123,13 @@ export function createWizardServer(
               state: integrations.linux.snapshot(),
               capabilities: await integrations.linux.capabilities(),
               csrf,
-              legacyAvailable: Boolean(setup),
+              legacyAvailable: false,
               web2Available: Boolean(integrations.web2),
             }
           : {
               available: false,
               csrf,
-              legacyAvailable: Boolean(setup),
+              legacyAvailable: false,
               web2Available: Boolean(integrations.web2),
               correction:
                 "The Linux deployment and naming adapters are not connected to this runner. Saved settings or credentials cannot deploy an application until its owning backend is installed.",
@@ -177,13 +172,10 @@ export function createWizardServer(
         return;
       }
       if (req.method === "GET" && path === "/api/state") {
-        if (!setup)
-          throw new SetupError(
-            "The legacy Cloudflare setup recipe is not installed on this Linux runner.",
-            503,
-          );
-        json(200, { ...setup.snapshot(), csrf, capabilities });
-        return;
+        throw new SetupError(
+          "The legacy Cloudflare setup recipe is not installed on this Linux runner.",
+          503,
+        );
       }
       if (req.method === "POST" && path.startsWith("/api/")) {
         const supplied = req.headers["x-wizard-token"];
@@ -274,43 +266,10 @@ export function createWizardServer(
           json(path === "/api/linux/deploy" ? 202 : 200, await linuxState());
           return;
         }
-        if (!setup)
-          throw new SetupError(
-            "This runner supports only its installed Linux setup API.",
-            503,
-          );
-        const input = await body(req);
-        if (path === "/api/learning/settings")
-          await setup.configureLearning(input);
-        else if (path === "/api/learning/infisical/connect")
-          await setup.connectLearningSecrets();
-        else if (path === "/api/learning/secrets")
-          await setup.saveLearningSecrets(input);
-        else if (path === "/api/learning/plan") await setup.reviewLearning();
-        else if (path === "/api/settings") await setup.configure(input);
-        else if (path === "/api/infisical/connect")
-          await setup.connectSecrets();
-        else if (path === "/api/secrets") await setup.saveSecrets(input);
-        else if (path === "/api/plan") await setup.review();
-        else if (path === "/api/deploy") {
-          if (
-            !capabilities.cloudflare ||
-            !capabilities.stateProtection ||
-            (setup.snapshot().settings?.moderationMode === "independent" &&
-              !capabilities.infisical)
-          )
-            throw new SetupError(
-              "Configure Cloudflare access and state protection on the runner. Independent moderation also requires an Infisical connection.",
-              409,
-            );
-          await setup.deploy(input);
-        } else throw new SetupError("Unknown setup action.", 404);
-        json(path === "/api/deploy" ? 202 : 200, {
-          ...setup.snapshot(),
-          csrf,
-          capabilities,
-        });
-        return;
+        throw new SetupError(
+          "This runner supports only its installed Linux setup API.",
+          503,
+        );
       }
       if (req.method !== "GET")
         throw new SetupError("Method not allowed.", 405);

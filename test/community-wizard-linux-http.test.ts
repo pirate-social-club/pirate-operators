@@ -128,6 +128,51 @@ test("Linux mounting requires actual operator authentication; loopback and a CSR
   assert.equal(f.facts.nativeIntents.length, 0);
 });
 
+test("setup refuses a foreign origin, a rebinding host and an oversized body", async (t) => {
+  const f = await linuxFixture();
+  t.after(f.dispose);
+  const server = createWizardServer(
+    undefined,
+    "/unused-fixture-dist",
+    { infisical: false, cloudflare: false },
+    { linux: f.setup, authorizeLinux: async () => {} },
+  );
+  const origin = await listening(server);
+  t.after(() => close(server));
+  const foreign = await fetch(`${origin}/api/linux/state`, {
+    headers: { origin: "https://other.invalid" },
+  });
+  assert.equal(foreign.status, 403);
+  const rebound = await new Promise<number | undefined>((resolve, reject) => {
+    request(
+      `${origin}/api/linux/state`,
+      { headers: { host: "rebinding.invalid" } },
+      (response) => {
+        response.resume();
+        resolve(response.statusCode);
+      },
+    )
+      .on("error", reject)
+      .end();
+  });
+  assert.equal(rebound, 403);
+  const state = record(await (await fetch(`${origin}/api/linux/state`)).json());
+  const post = (csrf: string, body: unknown) =>
+    fetch(`${origin}/api/linux/destination`, {
+      method: "POST",
+      headers: { origin, "content-type": "application/json", "x-wizard-token": csrf },
+      body: JSON.stringify(body),
+    });
+  const input = { revision: 0, mode: "restore", target: { kind: "local-linux" } };
+  assert.equal((await post("", input)).status, 403);
+  assert.equal(
+    (await post(text(state.csrf, 64), { ...input, mode: "a".repeat(200_000) })).status,
+    413,
+  );
+  assert.equal(f.setup.snapshot().revision, 0);
+  assert.equal((await post(text(state.csrf, 64), input)).status, 200);
+});
+
 test("actual HTTP ciphertext streaming outlives the metadata bound and keeps an independent absolute/idle bound", async (t) => {
   const f = await linuxFixture({ timeoutMs: 10, uploadTimeoutMs: 500 });
   t.after(f.dispose);
