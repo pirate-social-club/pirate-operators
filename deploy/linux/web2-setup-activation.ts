@@ -168,9 +168,6 @@ async function loadCoreAuthority(configurationFile: string, expectedInput: Expec
     return { stage: "unconfirmed" as const, boot, expected, authority: pendingAuthority(null, null) };
   }
 
-  if (wiz.status === "pending") {
-    return { stage: "pending_install" as const, boot, expected, authority: pendingAuthority(null, null) };
-  }
   const reg = wiz.registration;
   const origPath = join(boot.policy.bindingDirectory, "web2-original.json");
   const hasOriginal = await fileExists(origPath);
@@ -196,7 +193,7 @@ async function loadCoreAuthority(configurationFile: string, expectedInput: Expec
 
   const { registrationDigest, draft, pending } = await verifyPlanAgainstWizardAndPolicy(plan, boot, expected, reg);
   if (pending) {
-    return { stage: "pending_install" as const, boot, expected, reg, authority: pendingAuthority(planDigest, registrationDigest) };
+    return { stage: "unconfirmed" as const, boot, expected, authority: pendingAuthority(planDigest, registrationDigest) };
   }
 
   const hasManaged = await fileExists(boot.backend.managedInputsFile);
@@ -327,20 +324,15 @@ export async function verifyWeb2SetupActivation(
 ): Promise<SetupActivationResult> {
   const core = await loadCoreAuthority(configurationFile, expectedInput);
   const { boot, expected } = core;
-  const pending = (): SetupActivationResult => ({
+  const pending = (status: "activation_pending" | "confirmation_required" = "activation_pending"): SetupActivationResult => ({
     schema: "pirate.web2-setup-activation/1",
-    status: "activation_pending",
+    status,
     proof: null,
     paths: null,
   });
 
   if (core.stage === "unconfirmed") {
-    return {
-      schema: "pirate.web2-setup-activation/1",
-      status: "confirmation_required",
-      proof: null,
-      paths: null,
-    };
+    return pending("confirmation_required");
   }
   if (core.stage === "pending_install") {
     return pending();
@@ -402,10 +394,16 @@ export async function verifyWeb2SetupActivation(
       409,
     );
     const savedOffer = await loadSavedOffer(ctx, { requireActiveTime: expected.nowSeconds });
+    const consent = savedOffer && await loadSavedConsent(ctx, savedOffer);
     if (savedOffer) {
-      await loadSavedConsent(ctx, savedOffer);
       const pinnedDelivery = await loadPinnedDelivery(ctx, { requireActiveTime: expected.nowSeconds, offer: savedOffer });
       if (pinnedDelivery) await loadSavedReceipt(ctx, pinnedDelivery);
+    }
+    // Before the first grant, a settled registration alone cannot tell us
+    // whether the publisher still needs a transfer or a manual balance check.
+    // The supervisor only reopens the Wizard for confirmation_required.
+    if (core.stage === "pending_grant" && boot.hostedPolicy.publisherInitialWei !== "0" && !consent) {
+      return pending("confirmation_required");
     }
     return pending();
   }

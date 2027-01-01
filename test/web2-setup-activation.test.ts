@@ -298,7 +298,7 @@ test("ordinary-domain songs-only lifecycle derives verified authority and activa
 });
 
 for (const publisherTopup of ["reverted", "consumed"] as const) {
-  test(`publisher top-up stays pending until settled, then permits ${publisherTopup === "reverted" ? "manual recovery" : "funded activation"}`, async (t) => {
+  test(`publisher top-up resumes attended setup after a lost reply, then permits ${publisherTopup === "reverted" ? "manual recovery" : "funded activation"}`, async (t) => {
     const root = await createProvisionRuntimeDir();
     const fixture = await createActivationFixture({
       root, publisherTopup, installBeforeRegistration: publisherTopup === "reverted",
@@ -313,22 +313,30 @@ for (const publisherTopup of ["reverted", "consumed"] as const) {
     const activation = () => verifyWeb2SetupActivation(installationFile, expected);
     await fixture.writeInstalledPlanAndAdmission();
     const original = await authority();
-    await fixture.exercisePublisherTopup(async () => {
-      assert.deepEqual(await activation(), {
-        schema: "pirate.web2-setup-activation/1", status: "activation_pending", proof: null, paths: null,
+    const path = join(fixture.stateDir, "wizard", "web2-wizard-original.json");
+    const checkWizard = async () => {
+      const before = await readFile(path, "utf8");
+      const { stdout } = await execFileAsync(process.execPath, cliArgs("activation", installationFile, expected));
+      assert.deepEqual(JSON.parse(stdout), {
+        schema: "pirate.web2-setup-activation/1", status: "confirmation_required", proof: null, paths: null,
       });
       assert.equal((await authority()).pending, true);
-    });
+      assert.equal(await readFile(path, "utf8"), before);
+    };
+    // A settled registration can still need its first publisher transfer.
+    await checkWizard();
+    await fixture.exercisePublisherTopup(checkWizard);
     assert.deepEqual(await authority(), original);
-    assert.equal((await activation()).status, "activation_pending");
+    await checkWizard();
     await fixture.runFirstGrantImport();
+    assert.equal((await activation()).status, "activation_pending");
     await fixture.writePublishingActivationRestarting();
+    assert.equal((await activation()).status, "activation_pending");
     await fixture.writePublishingActivationApplied();
     const result = await activation();
     assert.equal(result.status, "confirmed");
     assert.equal(result.proof.authority.registrationDigest, original.registrationDigest);
 
-    const path = join(fixture.stateDir, "wizard", "web2-wizard-original.json");
     const saved = await readFile(path, "utf8");
     const journal = JSON.parse(saved);
     const operations = journal.enrollment.operations;
@@ -340,17 +348,17 @@ for (const publisherTopup of ["reverted", "consumed"] as const) {
     const replaceOperations = (ops: unknown[]) => rewrite({ enrollment: { ...journal.enrollment, operations: ops } });
     for (const pending of ["topup", "reconcile"]) {
       await rewrite({ pending, phase: "unknown" });
-      assert.equal((await activation()).status, "activation_pending");
+      assert.equal((await activation()).status, "confirmation_required");
     }
     for (const state of ["planned", "signed", "dispatched"]) {
       await replaceOperations([registration, {
         ...topup, state, transactionHash: state === "planned" ? null : topup.transactionHash, receipt: null,
       }]);
-      assert.equal((await activation()).status, "activation_pending");
+      assert.equal((await activation()).status, "confirmation_required");
       assert.equal((await authority()).pending, true);
     }
     await replaceOperations([{ ...registration, receipt: { ...registration.receipt, settlementPending: true } }]);
-    assert.equal((await activation()).status, "activation_pending");
+    assert.equal((await activation()).status, "confirmation_required");
     await replaceOperations([{ ...registration, state: "reverted" }, topup]);
     assert.equal((await activation()).status, "confirmation_required");
     assert.equal((await authority()).pending, true);

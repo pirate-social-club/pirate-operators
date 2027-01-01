@@ -430,7 +430,7 @@ export async function inspectWizardRegistration(
   wizardDirectory: string,
   expected: ExpectedSetupIdentity,
   hostedPolicy: HostedPolicy,
-): Promise<{ status: "unconfirmed" } | { status: "pending" } | { status: "consumed"; registration: VerifiedWizardRegistration }> {
+): Promise<{ status: "unconfirmed" } | { status: "consumed"; registration: VerifiedWizardRegistration }> {
   const origPath = join(wizardDirectory, "web2-wizard-original.json");
   const markerPath = join(wizardDirectory, "web2-wizard-initialized.json");
   const [hasOrig, hasMarker] = await Promise.all([fileExists(origPath), fileExists(markerPath)]);
@@ -453,11 +453,10 @@ export async function inspectWizardRegistration(
   );
   const ops = w.enrollment && hostedEnrollmentStatusFrom(w.enrollment).operations;
   const regOp = ops?.find((op) => op.kind === "registration");
-  if (w.pending !== null) {
-    return { status: regOp?.state === "consumed" && (w.pending === "topup" || w.pending === "reconcile")
-      ? "pending" : "unconfirmed" };
-  }
-  if (!regOp || regOp.state !== "consumed" || !["registered", "funded", "running"].includes(w.phase)) {
+  // A lost reply leaves the original action in the journal. Only the
+  // attended Wizard can reconcile it, even if the transfer has since settled.
+  if (w.pending !== null || !regOp || regOp.state !== "consumed" ||
+      !["registered", "funded", "running"].includes(w.phase)) {
     return { status: "unconfirmed" };
   }
   const receipt = object(regOp.receipt);
@@ -479,7 +478,7 @@ export async function inspectWizardRegistration(
   );
   if (Object.hasOwn(receipt, "settlementPending")) {
     insist(receipt.settlementPending === true && ops?.length === 1, "activation_registration_invalid", 409);
-    return { status: "pending" };
+    return { status: "unconfirmed" };
   }
   return {
     status: "consumed",

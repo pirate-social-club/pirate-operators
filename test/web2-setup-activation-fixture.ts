@@ -246,7 +246,7 @@ export interface BuiltActivationFixture {
   chainInstallationId: string;
   communityConfig: Web2InstallPlan["draft"]["configuration"];
   containers: Array<{ key: string; id: string; startedAt: string }>;
-  exercisePublisherTopup(checkPending: () => Promise<void>): Promise<void>;
+  exercisePublisherTopup(checkWizard: () => Promise<void>): Promise<void>;
   writeRegistrationConsumed(): Promise<void>;
   writeInstalledPlanAndAdmission(): Promise<void>;
   runFirstGrantImport(): Promise<void>;
@@ -835,7 +835,7 @@ export async function createActivationFixture(options: {
     await writeFile(path, canonical(value) + "\n", { mode: 0o600 });
   }
 
-  async function exercisePublisherTopup(checkPending: () => Promise<void>) {
+  async function exercisePublisherTopup(checkWizard: () => Promise<void>) {
     assert(options.publisherTopup);
     const minimumWei = BigInt(servicesDoc.funding.publisherMinimumWei);
     const checkBalance = () => verifyDirectPaidStepBalance({
@@ -859,17 +859,30 @@ export async function createActivationFixture(options: {
     if (options.publisherTopup === "reverted") {
       f.state.beforeSend = async () => { await f.rpc("anvil_setCode", [publisher, "0x60006000fd"]); };
     }
+    const sending = { ...baseWizardJournal("running"), recipientProofs, pending: "topup", phase: "pending" };
+    await writePrivateCanonical(wizardOrigPath, sending);
     const sent = await f.post("/initial-topup", { ...preparedEnr.auth, recipientProofs });
     assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    // Lose the reply after dispatch. Only the registration and the original
+    // pending action survive. A restarted Wizard reads status without sending.
+    await writePrivateCanonical(wizardOrigPath, { ...sending, phase: "unknown" });
     const saveStatus = async (body: typeof sent.body, state: string) => {
       const enrollment = hostedEnrollmentStatusFrom(body);
       assert.equal(enrollment.operations.find(op => op.kind === "topup")?.state, state);
       await writePrivateCanonical(wizardOrigPath, { ...baseWizardJournal("running"), recipientProofs, enrollment });
     };
-    await saveStatus(sent.body, "dispatched");
-    await checkPending();
+    if (options.publisherTopup === "reverted") {
+      await checkWizard();
+      const dispatched = await f.post("/status", preparedEnr.auth);
+      assert.equal(dispatched.status, 200, JSON.stringify(dispatched.body));
+      await saveStatus(dispatched.body, "dispatched");
+    }
     f.state.heldSafe = undefined;
     await f.mine();
+    // The successful transfer has funded the publisher while the lost-reply
+    // marker is still on disk. The other run persisted a dispatched transfer.
+    if (options.publisherTopup === "consumed") assert.equal((await checkBalance()).effectiveWei, minimumWei);
+    await checkWizard();
     const settled = await f.post("/status", preparedEnr.auth);
     assert.equal(settled.status, 200, JSON.stringify(settled.body));
     await saveStatus(settled.body, options.publisherTopup);
