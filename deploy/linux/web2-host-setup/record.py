@@ -89,8 +89,8 @@ class Record:
             if owned:
                 self.h.own(temporary)
             os.replace(temporary, path)
-            if path == self.root / "steps.json" and self.done.keys() & {"playback_intent", "member", "member_input", "returned"}:
-                # The next command can publish its own durable evidence.
+            if path == self.root / "steps.json":
+                # What follows a step can outlast a power cut that takes this rename.
                 self.sync_steps()
         except BaseException:
             Path(temporary).unlink(missing_ok=True)

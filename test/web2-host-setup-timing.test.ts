@@ -187,3 +187,38 @@ test("a command's own parts are recorded with fixed names and numbers only", asy
   await mkdir(file);
   assert.equal((await setup()).stderr, "");
 });
+
+/** A disk that loses a rename until its folder, or the whole filesystem, is synced. */
+const DISK = `
+import os
+root, parts = base / "s/a-example", sys.modules["web2_host_setup_record"]
+disk, replace, fsync, settle = {"new": None, "kept": None}, os.replace, os.fsync, parts.settle
+def replaced(source, target):
+    replace(source, target)
+    if Path(target) == root / "steps.json": disk["new"] = json.loads(Path(target).read_bytes())
+def synced(fd):
+    fsync(fd)
+    if os.path.samestat(os.fstat(fd), root.stat()): disk["kept"] = disk["new"]
+def settled(path):
+    settle(path)
+    disk["kept"] = disk["new"]
+os.replace, os.fsync, parts.settle = replaced, synced, settled
+save, lost = Invented.save, []
+def saved(self, name, result):
+    save(self, name, result)
+    if name not in (disk["kept"] or {}): lost.append(name)
+    return result
+Invented.save = saved
+m.main(["choices", "--without-comments"], Machine())
+print(json.dumps({"lost": lost, "kept": sorted(disk["kept"])}))
+sys.exit(0)
+`;
+
+test("a power cut right after a step takes nothing from the record", async t => {
+  const base = await mkdtemp(join(tmpdir(), "setup-cut-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", DRIVER.replace("sys.exit(", DISK + "sys.exit("), program, base, secret, "{}", "", "true"]);
+  const { lost, kept } = JSON.parse(stdout.trim().split("\n").at(-1)!);
+  assert.deepEqual(lost, []);
+  for (const name of [...EARLY, ...LATE]) assert(kept.includes(name), name);
+});
