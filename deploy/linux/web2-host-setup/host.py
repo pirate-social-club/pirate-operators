@@ -338,75 +338,132 @@ class Host(Supervisor):
         require(os.path.lexists(path), "setup_confirmation_mismatch")
         return _read_private_json(path, max_bytes=256 * 1024)
 
+    def _activation_args(self, s):
+        """Build root-pinned identity arguments from review.json and steps.json."""
+        review = self.verified(s)
+        revision = 2 if "dance" in s.fixed["features"] else 1
+        now = self.clock()
+        require(type(now) is int and now > 0, "host_evidence_invalid")
+        installation = s.done["provisioned"]["installation"]
+        require(isinstance(installation, str) and installation.startswith("/")
+                and os.path.normpath(installation) == installation, "host_evidence_invalid")
+        args = [
+            "--installation", installation,
+            "--installation-id", review["installationId"],
+            "--origin", review["origin"],
+            "--community-id", review["communityId"],
+            "--controller", review["controller"],
+            "--publisher", review["publisher"],
+            "--release-source-head", review["releaseSourceHead"],
+            "--release-artifact-digest", review["releaseArtifactDigest"],
+            "--commitment", pinned(review["commitment"]),
+            "--revision", str(revision),
+            "--now", str(now),
+        ]
+        issuer_digest = s.done.get("issuer", {}).get("issuerDigest")
+        if issuer_digest is not None:
+            args += ["--issuer-digest", pinned(issuer_digest)]
+        emitted = s.done.get("provisioned", {}).get("emittedUnitPath")
+        if isinstance(emitted, str) and emitted.startswith("/") and os.path.normpath(emitted) == emitted:
+            args += ["--provision-dir", str(Path(emitted).parent)]
+            unit_sha = s.done["provisioned"].get("unitSha256")
+            if unit_sha is not None:
+                args += ["--unit-sha256", pinned(unit_sha)]
+        return review, revision, now, args
+
+    def _validate_authority(self, row, review):
+        expected_keys = {
+            "pending", "communityId", "installationId", "controller",
+            "publisher", "planDigest", "custodyBindingDigest", "registrationDigest",
+        }
+        require(isinstance(row, dict) and set(row) == expected_keys
+                and type(row["pending"]) is bool
+                and row["communityId"] == review["communityId"]
+                and row["installationId"] == review["installationId"]
+                and row["controller"] == review["controller"]
+                and row["publisher"] == review["publisher"]
+                and pinned(row["custodyBindingDigest"]),
+                "activation_authority_changed")
+        if row["pending"] is False:
+            require(pinned(row["planDigest"]) and pinned(row["registrationDigest"]),
+                    "activation_authority_changed")
+        else:
+            require((row["planDigest"] is None or pinned(row["planDigest"]))
+                    and (row["registrationDigest"] is None or pinned(row["registrationDigest"])),
+                    "activation_authority_changed")
+        return dict(row)
+
+    def _validate_activation_proof(self, proof, review, revision, now):
+        expected_keys = {
+            "installationId", "origin", "communityId", "releaseSourceHead",
+            "releaseArtifactDigest", "publisher", "controller", "commitment",
+            "chainId", "revision", "planDigest", "activationDigest", "practiceDigest",
+            "grant", "delivery", "attached", "healthy", "authority",
+        }
+        require(isinstance(proof, dict) and set(proof) == expected_keys, "host_evidence_invalid")
+        for key in ("installationId", "origin", "communityId", "releaseSourceHead",
+                    "releaseArtifactDigest", "publisher", "controller", "commitment"):
+            require(proof[key] == review[key], "activation_mismatch")
+        require(proof["chainId"] == 6343 and type(proof["revision"]) is int and proof["revision"] == revision
+                and pinned(proof["planDigest"]) and pinned(proof["activationDigest"])
+                and (pinned(proof["practiceDigest"]) if revision == 2 else proof["practiceDigest"] is None),
+                "activation_mismatch")
+        grant = proof["grant"]
+        require(isinstance(grant, dict) and set(grant) == {"validFrom", "expiresAt"}
+                and type(grant["validFrom"]) is int and type(grant["expiresAt"]) is int
+                and grant["validFrom"] <= now < grant["expiresAt"],
+                "grant_inactive")
+        delivery = proof["delivery"]
+        require(isinstance(delivery, dict)
+                and set(delivery) == {"commitment", "handbackDigest", "sealDigest", "recordDigest", "credentialDigest"}
+                and all(isinstance(v, str) and re.fullmatch("0x[a-f0-9]{64}", v) for v in delivery.values()),
+                "delivery_invalid")
+        attached = {
+            "activationDigest": proof["activationDigest"],
+            "handbackDigest": delivery["handbackDigest"],
+            "sealDigest": delivery["sealDigest"],
+        }
+        require(proof["attached"] == attached and proof["healthy"] == attached, "managed_health_unconfirmed")
+        authority = self._validate_authority(proof["authority"], review)
+        require(authority["pending"] is False and authority["planDigest"] == proof["planDigest"],
+                "activation_authority_changed")
+
     def authority(self, s):
-        """Read current local registration/custody authority from verified host files."""
-        report = s.node("web2-host-inspect-cli.ts", s.done["provisioned"]["installation"], installed=True)
-        wizard = report.get("journals", {}).get("wizardOriginal", {})
-        pending = not (
-            wizard.get("present") is True
-            and wizard.get("initializedMarkerPresent") is True
-            and wizard.get("markerValid") is True
-            and wizard.get("registrationState") == "consumed"
-            and wizard.get("hasReselection") is False
-        )
-        proof_path = s.state / "control/activation-authority.json"
-        if os.path.lexists(proof_path):
-            row = _read_private_json(proof_path, max_bytes=256 * 1024, allow_non_root=True)
-            return dict(
-                pending=bool(pending or row.get("pending", False)),
-                communityId=row["communityId"],
-                installationId=row["installationId"],
-                controller=row["controller"],
-                publisher=row["publisher"],
-                planDigest=row["planDigest"],
-                custodyBindingDigest=row["custodyBindingDigest"],
-                registrationDigest=row["registrationDigest"],
-            )
-        plans = s.state / "plans/web2-original.json"
-        require(os.path.lexists(plans), "activation_authority_changed")
-        original = _read_private_json(plans, max_bytes=16 * 1024 * 1024, allow_non_root=True)
-        body = original.get("body", original)
-        cfg = body.get("config", {})
-        plan_digest = hashlib.sha256(
-            json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        reg_digest = hashlib.sha256(
-            json.dumps(wizard, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        custody_digest = hashlib.sha256(
-            json.dumps(report.get("publisher", {}), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        ).hexdigest()
-        return dict(
-            pending=pending,
-            communityId=cfg.get("communityId", report["installation"]["communityId"]),
-            installationId=report["installation"]["installationId"],
-            controller=cfg.get("controller", ""),
-            publisher=report["publisher"]["address"],
-            planDigest=plan_digest,
-            custodyBindingDigest=custody_digest,
-            registrationDigest=reg_digest,
-        )
+        """Derive current local registration/custody authority from independently verified host records."""
+        review, _revision, _now, args = self._activation_args(s)
+        row = s.node("web2-setup-activation-cli.ts", "--action", "authority", *args, installed=True)
+        return self._validate_authority(row, review)
 
     def activation(self, s):
-        """Read local activation status, proof, and attended delivery paths."""
-        report = s.node("web2-host-inspect-cli.ts", s.done["provisioned"]["installation"], installed=True)
-        wizard = report.get("journals", {}).get("wizardOriginal", {})
-        if not wizard.get("present") or wizard.get("registrationState") != "consumed":
-            return "confirmation_required", None, None
-        revision = 2 if "dance" in s.fixed["features"] else 1
-        grant = report.get("ownerWindow", {}).get("activationGrant", {})
-        active_rev = report.get("installation", {}).get("configurationRevision", {}).get("activeRevision")
-        if not grant.get("present") or grant.get("status") != "active" or active_rev != revision:
-            return "activation_pending", None, None
-        receipt_path = s.state / "control/activation-proof.json"
-        if not os.path.lexists(receipt_path):
-            return "activation_pending", None, None
-        record = _read_private_json(receipt_path, max_bytes=256 * 1024, allow_non_root=True)
-        receiver = record.get("receiverPath")
-        packet = record.get("packetPath")
-        proof = record.get("proof")
-        if not (isinstance(receiver, str) and isinstance(packet, str) and isinstance(proof, dict)):
-            return "activation_pending", None, None
+        """Derive local activation status, proof, and attended delivery paths from verified host records."""
+        review, revision, now, args = self._activation_args(s)
+        row = s.node("web2-setup-activation-cli.ts", "--action", "activation", *args, installed=True)
+        require(isinstance(row, dict)
+                and set(row) == {"schema", "status", "proof", "paths"}
+                and row["schema"] == "pirate.web2-setup-activation/1",
+                "host_evidence_invalid")
+        status = row["status"]
+        if status in ("confirmation_required", "activation_pending"):
+            require(row["proof"] is None and row["paths"] is None, "host_evidence_invalid")
+            return status, None, None
+        require(status == "confirmed", "activation_unconfirmed")
+        proof, paths = row["proof"], row["paths"]
+        require(isinstance(proof, dict) and isinstance(paths, list) and len(paths) == 2,
+                "host_evidence_invalid")
+        receiver, packet = paths
+        require(isinstance(receiver, str) and isinstance(packet, str)
+                and receiver.startswith("/") and packet.startswith("/")
+                and os.path.normpath(receiver) == receiver and os.path.normpath(packet) == packet
+                and os.path.basename(receiver) == "delivery-receiver.json"
+                and os.path.basename(packet) == "delivery-packet.json"
+                and os.path.dirname(receiver) == os.path.dirname(packet),
+                "host_evidence_invalid")
+        if getattr(s, "state", None) is not None:
+            state_root = os.path.normpath(str(s.state))
+            require(os.path.commonpath([state_root, receiver]) == state_root
+                    and os.path.commonpath([state_root, packet]) == state_root,
+                    "host_evidence_invalid")
+        self._validate_activation_proof(proof, review, revision, now)
         return "confirmed", proof, (receiver, packet)
 
     def public(self, s, operation):
