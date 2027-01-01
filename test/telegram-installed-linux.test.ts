@@ -79,6 +79,7 @@ import {
 import {
   publicReferenceAudioKey,
   telegramReferenceAudioPort,
+  telegramReferenceBindings,
 } from "../services/public-reference-audio.ts";
 import { CommunitySpeechAdmission } from "../services/study-speech-admission.ts";
 import { telegramApi } from "../services/telegram-api.ts";
@@ -656,6 +657,16 @@ test("bot scope is strictly enforced across webhook acceptance, queue draining, 
       ),
     /telegram_wrong_bot/,
   );
+});
+
+test("reference audio without its selected post is an incomplete binding; a site without either has no reference", () => {
+  assert.throws(
+    () => telegramReferenceBindings({ TELEGRAM_REFERENCE_AUDIO_JSON: "{}" }),
+    (error: Error & { status?: number }) =>
+      error.message === "telegram_reference_binding_incomplete" &&
+      error.status === 503,
+  );
+  assert.equal(telegramReferenceBindings({}), null);
 });
 
 test("selected-post catalog and speech admission policy widening enforce fail-closed invariants", async (t) => {

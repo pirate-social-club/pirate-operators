@@ -18,7 +18,10 @@ import {
   fileDigest,
 } from "../harness/creator-state.ts";
 import { seal, unseal } from "../apps/creator-spike/infra/protected-data.ts";
-import { workerModuleDigests } from "../harness/worker-modules.ts";
+import {
+  fetchWorkerModuleDigests,
+  workerModuleDigests,
+} from "../harness/worker-modules.ts";
 import { canonical, hashJson } from "../packages/community/common.ts";
 import { adoptCreatorProfile } from "../harness/creator-profile-recovery.ts";
 import { inspectPrivateFiles } from "../apps/community-wizard/server/state-inspection.ts";
@@ -126,6 +129,65 @@ test("Worker multipart hashes preserve binary bytes even when fields have no fil
   assert.deepEqual(workerModuleDigests(script, "application/javascript"), {
     "index.js": fileDigest(script),
   });
+});
+
+test("a Worker download reads only the admitted script, hashes it whole and refuses an error, a redirect or an oversized body", async (t) => {
+  const account = "a".repeat(32),
+    script = Buffer.from("export default {fixture:true};"),
+    calls: { url: string; init?: RequestInit }[] = [];
+  let answer = () =>
+    new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(script.subarray(0, 7)));
+          controller.enqueue(new Uint8Array(script.subarray(7)));
+          controller.close();
+        },
+      }),
+      { headers: { "content-type": "application/javascript" } },
+    );
+  t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return answer();
+  });
+  const download = (accountId = account, name = "fixture-worker") =>
+    fetchWorkerModuleDigests("fixture-token", accountId, name, ["worker.js"]);
+  assert.deepEqual(await download(), { "worker.js": fileDigest(script) });
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0]!.url,
+    `https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/fixture-worker`,
+  );
+  assert.equal(calls[0]!.init?.method ?? "GET", "GET");
+  assert.equal(calls[0]!.init?.redirect, "manual");
+
+  for (const [accountId, name] of [
+    ["other", "fixture-worker"],
+    [account, "../fixture-worker"],
+  ])
+    await assert.rejects(
+      download(accountId, name),
+      /invalid_worker_download_target/,
+    );
+  assert.equal(calls.length, 1);
+
+  for (const status of [302, 403]) {
+    answer = () => new Response("fixture", { status });
+    await assert.rejects(download(), /worker_download_failed/);
+  }
+  let cancelled = false;
+  answer = () =>
+    new Response(
+      new ReadableStream({
+        pull: (controller) =>
+          controller.enqueue(new Uint8Array(6 * 1024 * 1024)),
+        cancel: () => {
+          cancelled = true;
+        },
+      }),
+    );
+  await assert.rejects(download(), /worker_download_too_large/);
+  assert.equal(cancelled, true);
 });
 
 async function recoveryFixture() {

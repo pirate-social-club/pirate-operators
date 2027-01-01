@@ -4,6 +4,24 @@ import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  telegramAlarmScheduler,
+  type TelegramAlarmStorage,
+} from "../services/telegram-alarm.ts";
+
+test("a bot without durable alarm storage is refused before any work is scheduled", () => {
+  const complete = {
+    transaction: async () => assert.fail("nothing may be scheduled"),
+    getAlarm: async () => null,
+    setAlarm: async () => {},
+  } as unknown as TelegramAlarmStorage;
+  assert.equal(typeof telegramAlarmScheduler(complete), "function");
+  for (const missing of ["transaction", "getAlarm", "setAlarm"])
+    assert.throws(
+      () => telegramAlarmScheduler({ ...complete, [missing]: undefined }),
+      /telegram_durable_alarm_required/,
+    );
+});
 
 // Queued for the coordinator's serialized Worker gate. This file has not been run.
 test(
