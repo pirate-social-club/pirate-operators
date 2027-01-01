@@ -13,6 +13,7 @@ export const MOSS_FRAME_SELECTOR = 'iframe[src^="https://account.megaeth.com"]';
  * before it returns, so nothing else on the page is affected.
  */
 export function startMoss<T>(start: () => T): T {
+  if (typeof document === "undefined") return start();
   document.createElement = (...args: Parameters<Document["createElement"]>) => {
     const element = Document.prototype.createElement.apply(document, args);
     if (element instanceof HTMLIFrameElement) element.referrerPolicy = "strict-origin";
