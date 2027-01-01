@@ -51,15 +51,15 @@ PARTS = {
     "approval": "850f982286fc0abe8c0f6512cc0c4ba1087f86611342f5273ccb0f0881306d67",
     "units": "ba55b0cc228fab9d226715afb9150b7e41224daae4fea9ee0495b2a2accab21e",
     "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
-    "attended": "83d7a86051a0b9c0de73f05baeca6db56b5f764a88ea585d0b7b6c311a8ef387",
+    "attended": "de4462d1ffeca8502d665a5d2502c58877b44ef550ec6acbf97445087b9ef7df",
     "local": "eb0472ba9377cf1d79e64c6e677120f603f3f6e0914be45ac1bd7acc41dd2fce",
     "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
     "supervisor": "1b197bb499c66a43f5d27ae2d62b53aa15a2278009f382a5b079eaa28851d42f",
     "readiness": "4377319dda4b2a7e84e44c24e2df6dc692da10489512d8e2bb8fc53bbc106330",
     "host": "b44bd31adeb9f4fcf97525c9eb1319952d9068f4fbb1e081ee5bcfc7ee27d5e8",
-    "first_run": "f806966288e81e8be59c95600f0cb18753ee4bfcdc6f942249c122a9dd4aa89f",
-    "site": "d5aa7fcf173ce68665710a6331f44333a9ae90145eabc57d3533440dc2a99b70",
+    "first_run": "20cf9ca57168d145f4e2b71eb5794f15d0ac7a64b637b20e6a45b66851602110",
+    "site": "94163516c462daa3b5adc466133b03ed06f4faed88b9bf7f90568589884592e6",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
