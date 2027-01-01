@@ -240,6 +240,9 @@ export interface BuiltActivationFixture {
   plan: Web2InstallPlan;
   planDigest: string;
   activationDigest: string;
+  profileHash: string;
+  chainInstallationId: string;
+  communityConfig: Web2InstallPlan["draft"]["configuration"];
   containers: Array<{ key: string; id: string; startedAt: string }>;
   writeRegistrationConsumed(): Promise<void>;
   writeInstalledPlanAndAdmission(): Promise<void>;
@@ -268,6 +271,7 @@ export async function createActivationFixture(options: {
   emitSystemd?: boolean;
   keepRuntimeDir?: boolean;
   hostname?: string;
+  serverIpv4?: string;
   features?: string[];
   nowSec?: number;
 }): Promise<BuiltActivationFixture> {
@@ -443,7 +447,7 @@ export async function createActivationFixture(options: {
     schema: "pirate.web2-host-facts/1",
     installationId,
     hostname,
-    serverIpv4: "93.184.216.34",
+    serverIpv4: options.serverIpv4 ?? "93.184.216.34",
     serviceUser,
     features: (options.features ?? []) as HostFacts["features"],
     paths: {
@@ -530,6 +534,11 @@ export async function createActivationFixture(options: {
     };
   }>(backendFile, 16 * 1024 ** 2);
   const bindingPolicy = backend.bindingPolicy.body;
+  const profileBinding = bindingPolicy.graph.applicationBindings.find(
+    (entry) => entry.name === "APPLICATION_PROFILE_HASH",
+  );
+  assert(profileBinding && typeof profileBinding.text === "string");
+  const profileHash = profileBinding.text;
 
   // Build real draft, install plan, and signed wizard records matching web2-local-installation.ts.
   const deployment: ExpectedFirstGrant["deployment"] = {
@@ -1006,6 +1015,9 @@ export async function createActivationFixture(options: {
     plan,
     planDigest,
     activationDigest,
+    profileHash,
+    chainInstallationId: config.installationId,
+    communityConfig: config,
     containers,
     writeRegistrationConsumed,
     writeInstalledPlanAndAdmission,
@@ -1028,6 +1040,7 @@ async function cliMain() {
       out: { type: "string" },
       stage: { type: "string" },
       hostname: { type: "string" },
+      "server-ipv4": { type: "string" },
       now: { type: "string" },
       legacy: { type: "boolean" },
       "emit-systemd": { type: "boolean" },
@@ -1038,6 +1051,7 @@ async function cliMain() {
   const fixture = await createActivationFixture({
     root: values.out,
     hostname: values.hostname,
+    serverIpv4: values["server-ipv4"],
     nowSec: values.now ? Number(values.now) : undefined,
     legacy: values.legacy === true,
     emitSystemd: values["emit-systemd"] === true,
@@ -1077,8 +1091,12 @@ async function cliMain() {
         unitSha256: fixture.unitSha256,
         serviceUser: fixture.serviceUser,
         expected: fixture.expected,
+        planId: fixture.plan.planId,
         planDigest: fixture.planDigest,
         activationDigest: fixture.activationDigest,
+        profileHash: fixture.profileHash,
+        chainInstallationId: fixture.chainInstallationId,
+        communityConfig: fixture.communityConfig,
         containers: fixture.containers,
       }) + "\n",
     );

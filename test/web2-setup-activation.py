@@ -1,21 +1,24 @@
-"""Offline end-to-end proof of stock Host.activation and Host.authority through
-Watcher.activation, start.activation, start.advance, and start.reopen.
+"""Offline end-to-end proof of stock Host.activation, Host.authority, and Host.public
+through Watcher.activation, start.activation, start.advance, and start.reopen.
 
-Uses a disposable private scratch copy of the pinned CLI loader with only
-PARTS['host'] refreshed (never modifying repo loader pins), genuine
-product-produced installation fixtures (Anvil 6343, composeHost,
+Uses a disposable private scratch copy of the pinned CLI loader with ONLY
+PARTS['readiness'] and PARTS['host'] refreshed (never modifying repo loader pins),
+genuine product-produced installation fixtures (Anvil 6343, composeHost,
 initWeb2HostIssuer, runWeb2HostProvision, startWeb2HostAgent,
 createWeb2GrantClient, web2-managed-delivery-cli.ts, createWeb2SigningJournal,
-web2PublishingActivationBodyFor), and REAL Node CLIs:
+web2PublishingActivationBodyFor), REAL Node CLIs:
   - deploy/linux/web2-setup-activation-cli.ts
   - deploy/linux/web2-host-inspect-cli.ts
   - deploy/linux/web2-managed-delivery-cli.ts
+and real local loopback TLS/HTTPS + actual startPairedOperator proxy on
+127.0.0.1:8789 with strict loopback-only socket enforcement (zero ambient network).
 
 Zero synthetic control/activation-proof.json or control/activation-authority.json
 files are ever trusted or required. Run with /usr/bin/python3 -I -B and Node 24.
 """
 from contextlib import contextmanager, redirect_stdout
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -24,9 +27,12 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -53,22 +59,120 @@ def find_node():
 NODE_BIN = find_node()
 
 
+def thaw_tree(root_path: Path):
+    if not root_path.exists():
+        return
+    for cur, _dirs, files in os.walk(root_path):
+        try:
+            os.chmod(cur, 0o755)
+        except OSError:
+            pass
+        for name in files:
+            try:
+                os.chmod(os.path.join(cur, name), 0o644)
+            except OSError:
+                pass
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def make_tls_material(directory: Path, cn: str):
+    ca_key, ca_crt = directory / f"ca-{cn}.key", directory / f"ca-{cn}.crt"
+    srv_key, srv_csr, srv_crt = directory / f"srv-{cn}.key", directory / f"srv-{cn}.csr", directory / f"srv-{cn}.crt"
+    ext = directory / f"ext-{cn}.cnf"
+    ext.write_text(f"subjectAltName=DNS:{cn}\nextendedKeyUsage=serverAuth\n")
+    subprocess.run(
+        ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "2", "-subj", f"/CN=Test CA {cn}"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["/usr/bin/openssl", "req", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", f"/CN={cn}"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["/usr/bin/openssl", "x509", "-req", "-in", str(srv_csr),
+         "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+         "-out", str(srv_crt), "-days", "2", "-extfile", str(ext)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return ca_crt, srv_crt, srv_key
+
+
+PAIRED_PROXY_RUNNER = """
+import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
+import { startPairedOperator } from "./deploy/linux/bootstrap-local-target.ts";
+const opts = JSON.parse(process.argv[1]);
+const paired = await startPairedOperator({
+  installationId: opts.installationId,
+  frontPort: opts.frontPort,
+  innerPort: opts.innerPort,
+  setup: "linux-web2",
+  siteRuns: true,
+  pairingSecret: randomBytes(32),
+  pairingNonceDirectory: opts.nonceDir,
+  ownerLink: () => { throw new Error("owner_link_no_request"); },
+  assertHeld: async () => {},
+  createRuntime: async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
+    });
+    return {
+      server,
+      listen: (port) => new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", resolve);
+      }),
+      close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+  },
+});
+console.log(JSON.stringify({ ready: true, frontPort: opts.frontPort }));
+process.stdin.resume();
+process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
+"""
+
+
 def load_scratch_pinned_cli(scratch_dir: Path):
     """Copy web2-host-setup-cli.py and web2-host-setup/ into disposable private
-    scratch and refresh ONLY PARTS['host'] to test unsubclassed stock Host."""
+    scratch and refresh ONLY PARTS['readiness'] and PARTS['host'] to test
+    unsubclassed stock Host."""
     dst_linux = scratch_dir / "linux"
     dst_parts = dst_linux / "web2-host-setup"
     dst_linux.mkdir(mode=0o700, parents=True)
     shutil.copytree(LINUX / "web2-host-setup", dst_parts)
+    readiness_sha = hashlib.sha256((dst_parts / "readiness.py").read_bytes()).hexdigest()
     host_sha = hashlib.sha256((dst_parts / "host.py").read_bytes()).hexdigest()
     cli_src = (LINUX / "web2-host-setup-cli.py").read_text(encoding="utf-8")
-    updated, count = re.subn(
-        r'("host":\s*")[0-9a-f]{64}(")',
-        rf"\g<1>{host_sha}\g<2>",
-        cli_src,
-        count=1,
-    )
-    assert count == 1, "expected PARTS['host'] entry in web2-host-setup-cli.py"
+    if '"readiness":' in cli_src:
+        cli_src, rcount = re.subn(
+            r'("readiness":\s*")[0-9a-f]{64}(")',
+            rf"\g<1>{readiness_sha}\g<2>",
+            cli_src,
+            count=1,
+        )
+        assert rcount == 1, "expected PARTS['readiness'] entry in web2-host-setup-cli.py"
+        updated, hcount = re.subn(
+            r'("host":\s*")[0-9a-f]{64}(")',
+            rf"\g<1>{host_sha}\g<2>",
+            cli_src,
+            count=1,
+        )
+        assert hcount == 1, "expected PARTS['host'] entry in web2-host-setup-cli.py"
+    else:
+        updated, hcount = re.subn(
+            r'(\n\s*)("host":\s*")[0-9a-f]{64}(")',
+            rf'\g<1>"readiness": "{readiness_sha}",\g<1>\g<2>{host_sha}\g<3>',
+            cli_src,
+            count=1,
+        )
+        assert hcount == 1, "expected PARTS['host'] entry in web2-host-setup-cli.py"
     dst_cli = dst_linux / "web2-host-setup-cli.py"
     dst_cli.write_text(updated, encoding="utf-8")
     dst_cli.chmod(0o600)
@@ -175,11 +279,16 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         self.orig_snapshot = self.machine.snapshot
         self.start = sys.modules["web2_host_setup_start"]
         self.attended_unit = sys.modules["web2_host_setup_attended"].ATTENDED
+        self._stop_active_public = None
 
     def _wire_stock_host_harness(self, fixture_info, *, hostname, now_sec):
         """Construct an UNSUBCLASSED stock cli.Host() backed by real on-disk
-        product installation records and real Node CLIs (web2-setup-activation-cli.ts,
-        web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts)."""
+        product installation records, real Node CLIs (web2-setup-activation-cli.ts,
+        web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts), and real local
+        loopback TLS/HTTPS + startPairedOperator proxy."""
+        if self._stop_active_public is not None:
+            self._stop_active_public()
+            self._stop_active_public = None
         cli = self.cli
         exp = fixture_info["expected"]
         site = exp["installationId"]
@@ -187,6 +296,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         agent_unit = f"pirate-web2-agent-{site}.service"
         state_dir = Path(fixture_info["stateDir"])
         release_dir = Path(fixture_info["releaseRoot"])
+        self.addCleanup(lambda: thaw_tree(release_dir))
         control_dir = state_dir / "control"
         host_dir = self.scratch / f"host-{site}"
         home_dir = self.scratch / f"home-{site}"
@@ -212,6 +322,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         stock.commands = host_dir / "commands"
         for d in (stock.setup, stock.library, stock.runtime, stock.system, stock.commands):
             d.mkdir(mode=0o755, parents=True, exist_ok=True)
+            d.chmod(0o755)
         open_bytes = (LINUX / "web2-upgrade-host/open.py").read_bytes()
         (stock.commands / "community-open").write_bytes(open_bytes)
         (stock.commands / "community-open").chmod(0o755)
@@ -429,20 +540,120 @@ class StockHostWatcherActivationTests(unittest.TestCase):
                 return 0, ""
             raise AssertionError(f"unexpected root cmd: {argv}")
 
-        # Patch ONLY external OS boundaries and Host.public (outside this assignment's ownership).
-        # NEVER override stock Host.verified, Host.authority, Host.activation, or Host.setup_manager!
+        # Patch ONLY external OS boundaries; NEVER override stock Host.verified,
+        # Host.authority, Host.activation, Host.public, or Host.setup_manager!
+        ca_crt, srv_crt, srv_key = make_tls_material(host_dir, hostname)
+        stock.public_ca = ca_crt
+        public_box = dict(health_status=200, profile_hash=fixture_info["profileHash"])
+
+        class LocalSiteHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, code, obj):
+                payload = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                if self.path == "/.well-known/pirate-community.json":
+                    self._send_json(200, fixture_info["communityConfig"])
+                elif self.path == "/health":
+                    if public_box["health_status"] != 200:
+                        self._send_json(public_box["health_status"], {"error": "warming_up"})
+                    else:
+                        self._send_json(200, {
+                            "schema": "pirate.community-application/1",
+                            "planId": fixture_info["planId"],
+                            "profileHash": public_box["profile_hash"],
+                            "infrastructure": "provisioned",
+                            "signIn": "available",
+                        })
+                elif self.path == "/api/public/community":
+                    self._send_json(200, {
+                        "communityId": exp["communityId"],
+                        "name": fixture_info["communityConfig"]["app"]["label"],
+                        "posts": [],
+                    })
+                elif self.path == "/api/feed":
+                    self._send_json(200, {
+                        "schema": "pirate.community-feed/1",
+                        "communityId": exp["communityId"],
+                        "posts": [],
+                    })
+                else:
+                    self._send_json(404, {"error": "not_found"})
+
+        https_srv = ThreadingHTTPServer(("127.0.0.1", 0), LocalSiteHandler)
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+        https_srv.socket = ssl_ctx.wrap_socket(https_srv.socket, server_side=True)
+        https_port = https_srv.server_address[1]
+        https_thread = threading.Thread(target=https_srv.serve_forever, daemon=True)
+        https_thread.start()
+
+        nonce_dir = host_dir / "paired-nonces"
+        nonce_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        proxy_payload = json.dumps({
+            "installationId": site,
+            "frontPort": 8789,
+            "innerPort": free_port(),
+            "nonceDir": str(nonce_dir),
+        })
+        proxy_proc = subprocess.Popen(
+            [NODE_BIN, "--input-type=module", "-e", PAIRED_PROXY_RUNNER, proxy_payload],
+            cwd=str(REPO_ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready_line = proxy_proc.stdout.readline()
+        if not ready_line or json.loads(ready_line).get("ready") is not True:
+            self.fail(f"startPairedOperator failed: {proxy_proc.stderr.read()}")
+
+        stopped_flag = {"done": False}
+
+        def stop_public_services():
+            if stopped_flag["done"]:
+                return
+            stopped_flag["done"] = True
+            try:
+                proxy_proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proxy_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy_proc.kill()
+                proxy_proc.wait()
+            for stream in (proxy_proc.stdout, proxy_proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            https_srv.shutdown()
+            https_srv.server_close()
+            https_thread.join(timeout=5)
+
+        self._stop_active_public = stop_public_services
+        self.addCleanup(stop_public_services)
+
+        orig_create_conn = socket.create_connection
+
+        def loopback_only_connect(addr, *args, **kwargs):
+            if addr == ("127.0.0.1", 443):
+                return orig_create_conn(("127.0.0.1", https_port), *args, **kwargs)
+            if addr == ("127.0.0.1", 8789):
+                return orig_create_conn(("127.0.0.1", 8789), *args, **kwargs)
+            raise AssertionError(f"ambient network connection refused: {addr}")
+
+        self.enterContext(patch.object(socket, "create_connection", side_effect=loopback_only_connect))
         self.enterContext(patch.object(stock, "identity", lambda: {}))
         self.enterContext(patch.object(stock, "tools", node_prefix))
         self.enterContext(patch.object(stock, "run", controlled_run))
         self.enterContext(patch.object(stock, "boot_id", lambda: state_box["boot"]))
         self.enterContext(patch.object(stock, "clock", lambda: state_box["now"]))
         self.enterContext(patch.object(stock, "port_free", lambda port: state_box["attended"] != "active" and state_box["web"] != "active"))
-        self.enterContext(patch.object(stock, "public", lambda s, op: dict(
-            installationId=site, origin=exp["origin"], communityId=exp["communityId"],
-            releaseSourceHead=exp["releaseSourceHead"], releaseArtifactDigest=exp["releaseArtifactDigest"],
-            revision=1, operationId=op, infrastructure="provisioned", signIn="available",
-            signedOut=True, ownerAccess=True,
-        )))
         self.enterContext(patch.object(
             self.machine,
             "snapshot",
@@ -454,14 +665,14 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         with setup.site_lock():
             stock.arm_setup_start(setup, saved_compose, self.start.advance, self.start.reopen, self.machine.snapshot, self.local)
 
-        return stock, setup, installer_info, state_box, control_dir
+        return stock, setup, installer_info, state_box, control_dir, public_box
 
     def test_stock_host_confirmed_cutover_reboot_reopen_and_failure_gates(self):
         now_sec = int(time.time())
         hostname = "songs.watcher.example"
         out_dir = self.scratch / "fixture-confirmed"
         info = build_product_fixture(out_dir, "confirmed", hostname, now_sec)
-        stock, _setup, installer_info, state_box, control_dir = self._wire_stock_host_harness(
+        stock, _setup, installer_info, state_box, control_dir, public_box = self._wire_stock_host_harness(
             info, hostname=hostname, now_sec=now_sec,
         )
 
@@ -470,10 +681,23 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         self.assertFalse((control_dir / "activation-authority.json").exists())
 
         watcher = self.cli.setup_watcher(stock)
-        # 1. Stock Host.activation + Host.authority + Watcher.activation + start.activation + start.advance -> permanent_ready!
-        self.assertEqual(watcher.tick(), "permanent_ready")
+        # 1. Transient 503 health warmup during cutover returns starting, then completes to permanent_ready!
+        public_box["health_status"] = 503
+        self.assertEqual(watcher.tick(), "starting")
         self.assertEqual(state_box["attended"], "inactive")
         self.assertEqual(state_box["web"], "active")
+        public_box["health_status"] = 200
+        self.assertEqual(watcher.tick(), "permanent_ready")
+
+        # 1b. Mismatched profileHash on /health fails closed through stock Host.public -> readiness.public!
+        good_profile = public_box["profile_hash"]
+        try:
+            public_box["profile_hash"] = "0x" + "f" * 64
+            with self.assertRaisesRegex(self.cli.Stop, "public_readiness_unproved"):
+                watcher.tick()
+        finally:
+            public_box["profile_hash"] = good_profile
+        self.assertEqual(watcher.tick(), "permanent_ready")
 
         # 2. Simulate reboot: boot_id changes, web becomes inactive -> Watcher restarts web cleanly with identical binding!
         state_box["boot"] = "2" * 32
@@ -567,7 +791,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         # 1. Pre-registration stays confirmation_required even if bogus control/activation-*.json files are planted!
         pre_dir = self.scratch / "fixture-pre"
         pre_info = build_product_fixture(pre_dir, "pre_registration", "pre.watcher.example", now_sec)
-        stock_pre, _s1, _i1, _sb1, ctrl_pre = self._wire_stock_host_harness(
+        stock_pre, _s1, _i1, _sb1, ctrl_pre, _pb1 = self._wire_stock_host_harness(
             pre_info, hostname="pre.watcher.example", now_sec=now_sec,
         )
         (ctrl_pre / "activation-authority.json").write_text(json.dumps({"pending": False, "fake": True}))
@@ -580,7 +804,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         # 2. Restarting stage stays activation_pending (never cuts over early).
         rest_dir = self.scratch / "fixture-restarting"
         rest_info = build_product_fixture(rest_dir, "restarting", "rest.watcher.example", now_sec)
-        stock_rest, _s2, _i2, sb_rest, _ctrl_rest = self._wire_stock_host_harness(
+        stock_rest, _s2, _i2, sb_rest, _ctrl_rest, _pb2 = self._wire_stock_host_harness(
             rest_info, hostname="rest.watcher.example", now_sec=now_sec,
         )
         watcher_rest = self.cli.setup_watcher(stock_rest)

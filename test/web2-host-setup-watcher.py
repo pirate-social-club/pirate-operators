@@ -8,6 +8,7 @@ Run from the repository root with /usr/bin/python3 -IB and Node 24.
 """
 from contextlib import redirect_stdout
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
@@ -16,9 +17,15 @@ from pathlib import Path
 from queue import Queue
 import re
 import runpy
+import shutil
+import signal
 import socket
+import ssl
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -691,15 +698,137 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
 
     def test_stock_host_real_manager_and_hooks_through_cli(self):
         """Exercise an UNSUBCLASSED stock cli.Host() through Setup.main(),
-        SystemdWatcherManager, Host.verified/authority/activation/public/clock,
-        and --setup-watcher with ZERO hand-attached verification methods."""
+        SystemdWatcherManager, stock Host.verified/authority/activation/public/clock,
+        genuine product-produced records, real Node CLIs, real local TLS/HTTPS +
+        actual startPairedOperator proxy, recovery, and --setup-watcher CLI entry."""
+        repo_root = LINUX.parents[1]
+        fixture_ts = repo_root / "test/web2-setup-activation-fixture.ts"
+        tsx_loader = repo_root / "apps/community-wizard/node_modules/tsx/dist/loader.mjs"
+
+        def thaw_tree(root_path):
+            if not root_path.exists():
+                return
+            for cur, dirs, files in os.walk(root_path):
+                try:
+                    os.chmod(cur, 0o755)
+                except OSError:
+                    pass
+                for name in files:
+                    try:
+                        os.chmod(os.path.join(cur, name), 0o644)
+                    except OSError:
+                        pass
+
+        def free_port():
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                return sock.getsockname()[1]
+
+        def make_tls_material(directory, cn):
+            ca_key, ca_crt = directory / f"ca-{cn}.key", directory / f"ca-{cn}.crt"
+            srv_key, srv_csr, srv_crt = directory / f"srv-{cn}.key", directory / f"srv-{cn}.csr", directory / f"srv-{cn}.crt"
+            ext = directory / f"ext-{cn}.cnf"
+            ext.write_text(f"subjectAltName=DNS:{cn}\nextendedKeyUsage=serverAuth\n")
+            subprocess.run(
+                ["/usr/bin/openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "2", "-subj", f"/CN=Test CA {cn}"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["/usr/bin/openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", f"/CN={cn}"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                ["/usr/bin/openssl", "x509", "-req", "-in", str(srv_csr),
+                 "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+                 "-out", str(srv_crt), "-days", "2", "-extfile", str(ext)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return ca_crt, srv_crt, srv_key
+
+        paired_proxy_runner = """
+import { createServer } from "node:http";
+import { randomBytes } from "node:crypto";
+import { startPairedOperator } from "./deploy/linux/bootstrap-local-target.ts";
+const opts = JSON.parse(process.argv[1]);
+const paired = await startPairedOperator({
+  installationId: opts.installationId,
+  frontPort: opts.frontPort,
+  innerPort: opts.innerPort,
+  setup: "linux-web2",
+  siteRuns: true,
+  pairingSecret: randomBytes(32),
+  pairingNonceDirectory: opts.nonceDir,
+  ownerLink: () => { throw new Error("owner_link_no_request"); },
+  assertHeld: async () => {},
+  createRuntime: async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
+    });
+    return {
+      server,
+      listen: (port) => new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, "127.0.0.1", resolve);
+      }),
+      close: () => new Promise((resolve) => server.close(() => resolve())),
+    };
+  },
+});
+console.log(JSON.stringify({ ready: true, frontPort: opts.frontPort }));
+process.stdin.resume();
+process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
+"""
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            nvm = Path.home() / ".nvm/versions/node"
+            if nvm.is_dir():
+                for entry in sorted(nvm.iterdir(), reverse=True):
+                    cand = entry / "bin/node"
+                    if cand.is_file():
+                        node_bin = str(cand)
+                        break
+        self.assertIsNotNone(node_bin, "node binary required")
+
+        now_sec = int(time.time())
+        hostname = "community.example"
+        stock_draft = dict(DRAFT, features=[])
+        fixture_root = self.home / "stock-fixture"
+        fixture_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("NODE_PATH", "NODE_OPTIONS")}
+        built = subprocess.run(
+            [
+                node_bin, str(fixture_ts),
+                "--out", str(fixture_root),
+                "--stage", "confirmed",
+                "--hostname", hostname,
+                "--server-ipv4", stock_draft["serverIpv4"],
+                "--now", str(now_sec),
+                "--emit-systemd",
+            ],
+            cwd=str(repo_root), env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
+        )
+        self.assertEqual(built.returncode, 0, f"fixture builder failed: {built.stderr}\n{built.stdout}")
+        info = json.loads(built.stdout)
+        release_dir = Path(info["releaseRoot"])
+        self.addCleanup(lambda: thaw_tree(release_dir))
+        self.addCleanup(lambda: shutil.rmtree(info["runtimeDir"], ignore_errors=True))
+        exp = info["expected"]
+        service_user = info["serviceUser"]
+        state_dir = Path(info["stateDir"])
+        control_dir = state_dir / "control"
+        self.assertFalse((control_dir / "activation-authority.json").exists())
+        self.assertFalse((control_dir / "activation-proof.json").exists())
+
         keys = SITE_TEST["issue"]()
         draft_dir = self.home / ".pirate-private-setup"
         probe_host = cli.Host()
-        files = cli.Setup(probe_host, DRAFT).program()
+        files = cli.Setup(probe_host, stock_draft).program()
         files["service-interface.json"] = BASE["digest"](
-            runpy.run_path(str(LINUX.parents[1] / "installer/fixture.py"))["SERVICE"])
-        body = json.dumps(dict(sourceHead=SOURCE_HEAD, files=files)).encode()
+            runpy.run_path(str(repo_root / "installer/fixture.py"))["SERVICE"])
+        body = json.dumps(dict(sourceHead=exp["releaseSourceHead"], files=files)).encode()
         (self.inbox / "bootstrap-body.json").write_bytes(body)
         index = json.loads((self.inbox / "shipment.json").read_bytes())
         index["files"]["bootstrap-body.json"] = dict(size=len(body), sha256=BASE["digest"](body))
@@ -713,9 +842,8 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
 
         self.invoke()
         self.pair()
-        self.save(DRAFT)
+        self.save(stock_draft)
         install_id = self.invoke(status=True)["installationId"]
-        installer_info = dict(uid=os.getuid(), installationId=install_id, shipmentSha256=self.pin)
 
         self.enterContext(patch.object(first, "ROOT_UID", os.getuid()))
         self.enterContext(patch.object(first, "listeners", lambda: []))
@@ -723,60 +851,200 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
 
         # Unsubclassed stock cli.Host()! Confirm real setup_manager & all 6 hooks exist natively.
         stock = cli.Host()
-        folder = self.home / "stock-machine"
+        folder = (self.home / "stock-machine").resolve()
         stock.setup = folder / "host"
-        stock.keys = folder / "keys"
+        stock.keys = Path(info["keysDir"])
         stock.library = folder / "library"
         stock.runtime = folder / "run"
         stock.system = folder / "system"
         stock.commands = folder / "commands"
         proc_dir = folder / "proc"
         groups_dir = folder / "groups"
-        state_dir = folder / "state"
-        release_dir = folder / "release"
         host_cfg = folder / "host-cfg"
-        for d in (stock.keys, stock.library, stock.runtime, stock.system, stock.commands,
-                  proc_dir / "net", groups_dir, state_dir / "plans", state_dir / "control",
-                  state_dir / "inputs", host_cfg, release_dir / "source/deploy/linux/web2-upgrade-host",
-                  release_dir / "toolchain"):
+        for d in (stock.library, stock.runtime, stock.system, stock.commands):
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o755)
+        for d in (proc_dir / "net", groups_dir, host_cfg):
             d.mkdir(parents=True, exist_ok=True)
         open_bytes = (LINUX / "web2-upgrade-host/open.py").read_bytes()
-        (release_dir / "source/deploy/linux/web2-upgrade-host/open.py").write_bytes(open_bytes)
+        open_target = release_dir / "source/deploy/linux/web2-upgrade-host/open.py"
+        if not open_target.exists():
+            os.chmod(release_dir / "source/deploy/linux", 0o755)
+            open_target.parent.mkdir(parents=True, exist_ok=True)
+            open_target.write_bytes(open_bytes)
         (stock.commands / "community-open").write_bytes(open_bytes)
         (stock.commands / "community-open").chmod(0o755)
+        (state_dir / "installation-owner.json").write_text(
+            json.dumps({"schema": "pirate.web2-state-owner/1", "installationId": SITE}) + "\n"
+        )
+        (state_dir / "installation-owner.json").chmod(0o600)
+
+        emitted_web = Path(info["emittedUnitPath"])
+        web_unit_sha = info["unitSha256"]
         emitted_agent = folder / "emitted-agent.service"
-        emitted_web = folder / "emitted-web.service"
-        agent_unit_bytes = b"[Unit]\n[Service]\nUser=pirate\nExecStart=/bin/true\n"
-        web_unit_bytes = b"[Unit]\n[Service]\nUser=pirate\nExecStart=/bin/true\n"
+        agent_unit_bytes = f"[Unit]\n[Service]\nUser={service_user}\nExecStart=/bin/true\n".encode()
         emitted_agent.write_bytes(agent_unit_bytes)
-        emitted_web.write_bytes(web_unit_bytes)
 
         # Verify stock Host passes Watcher.__init__ natively without any hand-attached hooks!
         self.assertIsNotNone(cli.setup_watcher(stock))
 
-        # Simulate ONLY external boundaries (systemctl, curl, node, check/account/updates),
-        # NEVER overriding verified, authority, activation, public, clock, or setup_manager!
-        controller_addr = "0x" + "1" * 40
-        state_box = dict(agent="inactive", attended="inactive", web="inactive",
-                         enabled_watcher=False, public_ready=False, registration_consumed=False,
-                         grant_active=False)
-        readback = dict(commitment=RECEIPT_HEX, handbackDigest=RECEIPT_HEX, sealDigest=RECEIPT_HEX,
-                        recordDigest=RECEIPT_HEX, credentialDigest=RECEIPT_HEX)
+        # Start real local TLS/HTTPS server and actual startPairedOperator proxy on loopback (zero ambient network).
+        ca_crt, srv_crt, srv_key = make_tls_material(folder, hostname)
+        stock.public_ca = ca_crt
+        public_box = dict(health_status=503)
+
+        class LocalSiteHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, code, obj):
+                payload = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                if self.path == "/.well-known/pirate-community.json":
+                    self._send_json(200, info["communityConfig"])
+                elif self.path == "/health":
+                    if public_box["health_status"] != 200:
+                        self._send_json(public_box["health_status"], {"error": "warming_up"})
+                    else:
+                        self._send_json(200, {
+                            "schema": "pirate.community-application/1",
+                            "planId": info["planId"],
+                            "profileHash": info["profileHash"],
+                            "infrastructure": "provisioned",
+                            "signIn": "available",
+                        })
+                elif self.path == "/api/public/community":
+                    self._send_json(200, {
+                        "communityId": exp["communityId"],
+                        "name": info["communityConfig"]["app"]["label"],
+                        "posts": [],
+                    })
+                elif self.path == "/api/feed":
+                    self._send_json(200, {
+                        "schema": "pirate.community-feed/1",
+                        "communityId": exp["communityId"],
+                        "posts": [],
+                    })
+                else:
+                    self._send_json(404, {"error": "not_found"})
+
+        https_srv = ThreadingHTTPServer(("127.0.0.1", 0), LocalSiteHandler)
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+        https_srv.socket = ssl_ctx.wrap_socket(https_srv.socket, server_side=True)
+        https_port = https_srv.server_address[1]
+        https_thread = threading.Thread(target=https_srv.serve_forever, daemon=True)
+        https_thread.start()
+        self.addCleanup(lambda: (https_srv.shutdown(), https_srv.server_close(), https_thread.join(timeout=5)))
+
+        nonce_dir = folder / "paired-nonces"
+        nonce_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        proxy_payload = json.dumps({
+            "installationId": SITE,
+            "frontPort": 8789,
+            "innerPort": free_port(),
+            "nonceDir": str(nonce_dir),
+        })
+        proxy_proc = subprocess.Popen(
+            [node_bin, "--input-type=module", "-e", paired_proxy_runner, proxy_payload],
+            cwd=str(repo_root), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready_line = proxy_proc.stdout.readline()
+        if not ready_line or json.loads(ready_line).get("ready") is not True:
+            self.fail(f"startPairedOperator failed: {proxy_proc.stderr.read()}")
+
+        def stop_proxy():
+            try:
+                proxy_proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proxy_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proxy_proc.kill()
+                proxy_proc.wait()
+            for stream in (proxy_proc.stdout, proxy_proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        self.addCleanup(stop_proxy)
+
+        live_pid = os.getpid()
+        stat_fields = Path(f"/proc/{live_pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].strip().split()
+        live_holder = dict(
+            hostPid=live_pid,
+            hostStartTicks=stat_fields[19],
+            hostGroup=int(stat_fields[2]),
+            hostSession=int(stat_fields[3]),
+            uid=os.getuid(),
+            pidNamespace=os.readlink(f"/proc/{live_pid}/ns/pid"),
+            networkNamespace=os.readlink(f"/proc/{live_pid}/ns/net"),
+        )
+
+        def write_live_lease(op_id, boot_id):
+            for entry in list(control_dir.iterdir()):
+                if entry.is_dir() and entry.name.startswith("service-boot-"):
+                    shutil.rmtree(entry)
+            lock_path = control_dir / "active-web2-service.json"
+            lock_path.write_text(json.dumps(dict(
+                schema="pirate.web2-service-control-lock/1",
+                installationId=SITE,
+                operationId=op_id,
+                ownerKind="web2-service",
+                bootId=boot_id,
+                holder=live_holder,
+            )) + "\n")
+            lock_path.chmod(0o600)
+            bdir = control_dir / f"service-boot-{op_id[-12:]}"
+            bdir.mkdir(mode=0o700, exist_ok=True)
+            op_path = bdir / "active-operation.json"
+            op_path.write_text(json.dumps(dict(
+                schema="pirate.local-operation-lease/1",
+                installationId=SITE,
+                operationId=op_id,
+                holder=live_holder,
+                metadata={"kind": "web2-service-control"},
+            )) + "\n")
+            op_path.chmod(0o600)
+
+        def clear_live_lease():
+            (control_dir / "active-web2-service.json").unlink(missing_ok=True)
+            for entry in list(control_dir.iterdir()):
+                if entry.is_dir() and entry.name.startswith("service-boot-"):
+                    shutil.rmtree(entry)
+
+        state_box = dict(
+            agent="inactive", attended="inactive", web="inactive",
+            enabled_watcher=False, boot="1" * 32,
+            attended_op="web2-service-" + "a" * 36,
+            web_op="web2-service-" + "b" * 36,
+        )
         units_info = {}
 
+        def node_tools(_rel):
+            return [node_bin, "--import", str(tsx_loader)], LINUX
+
         def refresh_proc():
-            prefix, linux = ["/usr/bin/node"], release_dir / "source/deploy/linux"
+            prefix, linux = node_tools(release_dir)
             agent_argv = [*prefix, str(linux / "web2-host-agent-cli.ts"), "--action", "serve",
                           "--config", str(host_cfg / "agent.json")]
-            web_argv = [*prefix, str(linux / "web2-service-boot.ts"), str(state_dir / "service/install.json")]
+            web_argv = [*prefix, str(linux / "web2-service-boot.ts"), info["installationFile"]]
             for name, st, pid, argv in (
                 (AGENT, state_box["agent"], 41, agent_argv),
-                (ATTENDED, state_box["attended"], 51, web_argv),
-                (WEB, state_box["web"], 61, web_argv),
+                (ATTENDED, state_box["attended"], live_pid if state_box["attended"] == "active" else 51, web_argv),
+                (WEB, state_box["web"], live_pid if state_box["web"] == "active" else 61, web_argv),
             ):
                 live = st == "active"
                 units_info[name] = dict(
-                    Id=name, ActiveState=st, LoadState="loaded", User="pirate",
+                    Id=name, ActiveState=st, LoadState="loaded", User=service_user,
                     MainPID=str(pid if live else 0), Job="", NeedDaemonReload="no",
                     ExecStart="{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ; }",
                     ControlGroup="/system.slice/" + name if live else "",
@@ -807,7 +1075,23 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
                 rows += "2: 00000000:0050 peer 0A - - - 1000 - 93\n"
             (proc_dir / "net/tcp").write_text(rows)
 
-        def fake_root(argv, **options):
+        orig_run = cli.Host.run
+
+        def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
+            if user:
+                script_name = next((os.path.basename(a) for a in argv if a.endswith(".ts")), "")
+                if script_name == "web2-host-agent-cli.ts" and "verify-unit" in argv:
+                    return 0, json.dumps(dict(
+                        unitName=AGENT, emittedUnitPath=str(emitted_agent),
+                        unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest(),
+                    ))
+                if script_name == "web2-host-compose-cli.ts" and "funding" in argv:
+                    return 0, json.dumps([dict(
+                        name="publisher", address=exp["publisher"], minimumWei="100000000000000",
+                        balanceWei="500000000000000", funded=True, chainId=6343,
+                    )])
+                # Run REAL web2-setup-activation-cli.ts, web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts!
+                return orig_run(stock, argv, user=True, allow=allow, seconds=seconds, out=out, feed=feed, heard=heard)
             if argv == ["/usr/bin/systemctl", "daemon-reload"]:
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "enable"]:
@@ -829,87 +1113,68 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "start", WEB]:
                 state_box["web"] = "active"
+                write_live_lease(state_box["web_op"], state_box["boot"])
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "kill", "--kill-whom=main", "--signal=SIGTERM", ATTENDED]:
                 state_box["attended"] = "inactive"
+                clear_live_lease()
                 return 0, ""
             if argv[0] == "/usr/bin/systemd-run":
                 output = next(arg.split("file:", 1)[1] for arg in argv if arg.startswith("--property=StandardOutput=file:"))
                 Path(output).write_text("Private pairing code: " + "Y" * 43 + "\n")
                 state_box["attended"] = "active"
+                write_live_lease(state_box["attended_op"], state_box["boot"])
                 return 0, ""
-            if argv[0] == "/usr/bin/curl":
-                if not state_box["public_ready"]:
-                    return 7, ""
-                op = "web2-service-" + "b" * 36
-                return 0, json.dumps(dict(
-                    installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
-                    releaseSourceHead=SOURCE_HEAD, releaseArtifactDigest=ARTIFACT, revision=1,
-                    operationId=op, infrastructure="provisioned", signIn="available",
-                    signedOut=True, ownerAccess=True,
-                ))
             raise AssertionError(f"unexpected stock root cmd: {argv}")
 
-        def fake_node(self_setup, script, *args, **kwargs):
-            if script == "web2-host-agent-cli.ts" and "verify-unit" in args:
-                return dict(self_setup.done["agent_unit"])
-            if script == "web2-host-compose-cli.ts" and "funding" in args:
-                return [dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000",
-                             balanceWei="2000000000000000", funded=True, chainId=6343)]
-            if script == "web2-host-inspect-cli.ts":
-                active_pid = 51 if state_box["attended"] == "active" else 61 if state_box["web"] == "active" else None
-                op = "web2-service-" + ("a" if state_box["attended"] == "active" else "b") * 36
-                lease = (dict(present=True, ownerKind="web2-service", installationIdMatch=True, operationId=op,
-                              holder=dict(lifetime="alive", uid=1000, hostPid=active_pid))
-                         if active_pid else dict(present=False))
-                ops = [dict(installationIdMatch=True, operationId=op, holder=lease["holder"])] if active_pid else []
-                now_ts = stock.clock()
-                return dict(
-                    schema="pirate.web2-host-inspect/1", readOnly=True,
-                    installation=dict(origin="https://community.example", installationId=SITE,
-                                      communityId=COMMUNITY, releaseSourceHead=SOURCE_HEAD,
-                                      releaseArtifactDigest=ARTIFACT, generation=1,
-                                      configurationRevision=dict(activeRevision=1, planRevision=1, source="web2-original.json")),
-                    publisher=dict(address=PUBLISHER),
-                    policy=dict(activeAtInspection=True, admission=dict(activeAtInspection=True)),
-                    journals=dict(
-                        upgradeJournal=dict(present=False), restoreJournal=dict(present=False),
-                        wizardOriginal=dict(present=state_box["registration_consumed"],
-                                            initializedMarkerPresent=state_box["registration_consumed"],
-                                            markerValid=state_box["registration_consumed"],
-                                            phase="running" if state_box["registration_consumed"] else "empty",
-                                            registrationState="consumed" if state_box["registration_consumed"] else "pending",
-                                            hasReselection=False),
-                    ),
-                    leases=dict(controlLock=lease, operationLeases=ops, maintenanceGuard=dict(present=False)),
-                    ownerWindow=dict(activationGrant=dict(present=state_box["grant_active"],
-                                                          status="active" if state_box["grant_active"] else "missing",
-                                                          managedProfileGeneration=1,
-                                                          validFrom=now_ts - 60, expiresAt=now_ts + 3600)),
-                    application=dict(status="no_open_stop" if active_pid else "not_running", failure=None),
-                )
-            if script == "web2-managed-delivery-cli.ts":
-                return readback
-            raise AssertionError(f"unexpected node call: {script} {args}")
+        def controlled_exchange(_child, command, args, seconds=900):
+            if command == "web2-host-agent-cli.ts" and "verify-unit" in args:
+                return json.dumps(dict(
+                    unitName=AGENT, emittedUnitPath=str(emitted_agent),
+                    unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest(),
+                )), b""
+            if command == "web2-host-compose-cli.ts" and "funding" in args:
+                return json.dumps([dict(
+                    name="publisher", address=exp["publisher"], minimumWei="100000000000000",
+                    balanceWei="500000000000000", funded=True, chainId=6343,
+                )]), b""
+            raise AssertionError(f"unexpected session exchange: {command} {args}")
 
+        # Patch ONLY external OS boundaries; NEVER override verified, authority, activation, public, or setup_manager!
         self.enterContext(patch.object(stock, "check", lambda: None))
         self.enterContext(patch.object(stock, "identity", lambda: {}))
-        self.enterContext(patch.object(stock, "resident", lambda: "pirate"))
+        self.enterContext(patch.object(stock, "resident", lambda: service_user))
         self.enterContext(patch.object(stock, "own", lambda p: None))
         self.enterContext(patch.object(stock, "account", lambda *a: None))
         self.enterContext(patch.object(stock, "hold_updates", lambda: None))
         self.enterContext(patch.object(stock, "low_ports_restricted", lambda: False))
         self.enterContext(patch.object(stock, "port_free", lambda port: not (state_box["attended"] == "active" or state_box["web"] == "active")))
         self.enterContext(patch.object(stock, "interactive", lambda: False))
-        self.enterContext(patch.object(stock, "tools", lambda rel: (["/usr/bin/node"], rel / "source/deploy/linux")))
-        self.enterContext(patch.object(stock, "root", fake_root))
+        self.enterContext(patch.object(stock, "tools", node_tools))
+        self.enterContext(patch.object(stock, "run", controlled_run))
+        self.enterContext(patch.object(stock, "converse", lambda argv: object()))
+        self.enterContext(patch.object(stock, "exchange", controlled_exchange))
+        self.enterContext(patch.object(stock, "hang_up", lambda child: None))
+        self.enterContext(patch.object(stock, "boot_id", lambda: state_box["boot"]))
+        self.enterContext(patch.object(stock, "clock", lambda: exp["nowSeconds"]))
         self.enterContext(patch.object(stock.updates, "write_rules", lambda *a: None))
         self.enterContext(patch.object(stock.updates, "release", lambda *a: None))
 
+        orig_create_conn = socket.create_connection
+
+        def loopback_only_connect(addr, *args, **kwargs):
+            if addr == ("127.0.0.1", 443):
+                return orig_create_conn(("127.0.0.1", https_port), *args, **kwargs)
+            if addr == ("127.0.0.1", 8789):
+                return orig_create_conn(("127.0.0.1", 8789), *args, **kwargs)
+            raise AssertionError(f"ambient network connection refused: {addr}")
+
+        self.enterContext(patch.object(socket, "create_connection", side_effect=loopback_only_connect))
+
         # Bind site via real private_site + Ed25519 evidence.
         def observe_stock(request):
-            signed = SITE_TEST["issue"](request=request, keys=keys, change={"controller": controller_addr})
-            return signed
+            return SITE_TEST["issue"](request=request, keys=keys, change={"controller": exp["controller"]})
+
         self.enterContext(patch.object(stock, "site_evidence", observe_stock, create=True))
         with self.assertRaises(cli.Stop) as prop:
             cli.private_site(stock, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE)
@@ -917,17 +1182,17 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
                                  confirmation=prop.exception.report["confirmation"])
 
         services_file = setup.root / "shared-services.json"
-        services_file.write_text('{"songEngagement":{"requested":true,"veryAppId":"app-1"}}')
+        services_file.write_text("{}")
         services_sha = hashlib.sha256(services_file.read_bytes()).hexdigest()
-        identities = dict(communityId=COMMUNITY, addresses=dict(publisher=PUBLISHER))
+        identities = dict(communityId=exp["communityId"], addresses=dict(publisher=exp["publisher"]))
         saved_compose = dict(
             review=dict(
-                installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
-                sourceHead=SOURCE_HEAD, artifactDigest=ARTIFACT, addresses=identities["addresses"],
-                features=["telegram"], issuerDigest=ISSUER_DIGEST, servicesSha256=services_sha,
-                provisionSha256=PROVISION_SHA,
-                funding=[dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000")],
-                serverIpv4="203.0.113.9", signingOrigin="https://community.example",
+                installationId=SITE, origin=exp["origin"], communityId=exp["communityId"],
+                sourceHead=exp["releaseSourceHead"], artifactDigest=exp["releaseArtifactDigest"],
+                addresses=identities["addresses"], features=[], issuerDigest=exp["issuerDigest"],
+                servicesSha256=services_sha, provisionSha256=PROVISION_SHA,
+                funding=[dict(name="publisher", address=exp["publisher"], minimumWei="100000000000000")],
+                serverIpv4=stock_draft["serverIpv4"], signingOrigin="https://signing.example.test",
             ),
             files={"provision.json": PROVISION_SHA},
         )
@@ -938,14 +1203,13 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
                 verify=dict(action="verify", shipmentSha256=self.pin,
                             release=str(release_dir), plans=str(state_dir / "plans")),
                 clear=True, tools=str(release_dir), image=True, folders=True,
-                engine=dict(gid=1001), issuer=dict(issuerDigest=ISSUER_DIGEST),
+                engine=dict(gid=1001), issuer=dict(issuerDigest=exp["issuerDigest"]),
                 identities=dict(identities=identities), measure=True, install=True,
                 recognition=dict(servicesSha256=services_sha, checkedSha256=PROVISION_SHA),
-                prepare=dict(host=str(host_cfg), commitment=COMMITMENT),
-                review=COMMITMENT, signed=True, temporary_agent=["--agent"],
+                prepare=dict(attempt="setup-1", host=str(host_cfg), commitment=exp["commitment"]),
+                review=exp["commitment"], signed=True, temporary_agent=["--agent"],
                 provisioned=dict(unitName=WEB, emittedUnitPath=str(emitted_web),
-                                 unitSha256=hashlib.sha256(web_unit_bytes).hexdigest(),
-                                 installation=str(state_dir / "service/install.json")),
+                                 unitSha256=web_unit_sha, installation=info["installationFile"]),
                 credential=dict(ref="service-auth"),
                 agent_unit=dict(unitName=AGENT, emittedUnitPath=str(emitted_agent),
                                 unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest()),
@@ -955,12 +1219,11 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
             setup.shared_proof = setup.done["recognition"]
             setup.shared_settings(None)
             with self.assertRaises(cli.Stop):
-                setup.shared_consent(COMMITMENT)
+                setup.shared_consent(exp["commitment"])
             setup.save("ready", True)
             setup.sync_steps()
 
         orig_snapshot = machine.snapshot
-        self.enterContext(patch.object(cli.Setup, "node", fake_node))
         self.enterContext(patch.object(cli.Setup, "state_owner", lambda s: SITE))
         self.enterContext(patch.object(cli.Setup, "owned", lambda s, adopt=True: None))
         def fake_compose(s):
@@ -971,7 +1234,10 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         self.enterContext(patch.object(cli.Setup, "together", lambda s, *a: None))
         self.enterContext(patch.object(cli.Setup, "check_names", lambda s: None))
         self.enterContext(patch.object(cli.Setup, "ens", lambda s: None))
-        self.enterContext(patch.object(machine, "snapshot", lambda s: (refresh_proc(), orig_snapshot(s, proc_dir, groups_dir, lambda u: (1000, 1000)))[1]))
+        self.enterContext(patch.object(
+            machine, "snapshot",
+            lambda s: (refresh_proc(), orig_snapshot(s, proc_dir, groups_dir, lambda u: (1000, 1000)))[1],
+        ))
 
         # Run real Setup.main() on stock Host(): writes review.json, installs systemd watcher unit
         # via real SystemdWatcherManager.register(), and starts attended Wizard!
@@ -985,49 +1251,85 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         self.assertRegex(pin, r"^[0-9a-f]{64}$")
         self.assertIn(f"--setup-watcher {pin}", unit_file.read_text())
 
-        # Before registration/grant confirmation, stock Host.activation() returns confirmation_required.
+        # 1. Pre-registration: hide wizard files -> stock Host.activation() returns confirmation_required,
+        #    even if bogus control/activation-*.json files are planted (zero dependence on them!).
         watcher = cli.setup_watcher(stock)
-        self.assertEqual(watcher.tick(), "confirmation_required")
+        wiz_orig = state_dir / "wizard/web2-wizard-original.json"
+        wiz_mark = state_dir / "wizard/web2-wizard-initialized.json"
+        saved_wiz_orig, saved_wiz_mark = wiz_orig.read_bytes(), wiz_mark.read_bytes()
+        wiz_orig.unlink()
+        wiz_mark.unlink()
+        (control_dir / "activation-authority.json").write_text('{"pending":false}')
+        (control_dir / "activation-proof.json").write_text('{"proof":{}}')
+        try:
+            self.assertEqual(watcher.tick(), "confirmation_required")
+        finally:
+            (control_dir / "activation-authority.json").unlink(missing_ok=True)
+            (control_dir / "activation-proof.json").unlink(missing_ok=True)
+            wiz_orig.write_bytes(saved_wiz_orig)
+            wiz_orig.chmod(0o600)
+            wiz_mark.write_bytes(saved_wiz_mark)
+            wiz_mark.chmod(0o600)
 
-        # Now write durable local authority + activation proof files in state/control and mark public ready.
-        now_ts = stock.clock()
-        authority_doc = dict(
-            pending=False, communityId=COMMUNITY, installationId=SITE,
-            controller=controller_addr, publisher=PUBLISHER, planDigest=PLAN_DIGEST,
-            custodyBindingDigest=CUSTODY_DIGEST, registrationDigest=REGISTRATION_DIGEST,
-        )
-        (state_dir / "control/activation-authority.json").write_text(json.dumps(authority_doc))
-        (state_dir / "control/activation-authority.json").chmod(0o600)
-        attached = dict(activationDigest=ACTIVATION_DIGEST, handbackDigest=RECEIPT_HEX, sealDigest=RECEIPT_HEX)
-        proof_doc = dict(
-            receiverPath=str(folder / "receiver.json"),
-            packetPath=str(folder / "packet.json"),
-            proof=dict(
-                installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
-                releaseSourceHead=SOURCE_HEAD, releaseArtifactDigest=ARTIFACT,
-                publisher=PUBLISHER, controller=controller_addr, commitment=COMMITMENT,
-                chainId=6343, revision=1, planDigest=PLAN_DIGEST, activationDigest=ACTIVATION_DIGEST,
-                practiceDigest=None, grant=dict(validFrom=now_ts - 60, expiresAt=now_ts + 3600),
-                delivery=readback, attached=attached, healthy=attached, authority=authority_doc,
-            ),
-        )
-        (state_dir / "control/activation-proof.json").write_text(json.dumps(proof_doc))
-        (state_dir / "control/activation-proof.json").chmod(0o600)
-        state_box["registration_consumed"] = True
-        state_box["grant_active"] = True
-        state_box["public_ready"] = True
+        # 2. Pending applied receipt: hide web2-publishing-activation-applied.json -> activation_pending.
+        applied_path = state_dir / "plans/web2-publishing-activation-applied.json"
+        saved_applied = applied_path.read_bytes()
+        applied_path.unlink()
+        try:
+            self.assertEqual(watcher.tick(), "activation_pending")
+        finally:
+            applied_path.write_bytes(saved_applied)
+            applied_path.chmod(0o600)
 
-        # Stock Watcher + stock Host.verified/authority/activation/public completes cutover to permanent_ready!
+        # 3. Transient warmup recovery: /health returns 503 -> cutover stops attended, starts web, returns starting.
+        self.assertEqual(watcher.tick(), "starting")
+        self.assertEqual(state_box["attended"], "inactive")
+        self.assertEqual(state_box["web"], "active")
+
+        # 4. Joined stock path completes: real Host.activation + Host.authority + Host.public (readiness.public) -> permanent_ready!
+        public_box["health_status"] = 200
+        self.assertEqual(watcher.tick(), "permanent_ready")
+
+        # 5. Recovery across host reboot: new boot_id + web inactive -> watcher restarts web and re-verifies full joined stack!
+        state_box["boot"] = "2" * 32
+        state_box["web"] = "inactive"
+        state_box["web_op"] = "web2-service-" + "c" * 36
+        clear_live_lease()
         self.assertEqual(watcher.tick(), "permanent_ready")
         self.assertEqual(state_box["web"], "active")
-        self.assertEqual(state_box["attended"], "inactive")
 
-        # Tampering with the watcher unit pin is refused by --setup-watcher CLI entry!
+        # 6. Tampered pin is refused by --setup-watcher CLI entry, while genuine --setup-watcher <pin> starts and exits cleanly on SIGTERM!
         out_err = io.StringIO()
         with patch("sys.stderr", out_err):
             rc = cli.main(["--setup-watcher", "0" * 64], stock)
         self.assertEqual(rc, 1)
         self.assertEqual(json.loads(out_err.getvalue())["error"], "watcher_binding_changed")
+
+        channel_path = self.home / "stock-watcher-cli/reopen.sock"
+        self.enterContext(patch.object(local, "CHANNEL", str(channel_path)))
+        cli_out = io.StringIO()
+        cli_rc = {}
+
+        def run_cli_watcher():
+            with redirect_stdout(cli_out):
+                cli_rc["rc"] = cli.main(["--setup-watcher", pin], stock)
+
+        # Send SIGTERM from a worker thread once permanent_ready is printed on stdout.
+        def stop_when_ready():
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                if '"watcher": "permanent_ready"' in cli_out.getvalue():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                time.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        stopper = threading.Thread(target=stop_when_ready, daemon=True)
+        stopper.start()
+        run_cli_watcher()
+        stopper.join(timeout=5)
+        self.assertEqual(cli_rc.get("rc"), 0)
+        self.assertIn('"watcher": "permanent_ready"', cli_out.getvalue())
 
 
 if __name__ == "__main__":
