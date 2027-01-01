@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -23,7 +23,8 @@ type Peer = "site" | "recognition" | "unknown" | "prior" | "stale" | "other";
 type Site = Awaited<ReturnType<typeof prepareSong>>;
 const receipt = "x-pirate-canonical-receipt";
 
-export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000, enabled = true) {
+export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000, enabled = true,
+  mailboxLeadMs = 0) {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const trust = { keyId: "fixture", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const control = crypto.randomUUID();
@@ -40,6 +41,13 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     entryPoints: ["test/fixtures/recognition-mailbox-worker.ts"],
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
     external: ["cloudflare:workers", "node:*"],
+    // Give only the Durable Object a different clock, including at consumption.
+    plugins: mailboxLeadMs ? [{ name: "mailbox-clock", setup(build) {
+      build.onLoad({ filter: /\/recognition-mailbox\.ts$/ }, async ({ path }) => ({
+        loader: "ts",
+        contents: `const Date = { now: () => globalThis.Date.now() + ${mailboxLeadMs} };\n` + await readFile(path, "utf8"),
+      }));
+    } }] : [],
   });
   const root = await mkdtemp(join(process.cwd(), ".local/recognition-requests-"));
   const start = (mode?: "disabled" | "tampered") => new Miniflare({

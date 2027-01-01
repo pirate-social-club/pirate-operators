@@ -3,9 +3,47 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { hashJson } from "../packages/community/common.ts";
 import { signCanonicalRequest, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { collectorProof, proofHeader, verifyCollectorProof } from "../packages/recognition/collector-channel.ts";
 import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
 import { workerMailbox } from "./fixtures/recognition-mailbox-requests.ts";
 import { song } from "./fixtures/recognition-songs.ts";
+
+test("open and cancel accept at most five seconds of Mailbox clock lead", async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const path of ["/open", "/cancel/" + hashJson(f.intent)]) {
+    for (const lead of [1, 100, 5_000, 5_001, -10_000, -10_001]) {
+      const challenge = { nonce: hashJson(crypto.randomUUID()), expiresAt: now + 10_000 + lead };
+      const headers = new Headers();
+      headers.set(proofHeader, await collectorProof(worker.selection, f.inputs.signer, path, headers, challenge));
+      assert.deepEqual(await verifyCollectorProof(worker.selection, path, headers),
+        lead > 0 && lead <= 5_000 ? challenge : null, path + " lead " + lead);
+    }
+    const wrong = await worker.site(f, 0, "site").proof(path);
+    assert.equal((await worker.raw(path, wrong)).status, 403);
+  }
+  const cancel = "/cancel/" + hashJson(f.intent);
+  const proof = await worker.proof(cancel);
+  assert.equal((await worker.raw(cancel, proof)).status, 204);
+  assert.equal((await worker.raw(cancel, proof)).status, 403);
+});
+
+test("a named site answers a signed read through a workerd Mailbox two seconds ahead", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 5_000, true, 2_000);
+  const stop = new AbortController();
+  const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, worker.send, stop.signal);
+  try {
+    const exited = site.then(() => assert.fail("collector exited early"));
+    assert.deepEqual((await Promise.race([worker.client.read(f.jobId), exited])).intent, f.intent);
+    assert.equal(f.offline.mock.callCount(), 0);
+  } finally {
+    stop.abort();
+    await site;
+  }
+});
 
 for (const mode of ["stall", "nonfinal chunk"]) {
   test("the short answer challenge releases a loop after a " + mode, { timeout: 30_000 }, async t => {

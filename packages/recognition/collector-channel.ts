@@ -57,6 +57,9 @@ export async function collectorProof(selection: CollectorSelection, signer: Sign
   return canonical({ nonce, expiresAt, signature });
 }
 
+// The Mailbox still enforces its own ten-second expiry when consuming the nonce.
+const maxMailboxClockLeadMs = 5_000;
+
 export async function verifyCollectorProof(selection: CollectorSelection, path: string, headers: Headers) {
   try {
     const value = headers.get(proofHeader);
@@ -64,7 +67,8 @@ export async function verifyCollectorProof(selection: CollectorSelection, path: 
     const proof = object(JSON.parse(value));
     const nonce = bytes32(proof.nonce), expiresAt = integer(proof.expiresAt, 1, Number.MAX_SAFE_INTEGER);
     const signature = proof.signature;
-    if (expiresAt <= Date.now() || expiresAt > Date.now() + 10_000 ||
+    const now = Date.now();
+    if (expiresAt <= now || expiresAt > now + 10_000 + maxMailboxClockLeadMs ||
         typeof signature !== "string" || !/^0x[0-9a-f]{130}$/.test(signature)) return null;
     const signed = await recoverTypedDataAddress({ ...commitment(selection, path, headers, nonce, expiresAt),
       signature: signature as Hex });
