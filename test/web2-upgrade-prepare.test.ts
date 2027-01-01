@@ -1,3 +1,4 @@
+import { serviceFixture } from "./fixtures/web2-service-interface.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -324,6 +325,7 @@ function createReleaseEntries(input: {
     JSON.stringify({ name: "tsx", version: "4.20.6" }) + "\n",
     0o444,
   );
+  add("service-interface.json", serviceFixture);
   add("source/backend.ts", `export const marker = ${JSON.stringify(input.bootstrapSourceMarker)};\n`, 0o400);
   add("source/package.json", JSON.stringify({ name: "pirate-operators", type: "module" }) + "\n", 0o444);
   add("source/package-lock.json", input.rootPackageLockBytes, 0o444);
@@ -466,6 +468,7 @@ async function stageUpgradeBee(boot: Web2BootstrapRelease, source: string, archi
 }
 
 interface SyntheticFixtureOptions {
+  interfaceFailure?: "priorMissing" | "targetMissing" | "changed" | "bothUnknown";
   /** The installed policy names this redirect. Its folder is outside the fixture. */
   hnsRedirect?: PublicIngress["hnsRedirect"];
   /** Ports 80 and 443 with a public certificate, as on a real server. */
@@ -561,6 +564,8 @@ async function createSyntheticFixture(
     priorEntries.set(RELEASE_NOTE, { content: Buffer.from(opts.notes.prior), mode: 0o444 });
   if (opts.pages) for (const [path, entry] of opts.pages.current.entries) priorEntries.set(path, entry);
   else if (opts.listener?.prior) addListenerPage(priorEntries);
+  if (opts.interfaceFailure === "priorMissing") priorEntries.delete("service-interface.json");
+  if (opts.interfaceFailure === "bothUnknown") priorEntries.get("service-interface.json")!.content = Buffer.from("{}");
   const priorSummary = summarizeReleaseEntries(priorEntries);
 
   const candidateEntries = createReleaseEntries({
@@ -569,6 +574,9 @@ async function createSyntheticFixture(
     rootPackageLockBytes: candidateLockRoot,
     bootstrapSourceMarker: "candidate-gen",
   });
+  if (opts.interfaceFailure === "targetMissing") candidateEntries.delete("service-interface.json");
+  if (opts.interfaceFailure === "changed" || opts.interfaceFailure === "bothUnknown")
+    candidateEntries.get("service-interface.json")!.content = Buffer.from("{}");
   if (opts.bee) for (const mod of ["pack", "payload", "shipment"]) {
     candidateEntries.set("source/deploy/linux/web2-bee-" + mod + ".ts",
       { content: Buffer.from("// packaged " + mod + "\n"), mode: 0o444 });
@@ -3442,6 +3450,23 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(second.planDigest, cfg.planDigest);
     assert(!second.missingSignatures.includes("controllerApproval"));
   });
+
+  for (const failure of ["priorMissing", "targetMissing", "changed", "bothUnknown"] as const) {
+    it("refuses a shipped upgrade before approval when the service interface is unproven: " + failure, async t => {
+      const fx = await createSyntheticFixture({ interfaceFailure: failure });
+      t.after(() => fx.cleanup());
+      const { approval, primaryBuild, pairedBuild, ...rest } = fx.config;
+      const shipped = await shipRelease(join(fx.root, "shipment"), {
+        ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+        root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+      });
+      const path = join(fx.root, "proposed.json");
+      await writePrivateFile(path, JSON.stringify({ ...rest, release: { ...shipped, restartDeadlineAt: BASE_TIME + 60_000 } }));
+      await assert.rejects(prepareWeb2UpgradeCandidate(path, { now: () => BASE_TIME }),
+        failure.endsWith("Missing") ? /web2_prepare_service_interface_missing/ : /web2_prepare_service_interface_unsupported/);
+      await assert.rejects(lstat(rest.outputs.outputDirectory), { code: "ENOENT" });
+    });
+  }
 
   it("prepares a shipped release under its digest alone, and shows that digest and the version", async (t) => {
     const fx = await createSyntheticFixture({ appendMigration: true });

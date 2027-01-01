@@ -90,7 +90,9 @@ class AttendedSteps(UnitSteps):
         require(not self.active(self.units["web"]), "controller_already_running")
         state = self.attended()
         if state != "live":
-            funding = self.funded()
+            # The registrar pays for enrollment. Only the bound private setup
+            # may enter the Wizard short. Permanent startup rechecks balances.
+            funding = self.registration_balances() if "shared" in self.c and self.installer else self.funded()
             self.released()
             if state == "failed":
                 self.h.root(["/usr/bin/systemctl", "reset-failed", ATTENDED])

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import { serviceInterfaceBytes } from "../deploy/linux/web2-service-interface.ts";
 import { execFile, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
@@ -14,6 +17,8 @@ import type { Hex } from "viem";
 import { hash } from "../deploy/linux/backend-state.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { composeHost, refusePlaceholders, type HostFacts } from "../deploy/linux/web2-host-compose.ts";
+import { checkRecognitionBinding } from "../deploy/linux/web2-host-recognition.ts";
+import { sharedSettings } from "../deploy/linux/web2-host-compose-shared.ts";
 import { hostComposeError } from "../deploy/linux/web2-host-compose-cli.ts";
 import type { NativeGraph } from "../deploy/linux/full-native-config.ts";
 import { applyWeb2TelegramToGraph } from "../deploy/linux/web2-telegram-release.ts";
@@ -173,7 +178,7 @@ async function composed(t: TestContext, features: HostFacts["features"], release
   await writeFile(join(base, "tools/migration-plan.json"), plan);
   const files = Object.fromEntries([...migrations.map(row => ["sql/" + row.name, row.sha256]),
     ...["application.mjs", "operator.mjs", "dance-renderer.mjs", "source/services/community-application.ts"].map(n => [n, hash(n)]),
-    ["migration-plan.json", hash(plan)]]);
+    ["migration-plan.json", hash(plan)], ["service-interface.json", hash(serviceInterfaceBytes)]]);
   const bootstrap = { root: join(base, "release"), sourceHead: "a".repeat(40), sourceTree: "b".repeat(40), files,
     artifactDigest: h("1"), sourceDigest: h("2"), imageId: "sha256:" + "3".repeat(64) } as unknown as Web2BootstrapRelease;
   const at = (path: string) => join(base, path);
@@ -190,7 +195,7 @@ async function composed(t: TestContext, features: HostFacts["features"], release
   const compose = (change: object = {}, other: Partial<HostFacts> = {}) => composeHost({ facts: { ...facts, ...other },
     services: { ...services, ...change }, identities, bootstrap, now: Date.now(),
     issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
-  return { base, compose, services, identities, facts };
+  return { base, compose, services, identities, facts, bootstrap };
 }
 
 test("a disabled song profile binds only this community and adds no provider access", async t => {
@@ -1014,4 +1019,155 @@ test("funding is read from the right chain and never sent", async t => {
   assert.deepEqual([...methods].sort(), ["eth_chainId", "eth_getBalance"]);
   chain = "0x1";
   await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
+});
+
+function sharedFixture(services: Awaited<ReturnType<typeof hostServicesFixture>>,
+  identities: Awaited<ReturnType<typeof createHostIdentities>>, facts: HostFacts) {
+  const keys = generateKeyPairSync("ed25519");
+  const trust = { keyId: "offline-settings", spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+  const key = keys.privateKey.export({ type: "pkcs8", format: "der" });
+  const binding = recognitionBinding();
+  const recognition = checkRecognitionBinding(services.recognition, binding, { accessKey: recognitionKey, host: binding.identifyHost });
+  const input = { trust, origin: services.enrollment.policy.serviceOrigin, intent: {
+    origin: "https://" + facts.hostname, installationId: facts.installationId, communityId: identities.communityId,
+    hostnameMode: "web2", communityKey: identities.communityKey,
+    issuerDigest: "4".repeat(64), addresses: identities.addresses, rewardsProgramId: identities.rewardsProgramId,
+    features: facts.features, controller: services.controller, discussion: false, shipmentSha256: "2".repeat(64),
+    serviceInterfaceSha256: hash(serviceInterfaceBytes),
+  } };
+  const issue = (body: object) => signRecord(body, trust, key);
+  const sign = (text: string) => {
+    const issuedAt = Math.floor(Date.now() / 1000);
+    return issue({ schema: "pirate.web2-host-settings/1", requestSha256: hash(text), issuedAt, expiresAt: issuedAt + 120,
+      services, recognition });
+  };
+  return { input, issue, sign, recognition, key };
+}
+
+// A shared reply can be unsigned, expired, addressed to another installation,
+// or valid for different choices or provider credentials. None may reach review.
+test("shared setup authenticates the exact request and provider evidence before composition", async t => {
+  const { services, identities, facts } = await composed(t, []);
+  const fixture = sharedFixture(services, identities, facts), { input, sign, recognition } = fixture;
+  const other = sharedFixture(services, identities, facts);
+  let prior: ReturnType<typeof sign>;
+  const verify = (change: (record: ReturnType<typeof sign>) => unknown) => sharedSettings(input, async (url, options) => {
+    assert.equal(url, input.origin + "/v1/host-settings");
+    assert.equal(options?.redirect, "error");
+    const request = JSON.parse(String(options?.body));
+    assert.equal(request.chainId, 6343);
+    assert.equal(request.origin, "https://" + facts.hostname);
+    assert.equal(request.addresses.publisher, identities.addresses.publisher);
+    assert.equal(request.serviceInterfaceSha256, hash(serviceInterfaceBytes));
+    return Response.json(change(sign(String(options?.body))));
+  });
+  const good = await verify(record => prior = record);
+  assert.deepEqual(JSON.parse(good.services), services);
+  assert.equal(good.recognition.profileSha256, services.recognition.sha256);
+  await assert.rejects(sharedSettings(input, async () => new Response(null, { status: 503 })), /shared_settings_unavailable/);
+  await assert.rejects(sharedSettings(input, async () => Response.json(prior)), /shared_request_mismatch/);
+  const discussion = { ...input, intent: { ...input.intent, discussion: true } };
+  await assert.rejects(sharedSettings(discussion, async (_, options) => Response.json(sign(String(options?.body)))),
+    /shared_discussion_mismatch/);
+  const enabled = await sharedSettings(discussion, async (_, options) => {
+    const record = sign(String(options?.body));
+    return Response.json(fixture.issue({ ...record.body, services: { ...services,
+      songEngagement: { requested: true, veryAppId: "offline" } } }));
+  });
+  assert.equal(JSON.parse(enabled.services).songEngagement.veryAppId, "offline");
+  await assert.rejects(verify(record => record.body));
+  await assert.rejects(verify(record => other.issue(record.body)));
+  await assert.rejects(verify(record => ({ ...record, body: { ...record.body, expiresAt: 0 } })));
+  for (const change of [
+    { recognition: undefined }, { recognition: { ...recognition, providerBindingSha256: h("7") } },
+    { recognition: { ...recognition, profileSha256: h("7") } }, { recognition: { ...recognition, identifyHostChecked: false } },
+    { issuedAt: 1, expiresAt: 100 }, { issuedAt: 4_000_000_000, expiresAt: 4_000_000_060 },
+    { expiresAt: 4_000_000_000 }, { requestSha256: "0".repeat(64) },
+    { services: { ...services, communityId: h("3") } }, { services: { ...services, controller: identities.addresses.publisher } },
+    { services: { ...services, songEngagement: { requested: true, veryAppId: "offline" } } },
+    { services: { ...services, enrollment: { ...services.enrollment, notice: "changed" } } },
+  ]) await assert.rejects(verify(record => fixture.issue(JSON.parse(JSON.stringify({ ...record.body, ...change })))));
+  await assert.rejects(sharedSettings({ ...input, intent: { ...input.intent, origin: "https://second.example" } },
+    async () => Response.json(prior)));
+});
+
+for (const bound of [false, true]) test(bound
+  ? "shared setup opens registration with a zero publisher after verified settings and consent"
+  : "shared setup resumes review with fresh proof and keeps one approval across an interruption after approval", async t => {
+  const { base, services, identities, facts, bootstrap } = await composed(t, []);
+  const { input, recognition, key } = sharedFixture(services, identities, facts);
+  const { trust, origin } = input;
+  const file = join(base, "choices.json"), site = join(base, facts.installationId);
+  await folders(base, facts.installationId + "/requests", facts.installationId + "/inbox", facts.installationId + "/public");
+  await writeFile(join(site, "public/identities.json"), JSON.stringify(identities), { mode: 0o600 });
+  await writeFile(join(site, "inbox/bootstrap-body.json"), JSON.stringify(bootstrap), { mode: 0o600 });
+  const machine = join(base, "machine.json"), provider = join(base, "offline.mjs");
+  await writeFile(machine, JSON.stringify({ facts, origin, trust, bound }));
+  await writeFile(provider, `
+import { signRecord } from "${linux}/installed-records.ts";
+import { createHash } from "node:crypto";
+globalThis.fetch = async (url, options) => {
+  if (url !== "${origin}/v1/host-settings") throw Error("offline");
+  const issuedAt = Math.floor(Date.now() / 1000);
+  return Response.json(signRecord({ schema: "pirate.web2-host-settings/1",
+    requestSha256: createHash("sha256").update(options.body).digest("hex"),
+    issuedAt, expiresAt: issuedAt + 120, services: ${JSON.stringify(services)}, recognition: ${JSON.stringify(recognition)}
+  }, ${JSON.stringify(trust)}, Buffer.from("${key.toString("base64")}", "base64")));
+};`, { mode: 0o600 });
+  const choice = { controller: services.controller, discussion: false };
+  const setup = async (shared: object, args: string[] = [], extra: object = {}) => {
+    await writeFile(file, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: facts.hostname, serverIpv4: facts.serverIpv4,
+      serviceUser: "pirate", shipment: { directory: base, sha256: "2".repeat(64) }, features: [], shared, ...extra }));
+    const result = await run("/usr/bin/python3", ["-I", "-B", join(import.meta.dirname, "fixtures/web2-host-setup-shared.py"),
+      join(linux, "web2-host-setup-cli.py"), process.execPath, machine, provider, file, ...args])
+      .then(o => ({ ...o, code: 0 }), (e: { stdout: string; stderr: string; code: number }) => e);
+    assert(!(result.stdout + result.stderr).includes(key.toString("base64")));
+    return { ...result, last: JSON.parse(result.stderr || result.stdout.trim().split("\n").at(-1)!) };
+  };
+  assert.equal((await setup({ controller: services.controller })).last.error, "choices_fields_invalid");
+  assert.equal((await setup(choice, [], { services: { file, sha256: "1".repeat(64) } })).last.error, "shared_choices_invalid");
+  assert.equal((await setup(choice, ["--without-comments"])).last.error, "shared_choices_invalid");
+  await assert.rejects(run("/usr/bin/python3", ["-I", "-B", join(linux, "web2-host-setup-cli.py"), file]),
+    { code: 1, stderr: '{"error": "shared_service_unavailable"}\n' });
+  const typo = await setup(choice, [], { hostname: "typo.example" });
+  assert.equal(typo.last.status, "awaiting_site_consent");
+  assert.equal(typo.last.choices.hostname, "typo.example");
+  await missing(join(base, "typo-example"));
+  const corrected = await setup(choice);
+  assert.equal(corrected.last.status, "awaiting_site_consent");
+  assert.equal(corrected.last.choices.hostname, facts.hostname);
+  assert.equal((await setup(choice, ["--confirm-site", typo.last.confirmation])).last.error, "site_consent_mismatch");
+  await missing(join(site, "steps.json"));
+  const first = await setup(choice, ["--confirm-site", corrected.last.confirmation]);
+  assert.equal(first.last.status, "awaiting_setup_consent", first.stderr);
+  assert.equal((await setup({ ...choice, discussion: true })).last.error, "choices_changed");
+  assert.equal(first.last.choices.discussion, false);
+  assert.equal(first.last.choices.controller, services.controller);
+  assert.equal((await setup(choice, ["--approve", first.last.confirmation])).last.error, "shared_choices_invalid");
+  assert.equal((await setup(choice, ["--confirm-setup", "0".repeat(64)])).last.error, "setup_consent_mismatch");
+  const approved = await setup(choice, ["--confirm-setup", first.last.confirmation]);
+  assert.equal(approved.last.error, "interrupted", approved.stderr);
+  const recovered = await setup(choice);
+  const expected = bound ? "attended_wizard_ready" : "awaiting_funding";
+  assert.equal(recovered.last.status, expected, recovered.stderr);
+  if (bound) {
+    const start = recovered.stdout.trim().split("\n").map((line: string) => JSON.parse(line))
+      .find((row: { status?: string }) => row.status === "attended_wizard_starting");
+    assert.deepEqual(start.funding, [{ name: "publisher", address: identities.addresses.publisher,
+      minimumWei: services.funding.publisherMinimumWei, balanceWei: "0", chainId: 6343, funded: false }]);
+  }
+  await writeFile(provider, 'globalThis.fetch = async () => { throw Error("offline"); };');
+  const again = await setup(choice);
+  assert.equal(again.last.status, expected, again.stderr);
+  assert.equal(await readFile(join(base, "events"), "utf8"), "check preflight prepare review review review sign ");
+  const journal = JSON.parse(await readFile(join(site, "steps.json"), "utf8"));
+  assert.equal(journal.review, journal.prepare.commitment);
+  assert.equal(journal.recognition.profileSha256, services.recognition.sha256);
+  const bytes = await readFile(join(journal.prepare.host, "provision.json"));
+  assert.equal(journal.recognition.checkedSha256, hash(bytes));
+  const provision = JSON.parse(bytes.toString("utf8"));
+  assert.deepEqual(provision.wizard.configuration.policies.recognition, services.recognition);
+  assert.deepEqual(provision.bindingPolicyBody.graph.applicationBindings
+    .filter((item: { name: string }) => item.name === "RECOGNITION_PROFILE_JSON")
+    .map((item: { text: string }) => JSON.parse(item.text)), [services.recognition]);
 });

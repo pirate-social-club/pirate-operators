@@ -13,12 +13,13 @@ import sys
 import threading
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_supervisor import Supervisor
 from web2_host_setup_updates import Updates
 
 UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of packages.
 
 
-class Host:
+class Host(Supervisor):
     """Every effect on the machine is here, so a test can stand in for one."""
     mountinfo = Path("/proc/self/mountinfo")
     system = Path("/etc/systemd/system")

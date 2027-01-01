@@ -1,5 +1,7 @@
 """Steps from the recognition check to the signed, provisioned installation."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import signal
 import stat
@@ -12,10 +14,97 @@ from web2_host_setup_record import Record
 
 
 class ApprovalSteps(Record):
+    site_approved = False
+    installer = None
+
+    def confirm_site(self, confirmation):
+        """No site directory or journal for a draft name. The paired first
+        page can correct it and request another proposal without side effects."""
+        if confirmation is None and os.path.lexists(self.root / "steps.json"):
+            return  # recorded() must find an existing matching selection under lock.
+        scope = ["site", self.c]
+        if self.installer is not None:
+            scope.append(self.installer)
+        digest = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+        if confirmation is None:
+            shown = {k: self.c[k] for k in ("hostname", "serverIpv4", "hostnameMode", "hnsHostname", "ensName",
+                     "features", "drawingSender", "installDocker", "reportUrl", "shared") if k in self.c}
+            raise Stop("awaiting_site_consent", 3, choices=shown, confirmation=digest,
+                       prompt="Check the address and choices before preparing this server. Once confirmed, they are fixed.")
+        require(confirmation == digest, "site_consent_mismatch")
+        self.site_approved = True
+
+    def shared_settings(self, service):
+        """Refresh until signing. A later restart uses only the exact signed inputs."""
+        path = self.root / "shared-services.json"
+        if "signed" in self.done:
+            self.c["services"] = {"file": str(path), "sha256": self.done["recognition"]["servicesSha256"]}
+            return
+        public = self.done["identities"]
+        made = public["identities"]
+        files = json.loads((self.inbox / "bootstrap-body.json").read_bytes())["files"]
+        intent = {
+            "origin": "https://" + self.c["hostname"], "installationId": self.id,
+            "hostnameMode": self.c.get("hostnameMode", "web2"), "features": self.c["features"],
+            "shipmentSha256": self.c["shipment"]["sha256"], "serviceInterfaceSha256": files.get("service-interface.json"),
+            "issuerDigest": self.done["issuer"]["issuerDigest"], **self.c["shared"],
+            **{k: made[k] for k in ("communityId", "communityKey", "addresses", "rewardsProgramId")}}
+        if "drawing" in public:
+            intent["drawingWallet"] = public["drawing"]["drawingWallet"]
+        reply = self.node("web2-host-compose-cli.ts", "--action", "shared-settings", "--request", "/dev/stdin",
+                          installed=True, feed=json.dumps({**service, "intent": intent}).encode(), seconds=60)
+        data = reply["services"].encode()
+        pin = hashlib.sha256(data).hexdigest()
+        if "prepare" in self.done:
+            require(self.done["recognition"]["servicesSha256"] == pin, "inputs_changed_after_prepare")
+        self.shared_proof = {**reply["recognition"], "servicesSha256": pin, "expiresAt": reply["expiresAt"]}
+        self.write(path, data)
+        self.c["services"] = {"file": str(path), "sha256": pin}
+
+    def require_current_settings(self):
+        if "shared" in self.c and "signed" not in self.done:
+            require(time.time() < self.shared_proof["expiresAt"], "shared_evidence_expired",
+                    next="Run setup again to refresh the checks. Your saved choices and approval stay in place.")
+
+    def shared_consent(self, commitment):
+        settings = json.loads(self.services())
+        review = self.saved["review"]
+        choices = {**self.fixed["shared"], "site": review["origin"], "features": review["features"],
+                   "signingOrigin": review["signingOrigin"], "accounts": review["funding"], "network": "testnet",
+                   "serverIpv4": review["serverIpv4"], "drawingSender": self.fixed["drawingSender"],
+                   "hnsName": self.c.get("hnsHostname") or self.done.get("names", {}).get("hns"),
+                   "ensName": (self.ens_choice() or {}).get("ensName"),
+                   "discussionAppId": settings.get("songEngagement", {}).get("veryAppId")}
+        confirmation = hashlib.sha256(json.dumps([self.fixed, choices, self.shared_proof["servicesSha256"],
+                                                  commitment], sort_keys=True).encode()).hexdigest()
+        if self.confirmation is not None:
+            require(self.done.get("consent") == self.confirmation == confirmation, "setup_consent_mismatch")
+        else:
+            self.save("consent", confirmation)
+            prompt = ("Confirm these permanent site settings. Omitted comments and activities cannot be added later. "
+                      "This signs the host configuration only. No funds move.")
+            if not self.h.interactive():
+                raise Stop("awaiting_setup_consent", 3, choices=choices, prompt=prompt, confirmation=confirmation)
+            print(json.dumps(choices, indent=2), flush=True)
+            require(self.h.ask(prompt + " Type yes to continue: ") == "yes", "setup_consent_required")
+        return commitment
+
     def recognition(self):
         """Refuse a profile that the provider key does not match, before any
         attempt, signature or registration. The result holds for one file."""
         pin = self.saved["files"]["provision.json"]
+        if "shared" in self.c:
+            self.require_current_settings()
+            review = self.saved["review"]
+            require(review["servicesSha256"] == self.shared_proof["servicesSha256"] and review["provisionSha256"] == pin
+                    and review["communityId"] == self.done["identities"]["identities"]["communityId"]
+                    and review["issuerDigest"] == self.done["issuer"]["issuerDigest"] and review["installationId"] == self.id
+                    and review["origin"] == "https://" + self.c["hostname"], "shared_preparation_changed")
+            if "prepare" in self.done:
+                require(self.done["recognition"]["checkedSha256"] == pin, "shared_preparation_changed")
+            self.save("recognition", {**self.shared_proof, "checkedSha256": pin})
+            self.checked = True
+            return
         if self.done.get("recognition", {}).get("checkedSha256") == pin:
             self.checked = True
             return
@@ -107,6 +196,8 @@ class ApprovalSteps(Record):
 
     def review(self):
         commitment = self.done["prepare"]["commitment"]
+        if "shared" in self.c:
+            return self.shared_consent(commitment)
         if self.approve is None:
             print(json.dumps({"review": self.saved["review"], "recognition": self.done["recognition"],
                               "commitment": commitment}, indent=2), flush=True)

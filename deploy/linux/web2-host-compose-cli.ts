@@ -7,7 +7,7 @@ import { authorFileList, authorUnits, authorUid, playbackUnits } from "./private
 import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { requireRegistrarPins } from "./primary-admission.ts";
 import assert from "node:assert/strict";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +27,7 @@ import { prepareNextMember, setupMember } from "./web2-host-member.ts";
 import { validateHostEnsConfig } from "./web2-host-ens-name.ts";
 import { checkHostEnsInputs, prepareHostEns, readSetupMember, type HostEnsRequest } from "./web2-host-ens-setup.ts";
 import { checkReturnedVerification, permitHostReturn, placeHostReturn, type PlaceReturn } from "./web2-host-return.ts";
+import { sharedSettings } from "./web2-host-compose-shared.ts";
 import { hostRecognitionCheck, type RecognitionRequest } from "./web2-host-recognition.ts";
 
 const LIMIT = 16 * 1024 ** 2;
@@ -51,6 +52,8 @@ export interface ComposeRequest {
   bootstrap: string; output: string;
   /** Set once the host is provisioned. Only the approved files count then. */
   approved?: true;
+  /** Reproduce unsigned shared plans from the authenticated settings on retry. */
+  shared?: true;
   /** A private Live retry must reuse the original set, even before signing. */
   playbackSetup?: "first" | "resume";
   selectedIdentities?: HostIdentities;
@@ -75,7 +78,8 @@ async function recheckMirror({ facts, issuer, approved }: ComposeRequest, review
 
 async function selectedIdentities(request: ComposeRequest) {
   const identities = await readPrivateJSON<HostIdentities>(request.identities);
-  if (request.playbackSetup) assert(isDeepStrictEqual(identities, request.selectedIdentities), "private_live_identities_changed");
+  if (request.playbackSetup || request.shared) assert(isDeepStrictEqual(identities, request.selectedIdentities),
+    request.shared ? "shared_identities_changed" : "private_live_identities_changed");
   return identities;
 }
 
@@ -132,7 +136,7 @@ async function compose(request: ComposeRequest) {
       assert(isDeepStrictEqual(playback.identities, await selectedIdentities(request)), "private_live_identities_changed");
     }
     await recheckMirror(request, saved.review);
-    if (request.playbackSetup !== "first") return saved;
+    if (request.playbackSetup === "resume" || (!request.playbackSetup && !request.shared)) return saved;
     // The receipt reached disk before setup could pin it. Reproduce every
     // derived digest from the original inputs and issuance time before reuse.
     interrupted = saved;
@@ -199,7 +203,7 @@ async function compose(request: ComposeRequest) {
       playbackUnitsSha256: digests["private-live-units.json"] } : {}),
   } };
   if (interrupted) {
-    assert.deepEqual(interrupted, saved, "private_live_preparation_changed");
+    assert.deepEqual(interrupted, saved, request.shared ? "shared_preparation_changed" : "private_live_preparation_changed");
     return saved;
   }
   await write(join(stage, "receipt.json"), saved);
@@ -261,6 +265,10 @@ async function fundingStatus({ rpcUrl, accounts }: Funding) {
 
 export async function runHostCompose(action: string, requestFile: string): Promise<unknown> {
   assert(requestFile.startsWith("/"), "host_setup_arguments_invalid");
+  if (action === "shared-settings") {
+    assert(requestFile === "/dev/stdin", "host_setup_arguments_invalid");
+    return sharedSettings(JSON.parse(readFileSync(0, "utf8")));
+  }
   if (action === "primary-trust") {
     requireRegistrarPins();
     return { state: "challenge-only" };

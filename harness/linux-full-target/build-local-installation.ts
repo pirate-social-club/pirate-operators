@@ -15,6 +15,7 @@ import {communityMigrations} from "../package-migrations.ts";
 import {selectWeb2PrivateDance} from "../../deploy/linux/web2-initialization.ts";
 import {web2PrivatePracticeActorModules,type Web2PrivatePracticeActivityFlags} from "../../deploy/linux/web2-private-practice-release.ts";
 import {object} from "../../packages/community/common.ts";
+import {assertVpsInput,lateEntries,releaseNote,runtimeAssets} from "./vps-inputs.ts";
 import {buildCompleteLinuxArtifacts} from "./build-complete-artifacts.ts";
 
 export interface CandidateBuildOptions {
@@ -35,7 +36,7 @@ export interface CandidateBuildOptions {
 export function installationEntryPoints(profile:CandidateBuildOptions["profile"]){
  const files=profile==="web2-first-song/1"
   ?["web2-service","web2-upgrade-cli","web2-service-boot","web2-host-inspect-cli",
-    "web2-upgrade-prepare-cli","web2-host-provision-cli","web2-release-build-cli",
+    "web2-upgrade-prepare-cli","web2-host-provision-cli",
     "web2-host-issuer-cli","web2-host-successor-issuer","web2-host-agent-cli","web2-managed-delivery-cli",
     // web2-host-setup-cli.py runs these on a host that has only the shipment.
     "web2-host-compose-cli","web2-host-names-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity",
@@ -96,16 +97,23 @@ export function installationMigrationSelection(rawSelection:Record<string,unknow
   ...(Object.hasOwn(rawSelection,"liveSwarm")?{liveSwarm:flag("liveSwarm")}:{})};
 }
 type Copied={source:string;output:string;sha256:string};
-/** Tracked files that every release carries as source. */
-export const isShippedSource=(p:string)=>p.startsWith("packages/") || p.startsWith("services/") ||
- p.startsWith("harness/linux-full-target/") || p.startsWith("deploy/linux/") ||
- /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|private-live-(peer|service|author)\.ts|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
- // It pins the code of the hosted Workers. `community-upgrade` compares it between two releases.
- p==="harness/managed-configuration-delivery.ts" ||
- /^(package(-lock)?\.json|tsconfig[^/]*\.json)$/.test(p);
+/** Non-imported assets only. The remaining sources come from the installed graph. */
+export const isShippedSource=(path:string)=>runtimeAssets.includes(path) || path===releaseNote;
+export async function installationInputs(root:string,profile:CandidateBuildOptions["profile"],backend:string,outdir:string,tracked:readonly string[]){
+ const entries=installationEntryPoints(profile),web2=profile==="web2-first-song/1";
+ const graph=await importedInputs(root,web2?[...entries,...lateEntries]:entries,backend,outdir);
+ const listed=new Set(tracked);
+ const assets=web2?runtimeAssets:["package.json","package-lock.json"];
+ const files=[...new Set([...graph.files,...assets,...(web2 && listed.has(releaseNote)?[releaseNote]:[])])];
+ for(const path of files){
+  if(web2)assertVpsInput(path);
+  assert(listed.has(path),"vps_input_untracked: "+path);
+ }
+ return {entries,files,seeds:graph.seeds};
+}
 /** Everything else that the entry points import: npm packages and other files. */
 export async function importedInputs(root:string,entries:Array<{source:string}>,backend:string,outdir:string){
- const graph=await build({stdin:{contents:backend,resolveDir:root,sourcefile:"backend.ts",loader:"ts"},
+ const graph=await build({absWorkingDir:root,stdin:{contents:backend,resolveDir:root,sourcefile:"backend.ts",loader:"ts"},
   // The installed entrypoint is loaded BEFORE it imports the backend. Its
   // eager imports need the same retained package closure, even when the
   // backend does not call their historical exports.
@@ -233,17 +241,12 @@ export async function buildLocalInstallationCandidate(o:CandidateBuildOptions){
   await command(git.source,git.sha256,[...gitArgs,"diff","--quiet","HEAD","--"],"candidate-clean");
   const listed=await command(git.source,git.sha256,[...gitArgs,"ls-files","--cached","-z"],"candidate-files");
   const tracked=(await readFile(listed.stdoutPath,"utf8")).split("\0").filter(Boolean);
-  const authorPaths=tracked.filter(isShippedSource);
   const backend=await bytes(o.backend);
-  const backendModules:Copied[]=[];
-  for(const p of authorPaths){const row=await bytes(join(root,p));backendModules.push({source:row.source,output:"source/"+p,sha256:row.sha256});}
-  backendModules.push({source:backend.source,output:"source/backend.ts",sha256:backend.sha256});
-  // The backend is observed as source only. esbuild discovers import edges;
-  // emitted diagnostic bytes are NOT installed or used as compiled provenance.
-  const entries=installationEntryPoints(o.profile);
-  const {seeds,files}=await importedInputs(root,entries,backend.body.toString("utf8"),join(o.outputDirectory,"analysis-only"));
-  for(const p of files)if(!authorPaths.includes(p)){
-   const row=await bytes(join(root,p));backendModules.push({source:row.source,output:"source/"+p,sha256:row.sha256});
+  const backendModules:Copied[]=[{source:backend.source,output:"source/backend.ts",sha256:backend.sha256}];
+  const {entries,seeds,files}=await installationInputs(root,o.profile,backend.body.toString("utf8"),join(o.outputDirectory,"analysis-only"),tracked);
+  for(const p of files){
+   const row=await bytes(join(root,p));assert.equal(row.source,join(root,p),"installed_source_link_refused");
+   backendModules.push({source:row.source,output:"source/"+p,sha256:row.sha256});
   }
   backendModules.push(...await packageClosure(seeds,root,"source",abort.signal));
   const wizardRoot=join(root,"apps/community-wizard"),tsx=object(JSON.parse((await bytes(join(wizardRoot,"node_modules/tsx/package.json"))).body.toString()));

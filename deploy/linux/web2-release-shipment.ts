@@ -1,6 +1,8 @@
 /** Offline lab packer. Inputs are the unchanged paired build and an independently
  * reviewed Docker save by ID. Never contact an engine or run the shipped code. */
 import assert from "node:assert/strict";
+import { assertVpsInput } from "../../harness/linux-full-target/vps-inputs.ts";
+import { serviceInterfaceBytes, serviceInterfaceFile } from "./web2-service-interface.ts";
 import { stageBeePayload, checkBeePayload, BEE_PAYLOAD } from "./web2-bee-payload.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -66,6 +68,11 @@ async function bootstrap(cfg: Inputs, m: Web2ReleaseBuildManifest): Promise<Web2
   assert.deepEqual(first.maps, second.maps);
   const { files, sourceHashes } = first.maps;
   assert.equal(Object.keys(files).length, pair.fileCount);
+  assert.equal(files[serviceInterfaceFile], hash(serviceInterfaceBytes), "vps_service_interface_required");
+  for (const path of Object.keys(files)) {
+    if (path.startsWith("source/")) assertVpsInput(path.slice(7));
+    assert(!/(^|\/)operator-tools([./]|$)/.test(path), "vps_operator_tools_refused");
+  }
   assert.equal("0x" + canonicalDigest(files), m.artifactDigest);
   assert.equal("0x" + canonicalDigest(sourceHashes), m.sourceDigest);
   assert.equal(files["migration-plan.json"], m.migrationPlanSha256);

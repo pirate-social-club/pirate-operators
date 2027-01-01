@@ -1,10 +1,11 @@
 #!/usr/bin/python3 -IB
 """Bring one release to this server, without an account or a token.
 
-    sudo /usr/bin/python3 -I -B release-download.py COMMIT RELEASE_DIGEST [FOLDER]
+    /usr/bin/python3 -I -B release-download.py COMMIT SHIPMENT_SHA256 FOLDER
 
-COMMIT names the public release. RELEASE_DIGEST is the digest that the person who
-approved the release gave you, never one from the page of the download. It covers
+For a fresh installation, use a private folder you own. The default system
+folder requires root. Check this program against DOWNLOAD_SHA256 first.
+Use COMMIT and SHIPMENT_SHA256 from the reviewed repository README. The digest covers
 the list of the files, and the list covers every file. So nobody who can edit that
 page can make this program accept other files. Repeat the same command after a
 broken line: it goes on where it stopped. A folder that is complete needs no network.

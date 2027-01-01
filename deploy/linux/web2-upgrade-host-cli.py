@@ -280,25 +280,6 @@ def wait_after_failure(site):
         time.sleep(PAUSE)
 
 
-def workers(prior, release):
-    """What the owner has to do for the hosted Workers at Cloudflare, or nothing. This file of a release pins the code of
-    both. harness/workers-update.ts hashes the same file. Nothing here may turn a finished upgrade into a failure."""
-    def code(root):
-        try:
-            return hashlib.sha256((Path(root) / "source/harness/managed-configuration-delivery.ts").read_bytes()).hexdigest()
-        except OSError:
-            return None  # A release from before this file was shipped.
-    old, new = code(prior), code(release["root"])
-    if new is None or old == new:
-        return {}
-    return {"workers": {
-        "reason": "worker_code_changed" if old else "earlier_worker_code_unknown", "sourceHead": release["sourceHead"],
-        "command": f"node harness/workers-update.ts --install FOLDER --workers {new}",
-        "next": "The site runs. Its Workers at Cloudflare " + ("still have the earlier code" if old else "may still have earlier code") +
-                ", which goes on working with it. On the computer of the first installation, unpack the operator tools of this "
-                "sourceHead and run the command there. FOLDER is the folder of the first installation."}}
-
-
 def after_switch_silent(site, finished=True):
     """Plain-words guidance once the switch crossed the point of no automatic return."""
     lead = ("The new version is installed, but the site does not answer." if finished else
@@ -365,8 +346,7 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
         else:
             guidance = {}
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
-            **guidance,
-            **(workers(h.facts.get("priorRoot", ""), h.done["release"]) if ok and stage == "done" and h.facts and "release" in h.done else {}))
+            **guidance)
         if ok and stage == "done":
             # The upgrade is over. From here on Ctrl-C ends only the clean-up.
             try:
@@ -434,6 +414,9 @@ def upgrade(folder, digest, flags, site, units=None, give_up_live=None):
                 h.set_running("switching")
         return finish(Switch(h, h.done["plan"], begins).run())
     except Stop as stop:
+        if stop.facts.get("code") in ("web2_prepare_service_interface_missing", "web2_prepare_service_interface_unsupported"):
+            stop.facts["next"] = ("The releases do not establish a compatible publishing and recognition interface. "
+                                  "Nothing was stopped. Ask the service operator for a compatible release.")
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         elif stop.facts.get("stage") == "forward":

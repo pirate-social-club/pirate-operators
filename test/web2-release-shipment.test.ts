@@ -1,3 +1,4 @@
+import { serviceFixture } from "./fixtures/web2-service-interface.ts";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -57,7 +58,7 @@ test("paired shipment reaches the signed installed verifier without a checkout",
     "selected-handler-observer.worker.mjs", "maintenance.bootstrap.mjs", "cold-reconcile.worker.mjs",
     "workerd", "workerd.capnp", "full-launch.mjs", "migration-plan.json", "toolchain/ca-certificates.crt",
     "toolchain/node", "toolchain/node_modules/tsx/dist/loader.mjs", "toolchain/node_modules/tsx/package.json",
-    "wizard/index.html", "source/package.json", "source/package-lock.json", "source/backend.ts",
+    "service-interface.json", "wizard/index.html", "source/package.json", "source/package-lock.json", "source/backend.ts",
     "source/services/community-application.ts", "source/services/linux-community.ts",
     "source/packages/community/web2-native-business-binding.ts", "source/node_modules/example/index.js",
     "source/\uE000.ts", "source/\u{10000}.ts",
@@ -70,7 +71,8 @@ test("paired shipment reaches the signed installed verifier without a checkout",
     const p = join(stage, path);
     mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     for (let d = dirname(p); d !== primary; d = dirname(d)) dirs.add(d);
-    writeFileSync(p, path === "source/package.json" ? '{"type":"module"}' :
+    writeFileSync(p, path === "service-interface.json" ? serviceFixture :
+      path === "source/package.json" ? '{"type":"module"}' :
       path.endsWith("tsx/package.json") ? '{"name":"tsx","version":"4.20.6"}' : path);
     files[path] = pin(p);
     if (path.startsWith("source/") && !path.includes("/node_modules/")) sources[path.slice(7)] = files[path];
@@ -133,6 +135,22 @@ test("paired shipment reaches the signed installed verifier without a checkout",
   put(manifestPath, manifest);
   put(join(paired, "built-artifacts.json"), { ...b, sourceHashes: {} });
   await assert.rejects(pack());
+  put(join(paired, "built-artifacts.json"), b);
+  // Even agreeing build records cannot introduce hosted source or drop
+  // the contract. Preserve the file count so these reach the VPS gate.
+  for (const [path, reason] of [
+    ["source/services/managed-publishing-worker.ts", /vps_input_refused/],
+    ["operator-tools.tar.gz", /vps_operator_tools_refused/],
+    ["unknown-interface.json", /vps_service_interface_required/],
+  ] as const) {
+    const changed = { ...files };
+    delete changed[path === "unknown-interface.json" ? "service-interface.json" : "source/\uE000.ts"];
+    changed[path] = sha("unexpected");
+    put(join(primary, "built-artifacts.json"), { ...a, files: changed });
+    put(join(paired, "built-artifacts.json"), { ...b, files: changed });
+    await assert.rejects(pack(), reason);
+  }
+  put(join(primary, "built-artifacts.json"), a);
   put(join(paired, "built-artifacts.json"), b);
   writeFileSync(pairedTar, "truncated");
   await assert.rejects(pack());
@@ -404,7 +422,7 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
     "selected-handler-observer.worker.mjs", "maintenance.bootstrap.mjs", "cold-reconcile.worker.mjs",
     "workerd", "workerd.capnp", "full-launch.mjs", "migration-plan.json", "toolchain/ca-certificates.crt",
     "toolchain/node", "toolchain/node_modules/tsx/dist/loader.mjs", "toolchain/node_modules/tsx/package.json",
-    "wizard/index.html", "source/package.json", "source/package-lock.json", "source/backend.ts",
+    "service-interface.json", "wizard/index.html", "source/package.json", "source/package-lock.json", "source/backend.ts",
     "source/services/community-application.ts", "source/services/linux-community.ts",
     "source/packages/community/web2-native-business-binding.ts",
     ...["local-install-main", "local-installation", "web2-local-installation", "web2-launch",
@@ -416,7 +434,8 @@ test("OCI-hybrid shipment enforces authoritative classic overlay2 vs Docker 29 c
     const p = join(stage, path);
     mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
     for (let d = dirname(p); d !== primary; d = dirname(d)) dirs.add(d);
-    writeFileSync(p, path === "source/package.json" ? '{"type":"module"}' :
+    writeFileSync(p, path === "service-interface.json" ? serviceFixture :
+      path === "source/package.json" ? '{"type":"module"}' :
       path.endsWith("tsx/package.json") ? '{"name":"tsx","version":"4.20.6"}' : path);
     files[path] = pin(p);
     if (path.startsWith("source/") && !path.includes("/node_modules/")) sources[path.slice(7)] = files[path];

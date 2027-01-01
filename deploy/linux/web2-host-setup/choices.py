@@ -53,8 +53,7 @@ def ens_name(name):
 def choice_object(pairs):
     fields = dict(pairs)
     # A repeated field must not silently replace the selected hostname or mode.
-    if "hostnameMode" in fields:
-        require(len(fields) == len(pairs), "choices_fields_invalid")
+    require(len(fields) == len(pairs), "choices_fields_invalid")
     return fields
 
 
@@ -63,8 +62,12 @@ def load_choices(path):
         raw = json.loads(Path(path).read_bytes(), object_pairs_hook=choice_object)
     except (OSError, ValueError):
         raise Stop("choices_unreadable")
+    return parse_choices(raw)
+
+
+def parse_choices(raw):
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
-               ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
+               ("communityKey", "shared", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
                 "ensMirrorAdmissionFile", "hostnameMode", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning", "reportUrl"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
@@ -85,6 +88,11 @@ def load_choices(path):
         absolute(ship["directory"])
     else:
         https(ship["url"])
+    if "shared" in c:
+        selected = closed(c["shared"], ("controller", "discussion"))
+        require(not {"services", "recognition", "returning"} & c.keys()
+                and type(selected["discussion"]) is bool and type(selected["controller"]) is str
+                and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", selected["controller"]), "shared_choices_invalid")
     if "services" in c:
         absolute(closed(c["services"], ("file", "sha256"))["file"])
         pinned(c["services"]["sha256"])

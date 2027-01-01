@@ -1,12 +1,10 @@
 // The owner's command for the hosted Workers, against the stand-in for Cloudflare of managed-worker-update.fixture.mjs. No
 // network, account or token. The package build is replaced here, except for the site with a Mailbox; test/managed-worker-build.test.ts runs the real one too.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import { A, CANARY, NAMESPACE, ORIGIN, P, R, TID, TOKEN, pack, reply, root, uuid, world } from "../harness/managed-worker-update.fixture.mjs";
 import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
 import { build, codeDigest, explain, updateWorkers } from "../harness/workers-update.ts";
@@ -353,31 +351,11 @@ test("an unexpected error gives a fixed answer", () => {
   assert.equal(TID.length, 32);
 });
 
-test("the end of a site upgrade names the command only when the Workers' code differs", async () => {
+test("the separate operator command still pins Worker code that the VPS does not ship", () => {
   const pins = "harness/managed-configuration-delivery.ts";
-  assert(isShippedSource(pins));
-  const release = (name: string, text?: string | Buffer) => {
-    const at = join(mkdtempSync(join(root, "release-")), name);
-    mkdirSync(join(at, "source/harness"), { recursive: true });
-    if (text !== undefined) writeFileSync(join(at, "source", pins), text);
-    return at;
-  };
-  const now = readFileSync(join(import.meta.dirname, "..", pins)), next = release("new", now);
+  assert(!isShippedSource(pins));
+  const now = readFileSync(join(import.meta.dirname, "..", pins));
   assert.equal(createHash("sha256").update(now).digest("hex"), codeDigest());
-  const ask = async (prior: string, root: string) => JSON.parse((await promisify(execFile)("/usr/bin/python3", ["-I", "-B", "-c", `
-import importlib.util, json, sys
-spec = importlib.util.spec_from_file_location("cli", sys.argv[1])
-cli = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(cli)
-print(json.dumps(cli.workers(sys.argv[2], {"root": sys.argv[3], "sourceHead": "c" * 40})))`,
-    join(import.meta.dirname, "../deploy/linux/web2-upgrade-host-cli.py"), prior, root])).stdout) as { workers?: Record<string, string> };
-  assert.deepEqual(await ask(release("same", now), next), {});
-  assert.deepEqual(await ask(release("old", "earlier"), release("without")), {});
-  for (const [prior, reason] of [[release("changed", "earlier"), "worker_code_changed"], [release("before"), "earlier_worker_code_unknown"]] as const) {
-    const { workers } = await ask(prior, next);
-    assert.deepEqual([workers!.reason, workers!.sourceHead], [reason, "c".repeat(40)]);
-    assert(workers!.command!.endsWith(` --workers ${codeDigest()}`));
-  }
 });
 
 // A site with a Handshake address: its recognition Worker has a Mailbox, and its package holds a policy of the host that has

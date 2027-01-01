@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { runtimeAssets } from "../harness/linux-full-target/vps-inputs.ts";
 import { hash } from "../deploy/linux/backend-state.ts";
 
 const run = promisify(execFile);
@@ -69,10 +70,11 @@ if way != "dead":
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 test("the setup program pins each of its parts and runs none of them when one changed", async t => {
-  const text = await readFile(program, "utf8"), pins = Object.fromEntries([...text.matchAll(/^ {4}"([a-z]+)": "([0-9a-f]{64})",$/gm)].map(m => [m[1], m[2]]));
+  const text = await readFile(program, "utf8"), pins = Object.fromEntries([...text.matchAll(/^ {4}"([a-z]+|first_run)": "([0-9a-f]{64})",$/gm)].map(m => [m[1], m[2]]));
   const actual: Record<string, string> = {};
   for (const name of await readdir(join(linux, "web2-host-setup"))) {
-    assert.match(name, /^[a-z]+\.py$/);
+    assert.match(name, /^(?:[a-z]+|first_run)\.py$/);
+    assert(runtimeAssets.includes("deploy/linux/web2-host-setup/" + name), name);
     actual[name.slice(0, -3)] = hash(await readFile(join(linux, "web2-host-setup", name)));
   }
   assert.deepEqual(pins, actual, "copy the actual digests into PARTS in web2-host-setup-cli.py");

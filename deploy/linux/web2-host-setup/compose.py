@@ -667,6 +667,8 @@ class ComposeSteps(WriterSteps):
             "issuer": self.done["issuer"], "bootstrap": str(self.inbox / "bootstrap-body.json"), "output": str(output),
             # The reviewer approved one set of files. A later run only checks it.
             **({"approved": True} if "provisioned" in self.done else {})}
+        if "shared" in self.c and "signed" not in self.done:
+            request.update(shared=True, selectedIdentities=self.done["identities"]["identities"])
         if private:
             selected = self.done["identities"]["identities"]
             request.update(playbackSetup="resume" if pinned or prior else "first", selectedIdentities=selected)

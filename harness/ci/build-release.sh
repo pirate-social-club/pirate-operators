@@ -46,7 +46,7 @@ if [[ $mode == check ]]; then
   exit 1
 fi
 if [[ $mode == offer ]]; then
-  [[ $RELEASE_DIGEST =~ ^[0-9a-f]{64}$ && $TOOLS_DIGEST =~ ^[0-9a-f]{64}$ ]]
+  [[ $RELEASE_DIGEST =~ ^[0-9a-f]{64}$ ]]
   tag=release-$commit program=deploy/linux/web2-upgrade-host/download.py
   # Nothing is ever replaced. An existing tag could also point to another commit.
   found=0
@@ -54,34 +54,40 @@ if [[ $mode == offer ]]; then
   [[ $found == 2 ]] || { echo "refused: $tag exists already, or GitHub did not answer" >&2; exit 1; }
   offer=$(mktemp -d)
   gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "release-$commit" --dir "$offer/release"
-  gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "operator-tools-$commit" --dir "$offer/tools"
   say "checking the files as a server does"
   python3 -I -B "$program" "$commit" "$RELEASE_DIGEST" "$offer/release"
   jq -e --arg commit "$commit" --arg installed "$installed" \
     '.sourceHead == $commit and .oci.installedReleasePath == $installed' "$offer/release/release-build-manifest.json"
-  echo "$TOOLS_DIGEST  $offer/tools/operator-tools.tar.gz" | sha256sum --check --strict -
-  jq -e --arg commit "$commit" '.sourceHead == $commit' "$offer/tools/operator-tools.json"
+  # A selected commit can predate the VPS split.
+  jq -e '.files | (.["service-interface.json"] // "" | test("^[0-9a-f]{64}$")) and
+    all(keys[]; test("^source/(central/|apps/managed-moderation/|harness/(?!managed-install-host[.]ts$)|services/(hosted-community-|managed-|shared-recognition|recognition-mailbox))") | not)' \
+    "$offer/release/bootstrap-body.json"
+  setup=$(jq -er '.files["source/deploy/linux/web2-host-setup-cli.py"]' "$offer/release/bootstrap-body.json")
+  receiver=$(jq -er '.files["web2-release-shipment-cli.py"].sha256' "$offer/release/shipment.json")
+  [[ $setup =~ ^[0-9a-f]{64}$ && $receiver =~ ^[0-9a-f]{64}$ ]]
   cp "$program" "$offer/release-download.py"
   # Without the digests, because whoever can edit this text can also replace the files.
   cat >"$offer/notes.md" <<NOTES
 A release for a test network, built from $commit after its checks passed.
 
-Take the release digest from the person who approved this release, never from this page. How to use it: [host setup](https://github.com/$GITHUB_REPOSITORY/blob/$commit/docs/self-hosting/host-setup.md) and [upgrade](https://github.com/$GITHUB_REPOSITORY/blob/$commit/docs/self-hosting/upgrade.md).
+Start at the [repository README](https://github.com/$GITHUB_REPOSITORY/blob/main/README.md), which is the only supported install entry. Use only releases approved there.
 NOTES
   # gh uploads to a draft and publishes it only when every file is there.
   gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$commit" --prerelease --latest=false --title "Release $short" \
     --notes-file "$offer/notes.md" "$offer"/release/{shipment.json,release-primary.tar,image.tar,release-build-manifest.json,bootstrap-body.json,web2-release-shipment-cli.py} \
-    "$offer"/tools/operator-tools.{tar.gz,json} "$offer/release-download.py"
+    "$offer/release-download.py"
   say "downloading it again without a token"
   env -i PATH=/usr/bin:/bin python3 -I -B "$offer/release-download.py" "$commit" "$RELEASE_DIGEST" "$offer/again"
   say "it can be downloaded"
   tee -a "$GITHUB_STEP_SUMMARY" <<SUMMARY
 
-Offered as \`$tag\`. Give these to the owner by another route than the page of the release:
+Offered as \`$tag\`. For independent review and publication in the repository README:
 
-- Release digest: \`$RELEASE_DIGEST\`
-- release-download.py: \`$(digest "$offer/release-download.py")\`
-- operator-tools.tar.gz: \`$TOOLS_DIGEST\`
+    COMMIT=$commit
+    SHIPMENT_SHA256=$RELEASE_DIGEST
+    DOWNLOAD_SHA256=$(digest "$offer/release-download.py")
+    RECEIVER_SHA256=$receiver
+    SETUP_SHA256=$setup
 SUMMARY
   exit
 fi
@@ -126,6 +132,9 @@ if [[ $mode == tools ]]; then
   mark
   cd /artifacts/offer
   sha256sum -- * | tee SHA256SUMS
+  sha256sum --check --strict SHA256SUMS
+  jq -e --arg commit "$commit" --arg digest "$(digest operator-tools.tar.gz)" \
+    '.sourceHead == $commit and .archiveSha256 == $digest' operator-tools.json
   echo "digest=$(digest operator-tools.tar.gz)" >>"${GITHUB_OUTPUT:-/dev/null}"
   say "done"
   exit

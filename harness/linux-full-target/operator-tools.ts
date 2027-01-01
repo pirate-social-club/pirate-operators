@@ -10,7 +10,7 @@ import {parseArgs,promisify} from "node:util";
 import {createJSON,hash,privateDirectory} from "../../deploy/linux/backend-state.ts";
 import {CommunityError,insist,object} from "../../packages/community/common.ts";
 import {loadActivationArtifacts} from "../megaeth/deploy-community-activation.ts";
-import {importedInputs,isShippedSource,packageClosure} from "./build-local-installation.ts";
+import {importedInputs,packageClosure} from "./build-local-installation.ts";
 
 const run=promisify(execFile),maxBuffer=64*1024**2;
 /** The only Node that the archive may carry: the official linux-x64 build of the
@@ -35,6 +35,12 @@ export const inlineModules=["packages/community/common.ts","packages/community/s
  "packages/rewards/chain.ts","packages/rewards/guard-chain.ts","deploy/linux/backend-state.ts","deploy/linux/installed-records.ts"];
 export const contractArtifacts=["LearningResultsV5","DanceVerdictsV2","DanceCapturePolicyV2"]
  .map(name=>`${name}.sol/${name}.json`);
+const isOperatorSource=(p:string)=>p.startsWith("packages/") || p.startsWith("services/") ||
+ p.startsWith("harness/linux-full-target/") || p.startsWith("deploy/linux/") ||
+ /^deploy\/bee-writer\/(bee-proxy\.mjs|viewer-pieces\.mjs|private-live-(peer|service|author)\.ts|install-writer\.py|one_server\.py|writer_binding\.py)$/.test(p) || p.startsWith("apps/community-wizard/server/") ||
+ // The operator command pins the code of the hosted Workers.
+ p==="harness/managed-configuration-delivery.ts" ||
+ /^(package(-lock)?\.json|tsconfig[^/]*\.json)$/.test(p);
 /** Files that commands read by path, so no import names them. */
 const isResource=(p:string)=>/^(contracts|apps\/managed-moderation|docs\/self-hosting)\//.test(p) ||
  ["apps/community-wizard/package.json","apps/community-wizard/package-lock.json","docs/create-install-roles.md"].includes(p);
@@ -92,7 +98,7 @@ export async function operatorToolFiles(root:string,tracked:readonly string[],co
  const rows=new Map<string,string>(),listed=new Set(tracked);
  const entries=[...operatorCommands,...workerEntries,...inlineModules].map(source=>({source}));
  const {seeds,files}=await importedInputs(root,entries,"export {};\n",analysis);
- for(const path of [...tracked.filter(p=>isShippedSource(p) || isResource(p)),...files]){
+ for(const path of [...tracked.filter(p=>isOperatorSource(p) || isResource(p)),...files]){
   insist(listed.has(path),"operator_tools_untracked_input",409);
   rows.set(path,join(root,path));
  }
