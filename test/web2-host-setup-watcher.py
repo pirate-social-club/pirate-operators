@@ -6,7 +6,7 @@ setup flocks, Supervisor, Watcher, machine snapshot over disposable proc/cgroup
 tables, pinned community-open, and kernel Unix SOCK_SEQPACKET + SO_PEERCRED are real.
 Run from the repository root with /usr/bin/python3 -IB and Node 24.
 """
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -1127,6 +1127,8 @@ try {
         publisher = dict(name="publisher", address=exp["publisher"], minimumWei="100000000000000",
                          balanceWei="0", funded=False, chainId=6343)
 
+        stock.setup_manager.proc = proc_dir
+        stock.setup_manager.groups = groups_dir
         watcher_unit_state = dict(
             loaded=False,
             need_reload=True,
@@ -1135,7 +1137,27 @@ try {
             reloads=0,
             enables=0,
             starts=0,
+            exec_argv=None,
+            pid=71,
         )
+
+        def sync_watcher_proc():
+            uname = stock.setup_manager.unit_name
+            grp = groups_dir / uname
+            grp.mkdir(parents=True, exist_ok=True)
+            pid = watcher_unit_state["pid"]
+            pdir = proc_dir / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            if watcher_unit_state["active"] and watcher_unit_state["exec_argv"]:
+                argv = watcher_unit_state["exec_argv"]
+                (grp / "cgroup.procs").write_text(str(pid) + "\n")
+                (pdir / "exe").unlink(missing_ok=True)
+                (pdir / "exe").symlink_to(argv[0])
+                (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+                uid, gid = str(os.geteuid()), str(os.getegid())
+                (pdir / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n")
+            else:
+                (grp / "cgroup.procs").write_text("")
 
         def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
             if user:
@@ -1154,6 +1176,7 @@ try {
                     watcher_unit_state["reloads"] += 1
                     watcher_unit_state["loaded"] = True
                     watcher_unit_state["need_reload"] = False
+                    watcher_unit_state["exec_argv"] = stock.setup_manager.expected_argv(stock.setup_manager.registered())
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "enable"]:
                 if "pirate-web2-setup-watcher.service" in argv:
@@ -1163,20 +1186,34 @@ try {
                     if "--now" in argv:
                         watcher_unit_state["starts"] += 1
                         watcher_unit_state["active"] = True
+                        sync_watcher_proc()
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "start", "pirate-web2-setup-watcher.service"]:
                 watcher_unit_state["starts"] += 1
                 watcher_unit_state["active"] = True
+                sync_watcher_proc()
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == "pirate-web2-setup-watcher.service":
                 loaded = watcher_unit_state["loaded"]
+                active = watcher_unit_state["active"]
+                exec_argv = watcher_unit_state["exec_argv"]
+                exec_str = (
+                    "{ path=" + exec_argv[0] + " ; argv[]=" + " ".join(exec_argv) + " ; ignore_errors=no ; }"
+                    if (loaded and exec_argv) else ""
+                )
                 rows = dict(
+                    Id="pirate-web2-setup-watcher.service",
                     LoadState="loaded" if loaded else "not-found",
                     UnitFileState="enabled" if watcher_unit_state["enabled"] else ("disabled" if loaded else ""),
-                    ActiveState="active" if watcher_unit_state["active"] else "inactive",
+                    ActiveState="active" if active else "inactive",
                     NeedDaemonReload="no" if (loaded and not watcher_unit_state["need_reload"]) else "yes",
                     FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
                     DropInPaths="",
+                    User="root" if loaded else "",
+                    ExecStart=exec_str,
+                    MainPID=str(watcher_unit_state["pid"] if active else 0),
+                    ControlGroup="/system.slice/pirate-web2-setup-watcher.service" if active else "",
+                    Job="",
                 )
                 return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
             if argv == ["/usr/bin/systemctl", "is-enabled", WEB]:
@@ -1490,6 +1527,12 @@ try {
             d.chmod(0o755)
 
         manager = stock.setup_manager
+        sim_proc = folder / "proc"
+        sim_groups = folder / "groups"
+        sim_proc.mkdir(parents=True, exist_ok=True)
+        sim_groups.mkdir(parents=True, exist_ok=True)
+        manager.proc = sim_proc
+        manager.groups = sim_groups
         pin = "a" * 64
         other_pin = "b" * 64
         unit_path = manager.unit_path()
@@ -1499,26 +1542,82 @@ try {
             need_reload=True,
             enabled=False,
             active=False,
+            active_state=None,
             drop_ins="",
             fragment=None,
+            user=None,
+            job="",
+            exec_argv=None,
+            live_argv=None,
+            live_exe=None,
+            live_uid=None,
+            live_gid=None,
+            live_pid=771,
+            cgroup_override=None,
+            cgroup_procs_override=None,
             fail_reload=False,
             fail_enable=False,
+            partial_enable=False,
             fail_start=False,
+            on_start=None,
             calls=[],
         )
+
+        def sync_live_proc():
+            grp = sim_groups / manager.unit_name
+            grp.mkdir(parents=True, exist_ok=True)
+            pid = systemd["live_pid"]
+            pdir = sim_proc / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            active = systemd["active"] or systemd["active_state"] == "active"
+            if systemd["cgroup_procs_override"] is not None:
+                (grp / "cgroup.procs").write_text(systemd["cgroup_procs_override"])
+            elif active:
+                (grp / "cgroup.procs").write_text(str(pid) + "\n")
+            else:
+                (grp / "cgroup.procs").write_text("")
+            argv = systemd["live_argv"] or systemd["exec_argv"]
+            if active and argv:
+                exe = systemd["live_exe"] or argv[0]
+                (pdir / "exe").unlink(missing_ok=True)
+                (pdir / "exe").symlink_to(exe)
+                (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+                uid = str(os.geteuid() if systemd["live_uid"] is None else systemd["live_uid"])
+                gid = str(os.getegid() if systemd["live_gid"] is None else systemd["live_gid"])
+                (pdir / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n")
 
         def fake_root(argv, **kw):
             systemd["calls"].append(list(argv))
             if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == manager.unit_name:
+                sync_live_proc()
                 loaded = systemd["loaded"]
+                active = systemd["active"]
+                active_str = systemd["active_state"] if systemd["active_state"] is not None else ("active" if active else "inactive")
                 frag = systemd["fragment"] if systemd["fragment"] is not None else (str(unit_path) if loaded else "")
+                exec_argv = systemd["exec_argv"]
+                exec_str = (
+                    "{ path=" + exec_argv[0] + " ; argv[]=" + " ".join(exec_argv) + " ; ignore_errors=no ; }"
+                    if (loaded and exec_argv) else ""
+                )
+                cg = (
+                    systemd["cgroup_override"]
+                    if systemd["cgroup_override"] is not None
+                    else ("/system.slice/" + manager.unit_name if active_str == "active" else "")
+                )
+                user_val = systemd["user"] if systemd["user"] is not None else ("root" if loaded else "")
                 rows = dict(
+                    Id=manager.unit_name,
                     LoadState="loaded" if loaded else "not-found",
                     UnitFileState="enabled" if systemd["enabled"] else ("disabled" if loaded else ""),
-                    ActiveState="active" if systemd["active"] else "inactive",
+                    ActiveState=active_str,
                     NeedDaemonReload="no" if (loaded and not systemd["need_reload"]) else "yes",
                     FragmentPath=frag,
                     DropInPaths=systemd["drop_ins"],
+                    User=user_val,
+                    ExecStart=exec_str,
+                    MainPID=str(systemd["live_pid"] if active_str == "active" else (systemd["live_pid"] if systemd["cgroup_procs_override"] == "nonzero" else 0)),
+                    ControlGroup=cg,
+                    Job=systemd["job"],
                 )
                 return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
             if argv == ["/usr/bin/systemctl", "daemon-reload"]:
@@ -1527,6 +1626,7 @@ try {
                 if unit_path.is_file():
                     systemd["loaded"] = True
                     systemd["need_reload"] = False
+                    systemd["exec_argv"] = manager.expected_argv(manager.registered())
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "enable", "--now", manager.unit_name]:
                 if systemd["fail_enable"]:
@@ -1535,6 +1635,10 @@ try {
                     raise cli.Stop("command_failed", command="systemctl", exit=1)
                 systemd["enabled"] = True
                 systemd["active"] = True
+                systemd["live_argv"] = list(systemd["exec_argv"])
+                sync_live_proc()
+                if systemd["on_start"]:
+                    systemd["on_start"]()
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "enable", manager.unit_name]:
                 if systemd["fail_enable"]:
@@ -1545,6 +1649,10 @@ try {
                 if systemd["fail_start"]:
                     raise cli.Stop("command_failed", command="systemctl", exit=1)
                 systemd["active"] = True
+                systemd["live_argv"] = list(systemd["exec_argv"])
+                sync_live_proc()
+                if systemd["on_start"]:
+                    systemd["on_start"]()
                 return 0, ""
             raise AssertionError(f"unexpected systemctl call: {argv}")
 
@@ -1599,6 +1707,42 @@ try {
         self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
                          [["/usr/bin/systemctl", "enable", manager.unit_name]])
 
+        # 5b. Stale or foreign active process with restored unit file MUST be refused BEFORE
+        #     daemon-reload, enable, or start — never adopted, enabled, killed, or replaced!
+        foreign_argv = ["/usr/bin/python3", "-I", "-B", str(manager.cli_path()), "--setup-watcher", other_pin]
+        for need_reload, enabled in ((True, True), (False, True), (True, False), (False, False)):
+            systemd.update(loaded=True, need_reload=need_reload, enabled=enabled, active=True,
+                           exec_argv=manager.expected_argv(pin), live_argv=foreign_argv, calls=[])
+            with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+                manager.reconcile(pin)
+            self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [],
+                             f"must not mutate foreign process (need_reload={need_reload}, enabled={enabled})")
+            self.assertEqual(systemd["live_argv"], foreign_argv)
+        # Wrong executable, wrong UID, missing cgroup PID, pending Job, or inactive with lingering cgroup PID: all refused!
+        for mutate, restore in (
+            (lambda: systemd.update(live_argv=manager.expected_argv(pin), live_exe="/bin/sleep"),
+             lambda: systemd.update(live_exe=None)),
+            (lambda: systemd.update(live_argv=manager.expected_argv(pin), live_uid=os.geteuid() + 1),
+             lambda: systemd.update(live_uid=None)),
+            (lambda: systemd.update(live_argv=manager.expected_argv(pin), cgroup_procs_override=""),
+             lambda: systemd.update(cgroup_procs_override=None)),
+            (lambda: systemd.update(live_argv=manager.expected_argv(pin), job="42"),
+             lambda: systemd.update(job="")),
+            (lambda: systemd.update(active=False, cgroup_procs_override="999\n"),
+             lambda: systemd.update(active=True, cgroup_procs_override=None)),
+        ):
+            systemd.update(loaded=True, need_reload=False, enabled=True, active=True,
+                           exec_argv=manager.expected_argv(pin), live_argv=manager.expected_argv(pin), calls=[])
+            mutate()
+            try:
+                with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
+                    manager.reconcile(pin)
+                self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
+            finally:
+                restore()
+        systemd.update(loaded=True, need_reload=False, enabled=True, active=True,
+                       exec_argv=manager.expected_argv(pin), live_argv=manager.expected_argv(pin), calls=[])
+
         # 6. Foreign or altered units, drop-ins, shadowed fragments, or mismatched pins are strictly refused!
         with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
             manager.reconcile(other_pin)
@@ -1627,7 +1771,8 @@ try {
 
         # 6b. Pre-existing foreign systemd unit or drop-in directory is refused BEFORE writing any unit file!
         unit_path.unlink()
-        systemd.update(loaded=False, need_reload=True, enabled=False, active=False, drop_ins="", fragment="/run/systemd/system/" + manager.unit_name, calls=[])
+        systemd.update(loaded=False, need_reload=True, enabled=False, active=False, exec_argv=None, live_argv=None,
+                       drop_ins="", fragment="/run/systemd/system/" + manager.unit_name, calls=[])
         with self.assertRaisesRegex(cli.Stop, "watcher_binding_changed"):
             manager.register(pin)
         self.assertFalse(os.path.lexists(unit_path))
@@ -1641,9 +1786,10 @@ try {
 
         # 7. Full Supervisor.arm_setup_start retry: interrupted between unit sync and enablement
         #    (failed daemon-reload, failed enable --now, and partial enable without start),
-        #    reconciled on matching retry without earlier or duplicate starts, and reconnect channel opens cleanly!
-        systemd.update(loaded=False, need_reload=True, enabled=False, active=False,
-                       fail_reload=True, fail_enable=False, partial_enable=False, fail_start=False, calls=[])
+        #    reconciled on matching retry with controlled concurrent child startup against the real
+        #    host.setup lock, working retry preserving the running watcher, and browser reconnect!
+        systemd.update(loaded=False, need_reload=True, enabled=False, active=False, exec_argv=None, live_argv=None,
+                       fail_reload=True, fail_enable=False, partial_enable=False, fail_start=False, on_start=None, calls=[])
         keys = SITE_TEST["issue"]()
         draft_dir = self.home / ".pirate-private-setup"
         probe_host = cli.Host()
@@ -1680,6 +1826,8 @@ try {
         host = SimulatedHost(self.home / "retry-machine", installer_info, PUBLISHER)
         host.system = stock.system
         host.setup_manager = type(manager)(host)
+        host.setup_manager.proc = sim_proc
+        host.setup_manager.groups = sim_groups
         host.site_evidence = observe_site
         with self.assertRaises(cli.Stop) as proposed:
             cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE)
@@ -1761,7 +1909,7 @@ try {
             authority=host.current_authority.copy(),
         )
         host.funding_rows[0].update(balanceWei="2000000000000000", funded=True)
-        host.activation_state = "confirmed"
+        host.activation_state = "activation_pending"
 
         orig_root = SimulatedHost.root
         def routed_root(argv, **kw):
@@ -1856,35 +2004,12 @@ try {
         self.assertTrue(systemd["enabled"] and not systemd["active"])
         self.assertEqual(host.effects, [])
 
-        # Attempt 4: retry reconciles with start ONLY (no duplicate daemon-reload or enable), starts agent+attended ONCE!
-        systemd["fail_enable"] = False
-        systemd["partial_enable"] = False
-        systemd["calls"].clear()
-        with redirect_stdout(io.StringIO()):
-            cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
-        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
-                         [["/usr/bin/systemctl", "start", manager.unit_name]])
-        self.assertTrue(systemd["enabled"] and systemd["active"])
-        self.assertEqual(host.effects, ["start-agent", "attend"])
-        self.assertEqual(host.attended_state, "active")
-
-        # Attempt 5 (working retry): ZERO mutating systemctl calls and ZERO duplicate attended starts!
-        systemd["calls"].clear()
-        with redirect_stdout(io.StringIO()):
-            cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
-        self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
-        self.assertEqual(host.effects, ["start-agent", "attend"])
-
-        # Read-only watcher inspection performs ZERO systemctl calls.
-        systemd["calls"].clear()
-        watcher = cli.setup_watcher(host)
-        self.assertEqual(watcher.read()["review"]["installationId"], SITE)
-        self.assertEqual(systemd["calls"], [])
-
-        # Reconciled watcher serves local.CHANNEL so real first_run status and browser reconnect succeed!
+        # Attempt 4: retry reconciles with start ONLY (no duplicate daemon-reload or enable).
+        # During systemctl start (while arm_setup_start STILL holds the real host.setup flock!),
+        # spawn the child watcher thread to prove lock-contention recovery without weakening exclusion.
         orig_owner_request = local.owner_request
         def deliver_owner(program, request):
-            program.RUN = host.setup / "open"
+            program.RUN = host.folder / "open"
             program.own = lambda path: path.mkdir(parents=True, exist_ok=True)
             program.write = lambda path, text, *args: path.write_text(text)
 
@@ -1911,18 +2036,65 @@ try {
                 return json.dumps(answer) if mode == local.STATUS else answer
 
         self.enterContext(patch.object(local, "request", client_request))
+
+        import web2_host_setup_supervisor as sup_mod
+        orig_exclusive = sup_mod.exclusive
+        contended = threading.Event()
+
+        @contextmanager
+        def tracking_exclusive(folder):
+            try:
+                with orig_exclusive(folder) as fd:
+                    yield fd
+            except cli.Stop as stop:
+                if folder == host.setup and str(stop) == "setup_already_running":
+                    contended.set()
+                raise
+
+        self.enterContext(patch.object(sup_mod, "exclusive", tracking_exclusive))
+
         reader, writer = os.pipe()
         results = Queue()
-        def run_serve():
-            try:
-                cli.setup_watcher(host).serve(reader, results.put)
-            except Exception as error:
-                results.put(error)
+        child_box = {}
 
-        thread = threading.Thread(target=run_serve, daemon=True)
-        thread.start()
+        def launch_watcher_on_start():
+            def run_serve():
+                try:
+                    cli.setup_watcher(host).serve(reader, results.put)
+                except Exception as error:
+                    results.put(error)
+            t = threading.Thread(target=run_serve, daemon=True)
+            child_box["thread"] = t
+            t.start()
+            # Prove the child genuinely contended on parent's real host.setup flock before start returns!
+            self.assertTrue(contended.wait(timeout=5), "child watcher must contend on real setup lock during registration")
+            self.assertFalse(os.path.lexists(channel_path), "child must not bind listener before setup lock is released")
+
+        systemd["fail_enable"] = False
+        systemd["partial_enable"] = False
+        systemd["on_start"] = launch_watcher_on_start
+        systemd["calls"].clear()
         try:
-            self.assertEqual(results.get(timeout=10), "permanent_ready")
+            with redirect_stdout(io.StringIO()):
+                cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+            self.assertEqual([c for c in systemd["calls"] if c[1] != "show"],
+                             [["/usr/bin/systemctl", "start", manager.unit_name]])
+            self.assertTrue(systemd["enabled"] and systemd["active"])
+            self.assertEqual(host.effects, ["start-agent", "attend"])
+            self.assertEqual(host.attended_state, "active")
+
+            # After arm_setup_start releases host.setup, the child acquires the lock, publishes local.CHANNEL, and ticks!
+            deadline = time.monotonic() + 5
+            while not os.path.lexists(channel_path) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.lexists(channel_path), "child watcher must publish reconnect listener after lock release")
+            first_state = results.get(timeout=10)
+            self.assertIn(first_state, ("setup_busy", "activation_pending"))
+            if first_state == "setup_busy":
+                os.write(writer, b"w")
+                self.assertEqual(results.get(timeout=10), "activation_pending")
+
+            # Real first_run status and reconnect succeed over the child-published channel!
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(first.private_setup(["--private-setup-status", str(self.inbox), self.pin, SERVICE], host), 0)
@@ -1930,12 +2102,40 @@ try {
             buf = io.StringIO()
             with redirect_stdout(buf):
                 self.assertEqual(first.private_setup(["--private-setup", str(self.inbox), self.pin, SERVICE, "--resume", install_id], host), 0)
-            self.assertRegex(buf.getvalue().strip(), r"^http://localhost:8789/#[A-Za-z0-9_-]{43}$")
+            link1 = buf.getvalue().strip()
+            self.assertRegex(link1, r"^http://localhost:8789/#[A-Za-z0-9_-]{43}$")
+
+            # Attempt 5 (working retry while that exact watcher is ALREADY running):
+            # ZERO mutating systemctl calls, ZERO restarts, ZERO duplicate attended starts, and reconnect keeps working!
+            systemd["on_start"] = None
+            systemd["calls"].clear()
+            with redirect_stdout(io.StringIO()):
+                cli.private_site(host, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE, resume=True).main()
+            self.assertEqual([c for c in systemd["calls"] if c[1] != "show"], [])
+            self.assertEqual(host.effects, ["start-agent", "attend"])
+
+            # Read-only watcher inspection performs ZERO systemctl calls.
+            systemd["calls"].clear()
+            watcher = cli.setup_watcher(host)
+            self.assertEqual(watcher.read()["review"]["installationId"], SITE)
+            self.assertEqual(systemd["calls"], [])
+
+            # Same running watcher still serves reconnect and advances to permanent_ready once confirmed!
+            host.activation_state = "confirmed"
+            os.write(writer, b"w")
+            self.assertEqual(results.get(timeout=10), "permanent_ready")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(first.private_setup(["--private-setup", str(self.inbox), self.pin, SERVICE, "--resume", install_id], host), 0)
+            link2 = buf.getvalue().strip()
+            self.assertRegex(link2, r"^http://localhost:8789/#[A-Za-z0-9_-]{43}$")
+            self.assertNotEqual(link1, link2)
         finally:
             os.close(writer)
-            thread.join(timeout=10)
+            if "thread" in child_box:
+                child_box["thread"].join(timeout=10)
             os.close(reader)
-        self.assertFalse(thread.is_alive())
+        self.assertFalse(child_box["thread"].is_alive())
         self.assertFalse(os.path.lexists(channel_path))
 
 

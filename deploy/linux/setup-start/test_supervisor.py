@@ -1,4 +1,5 @@
 """Offline supervisor integration. The only live transport is a local Unix socket."""
+from contextlib import contextmanager
 from queue import Queue
 import fcntl
 import hashlib
@@ -405,3 +406,85 @@ class Supervision(unittest.TestCase):
         with self.assertRaises(Stop):
             watcher.tick()
         self.assertFalse(h.links or h.effects)
+
+    def test_listener_waits_for_setup_lock_release_without_weakening_exclusion(self):
+        h = self.h
+        h.arm()
+        watcher = h.watcher()
+        # Bounded timeout still fails closed when setup lock is held past wait_seconds.
+        with module["exclusive"](h.setup):
+            with self.assertRaises(Stop) as err:
+                with watcher.listener(wait_seconds=0.1):
+                    self.fail()
+            self.assertEqual(str(err.exception), "setup_already_running")
+            # Wake EOF while waiting for setup lock exits serve() cleanly without binding.
+            r_eof, w_eof = os.pipe()
+            done_eof = threading.Event()
+            eof_errors = []
+            def run_eof():
+                try:
+                    watcher.serve(r_eof, lambda s: None)
+                except Exception as exc:
+                    eof_errors.append(exc)
+                finally:
+                    done_eof.set()
+            t_eof = threading.Thread(target=run_eof, daemon=True)
+            t_eof.start()
+            os.close(w_eof)
+            self.assertTrue(done_eof.wait(timeout=3))
+            os.close(r_eof)
+            self.assertEqual(eof_errors, [])
+            self.assertFalse(os.path.lexists(h.local.CHANNEL))
+
+        # Controlled concurrent interleaving with a real kernel flock on h.setup:
+        # child enters serve()->listener() while parent holds exclusive(h.setup), waits
+        # without exiting or bypassing the lock, then binds and serves once released!
+        reader, writer = os.pipe()
+        results = Queue()
+        contended = threading.Event()
+        g = Watcher._listener_uid.__globals__
+        orig_exclusive = g["exclusive"]
+
+        @contextmanager
+        def tracking_exclusive(folder):
+            try:
+                with orig_exclusive(folder) as fd:
+                    yield fd
+            except Stop as stop:
+                if folder == h.setup and str(stop) == "setup_already_running":
+                    contended.set()
+                raise
+
+        thread = None
+        try:
+            with orig_exclusive(h.setup):
+                g["exclusive"] = tracking_exclusive
+                def run():
+                    try:
+                        watcher.serve(reader, results.put)
+                    except Exception as failure:
+                        results.put(failure)
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                self.assertTrue(contended.wait(timeout=3), "child must contend on real setup lock")
+                self.assertFalse(os.path.lexists(h.local.CHANNEL), "child must not bind while lock is held")
+            # Parent released exclusive(h.setup): child acquires it, binds, and serves reconnect!
+            self.assertEqual(results.get(timeout=5), "permanent_ready")
+            self.assertTrue(os.path.lexists(h.local.CHANNEL))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.settimeout(3)
+                peer.connect(h.local.CHANNEL)
+                peer.sendall(json.dumps(["--resume", SHIP, INSTALLER["installationId"]]).encode())
+                self.assertRegex(json.loads(peer.recv(4096)), r"^http://localhost:8789/#[A-Za-z0-9_-]{43}$")
+            # Second watcher still fails closed immediately on listener directory lock!
+            with self.assertRaises(Stop) as dup:
+                with h.watcher().listener():
+                    self.fail()
+            self.assertEqual(str(dup.exception), "setup_already_running")
+        finally:
+            g["exclusive"] = orig_exclusive
+            os.close(writer)
+            if thread is not None:
+                thread.join(timeout=5)
+            os.close(reader)
+        self.assertFalse(os.path.lexists(h.local.CHANNEL))

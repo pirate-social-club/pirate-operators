@@ -522,12 +522,34 @@ class StockHostWatcherActivationTests(unittest.TestCase):
 
         orig_run = cli.Host.run
 
+        stock.setup_manager.proc = proc_dir
+        stock.setup_manager.groups = groups_dir
         watcher_unit_state = dict(
             loaded=False,
             need_reload=True,
             enabled=False,
             active=False,
+            exec_argv=None,
+            pid=71,
         )
+
+        def sync_watcher_proc():
+            uname = stock.setup_manager.unit_name
+            grp = groups_dir / uname
+            grp.mkdir(parents=True, exist_ok=True)
+            pid = watcher_unit_state["pid"]
+            pdir = proc_dir / str(pid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            if watcher_unit_state["active"] and watcher_unit_state["exec_argv"]:
+                argv = watcher_unit_state["exec_argv"]
+                (grp / "cgroup.procs").write_text(str(pid) + "\n")
+                (pdir / "exe").unlink(missing_ok=True)
+                (pdir / "exe").symlink_to(argv[0])
+                (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+                uid, gid = str(os.geteuid()), str(os.getegid())
+                (pdir / "status").write_text(f"Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n")
+            else:
+                (grp / "cgroup.procs").write_text("")
 
         def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
             if user:
@@ -543,25 +565,40 @@ class StockHostWatcherActivationTests(unittest.TestCase):
                 if stock.setup_manager.unit_path().is_file():
                     watcher_unit_state["loaded"] = True
                     watcher_unit_state["need_reload"] = False
+                    watcher_unit_state["exec_argv"] = stock.setup_manager.expected_argv(stock.setup_manager.registered())
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "enable"]:
                 if stock.setup_manager.unit_name in argv:
                     watcher_unit_state["enabled"] = True
                     if "--now" in argv:
                         watcher_unit_state["active"] = True
+                        sync_watcher_proc()
                 return 0, ""
             if argv == ["/usr/bin/systemctl", "start", stock.setup_manager.unit_name]:
                 watcher_unit_state["active"] = True
+                sync_watcher_proc()
                 return 0, ""
             if argv[:2] == ["/usr/bin/systemctl", "show"] and argv[-1] == stock.setup_manager.unit_name:
                 loaded = watcher_unit_state["loaded"]
+                active = watcher_unit_state["active"]
+                exec_argv = watcher_unit_state["exec_argv"]
+                exec_str = (
+                    "{ path=" + exec_argv[0] + " ; argv[]=" + " ".join(exec_argv) + " ; ignore_errors=no ; }"
+                    if (loaded and exec_argv) else ""
+                )
                 rows = dict(
+                    Id=stock.setup_manager.unit_name,
                     LoadState="loaded" if loaded else "not-found",
                     UnitFileState="enabled" if watcher_unit_state["enabled"] else ("disabled" if loaded else ""),
-                    ActiveState="active" if watcher_unit_state["active"] else "inactive",
+                    ActiveState="active" if active else "inactive",
                     NeedDaemonReload="no" if (loaded and not watcher_unit_state["need_reload"]) else "yes",
                     FragmentPath=str(stock.setup_manager.unit_path()) if loaded else "",
                     DropInPaths="",
+                    User="root" if loaded else "",
+                    ExecStart=exec_str,
+                    MainPID=str(watcher_unit_state["pid"] if active else 0),
+                    ControlGroup="/system.slice/" + stock.setup_manager.unit_name if active else "",
+                    Job="",
                 )
                 return 0, "\n".join(f"{k}={v}" for k, v in rows.items()) + "\n"
             if argv == ["/usr/bin/systemctl", "is-enabled", web_unit]:

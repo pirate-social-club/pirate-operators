@@ -23,6 +23,10 @@ from web2_host_setup_updates import Updates
 
 UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of packages.
 WATCHER_UNIT = "pirate-web2-setup-watcher.service"
+WATCHER_FIELDS = (
+    "Id", "LoadState", "UnitFileState", "ActiveState", "NeedDaemonReload",
+    "FragmentPath", "DropInPaths", "User", "ExecStart", "MainPID", "ControlGroup", "Job",
+)
 
 
 def _read_private_json(path, *, max_bytes=256 * 1024, allow_non_root=False):
@@ -37,6 +41,8 @@ def _read_private_json(path, *, max_bytes=256 * 1024, allow_non_root=False):
 class SystemdWatcherManager:
     """Installs and verifies the pinned systemd setup-watcher unit."""
     unit_name = WATCHER_UNIT
+    proc = Path("/proc")
+    groups = Path("/sys/fs/cgroup/system.slice")
 
     def __init__(self, host):
         self.host = host
@@ -47,9 +53,12 @@ class SystemdWatcherManager:
     def unit_path(self):
         return self.host.system / self.unit_name
 
-    def render_unit(self, pin):
+    def expected_argv(self, pin):
         pinned(pin)
-        cli = str(self.cli_path())
+        return ["/usr/bin/python3", "-I", "-B", str(self.cli_path()), "--setup-watcher", pin]
+
+    def render_unit(self, pin):
+        argv = self.expected_argv(pin)
         return (
             f"# pirate-watcher-pin: {pin}\n"
             "[Unit]\n"
@@ -59,7 +68,7 @@ class SystemdWatcherManager:
             "[Service]\n"
             "Type=simple\n"
             "User=root\n"
-            f"ExecStart=/usr/bin/python3 -I -B {cli} --setup-watcher {pin}\n"
+            f"ExecStart={' '.join(argv)}\n"
             "Restart=always\n"
             "RestartSec=5\n"
             "UMask=0077\n"
@@ -88,54 +97,128 @@ class SystemdWatcherManager:
 
     def _unit_state(self):
         _, out = self.host.root([
-            "/usr/bin/systemctl", "show",
-            "--property=LoadState,UnitFileState,ActiveState,NeedDaemonReload,FragmentPath,DropInPaths",
+            "/usr/bin/systemctl", "show", "--all",
+            "--property=" + ",".join(WATCHER_FIELDS),
             self.unit_name,
         ])
-        state = {}
-        for line in out.splitlines():
-            if "=" in line:
-                key, value = line.split("=", 1)
-                state[key] = value
-        drop_ins = state.get("DropInPaths", "").strip()
-        fragment = state.get("FragmentPath", "").strip()
+        rows = [line.split("=", 1) for line in out.splitlines() if "=" in line]
+        state = dict(rows)
+        require(len(rows) == len(WATCHER_FIELDS) and state.keys() == set(WATCHER_FIELDS)
+                and state["Id"] == self.unit_name, "watcher_binding_changed")
+        drop_ins = state["DropInPaths"].strip()
+        fragment = state["FragmentPath"].strip()
         require(not drop_ins and (not fragment or fragment == str(self.unit_path())), "watcher_binding_changed")
         return state
 
-    def _unit_ready(self, state):
-        return (
-            state.get("LoadState") == "loaded"
-            and state.get("NeedDaemonReload") == "no"
-            and state.get("FragmentPath") == str(self.unit_path())
-            and state.get("UnitFileState") == "enabled"
-            and state.get("ActiveState") == "active"
-        )
+    def _exec_argv(self, state):
+        match = re.fullmatch(r"\{ path=(/\S+) ; argv\[\]=([^;{}]+) ; [^{}]*\}", state["ExecStart"])
+        require(match and match[2].split()[0] == match[1], "watcher_binding_changed")
+        return match[2].split()
+
+    def _cgroup_pids(self):
+        procs = self.groups / self.unit_name / "cgroup.procs"
+        if not os.path.lexists(procs):
+            return []
+        try:
+            return sorted(map(int, procs.read_text().split()))
+        except (OSError, ValueError):
+            raise Stop("watcher_binding_changed") from None
+
+    def _verify_inactive(self, state):
+        require(state["MainPID"] in ("", "0") and not state["ControlGroup"] and not state["Job"]
+                and not self._cgroup_pids(), "watcher_binding_changed")
+
+    def _verify_live_process(self, state, pin, *, missing_error="watcher_binding_changed"):
+        argv = self.expected_argv(pin)
+        require(state["User"] in ("", "root")
+                and state["ControlGroup"] == "/system.slice/" + self.unit_name,
+                "watcher_binding_changed")
+        try:
+            pid = int(state["MainPID"])
+        except ValueError:
+            raise Stop("watcher_binding_changed") from None
+        if pid <= 1:
+            raise Stop(missing_error)
+        pids = self._cgroup_pids()
+        if pid not in pids:
+            raise Stop(missing_error)
+        main = self.proc / str(pid)
+        try:
+            status = (main / "status").read_text()
+            exe = os.readlink(main / "exe")
+            cmdline = (main / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            raise Stop(missing_error) from None
+        except OSError:
+            raise Stop("watcher_binding_changed") from None
+        for key, expected in (("Uid", str(os.geteuid())), ("Gid", str(os.getegid()))):
+            match = re.search(rf"^{key}:[ \t]+([0-9 \t]+)$", status, re.M)
+            require(match and match[1].split() == [expected] * 4, "watcher_binding_changed")
+        require(exe in (argv[0], os.path.realpath(argv[0]))
+                and cmdline == ("\0".join(argv) + "\0").encode(),
+                "watcher_binding_changed")
+
+    def _unit_ready(self, state, pin, *, missing_error="watcher_binding_changed"):
+        if not (
+            state["LoadState"] == "loaded"
+            and state["NeedDaemonReload"] == "no"
+            and state["FragmentPath"] == str(self.unit_path())
+            and state["UnitFileState"] == "enabled"
+            and state["ActiveState"] == "active"
+            and not state["Job"]
+            and state["User"] in ("", "root")
+        ):
+            return False
+        require(self._exec_argv(state) == self.expected_argv(pin), "watcher_binding_changed")
+        self._verify_live_process(state, pin, missing_error=missing_error)
+        return True
 
     def _ensure_active(self, pin):
         require(self.registered() == pin, "watcher_binding_changed")
         state = self._unit_state()
-        if self._unit_ready(state):
+        if state["ActiveState"] in ("inactive", "failed"):
+            self._verify_inactive(state)
+        elif state["ActiveState"] == "active":
+            require(not state["Job"], "watcher_binding_changed")
+            self._verify_live_process(state, pin, missing_error="watcher_binding_changed")
+        else:
+            raise Stop("watcher_binding_changed")
+        if self._unit_ready(state, pin):
             return
-        if (state.get("LoadState") != "loaded"
-                or state.get("NeedDaemonReload") != "no"
-                or state.get("FragmentPath") != str(self.unit_path())):
+        if (state["LoadState"] != "loaded"
+                or state["NeedDaemonReload"] != "no"
+                or state["FragmentPath"] != str(self.unit_path())):
             self.host.root(["/usr/bin/systemctl", "daemon-reload"])
             state = self._unit_state()
             require(
-                state.get("LoadState") == "loaded"
-                and state.get("NeedDaemonReload") == "no"
-                and state.get("FragmentPath") == str(self.unit_path()),
+                state["LoadState"] == "loaded"
+                and state["NeedDaemonReload"] == "no"
+                and state["FragmentPath"] == str(self.unit_path())
+                and state["User"] in ("", "root")
+                and self._exec_argv(state) == self.expected_argv(pin),
                 "watcher_binding_changed",
             )
-            if self._unit_ready(state):
+            if state["ActiveState"] in ("inactive", "failed"):
+                self._verify_inactive(state)
+            elif state["ActiveState"] == "active":
+                require(not state["Job"], "watcher_binding_changed")
+                self._verify_live_process(state, pin, missing_error="watcher_binding_changed")
+            else:
+                raise Stop("watcher_binding_changed")
+            if self._unit_ready(state, pin):
                 return
-        if state.get("UnitFileState") != "enabled" and state.get("ActiveState") != "active":
+        else:
+            require(state["User"] in ("", "root") and self._exec_argv(state) == self.expected_argv(pin),
+                    "watcher_binding_changed")
+        if state["UnitFileState"] != "enabled" and state["ActiveState"] != "active":
             self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])
-        elif state.get("UnitFileState") != "enabled":
+        elif state["UnitFileState"] != "enabled":
             self.host.root(["/usr/bin/systemctl", "enable", self.unit_name])
-        elif state.get("ActiveState") != "active":
+        elif state["ActiveState"] != "active":
             self.host.root(["/usr/bin/systemctl", "start", self.unit_name])
-        require(self._unit_ready(self._unit_state()), "watcher_not_running")
+        final = self._unit_state()
+        require(final["ActiveState"] == "active", "watcher_not_running")
+        require(self._unit_ready(final, pin, missing_error="watcher_not_running"), "watcher_not_running")
 
     def reconcile(self, pin):
         pinned(pin)
@@ -148,12 +231,13 @@ class SystemdWatcherManager:
                 "watcher_binding_changed")
         state = self._unit_state()
         require(
-            state.get("LoadState") == "not-found"
-            and not state.get("FragmentPath", "").strip()
-            and not state.get("DropInPaths", "").strip()
-            and state.get("ActiveState") in ("", "inactive"),
+            state["LoadState"] == "not-found"
+            and not state["FragmentPath"].strip()
+            and not state["DropInPaths"].strip()
+            and state["ActiveState"] in ("", "inactive"),
             "watcher_binding_changed",
         )
+        self._verify_inactive(state)
         text = self.render_unit(pin)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".watcher-unit-")

@@ -233,10 +233,32 @@ class Watcher:
                         s.sync_steps()
             return self.advance(s, self)
 
+    def _listener_uid(self, wake=None, wait_seconds=30):
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            try:
+                with exclusive(self.host.setup):
+                    return self.read()["review"]["installer"]["uid"]
+            except Stop as stop:
+                if str(stop) != "setup_already_running":
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+            step = min(0.05, remaining)
+            if wake is not None:
+                if wake in select.select([wake], [], [], step)[0]:
+                    if not os.read(wake, 4096):
+                        return None
+            else:
+                time.sleep(step)
+
     @contextmanager
-    def listener(self):
-        with exclusive(self.host.setup):
-            uid = self.read()["review"]["installer"]["uid"]
+    def listener(self, wake=None, wait_seconds=30):
+        uid = self._listener_uid(wake=wake, wait_seconds=wait_seconds)
+        if uid is None:
+            yield None
+            return
         path = Path(self.local.CHANNEL)
         if not os.path.lexists(path.parent):
             try:
@@ -286,7 +308,9 @@ class Watcher:
     def serve(self, wake, report):
         """A trusted receipt pipe wakes us early. EOF stops the watcher."""
         due, waiting = 0, None
-        with self.listener() as server:
+        with self.listener(wake=wake) as server:
+            if server is None:
+                return
             while True:
                 if time.monotonic() >= due:
                     try:
