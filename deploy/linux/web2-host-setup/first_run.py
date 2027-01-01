@@ -255,6 +255,7 @@ main{max-width:30rem;margin:6vh auto;padding:1rem}p{color:#bbb}label{display:blo
 input:not([type=checkbox]),select,button{display:block;padding:.65rem;font:inherit;border-radius:.5rem;
 border:1px solid #666;width:100%;box-sizing:border-box;margin:.3rem 0 1rem}button{background:#245be9;color:white}
 fieldset{border:1px solid #555;border-radius:.5rem}fieldset label{display:inline-block;margin-right:1em}
+[hidden]{display:none!important}
 </style><main><h1>Community setup</h1><p id="note" role="status">Open the private link from your SSH terminal.</p>
 <form hidden autocomplete="off"><label>Website hostname<input name="hostname" required placeholder="community.example"></label>
 <label>Public IPv4 address<input name="serverIpv4" required inputmode="decimal"></label>
@@ -296,7 +297,7 @@ async function sha256Hex(text){
   const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))
   return '0x'+Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('')
 }
-function renderChallenge(challenge,loginSubmitted,stage,inspectOnly){
+function renderChallenge(challenge,loginSubmitted,loginExpiresAt,stage,inspectOnly){
   currentChallenge=challenge||null
   currentStage=stage||'draft'
   if(!challenge||(stage!=='draft'&&stage!=='pending')||inspectOnly){verify.hidden=true;return}
@@ -307,12 +308,14 @@ function renderChallenge(challenge,loginSubmitted,stage,inspectOnly){
   } else { dnsBox.hidden=true; dnsText.textContent='' }
   const hasOrigin=typeof challenge.signingOrigin==='string'&&/^https:\\/\\/[a-z0-9.-]+$/.test(challenge.signingOrigin)
   const bound=typeof challenge.controller==='string'&&/^0x(?!0{40})[0-9a-f]{40}$/.test(challenge.controller)
+  const freshLogin=Boolean(loginSubmitted&&Number.isSafeInteger(loginExpiresAt)&&Math.floor(Date.now()/1000)<loginExpiresAt)
   const canSignIn=hasOrigin&&(stage==='draft'||bound)
   signinBtn.hidden=!canSignIn
   switchBtn.hidden=!(hasOrigin&&stage==='draft'&&!bound)
   signoutBtn.hidden=!(hasOrigin&&stage==='draft'&&bound)
   verifyNote.textContent=!hasOrigin?'Operator signing origin is not configured yet. Run the SSH terminal command to refresh setup state.':
-    challenge.expired?'Your MOSS login expired while DNS, HTTPS, or server preparation was running. Sign in again with the same MOSS account without changing your DNS record.':
+    challenge.expired&&!freshLogin?'Your MOSS login expired while DNS, HTTPS, or server preparation was running. Sign in again with the same MOSS account without changing your DNS record.':
+    challenge.expired&&freshLogin?(stage==='pending'?'Fresh MOSS sign-in saved. Resume in your SSH terminal without changing your DNS record.':'Fresh MOSS sign-in saved. Continue in your SSH terminal without changing your DNS record.'):
     challenge.status==='awaiting_dns'?'DNS instructions are ready. Add the records above, then continue in your SSH terminal.':
     loginSubmitted?'MOSS sign-in saved. Continue in your SSH terminal to verify DNS and HTTPS.':
     'Sign in with your MOSS controller account to get your DNS verification record.'
@@ -323,7 +326,7 @@ async function send(path,body) {
       headers:{'Content-Type':'application/json',Authorization:'Bearer '+(sessionStorage.getItem(key)||'')}})
     if(response.status===400){note.textContent='Check the hostname (54 chars max), IPv4 address, and supported songs-only choices.'; return}
     if(!response.ok) throw Error()
-    const {draft,token,readOnly,inspectOnly,stage,challenge,loginSubmitted,handoffCommand}=await response.json()
+    const {draft,token,readOnly,inspectOnly,stage,challenge,loginSubmitted,loginExpiresAt,handoffCommand}=await response.json()
     if(token) sessionStorage.setItem(key,token)
     if(draft){
       form.hostname.value=draft.hostname
@@ -334,10 +337,12 @@ async function send(path,body) {
     for(const control of form.elements) control.disabled=readOnly||control.name==='comments'
     form.querySelector('button').hidden=readOnly
     form.hidden=false
-    renderChallenge(challenge,loginSubmitted,stage,Boolean(inspectOnly))
+    const freshLogin=Boolean(loginSubmitted&&Number.isSafeInteger(loginExpiresAt)&&Math.floor(Date.now()/1000)<loginExpiresAt)
+    renderChallenge(challenge,loginSubmitted,loginExpiresAt,stage,Boolean(inspectOnly))
     if(draft&&handoffCommand&&stage==='draft'&&!readOnly){handoff.hidden=false;handoffCmd.textContent=handoffCommand}
     else{handoff.hidden=true;handoffCmd.textContent=''}
-    note.textContent=stage==='pending'&&(challenge&&challenge.expired)?'Your MOSS login expired while setup prepared this server. Sign in again below without changing your DNS record, then resume in your SSH terminal.':
+    note.textContent=stage==='pending'&&(challenge&&challenge.expired)&&!freshLogin?'Your MOSS login expired while setup prepared this server. Sign in again below without changing your DNS record, then resume in your SSH terminal.':
+      stage==='pending'&&(challenge&&challenge.expired)&&freshLogin?'Fresh MOSS sign-in saved. Resume setup in your SSH terminal without changing your DNS record.':
       stage==='pending'?'Site confirmed in the terminal. Setup is preparing your server for the Wizard.':
       stage==='wizard'?'Continue in the setup Wizard with its private link. This page cannot issue it.':
       readOnly?'Read only. Reconnect when the shared service is available.':
@@ -539,12 +544,19 @@ class Browser(BaseHTTPRequestHandler):
                     login_file.unlink(missing_ok=True)
                     write(logout_file, body)
                 login_submitted = False
+                login_expires_at = None
                 if challenge is not None and login_file.is_file():
                     try:
                         saved_login = read(login_file, os.getuid(), limit=LOGIN_LIMIT)
-                        login_submitted = saved_login.get("requestSha256") == challenge.get("requestSha256")
+                        bound_ctrl = challenge.get("controller")
+                        if (saved_login.get("requestSha256") == challenge.get("requestSha256")
+                                and (bound_ctrl is None or saved_login.get("controller") == bound_ctrl)):
+                            login_submitted = True
+                            if type(saved_login.get("expiresAt")) is int and saved_login["expiresAt"] > 0:
+                                login_expires_at = saved_login["expiresAt"]
                     except (OSError, Stop, ValueError):
                         login_submitted = False
+                        login_expires_at = None
                 handoff_command = None
                 if getattr(server, "inbox", None) is not None and state.get("draft") is not None:
                     cli_path = Path(__file__).resolve().parent.parent / CLI
@@ -556,6 +568,7 @@ class Browser(BaseHTTPRequestHandler):
                 result.update(draft=state["draft"], readOnly=server.inspect or stage != "draft",
                               inspectOnly=bool(server.inspect),
                               stage=stage, challenge=challenge, loginSubmitted=login_submitted,
+                              loginExpiresAt=login_expires_at,
                               handoffCommand=handoff_command)
         except (OSError, Stop, KeyError, TypeError, ValueError):
             return self.reply(403)

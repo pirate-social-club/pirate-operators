@@ -1066,6 +1066,7 @@ print(fr.PAGE.decode("utf-8"), end="")`,
   );
   assert.ok(!renderedHtml.includes("window.ethereum"), "first_run.py must not retain injected window.ethereum path");
   assert.ok(!renderedHtml.includes("wants you to sign in"), "first_run.py must not duplicate canonical SIWE formatter");
+  assert.ok(renderedHtml.includes("[hidden]{display:none!important}"), "first_run.py CSS must keep [hidden] elements hidden");
   const renderedScript = renderedHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
   assert(renderedScript, "first_run.py PAGE must contain inline script");
 
@@ -1270,9 +1271,10 @@ print(fr.PAGE.decode("utf-8"), end="")`,
       }
     };
 
-    (pageCtx as unknown as { renderChallenge: (c: unknown, l: boolean, s: string, i: boolean) => void }).renderChallenge(
+    (pageCtx as unknown as { renderChallenge: (c: unknown, l: boolean, e: number | null, s: string, i: boolean) => void }).renderChallenge(
       challengeObj,
       false,
+      null,
       stage,
       false,
     );
@@ -1376,6 +1378,29 @@ print(fr.PAGE.decode("utf-8"), end="")`,
   const a3 = await runPySite("observe");
   assert.equal(a3.ok, true, JSON.stringify(a3));
   assert.equal(loginPostCount, 1, "must reuse accepted login challenges instead of re-POSTing duplicate signature");
+
+  // Verify pending expired UI states in rendered script:
+  // 1) True expiry before renewal (stale loginExpiresAt <= nowSec) keeps expired wording & DNS instructions visible,
+  //    and hides #switch-account and #signout.
+  // 2) Immediately after fresh renewal (loginExpiresAt > nowSec), expired wording clears while DNS instructions remain.
+  const expiredViewSample = {
+    ...view1,
+    expired: true,
+    controller: lower(controller.address),
+    dns: { name: `_pirate-site.${hostname}`, value: dns1, ipv4: serverIpv4 },
+  };
+  const renderFn = (pageCtx as unknown as {
+    renderChallenge: (c: unknown, l: boolean, e: number | null, s: string, i: boolean) => void;
+  }).renderChallenge;
+  renderFn(expiredViewSample, true, nowSec() - 10, "pending", false);
+  assert.ok(els.get("#verify-note")!.textContent.includes("Your MOSS login expired"), "stale expired login must keep expired wording");
+  assert.equal(els.get("#dns-box")!.hidden, false, "DNS instructions must remain visible during pending expiry");
+  assert.equal(els.get("#switch-account")!.hidden, true);
+  assert.equal(els.get("#signout")!.hidden, true);
+  renderFn(expiredViewSample, true, nowSec() + 300, "pending", false);
+  assert.ok(!els.get("#verify-note")!.textContent.includes("Your MOSS login expired"), "fresh pending renewal must clear expired wording");
+  assert.ok(els.get("#verify-note")!.textContent.includes("Fresh MOSS sign-in saved"));
+  assert.equal(els.get("#dns-box")!.hidden, false, "DNS instructions must remain visible after pending renewal");
 
   // Step A5: Simulate slow setup + restart past BOTH 60s site-evidence AND 300s login expiry!
   await advanceClock(320);

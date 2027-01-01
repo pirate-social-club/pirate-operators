@@ -57,7 +57,7 @@ PARTS = {
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
     "supervisor": "8bd0f55ce0adf01a1b44a792de68d641372eec4c630155ec744f0b30cca1d1d8",
     "host": "8863c8fc0cd9c097358a7caa41be9e1879b31bb8d36fe9e6d3b5eac38b22bb00",
-    "first_run": "de954c309e047ea01ac2409df10dfd64750e18f2be49ed577b4e54a8f20643e5",
+    "first_run": "f806966288e81e8be59c95600f0cb18753ee4bfcdc6f942249c122a9dd4aa89f",
     "site": "d5aa7fcf173ce68665710a6331f44333a9ae90145eabc57d3533440dc2a99b70",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)

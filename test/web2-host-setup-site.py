@@ -684,15 +684,20 @@ if (action === "login") {
                 self.assertEqual(sess_slow["stage"], "pending")
                 self.assertTrue(sess_slow["challenge"]["expired"])
                 self.assertEqual(sess_slow["challenge"]["dns"]["value"], dns_edits[0])
+                self.assertEqual(sess_slow["loginExpiresAt"], exp2)
+                self.assertLessEqual(sess_slow["loginExpiresAt"], now_box[0])
                 iat3, exp3 = now_box[0], now_box[0] + 120
                 signed3 = run_issuer(action="login", request=sess_slow["challenge"]["request"], keys=keys,
                                      issuedAt=iat3, expiresAt=exp3)
                 self.assertEqual(signed3["challenges"]["dns"]["value"], dns_edits[0])
-                self.request("/login", {
+                renew_reply = self.request("/login", {
                     "requestSha256": sess_slow["challenge"]["requestSha256"],
                     "controller": signed3["challenges"]["controller"],
                     "issuedAt": iat3, "expiresAt": exp3, "signature": signed3["signature"],
                 }, Authorization="Bearer " + self.token)
+                self.assertTrue(renew_reply["loginSubmitted"])
+                self.assertEqual(renew_reply["loginExpiresAt"], exp3)
+                self.assertGreater(renew_reply["loginExpiresAt"], now_box[0])
 
                 # Resumed shared_settings refreshes site evidence with the SAME DNS TXT and succeeds!
                 resumed.shared_settings(service)
@@ -883,11 +888,13 @@ if (action === "login") {
                 })
         with self.assertRaises(cli.Stop):
             first_mod.validate_logout({"requestSha256": "a" * 64})
-        # Rendered first_run page uses MOSS popup protocol with zero window.ethereum and zero inline SIWE formatter
+        # Rendered first_run page uses MOSS popup protocol with zero window.ethereum, zero inline SIWE formatter,
+        # explicit [hidden]{display:none!important} rule, and fresh-login check on expired challenges
         page_text = first_mod.PAGE.decode("utf-8")
         self.assertNotIn("window.ethereum", page_text)
         self.assertNotIn("personal_sign", page_text)
         self.assertNotIn("wants you to sign in", page_text)
+        self.assertIn("[hidden]{display:none!important}", page_text)
         self.assertIn("pirate.web2-moss-window/1", page_text)
         self.assertIn("pirate.web2-site-login-request/1", page_text)
 
