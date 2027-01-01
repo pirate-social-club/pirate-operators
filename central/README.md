@@ -54,3 +54,44 @@ committed migration parity, bundles and boots all four Cloudflare Workers in
 local `workerd` (via `Miniflare` + `esbuild`), boots the private Node verifier
 with real local TLS 1.3 leaf-certificate verification, and runs the full unit
 and end-to-end offline test suite (`proof.tap`).
+
+## Private Verifier Artifact
+
+The private Node verifier (`central/installation-verifier/server.ts`) is
+deployed as a read-only Node 24 release directory containing the bundled ESM
+entrypoint and the matching pinned `v4-registry-artifact.json` (read relative
+to `import.meta.url` by `packages/community-names/v4-source.ts`).
+
+From the repo root (or a clean offline build directory) after installing the
+pinned local dependencies with
+`npm ci --offline --ignore-scripts --no-fund --no-audit`:
+
+```sh
+mkdir -p "$OUT_DIR"
+./node_modules/.bin/esbuild central/installation-verifier/server.ts \
+  --bundle --format=esm --platform=node --target=node24 \
+  --outfile="$OUT_DIR/installation-verifier.mjs"
+cp packages/community-names/v4-registry-artifact.json \
+  "$OUT_DIR/v4-registry-artifact.json"
+```
+
+Verify deployment through a linked release path (for example
+`current -> releases/<sha>`) with plain Node 24 and no `--preserve-symlinks`:
+
+```sh
+ln -sfn "$OUT_DIR" "$STAGE_DIR/current"
+node "$STAGE_DIR/current/installation-verifier.mjs"
+```
+
+Without `VERIFIER_TLS_*` files configured, the linked invocation must exit
+non-zero and print
+`pirate-installation-verifier refused startup: verifier_tls_material_missing`
+on stderr, confirming that symlinked entrypoint detection (`realpathSync`) and
+the companion `v4-registry-artifact.json` both work without `--preserve-symlinks`
+and that the listener fails closed rather than exiting `0` or falling back to
+HTTP. For full armed and disarmed mTLS verification through a linked release
+path, run:
+
+```sh
+CENTRAL_TEST_FILES=central/installation-verifier/server-tls.test.ts ../../../bin/heavy-job bash central/offline.sh
+```
