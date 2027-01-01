@@ -46,7 +46,7 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
     config: {
       ...config,
       rules: [
-        ...currentRules.filter((rule) => !PAGE_LEVEL_A11Y_RULES.includes(rule.id)),
+        ...currentRules.filter((rule: { id: string }) => !PAGE_LEVEL_A11Y_RULES.includes(rule.id)),
         ...PAGE_LEVEL_A11Y_RULES.map((id) => ({ id, enabled: ownsPage })),
       ],
     },
@@ -54,8 +54,11 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
   return Story();
 });
 
+// Solid reads the language on mount. Remount only when the copy mode changes.
+const arabicPreviews = new WeakSet<AbortSignal>();
+
 const withAppDocument = createDecorator((Story, context) => {
-  const mode = context.globals.theme as ThemeMode;
+  const mode = (context.globals.theme as ThemeMode | undefined) ?? "dark";
   const directionMode = context.globals.direction as DirectionMode;
   const locale = (context.globals.locale as StorybookLocale | undefined) ?? "en";
   const root = document.documentElement;
@@ -70,54 +73,88 @@ const withAppDocument = createDecorator((Story, context) => {
   root.lang = STORYBOOK_LANGUAGE_TAG[locale] ?? "en";
   root.dataset.documentVersion = "2";
 
-  return Story();
+  // An incoming story can be imported before the current story unmounts.
+  // Limit the URL override to rendering so imports cannot cache this locale.
+  if (!arabicPreviews.has(context.abortSignal) || new URLSearchParams(location.search).has("lang")) {
+    return Story();
+  }
+  const before = location.href;
+  const url = new URL(before);
+  url.search += (url.search ? "&" : "") + "lang=ar";
+  history.replaceState(history.state, "", url);
+  try {
+    return Story();
+  } finally {
+    if (location.href === url.href) history.replaceState(history.state, "", before);
+  }
 });
 
 const preview: Preview = {
   decorators: [withDocumentA11yScope, withAppDocument],
+  beforeEach(context) {
+    // Play assertions own their copy. Docs can share a URL across canvases.
+    if (context.viewMode !== "story" || context.playFunction) return;
+    const enabled = context.globals.appCopy === "ar";
+    const signal = context.abortSignal;
+    if (enabled === arabicPreviews.has(signal)) return;
+    context.forceRemount = true;
+    if (enabled) arabicPreviews.add(signal);
+    else arabicPreviews.delete(signal);
+  },
   globalTypes: {
     theme: {
       name: "Theme",
-      description: "Global app theme",
+      description: "Product theme and contrast checks",
       defaultValue: "dark",
       toolbar: {
         icon: "mirror",
         items: [
-          { value: "dark", title: "Dark" },
-          { value: "light", title: "Light" },
-          { value: "system", title: "System" },
+          { value: "dark", title: "Dark (product)" },
+          { value: "light", title: "Light (check)" },
+          { value: "system", title: "System (check)" },
         ],
       },
     },
     direction: {
       name: "Direction",
-      description: "Global text direction",
+      description: "Document direction for layout checks",
       defaultValue: "auto",
       toolbar: {
         icon: "transfer",
         items: [
-          { value: "auto", title: "Auto" },
-          { value: "ltr", title: "LTR" },
-          { value: "rtl", title: "RTL" },
+          { value: "auto", title: "Auto (language)" },
+          { value: "ltr", title: "Force LTR" },
+          { value: "rtl", title: "Force RTL" },
         ],
       },
     },
     locale: {
-      name: "Locale",
-      description: "Document language and direction smoke check; not translated-copy proof",
+      name: "Document language",
+      description: "Set document language for layout checks only. App copy stays unchanged.",
       defaultValue: "en",
       toolbar: {
         icon: "globe",
         items: [
-          { value: "en", title: "English" },
-          { value: "ar", title: "Arabic" },
-          { value: "zh", title: "Chinese" },
-          { value: "pseudo", title: "Pseudo" },
+          { value: "en", title: "English layout" },
+          { value: "ar", title: "Arabic layout" },
+          { value: "zh", title: "Chinese layout" },
+          { value: "pseudo", title: "Pseudo layout" },
+        ],
+      },
+    },
+    appCopy: {
+      name: "App copy",
+      description: "Preview available Arabic copy in Canvas stories without play functions. Other text stays unchanged.",
+      toolbar: {
+        items: [
+          { value: "story", title: "Story copy" },
+          { value: "ar", title: "Arabic copy (partial)", right: "Stories without play" },
         ],
       },
     },
   },
   initialGlobals: {
+    appCopy: "story",
     theme: "dark",
     direction: "auto",
     locale: "en",

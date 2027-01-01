@@ -1,133 +1,108 @@
-# Web Storybook coverage
+# Storybook coverage map
 
-The web catalog contains 549 stories. The app owns 310 and the shared kit supplies 239. The wizard has its own Storybook in `apps/community-wizard` (`npm run storybook`).
+Use the [catalog guide](README.md) to start either catalog or add a story. Use Paper to find the intended design, Storybook to exercise a state and the running app to verify the actual journey. The paths below use story titles. Sidebar labels can differ, especially where a family mixes app and proposed states.
 
-## App stories
+## Find a screen
 
-Counts come from the built Storybook index. The first three columns count tier tags. The last column counts individual story entries with a play function, including screens and parts. A flow file can also contain static snapshots.
+| Looking for | Open | What to try |
+| --- | --- | --- |
+| Setup | `Wizard/Flows/Community setup` in the Wizard catalog | Revisit Name, Retry Domain Check and Connect Handshake use local drafts and scripted responses. Verify persistence and DNS separately. |
+| Setup pages | `Wizard/Screens/Setup`, `Wizard/Screens/Handshake name`, `Wizard/Screens/ENS name` | Inspect individual steps. `Wizard/Parts/Setup` includes `SetupField`. The header belongs to `SetupShell`. |
+| Feeds | `Community/Screens/Video feed` and `Community/Screens/Community song feed` | Compare the video and song views. Use `Community/Parts/Posts` for public song links, failed playback and live or replay badges. The cards do not stream a broadcast. Text post is proposed. |
+| Navigation | `Shell/Parts/Navigation` | Community Footer starts with no selection. Notifications selects the unread tab. Sidebar and Community Drawer link to known communities. Creation belongs in the Wizard. |
+| Notifications | `Shell/Screens/Notifications (planned)` | Try loading, empty and failed reads. The [app](../../src/live/notifications.tsx) uses `NotificationsContent` for claims, comment replies, dance reviews and failed videos. The app supplies no to-dos. Installation prompts and the unreviewed dance row are examples only. |
+| Management | `Dance/Flows/Review queue` and `Wallet/Screens/Reward operator` | Try a failed save and the Winners rows. These are the parts of Management the app uses. The wider `Community/Flows/Management` journey is a preview. |
 
-| Area | Screens | Flows | Parts | With play |
-| --- | ---: | ---: | ---: | ---: |
-| Studying | 14 | 0 | 14 | 20 |
-| Karaoke | 11 | 13 | 7 | 20 |
-| Wallet | 21 | 6 | 0 | 24 |
-| Shell | 31 | 19 | 15 | 36 |
-| Community | 31 | 19 | 23 | 28 |
-| Dance | 0 | 37 | 0 | 15 |
-| Telegram | 0 | 19 | 0 | 19 |
-| Live | 4 | 12 | 0 | 16 |
-| Shared app components | 0 | 0 | 14 | 3 |
-| Total | 112 | 125 | 73 | 181 |
+## Song actions and comments
 
-Shell includes settings, owner videos, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
+Open App Route under `Community/Screens/Song detail` for Study, Karaoke, Rewards and the return from lottery terms. Song Leader shows the entry to a song leaderboard. See Song under `Shell/Screens/Leaderboard` for its rows. A community-wide entry point remains unconfirmed.
 
-## Finding a design in Storybook
+The [song page](../../src/shell/song-page.tsx) mounts `SongActions` and `SongThread`. `VotePill` changes or clears a vote. `CommentPill` starts composing. The page uses `RewardGift` for activities. The kit’s `RewardPill` remains proposed. Check engagement on the song page separately from the public feed card.
 
-Paper groups sheets by tier. App stories group examples by feature, then tier. A sheet can cover several story families. These catalog renames preserve existing story IDs and bookmarks.
+In [Community/Screens/Song comments](../../src/shell/song-thread.stories.tsx), the app page and discussion client read fixture responses. The fixture refuses writes and never completes verification. The [app client](../../src/shell/song-discussion-client.ts) sends changes and checks receipts. The [discussion state](../../src/shell/song-discussion.ts) keeps drafts by song and account in the current tab. Use the running app to verify a saved vote, comment or reply and read it back.
 
-| Paper design | Storybook examples |
+| Story | What to check |
 | --- | --- |
-| Community feeds | `Community/Screens/Video feed` and `Community/Screens/Community song feed` |
-| Parts for the shell | `Shell/Parts/Navigation` |
-| `Parts/Songs/NowPlayingBar` | `Shell/Flows/NowPlayingBar (planned)` |
-| Shared controls | Look up the component name in the link map. For example, `ActivityProgressHeader` lives under `Components/Feedback`. |
-| `Flows/Live/Broadcast` | `Live/Flows/Broadcast` for the camera, broadcast and ending. `Live/Flows/Storage payment` for checkout and verification. |
-| `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry, an unavailable post and manual retry recovery |
-| Community setup | Open the wizard catalog. Setup screens live under `Wizard/Screens/Setup`. |
+| Comment And Reply | The composer and refresh control are available. Numbered headings are normally for screen readers. |
+| Reply After Hidden Root Same Person | A separated reply names its target by number when the handle alone is ambiguous. The cited heading becomes visible. |
+| Not Joined and Signed In Not Verified | A visitor sees Join to comment. A signed-in visitor can draft before the check. |
+| Blocked, Verification Unavailable and Comments Unavailable | Distinguish restricted actions from a failed read with Retry. |
 
-The resize and recovery cases under `Dance/Flows/Regressions` reproduce past bugs. The planned marker in Paper covers Stage, JoinStage, Boost, the names store and Management. Management examples live on a separate branch.
-
-## Post cards and engagement
-
-Use `Community/Parts/Posts` for a published song, failed playback, a live broadcast or a replay. The examples use the public feed projection. Song cards show the published title and the available public identity. An unresolved author gets a fallback label. The projection supplies no age, artist or caption for a song. The broadcast examples check the link to the post and its Live or Replay badge. They do not play a stream.
-
-In `Community/Screens/Song detail`, open App route with activities to see `CommunityPages` with Study and Karaoke enabled. The receipt menu is available. The feed supplies no engagement actions and the song route passes no votes, comment thread, composer or gift count. These examples use a local silent audio clip.
-
-The planned song and community examples use the linked kit controls. `VotePill` lets a member change or clear a vote. `CommentPill` opens the thread. `RewardPill` counts activities and opens the rewards sheet. The published song route keeps its own activity links. Text post uses the shared card.
-
-Anyone can read or listen. Upvotes, downvotes, comments and replies require joining after proving you're human. In Visitor thread, select an action and choose Continue to simulate signing in with an existing handle. Join after proving you're human opens the same sheet for a signed-in visitor. The sheet is the planned `VerifySheet` display component, which follows Paper `Parts/Verification/VerifySheet` with a desktop dialog and a phone bottom sheet and has its own stories under Shell. A story-only timer simulates the check. Closing or cancelling leaves the post unchanged. Under Shell, the planned Notifications stories show the to-do rows, result rows and states, and AddToHomeScreen shows the iPhone steps and the refused-permission sheet. All are display only; the live page still says Nothing yet. Joining applies the selected vote once or focuses the selected field.
-
-These fixtures run in the catalog only. The app still needs server-side membership checks, public handles, write endpoints and failure recovery. Keep drafts in the open tab until a send succeeds. Handle selection has its own stories. The reward claim route is a separate flow.
-
-Keep `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedActions` as Paper compositions until there is an equivalent reusable export. The shared card accepts a post and optional action slots. Its source link does not establish that every Paper field is available.
+The [song verification flow](../../src/shell/song-verification.tsx) mounts `VerifySheet` for palm checks. The method picker and passport cases under `Shell/Parts/VerifySheet (planned)` are proposals. The planned Member engagement, Visitor thread and Join after proving you’re human examples in Song detail use [PlannedSong](../../test/song-engagement.tsx). Their local checks cover cancelling a reply, returning focus after closing verification and applying a vote once after joining.
 
 ## Listening while browsing
 
-Play uses the filled `IconPlay` from the shared kit. Review the sizes and colours in `Components/Media/MediaControlButton`. In Paper, `SongTile` and `NowPlayingBar` use the same media button. Video overlays use the same icon on their own backgrounds. In code, the song tile, playback controls and planned bar use `PlayPauseButton` for the icon, loading state and accessible label. Pause retains its outline.
+Use `Shell/Parts/Playback controls` for play, pause, buffering and seeking with local state. The app uses `SongPlaybackProvider`, `PlayPauseButton` and `TrackTimeline`. The [app wrapper](../../src/ui/icon-play.tsx) fills the play icon by default. Compare Paused in the app’s playback controls with `Components/Media/MediaControlButton`, which uses the kit’s outlined play icon directly.
 
-In `Shell/Flows/NowPlayingBar (planned)`, Keep listening starts 42 seconds into a silent local track. Open Harbor Lights to vote, comment and view activity rewards while Signal at Dawn continues playing. On phones the player sits above the comment box in place of the tabs. Return from For You shows the previous song paused on Notifications. Select its cover or title to return to its own controls. Close stops playback and removes the bar. On desktop, drag the timeline to preview a time and release to seek. The tile and player share the same timeline. Pause cancels a pending start. In Retry playback, the first request fails locally. The next press plays the silent recording.
+[Shell/Flows/NowPlayingBar (planned)](../../src/shell/player/now-playing-bar.stories.tsx) adds a story-only floating bar, local navigation and simulated discussion to the app player. It uses a silent recording. Check real audio and route changes in the app.
 
-In Scroll through a community, scroll past Signal at Dawn. The bar takes over when the song’s Play or Pause button leaves the viewport. Scroll back to use the card again. The same handoff works in a long comment thread. Tapping the bar title there returns to the song controls. Back restores your reading position. The bar closes when the song ends. No other track starts.
-
-The library, community feed, For You and the player title open the planned member view of `SongDetailScreen`. Select the community name to visit its feed. The same audio session follows the song. Votes, comments, replies and drafts stay with each song until the story reloads. Replies appear below the parent in time order. Cancel returns to the original comment draft. The bar, artist credit and page transitions are examples. Wallet, Profile and activity destinations are placeholders. The app still needs coverage for real route changes, window scrolling, recording and activity handoffs.
-
-## Paper links
-
-Review the design in Paper first, then the story, then the app. For the five-tab footer open Shell → Parts → Navigation → Community Footer. That story starts with no tab selected. Notifications exercises the unread state. The installed community sidebar and drawer show known communities. Neither offers to create a community: creation happens in the setup wizard. The four-tab footer and the VerticalFeed demo belong to the kit.
-
-[The link map](../../scripts/storybook/paper-links.json) records the 40 linked exports in the Pirate file reviewed on 2026-12-21. Each entry pairs the Paper source path or kit alias with its Storybook family. Update it when linking, renaming or unlinking a definition. The remaining 27 definitions have no production link, including the proposed player and VerifySheet.
-
-The optional third field records how the export is used at the reviewed revision. The Storybook sidebar reads it to label library samples, planned controls and controls on an inactive tab. Maintain the classification by hand. The check verifies every link regardless of its classification.
-
-| Map entry | Count | Meaning |
-| --- | ---: | --- |
-| No qualifier | 28 | Direct app call site found in web or wizard source |
-| `via ModalContent` | 1 | The kit renders `DialogContent` inside `ModalContent`. |
-| `inactive` | 2 | The composer imports `Chip` and `Switch` for its live tab. Both app mounts enable only the song tab. |
-| `planned` | 3 | The three engagement pills have kit examples and planned feed and song interactions. |
-| `kit-only` | 6 | Other shared controls with stories and no identified app use |
-
-### Phone headers
-
-Open `Patterns/Navigation/MobilePageHeader` in Paper and Compact Header under Shell → Parts → Navigation in Storybook. The story checks that tapping the community title and Back invokes separate actions.
-
-| Paper layout | Where to use it |
+| Story | Interaction |
 | --- | --- |
-| `MobilePageHeader` default | A fixed page title with a 44px action target |
-| `MobilePageHeader` compact | Use the kit’s `density="compact"` for a fixed, filled header with a 56px row, a divider, a 16px title and a 40px back button. The 39 small, divided `PageToolbar` layouts share this geometry. Check the parent inset and fill before substituting a fixed header. Other toolbar layouts stay separate. |
-| `MobilePageHeader` task | The 30 inline headers in full-screen flows have an 18px title, a 44px target and a transparent surface. This layout has no kit equivalent. |
+| Keep listening | Open another song while the first plays. Pause during a pending start to cancel it. Drag the desktop timeline and release to seek. |
+| Scroll through a community | Scroll until the playing card’s button leaves view. The bar takes over. Select its title to find the song and use Back to restore the reading position. |
+| Return from For You | Opening video pauses the song and hides the bar. Return to Notifications and select the paused track to find its controls. |
+| Retry playback | Retry the first failed request. Seek to the end to dismiss the bar and return focus to the page. |
 
-The text post panel and Live watch each draw their own header. Upload video uses the taller default kit header with a divider. Align that screen with the borderless task header in `Flows/Posts/Video` when updating the app.
+## Posting, broadcasts and payments
 
-The phone `AppHeader` matches Paper’s borderless placement in both the app shell and Phone Header in Storybook, keeping an opaque page-coloured surface (`bg-background`) behind the fixed controls so scrolling content stays readable without a bottom divider.
+- For song upload and processing, follow `Community/Flows/Song composer`, `Community/Parts/Pending songs` and `Community/Screens/Posted song`. Try a failed upload, editing after failure and a song published before the feed updates.
+- [Community/Flows/Video post](../../src/media/video-post.stories.tsx) renders the app composer. Choose a song and start point, record on a phone or select a file on desktop, then review. Compare Keep Then Discard, stopped uploads before and after data leaves, storage limits and posting outcomes. The fixture draws the camera image and generates audio. It never records a device or posts to a server. `Shell/Parts/Owner videos` covers retry, withdrawal, session expiry and the empty list.
+- Try camera loss, reconnection, chat and ending under `Live/Flows/Broadcast`. [Live/Screens/Watch](../../src/media/live-watch.stories.tsx) covers sound, interrupted playback, chat, replay seeking, expiry and retry after a failed read. The simulated player and local chat cannot verify a real stream.
+- `Live/Flows/Storage payment` covers host invitations, wrong account or network, approval, purchase verification and recovery after reload. The example contract address is real. Never send funds to it. Wallet responses are simulated.
+- `Wallet/Screens/Portfolio` covers claim retry, expiry, subject conflict and refresh failure. `Wallet/Flows/Send` covers recipient validation, fees, lost preparation, unresolved transfers, expired authorization and palm checks. Real providers, devices and transactions require separate acceptance.
 
-### Buttons and library examples
+## Count indexed stories
 
-Paper and the kit use `shadow-sm` for primary, secondary and destructive buttons. All 830 direct Paper buttons inherit the component’s shadow rule. The 77 Community setup matches were checked against the wizard prototype. The installed wizard also has custom controls. The 123 Paper buttons with 14px labels retain that choice. Check caller styling before assuming the kit’s standard 16px label will fit.
-
-Keep the five `shadow={false}` settings on `SheetContent`. They control the sheets on CommunityPage, Management, AppShellChrome and both YourProfiles examples.
-
-`PillButton`, `PrefixInput`, `CopyField`, `AlertDialogContent` and `Chip` appear only on Paper library sheets. `OptionCard` appears eight times in community creation. The eight screen uses of `Select` belong to the planned Stage and Join Stage flows. Rewards and the wizard use native selects. The inactive label on `Switch` describes the kit control. Dance review has its own switches.
-
-`SetupHeader` corresponds to the header inside the wizard’s `SetupShell`. Linking the whole shell would include navigation and content. Of 77 `SetupPanel` placements, 76 belong to `Flows/Community/Address` and one to `Parts/States/StatusState`. The wizard has no standalone equivalent.
-
-### Checking links
-
-With dependencies installed in both apps, run these commands from `apps/web` after changes to the stories or kit.
+From `apps/web`, build both catalogs at the same revision with their dependencies installed. Skip the builds if both indexes are already current.
 
 ```sh
 npm run build-storybook
 npm --prefix ../community-wizard run build-storybook
+```
+
+Run this from the same directory. The import path identifies the kit because some web app stories also sit under Components. Docs pages are excluded. Kit stories can lack tier tags. The `play-fn` column overlaps the tiers and counts declared interactions, regardless of whether they ran or passed.
+
+```sh
+node --input-type=commonjs <<'NODE'
+const stories = file => Object.values(require(file).entries).filter(e => e.type === 'story')
+const web = stories('./storybook-static/index.json')
+const wizard = stories('../community-wizard/dist/storybook/index.json')
+const kit = e => e.importPath.includes('@pirate/web-solid-ui/')
+function count(rows) {
+  const tagged = tag => rows.filter(e => e.tags.includes(tag)).length
+  return { stories: rows.length, screen: tagged('screen'), flow: tagged('flow'),
+    part: tagged('part'), 'play-fn': tagged('play-fn') }
+}
+console.table({
+  'web app': count(web.filter(e => !kit(e))),
+  'web kit': count(web.filter(kit)),
+  'web total': count(web),
+  Wizard: count(wizard)
+})
+NODE
+```
+
+## Maintain Paper references
+
+[The board list](../../scripts/storybook/paper-boards.json) associates a board ID and status with individual `Title#Export` references. Use the named export, for example `Community/Screens/Song comments#CommentAndReply`. Update affected references when moving or renaming stories. `npm run check:storybook:boards` reads source without a build. A valid reference or a `matches` status alone gives no visual evidence.
+
+[The component map](../../scripts/storybook/paper-links.json) records the source path or kit alias and family for each linked export. The original inventory came from the Pirate file review on 2026-12-21. Update it when linking, renaming or unlinking a component. Check the call site before changing a use label. An unqualified entry denotes direct use, `via ModalContent` and `via filledByDefault` mark indirect use, `inactive` marks an unused path, `planned` marks a proposal and `kit-only` marks a library example.
+
+From `apps/web` with both builds, run the following offline checks.
+
+```sh
 npm run test:storybook:paper
 npm run check:storybook:paper
 ```
 
-To review one build, pass the catalog and its output directory. From `apps/web` use `npm run check:storybook:paper -- web storybook-static`. From `apps/community-wizard` use `node ../web/scripts/storybook/check-paper-links.mjs community-wizard dist/storybook`. Each uses the local TypeScript installation.
+For a single catalog, append `-- web storybook-static` or `-- community-wizard ../community-wizard/dist/storybook` to the second command. It follows TypeScript re-exports and checks that the indexed family references the same value. It cannot detect an unrecorded Paper edit, verify a use label or prove a screen mounts that export.
 
-The check uses the two local indexes and TypeScript to confirm each export exists and its story family uses the same component. It follows re-exports and ignores docs-only entries. It runs offline. It cannot detect an unrecorded edit in Paper, prove that a screen uses a kit control or assess visual fidelity. Check narrow and wide layouts for clipped text, unintended wrapping and overflow.
+Treat `AuthorRow`, `PostActions`, `CommentRow`, `CommentComposer` and `FeedActions` as Paper compositions until a reusable app export exists. Link only what the export renders.
 
-## Accessibility and browser checks
+For visual review, compare narrow and wide layouts for clipping, wrapping and overflow. In Compact Header under `Shell/Parts/Navigation`, check the separate title and Back actions. The compact `MobilePageHeader` uses a filled 56px row, divider and 40px back target. The default has a 44px action target. Check the parent inset and fill before substituting either for a borderless task header. Check caller overrides for button labels and sheet shadows.
 
-Run `npm run build-storybook` followed by `npm run check:storybook:interactions` for the focused Chromium gate. It checks overlay focus and inertness, seeking, private review, song loading, activity links, playback failure, the planned comment form, cover selection and mobile and desktop broadcasting. In both themes it also checks avatar content, accessible control names and a minimum contrast of 4.5 to 1 for generated initials.
+## Browser checks
 
-The older 332-story catalog at `9e201669` had 19 raw axe findings across 13 stories where fallback initials appeared inside profile and community buttons. The exception expired in December 2026. The current kit renders initials as decoration while retaining an accessible image name. Every axe violation fails the audit. Incomplete axe rules still require human review.
+After building web, run `npm run check:storybook:interactions` from `apps/web`. The focused Chromium check covers selected stories including overlay focus and inertness, playback recovery, private review, simulated joining, video discard and sideways live chat. It checks Arabic examples for horizontal overflow and selected avatars in light and dark for accessible controls and initials contrast of at least 4.5 to 1.
 
-The focused gate is distinct from the supervised catalog audit. The full review matrix covers explicit and system themes, direction, locales and viewports. Stories can set their own viewport or direction. Verify source, browser and screenshot evidence before using an audit for release acceptance.
-
-## Remaining coverage
-
-The signed-out payment example shows a sample quote with a real contract address. Never send funds to it. The host examples render `LiveOrder`, which has the whole screen on a phone and is a dialog on a computer. They cover verification of a recorded purchase, a failed check and retrying a failed order lookup. The examples never open a wallet or submit a payment. The checkout browser tests cover recovery in `PaidLiveHost` and a forced encoder refusal. The broadcast examples show how to leave after a refusal or device takeover. The host mount supplies the purchase link. The examples use a sample transaction. A confirmed End before any media arrives still needs a server recovery path.
-
-The viewer count and Add a cause action in Paper are planned. The host and watch screens have no viewer count in the app. The watch stories use local post metadata, including recovery from an unavailable read. Playback needs a working media playlist to cover the live badge, interruptions, mute and Report. `Shell/Parts/Owner videos` covers on-demand video loading, load-failure retry, withdrawal confirmation and failure recovery, 401 session expiry and empty state; video moderation and study publication status still need stories.
-
-The new post entry point does not establish coverage of the full video composer. Prioritize recording, interruption, soundtrack preview, resumption and submission. `Wallet/Screens/Portfolio` covers claim failure retry, HTTP 410 expiry, subject conflict, opening recovery and post-load refresh failure recovery, and `Wallet/Flows/Send` covers recipient validation, quoted fee review, lost-prepare recovery, unresolved reconciliation, expired authorization, palm-gated sends and schema-mismatch reload recovery over local doubles. Real devices, live providers, production accounts and transactions need their own acceptance checks.
+The fallback initials findings at `9e201669` concerned decorative text inside profile and community buttons. The exception expired in December 2026. Keep the accessible image name when hiding decorative initials. Axe violations fail the audit. Review incomplete checks manually. The supervised `audit:storybook` run requires the exact source and browser inputs. Its full matrix covers explicit and system themes, directions, document locales and viewports. Check story overrides, browser results and screenshots before drawing conclusions about layout or release readiness.

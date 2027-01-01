@@ -5,9 +5,9 @@
   "AppSidebar": ["apps/web/src/shell/reference/app-sidebar.tsx", "Shell/Parts/Navigation"],
   "Avatar": ["apps/web/src/design-system.ts", "Components/Data Display/Avatar"],
   "Button": ["apps/web/src/design-system.ts", "Components/Actions/Button"],
-  "Checkbox": ["apps/web/src/design-system.ts", "Components/Forms/Checkbox"],
+  "Checkbox": ["apps/web/src/design-system.ts", "Components/Forms/Checkbox", "inactive"],
   "Chip": ["apps/web/src/design-system.ts", "Components/Actions/Chip", "inactive"],
-  "CommentPill": ["@/patterns/engagement/comment-pill/comment-pill", "Patterns/Engagement/CommentPill", "planned"],
+  "CommentPill": ["@/patterns/engagement/comment-pill/comment-pill", "Patterns/Engagement/CommentPill"],
   "CommunityAvatar": ["apps/web/src/design-system.ts", "Patterns/Engagement/CommunityAvatar"],
   "CommunityPostCard": ["apps/web/src/shell/reference/community-post-card.tsx", "Community/Parts/Posts"],
   "CopyField": ["@/patterns/forms/copy-field/copy-field", "Patterns/Forms/CopyField", "kit-only"],
@@ -18,7 +18,7 @@
   "FormFieldLabel": ["apps/web/src/design-system.ts", "Patterns/Forms/FormLayout"],
   "FormNote": ["apps/web/src/design-system.ts", "Patterns/Forms/FormLayout"],
   "IconButton": ["apps/web/src/design-system.ts", "Components/Actions/IconButton"],
-  "IconPlay": ["apps/web/src/design-system.ts", "Components/Media/MediaControlButton"],
+  "IconPlay": ["@/components/media/icons", "Components/Media/MediaControlButton", "via filledByDefault"],
   "Input": ["apps/web/src/design-system.ts", "Components/Forms/Input"],
   "MediaControlButton": ["apps/web/src/design-system.ts", "Components/Media/MediaControlButton"],
   "MediaMore": ["apps/web/src/design-system.ts", "Community/Parts/Posts"],
@@ -38,5 +38,5 @@
   "TextFieldInput": ["apps/web/src/design-system.ts", "Components/Forms/TextField"],
   "TextFieldLabel": ["apps/web/src/design-system.ts", "Components/Forms/TextField"],
   "Textarea": ["apps/web/src/design-system.ts", "Components/Forms/Textarea"],
-  "VotePill": ["@/patterns/engagement/vote-pill/vote-pill", "Patterns/Engagement/VotePill", "planned"]
+  "VotePill": ["@/patterns/engagement/vote-pill/vote-pill", "Patterns/Engagement/VotePill"]
 }
