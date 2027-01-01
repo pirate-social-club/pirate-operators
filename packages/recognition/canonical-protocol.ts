@@ -119,6 +119,8 @@ export async function signCanonicalRequest(
     signature: await sign(signer, requestDomain, payload),
   };
 }
+const maxQuestionClockLeadSeconds = 5;
+
 export async function authorizeCanonicalRequest(
   input: unknown,
   config: CommunityConfig,
@@ -163,7 +165,7 @@ export async function authorizeCanonicalRequest(
     payload.communityId === config.communityId &&
       payload.communityOrigin === config.app.origin &&
       payload.configurationSha256 === hashJson(config) &&
-      payload.issuedAt <= now &&
+      payload.issuedAt <= now + maxQuestionClockLeadSeconds &&
       payload.issuedAt >= now - 60 &&
       payload.expiresAt > now &&
       payload.expiresAt <= payload.issuedAt + 60,
