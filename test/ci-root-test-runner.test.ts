@@ -299,6 +299,25 @@ test(
 );
 
 test(
+  "a file that runs alone takes the time of every worker in the plan, and a file with its own job is in none",
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await fixture(t);
+    // Alone, the slow chain takes less time than the packaged upgrade, but it stops both workers.
+    const solo = "community-live-slow-chain.test.ts", longer = "web2-upgrade-prepare.test.ts";
+    for (const name of [solo, longer, "a.test.ts"]) await writeCase(root, name);
+    await writeCase(root, "web2-release-receiver-errors.test.ts", true);
+    const plans: string[][] = [];
+    for (const shard of [1, 2]) {
+      const result = await invoke(root, `${shard}/2`, { concurrency: "2" });
+      assert.equal(result.code, 0, result.stderr + result.stdout);
+      plans.push(JSON.parse(await readFile(join(root, ".local", `root-test-plan-${shard}.json`), "utf8")).files);
+    }
+    assert.deepEqual(plans, [[`test/${solo}`], [`test/${longer}`, "test/a.test.ts"]]);
+  },
+);
+
+test(
   "assertion and load errors fail the process while both reporters retain results",
   { timeout: 30_000 },
   async (t) => {

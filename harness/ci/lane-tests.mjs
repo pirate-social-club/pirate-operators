@@ -6,6 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { NOT_OFFLINE_AS_ROOT } from "./own-job-files.mjs";
 import { SOLO_FILES } from "./solo-files.mjs";
 
 const PLAN = ".local/lane-tests.json";
@@ -56,10 +57,9 @@ const KINDS = {
     files: /^apps\/community-wizard\/test\/setup-layout-stories\.ts$/,
   },
 };
-// These need a real Docker or a browser that their machine here does not have.
+// The last one needs a browser that its machine here does not have.
 const ELSEWHERE = [
-  "test/linux-image-runtime-ca.test.ts",
-  "test/web2-upgrade-real-docker.test.ts",
+  ...NOT_OFFLINE_AS_ROOT,
   "apps/web/scripts/storybook/audit-browser.test.mjs",
 ];
 

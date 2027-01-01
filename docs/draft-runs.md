@@ -60,7 +60,7 @@ gh run view <run id> --log-failed
 
 | Files | Notes |
 | --- | --- |
-| `test/*.test.ts`, `test/abi/*.test.ts` | Root tests, offline as in the full suites. Not the two that need Docker |
+| `test/*.test.ts`, `test/abi/*.test.ts` | Root tests, offline as in the full suites. Not the two that need Docker and the fresh setup, which needs an ordinary account |
 | `apps/web/test/*.test.ts`, `*.test.tsx`, `apps/web/src/shell/*.test.ts`, `apps/web/scripts/{ui,storybook}/*.test.mjs` | Web unit and component tests |
 | `apps/community-wizard/test/*.test.ts` | Setup unit tests |
 | `apps/web/live-e2e/*.spec.ts` | Live app in the browser |

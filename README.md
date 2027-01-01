@@ -52,10 +52,10 @@ forge build
 
 If `XDG_RUNTIME_DIR` is absent, provision a user-owned mode-0700 directory under `/run` and use that path in place of `$runtime_dir`. Do not use a root-owned parent for the ordinary local check.
 
-Hosted CI does not run that unsharded command in its network namespace. It runs four root-test shards through `harness/ci/run-root-tests.mjs`; each shard creates both private scratch directories inside the namespace. The CI-shaped command for one shard is:
+Hosted CI does not run that unsharded command in its network namespace. It runs fourteen root-test shards through `harness/ci/run-root-tests.mjs`; each shard creates both private scratch directories inside the namespace. The CI-shaped command for one shard is:
 
 ```sh
-TEST_SHARD=1/4 \
+TEST_SHARD=1/14 \
 PIRATE_CADDY_BINARY=/path/to/caddy \
 PIRATE_CADDY_SHA256=a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf \
 sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 \
@@ -69,7 +69,7 @@ sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256
   '
 ```
 
-Set `TEST_SHARD` to `1/4`, `2/4`, `3/4`, or `4/4`. The shard runner writes `.local/root-tests-<shard>.xml`. The image-runtime container probe and the upgrade with a real Docker daemon are separate CI jobs, not part of those root shards.
+Set `TEST_SHARD` to `1/14` up to `14/14`. The shard runner writes `.local/root-tests-<shard>.xml`. The image-runtime container probe, the upgrade with a real Docker daemon and the tests that need an ordinary account are separate CI jobs, not part of those root shards; [`own-job-files.mjs`](harness/ci/own-job-files.mjs) lists them.
 
 The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke, and Wizard suites before `release-ready` can pass; a draft pull request runs only type checks and the tests near its change. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
 
