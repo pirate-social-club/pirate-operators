@@ -2,17 +2,14 @@
 
 This directory preserves point-in-time documentation that no longer belongs in the active reading surface. It is evidence and provenance, not current product documentation.
 
+Only records that a current document or a source comment still cites are kept here. The CI audits, incident notes, proposals, and the Study and Telegram lane records were removed on January 1, 2027 and remain in Git history.
+
 The archive is grouped by kind:
 
-- `ci/` — CI audits, compiler reviews, and pull-request repair records.
 - `design/` — superseded broad designs, including the pre-November-14 setup plan, the recovered operator protocol, and the old account/protocol portability design.
-- `evidence/` — independent reconstruction and public-readback records.
+- `evidence/` — the service inventory behind the Linux delivery acceptance.
 - `handoffs/` — implementation handoffs whose status claims belong to their original lane and date.
-- `incidents/` — flake and recovery incident notes.
-- `lanes/v1/` — parallel v1 implementation contracts, repair notes, source-correction records, and page inventories.
-- `proposals/` — unselected or superseded proposals.
-- `study/` — Study/Karaoke rollout, stabilization, activation, and successor coordination records.
-- `telegram/` — Telegram implementation and repair lane records.
+- `lanes/v1/` — v1 interface contracts, source-correction records, and page inventories.
 
 These files are not maintained for currentness. They may mention removed or deferred scope, old providers, old service-custody decisions, old deployment targets, or old pull-request states. In particular, historical Spaces, Nostr, Telegram, app.tld, creator-wallet, and provider-setup material does not describe current pilot scope.
 
