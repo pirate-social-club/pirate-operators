@@ -116,6 +116,7 @@ function createDisarmedVerifierHandler(env: VerifierWorkerEnv) {
           headers: {
             "cache-control": "no-store",
             "x-pirate-verifier": "central_verifier_unavailable",
+            "x-pirate-verifier-state": "disarmed",
           },
         });
       },

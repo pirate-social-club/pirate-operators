@@ -3859,7 +3859,11 @@ test("opt-in disarmed scheduled verifier probe verifies exact closed binding rep
   let responder: (url: string | Request, init?: RequestInit) => Promise<Response> = async () =>
     new Response(null, {
       status: 503,
-      headers: { "cache-control": "no-store", "x-pirate-verifier": "central_verifier_unavailable" },
+      headers: {
+        "cache-control": "no-store",
+        "x-pirate-verifier": "central_verifier_unavailable",
+        "x-pirate-verifier-state": "disarmed",
+      },
     });
 
   const verifierBinding = {
@@ -3938,6 +3942,7 @@ test("opt-in disarmed scheduled verifier probe verifies exact closed binding rep
     outcome: "closed_verified",
     status: 503,
     verifierHeader: "central_verifier_unavailable",
+    verifierState: "disarmed",
   });
   // Probe result must NEVER grant readiness.
   assert.equal(
@@ -4014,22 +4019,64 @@ test("opt-in disarmed scheduled verifier probe verifies exact closed binding rep
   }
   assert.equal(bindingCalls, 0, "rejected probe configs must never invoke verifier binding");
 
-  // 4) Wrong replies (generic 503, wrong header, 200, missing no-store, 302 redirect) fail with no retry.
+  // 4) Wrong replies (generic 503, catch-all 503 tuple without disarmed state marker,
+  //    wrong state marker, wrong header, 200, missing no-store, 302 redirect) fail with no retry.
   for (const [label, makeReply, expectedReason] of [
     ["generic 503 without verifier header", () => new Response(null, { status: 503, headers: { "cache-control": "no-store" } }), "unexpected_response"],
     [
+      "catch-all listener 503 without disarmed state marker",
+      () => new Response(null, { status: 503, headers: { "cache-control": "no-store", "x-pirate-verifier": "central_verifier_unavailable" } }),
+      "unexpected_response",
+    ],
+    [
+      "wrong verifier state marker",
+      () =>
+        new Response(null, {
+          status: 503,
+          headers: {
+            "cache-control": "no-store",
+            "x-pirate-verifier": "central_verifier_unavailable",
+            "x-pirate-verifier-state": "armed",
+          },
+        }),
+      "unexpected_response",
+    ],
+    [
       "wrong verifier header",
-      () => new Response(null, { status: 503, headers: { "cache-control": "no-store", "x-pirate-verifier": "other_reason" } }),
+      () =>
+        new Response(null, {
+          status: 503,
+          headers: {
+            "cache-control": "no-store",
+            "x-pirate-verifier": "other_reason",
+            "x-pirate-verifier-state": "disarmed",
+          },
+        }),
       "unexpected_response",
     ],
     [
       "missing cache-control no-store",
-      () => new Response(null, { status: 503, headers: { "x-pirate-verifier": "central_verifier_unavailable" } }),
+      () =>
+        new Response(null, {
+          status: 503,
+          headers: {
+            "x-pirate-verifier": "central_verifier_unavailable",
+            "x-pirate-verifier-state": "disarmed",
+          },
+        }),
       "unexpected_response",
     ],
     [
       "200 OK instead of 503",
-      () => new Response("ok", { status: 200, headers: { "cache-control": "no-store", "x-pirate-verifier": "central_verifier_unavailable" } }),
+      () =>
+        new Response("ok", {
+          status: 200,
+          headers: {
+            "cache-control": "no-store",
+            "x-pirate-verifier": "central_verifier_unavailable",
+            "x-pirate-verifier-state": "disarmed",
+          },
+        }),
       "unexpected_response",
     ],
     [

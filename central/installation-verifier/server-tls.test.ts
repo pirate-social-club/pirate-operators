@@ -596,6 +596,7 @@ test("HTTPS mTLS verifier refuses absent/untrusted client cert, bad origin name 
   });
   assert.equal(badHostRes.status, 421);
   assert.equal(badHostRes.headers["x-pirate-verifier"], "verifier_origin_mismatch");
+  assert.equal(badHostRes.headers["x-pirate-verifier-state"], undefined);
 
   // 6) Plain HTTP request to the HTTPS listener is refused
   await assert.rejects(
@@ -1158,6 +1159,7 @@ test("bundled symlinked disarmed CLI launch enforces mTLS and returns 503 withou
   assert.equal(disarmedRes.status, 503);
   assert.equal(disarmedRes.headers["cache-control"], "no-store");
   assert.equal(disarmedRes.headers["x-pirate-verifier"], "central_verifier_unavailable");
+  assert.equal(disarmedRes.headers["x-pirate-verifier-state"], "disarmed");
   assert.equal(disarmedRes.body.byteLength, 0);
 
   // Wrong path still returns 404
@@ -1173,6 +1175,7 @@ test("bundled symlinked disarmed CLI launch enforces mTLS and returns 503 withou
     body: "{}",
   });
   assert.equal(wrongPathRes.status, 404);
+  assert.equal(wrongPathRes.headers["x-pirate-verifier-state"], undefined);
 
   // Absent client cert is rejected at TLS handshake
   await assert.rejects(() =>
@@ -1216,6 +1219,7 @@ test("bundled symlinked disarmed CLI launch enforces mTLS and returns 503 withou
   });
   assert.equal(badHostRes.status, 421);
   assert.equal(badHostRes.headers["x-pirate-verifier"], "verifier_origin_mismatch");
+  assert.equal(badHostRes.headers["x-pirate-verifier-state"], undefined);
 
   // Plain HTTP is refused
   await assert.rejects(() =>

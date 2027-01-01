@@ -158,6 +158,7 @@ function logDisarmedProbeResult(result: {
   verifierId?: string;
   status?: number;
   verifierHeader?: "central_verifier_unavailable";
+  verifierState?: "disarmed";
   reason?:
     | "invalid_flag"
     | "testnet_only"
@@ -268,10 +269,12 @@ async function runDisarmedVerifierProbe(env: Env, overrides: CentralWorkerOverri
       return;
     }
     const header = response.headers.get("x-pirate-verifier");
+    const state = response.headers.get("x-pirate-verifier-state");
     const cacheControl = response.headers.get("cache-control");
     if (
       response.status === 503 &&
       header === "central_verifier_unavailable" &&
+      state === "disarmed" &&
       cacheControl === "no-store"
     ) {
       logDisarmedProbeResult({
@@ -281,6 +284,7 @@ async function runDisarmedVerifierProbe(env: Env, overrides: CentralWorkerOverri
         outcome: "closed_verified",
         status: 503,
         verifierHeader: "central_verifier_unavailable",
+        verifierState: "disarmed",
       });
       return;
     }
