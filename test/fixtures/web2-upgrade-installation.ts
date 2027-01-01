@@ -201,6 +201,8 @@ export async function loadMigrationAndSchemaPlan(
     liveAfterStudy?: boolean;
     livePaid?: boolean;
     pre0033?: boolean;
+    /** The prize drawing with its own wallet, and comments under a song. */
+    drawingAndComments?: boolean;
   } = {},
 ) {
   const migrationDir = join(
@@ -215,7 +217,7 @@ export async function loadMigrationAndSchemaPlan(
         // The closed copy starts with a fresh install. Both paid Live upgrade generations predate 0033.
         .filter((name) =>
           (name.endsWith(".sql") && name < "0033") ||
-          (options.livePaid === true && !options.pre0033 && /^003[34]_song_/.test(name))
+          ((options.drawingAndComments === true || (options.livePaid === true && !options.pre0033)) && /^003[34]_song_/.test(name))
         )
         .sort();
   const files = communityMigrations(allFiles, {
@@ -229,6 +231,7 @@ export async function loadMigrationAndSchemaPlan(
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
     ...(options.liveAfterStudy ? { liveSwarm: true } : {}),
     ...(options.livePaid ? { livePaid: true } : {}),
+    ...(options.drawingAndComments ? { quicknet: true, drawingSender: true } : {}),
   });
   if (options.liveAfterStudy && !options.livePaid) {
     assert.deepEqual(files.slice(-2), ["0028_study_grader_v5.sql", "0029_live.sql"]);

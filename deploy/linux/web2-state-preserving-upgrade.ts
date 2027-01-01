@@ -1145,7 +1145,7 @@ export async function stopForStagedUpgrade(input: UpgradeStopInputs) {
   await input.advance("stopped");
 }
 
-function requireCollectorLaunch(
+export function requireCollectorLaunch(
   policy: Web2RuntimeBindingPolicy,
   launch: Web2LaunchConfiguration,
   original: Web2InstallPlan | undefined,
@@ -1497,7 +1497,7 @@ export function validateFeatureContinuity(
 /** The declared address says who saved results must be signed by; the key file
  * decides who signs the next ones. The operator worker is given the file's
  * exact text, so read it the same way, and never repeat any of it. */
-async function verifyOperatorSigner(
+export async function verifyOperatorSigner(
   prior: Web2RuntimeBindingPolicy,
   successor: Web2RuntimeBindingPolicy,
 ) {
@@ -1531,6 +1531,51 @@ async function verifyOperatorSigner(
     "web2_upgrade_operator_signer_mismatch",
     409,
   );
+}
+
+/** A site with comments keeps them only if both signed policies, the installed
+ * launch and the new release still carry them. Preparation and the update ask
+ * the same, so that a refusal comes before the stop. */
+export async function requireDiscussionUpgrade(input: {
+  planFiles: readonly string[];
+  priorPolicy: Web2RuntimeBindingPolicy;
+  successorPolicy: Web2RuntimeBindingPolicy;
+  bootstrap: Web2BootstrapRelease;
+  originalPlan: Web2InstallPlan;
+  launch: Web2LaunchConfiguration;
+  launchGraph: NativeGraph;
+}) {
+  const { planFiles, priorPolicy, successorPolicy, bootstrap, originalPlan, launch } = input;
+  const requested = requireDiscussionContinuity(priorPolicy.graph, successorPolicy.graph);
+  requireDiscussionContinuity(priorPolicy.graph, input.launchGraph);
+  if (!requested) return;
+  const failure = "web2_upgrade_discussion_continuity_required";
+  insist(![...discussionBlockingRecovery, ...discussionRenewalFiles].some(name => planFiles.includes(name)) &&
+    originalPlan.generation === 1 && successorPolicy.generation === priorPolicy.generation + 1 &&
+    [priorPolicy.generation, successorPolicy.generation].includes(launch.minimumGeneration) &&
+    (launch.minimumGeneration === 1 ? !Object.hasOwn(launch, "upgradeDigest") :
+      typeof launch.upgradeDigest === "string" && /^[a-f0-9]{64}$/.test(launch.upgradeDigest)) &&
+    Object.hasOwn(bootstrap.sourceHashes, "services/linux-discussion-policy.ts") &&
+    Object.hasOwn(bootstrap.sourceHashes, "services/linux-song-engagement.ts"), failure, 409);
+  const intent = await readPrivateJSON(join(successorPolicy.bindingDirectory, "web2-start-intent.json"));
+  insist(canonicalDigest(intent) === canonicalDigest({ planId: originalPlan.planId,
+    planDigest: canonicalDigest(originalPlan), installationId: originalPlan.installationId,
+    targetDigest: originalPlan.targetDigest }), failure, 409);
+  for (const p of [priorPolicy, successorPolicy]) {
+    const prize = (p.privatePractice ?? p.privatePracticeTemplate)?.rewards?.profile;
+    insist(discussionPolicy(requested, prize && JSON.stringify(prize)).communityId ===
+      originalPlan.draft.enrollment.communityId, failure, 409);
+  }
+  return requested;
+}
+
+export function requireDiscussionMigration(
+  bootstrap: Web2BootstrapRelease,
+  migrations: readonly { name: string; sha256: string }[],
+) {
+  const { name, sha256 } = SONG_ENGAGEMENT_MIGRATION;
+  insist(bootstrap.files["sql/" + name] === sha256 && migrations.some(m => m.name === name && m.sha256 === sha256),
+    "web2_upgrade_discussion_migration_required", 409);
 }
 
 /** A policy signed by the same issuer may still be another installation's. */
@@ -2452,6 +2497,40 @@ async function collectReservedNonSpeechKeyRefs(input: {
   return { reserved, verified, managedInputsFile, managedInputsTrust };
 }
 
+/** The signing keys that the managed services hold, and what the collector was
+ * registered for. Preparation asks this too, so that a refusal comes before the stop. */
+export async function readPreservedCollector(input: {
+  backendConfig: Record<string, unknown>;
+  originalPlan: Web2InstallPlan;
+  trust: TrustAnchor;
+  priorPolicyBody: Web2RuntimeBindingPolicy;
+  successorPolicyBody: Web2RuntimeBindingPolicy;
+}) {
+  const { backendConfig, originalPlan, trust, priorPolicyBody, successorPolicyBody } = input;
+  const { reserved, verified, managedInputsFile, managedInputsTrust } = await collectReservedNonSpeechKeyRefs({
+    backendConfig,
+    installationId: successorPolicyBody.installationId,
+    priorPolicyBody,
+    successorPolicyBody,
+  });
+  const selected = priorPolicyBody.ingress.tls.kind === "hns-primary";
+  const activationFile = join(dirname(priorPolicyBody.currentAdmissionFile), "web2-publishing-activation.json");
+  const activation = selected && verified ? web2PublishingActivationBody(
+    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(activationFile), trust), originalPlan,
+  ) : undefined;
+  const practice = successorPolicyBody.privatePractice ?? successorPolicyBody.privatePracticeTemplate;
+  const checkCollector = preservedCollector(originalPlan.draft.configuration, successorPolicyBody, verified, activation,
+    selected && practice ? web2PrivatePracticeRevisionBinding(practice).learningContract : undefined);
+  if (checkCollector) {
+    insist(priorPolicyBody.publisherCustody && canonical(priorPolicyBody.publisherCustody) === canonical(successorPolicyBody.publisherCustody) &&
+      (!originalPlan.publishingAttachmentDigest || originalPlan.publishingAttachmentDigest === activation?.attachment.digest),
+      "collector_attachment_changed", 409);
+    if (originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1")
+      checkCollector(originalPlan.enrollment);
+  }
+  return { reserved, verified, managedInputsFile, managedInputsTrust, activationFile, activation, checkCollector };
+}
+
 async function validateAndPlanServiceBootPromotion(input: {
   originalPlan: Web2InstallPlan;
   serviceConfigurationFile: string;
@@ -2695,27 +2774,8 @@ async function validateAndPlanServiceBootPromotion(input: {
   if (!plannedSpeech) {
     insist(false, "web2_upgrade_service_speech_required", 400);
   }
-  const { reserved, verified, managedInputsFile, managedInputsTrust } = await collectReservedNonSpeechKeyRefs({
-    backendConfig,
-    installationId,
-    priorPolicyBody,
-    successorPolicyBody,
-  });
-  const selected = priorPolicyBody.ingress.tls.kind === "hns-primary";
-  const activationFile = join(dirname(priorPolicyBody.currentAdmissionFile), "web2-publishing-activation.json");
-  const activation = selected && verified ? web2PublishingActivationBody(
-    verifyRecord(await readPrivateJSON<SignedRecord<unknown>>(activationFile), trust), input.originalPlan,
-  ) : undefined;
-  const practice = successorPolicyBody.privatePractice ?? successorPolicyBody.privatePracticeTemplate;
-  const checkCollector = preservedCollector(input.originalPlan.draft.configuration, successorPolicyBody, verified, activation,
-    selected && practice ? web2PrivatePracticeRevisionBinding(practice).learningContract : undefined);
-  if (checkCollector) {
-    insist(priorPolicyBody.publisherCustody && canonical(priorPolicyBody.publisherCustody) === canonical(successorPolicyBody.publisherCustody) &&
-      (!input.originalPlan.publishingAttachmentDigest || input.originalPlan.publishingAttachmentDigest === activation?.attachment.digest),
-      "collector_attachment_changed", 409);
-    if (input.originalPlan.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1")
-      checkCollector(input.originalPlan.enrollment);
-  }
+  const { reserved, verified, managedInputsFile, managedInputsTrust, activationFile, activation, checkCollector } =
+    await readPreservedCollector({ backendConfig, originalPlan: input.originalPlan, trust, priorPolicyBody, successorPolicyBody });
   insist(
     !reserved.has(plannedSpeech.keyRef),
     "web2_upgrade_service_speech_key_ref_reused",
@@ -4129,27 +4189,9 @@ async function runWeb2StatePreservingUpgrade(
   // Refuse policy loss, a new grant, an unsupported successor or a recovery
   // before preparing the transition. Success would otherwise clear the restore receipt.
   const planFiles = await readdir(planDirectory);
-  const requested = requireDiscussionContinuity(priorPolicy.graph, successorPolicy.graph);
-  requireDiscussionContinuity(priorPolicy.graph, existingRelease.graph);
-  if (requested) {
-    const failure = "web2_upgrade_discussion_continuity_required";
-    insist(![...discussionBlockingRecovery, ...discussionRenewalFiles].some(name => planFiles.includes(name)) &&
-      originalPlan.generation === 1 && successorPolicy.generation === priorPolicy.generation + 1 &&
-      [priorPolicy.generation, successorPolicy.generation].includes(existingLaunch.minimumGeneration) &&
-      (existingLaunch.minimumGeneration === 1 ? !Object.hasOwn(existingLaunch, "upgradeDigest") :
-        typeof existingLaunch.upgradeDigest === "string" && /^[a-f0-9]{64}$/.test(existingLaunch.upgradeDigest)) &&
-      Object.hasOwn(bootstrap.sourceHashes, "services/linux-discussion-policy.ts") &&
-      Object.hasOwn(bootstrap.sourceHashes, "services/linux-song-engagement.ts"), failure, 409);
-    const intent = await readPrivateJSON(join(planDirectory, "web2-start-intent.json"));
-    insist(canonicalDigest(intent) === canonicalDigest({ planId: originalPlan.planId,
-      planDigest: canonicalDigest(originalPlan), installationId: originalPlan.installationId,
-      targetDigest: originalPlan.targetDigest }), failure, 409);
-    for (const p of [priorPolicy, successorPolicy]) {
-      const prize = (p.privatePractice ?? p.privatePracticeTemplate)?.rewards?.profile;
-      insist(discussionPolicy(requested, prize && JSON.stringify(prize)).communityId ===
-        originalPlan.draft.enrollment.communityId, failure, 409);
-    }
-  }
+  const requested = await requireDiscussionUpgrade({
+    planFiles, priorPolicy, successorPolicy, bootstrap, originalPlan, launch: existingLaunch, launchGraph: existingRelease.graph,
+  });
   const preservedOwnerBindingNames = new Set([
     "OWNER_GRANT_JSON",
     "OWNER_AUTHORIZATION_JSON",
@@ -4314,12 +4356,7 @@ async function runWeb2StatePreservingUpgrade(
     successorPolicy.graph.migrationPlanFile,
     bootstrap.files["migration-plan.json"],
   );
-  if (requested) {
-    const { name, sha256 } = SONG_ENGAGEMENT_MIGRATION;
-    insist(bootstrap.files["sql/" + name] === sha256 &&
-      successorMigrationPlan.migrations.some(m => m.name === name && m.sha256 === sha256),
-      "web2_upgrade_discussion_migration_required", 409);
-  }
+  if (requested) requireDiscussionMigration(bootstrap, successorMigrationPlan.migrations);
   const migrationTransition = await validateAppendOnlyMigrationTransition(
     priorMigrationPlan.migrations,
     successorMigrationPlan.migrations,

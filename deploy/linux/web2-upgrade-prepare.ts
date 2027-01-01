@@ -10,11 +10,12 @@ import { requireLiveGraph, selectsPaidLive, type Web2LiveOptIn } from "./web2-li
 import { parseWeb2GiveUpLiveTransition, type Web2GiveUpLiveTransition } from "./web2-live-paid-state.ts";
 import { knownBackendConfigurationKeys } from "./web2-backend-configuration.ts";
 import { policySpeechUnits, requireMaintenanceGraph, requireMaintenanceContinuity, speechRaiseKeys, speechRaises, type SpeechRaises, type Web2MaintenanceTransition } from "./web2-maintenance-transition.ts";
+import { verifyWeb2DrawingKeySelection } from "./web2-drawing-key.ts";
 import { requireDockerBinaryContinuity, type Web2DockerBinaryTransition } from "./web2-docker-transition.ts";
 import { verifyBeeShipment, verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, mkdir, open, readFile, realpath } from "node:fs/promises";
+import { chmod, mkdir, open, readdir, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
 import { Readable } from "node:stream";
 import { createGunzip } from "node:zlib";
@@ -90,7 +91,12 @@ import {
   extractConfiguredMirrors,
   insistPolicyInstallation,
   isKnownLegacy17KeyCompatibleBootstrapRelease,
+  readPreservedCollector,
   readVerifiedCompletedWeb2Upgrade,
+  requireCollectorLaunch,
+  requireDiscussionMigration,
+  requireDiscussionUpgrade,
+  verifyOperatorSigner,
   type Web2ServiceSpeechKeyReference,
   type Web2UpgradeReadbackExpectation,
 } from "./web2-state-preserving-upgrade.ts";
@@ -2531,6 +2537,16 @@ export async function prepareWeb2UpgradeCandidate(
     primary.archive.migrationPlanBytes,
   );
 
+  // The update asks all of this again, but by then the site has stopped.
+  const nextPolicy = derived.successorPolicyBody;
+  await verifyOperatorSigner(priorPolicy, nextPolicy);
+  await verifyWeb2DrawingKeySelection(nextPolicy.graph, nextPolicy.privatePractice ?? nextPolicy.privatePracticeTemplate);
+  requireCollectorLaunch(priorPolicy, existingLaunch, originalPlan, verifiedCompletedUpgrade?.upgrade, trust, existingLaunchRelease);
+  const discussion = await requireDiscussionUpgrade({
+    planFiles: await readdir(bindingDir), priorPolicy, successorPolicy: nextPolicy, bootstrap: derived.successorBootstrapBody,
+    originalPlan, launch: existingLaunch, launchGraph: existingLaunchRelease.graph,
+  });
+
   // Verify existing private-practice template activation (if present) against immutable original + template.
   const practiceTemplate =
     derived.successorPolicyBody.privatePracticeTemplate ??
@@ -2560,12 +2576,9 @@ export async function prepareWeb2UpgradeCandidate(
   }
 
   // Verify 17-key legacy backend speech requirement pre-stop and match existing speech when supplied.
-  const reservedKeyRefs = new Set<string>();
-  const mediaObj = backendConfig.media as { keyRef?: string } | undefined;
-  if (typeof mediaObj?.keyRef === "string") reservedKeyRefs.add(mediaObj.keyRef);
-  if (typeof priorPolicy.publisherCustody?.keyReference === "string") {
-    reservedKeyRefs.add(priorPolicy.publisherCustody.keyReference);
-  }
+  const { reserved: reservedKeyRefs } = await readPreservedCollector({
+    backendConfig, originalPlan, trust, priorPolicyBody: priorPolicy, successorPolicyBody: nextPolicy,
+  });
   const normalizedServiceSpeech =
     cfg.candidate.serviceSpeech !== undefined
       ? validateServiceSpeechReference(
@@ -2573,6 +2586,7 @@ export async function prepareWeb2UpgradeCandidate(
           reservedKeyRefs,
         )
       : undefined;
+  if (backendHasSpeech) validateServiceSpeechReference(backendConfig.speech, reservedKeyRefs);
   if (backendHasSpeech && normalizedServiceSpeech !== undefined) {
     insist(
       canonicalDigest(normalizedServiceSpeech) ===
@@ -2632,6 +2646,7 @@ export async function prepareWeb2UpgradeCandidate(
     primary.archive.migrationPlanBytes,
     approval.migrationPlanSha256,
   );
+  if (discussion) requireDiscussionMigration(derived.successorBootstrapBody, successorMigrationPlan.migrations);
   insist(
     primary.builtArtifacts.files["migration-plan.json"] ===
       approval.migrationPlanSha256,
