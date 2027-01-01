@@ -1003,11 +1003,22 @@ test("a shipment file gets its name, and a step counts as done, only after the d
 test("funding is read from the right chain and never sent", async t => {
   const base = await root(t), methods = new Set<string>();
   let chain = "0x18c7";
+  let blockTimestamp = () => "0x" + Math.floor(Date.now() / 1000).toString(16);
+  let failSafeBlock = false;
   const server = createHttpServer(async (req, res) => {
     let text = "";
     for await (const part of req) text += part;
     const { id, method, params } = JSON.parse(text);
     methods.add(method);
+    if (method === "eth_getBlockByNumber") {
+      if (failSafeBlock) {
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: "safe unavailable" } }));
+        return;
+      }
+      const block = { number: "0x10", hash: "0x" + "ab".repeat(32), timestamp: blockTimestamp() };
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: block }));
+      return;
+    }
     const result = method === "eth_chainId" ? chain : params[0].endsWith("1") ? "0x64" : "0x63";
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   });
@@ -1020,6 +1031,12 @@ test("funding is read from the right chain and never sent", async t => {
   assert.deepEqual(JSON.parse((await read()).stdout).map((r: { balanceWei: string; funded: boolean }) => [r.balanceWei, r.funded]),
     [["100", true], ["99", false]]);
   assert.deepEqual([...methods].sort(), ["eth_chainId", "eth_getBalance", "eth_getBlockByNumber"]);
+  failSafeBlock = true;
+  await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
+  failSafeBlock = false;
+  blockTimestamp = () => "0x" + (Math.floor(Date.now() / 1000) - 3600).toString(16);
+  await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
+  blockTimestamp = () => "0x" + Math.floor(Date.now() / 1000).toString(16);
   chain = "0x1";
   await assert.rejects(read(), { stderr: '{"error":"host_setup_funding_unreadable"}\n' });
 });

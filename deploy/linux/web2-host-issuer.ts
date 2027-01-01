@@ -10,7 +10,15 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { canonical } from "../../packages/community/common.ts";
+import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
+import { address } from "../../packages/community/manifest-core.ts";
+import { directoryInstanceId, sharedBytes32 } from "../../packages/community/shared-identity.ts";
 import { privateDirectory, privateFile, safeId, syncDirectory } from "./backend-state.ts";
+import {
+  FIRST_GRANT_BOOTSTRAP_SCHEMA,
+  verifyFirstGrantBootstrapEvidence,
+  type FirstGrantBootstrapEvidence,
+} from "./web2-grant-transport.ts";
 import {
   canonicalDigest,
   canonicalPublicKeyIdentity,
@@ -294,9 +302,19 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
   const provisionRoots = collectProvisionRoots(cfg);
   await assertDisjointFromRoots(issuerDir, provisionRoots);
 
+  const firstGrantOutFile =
+    cfg.firstGrant !== undefined
+      ? absPath(cfg.firstGrant.evidenceFile, "web2_issuer_output_location_invalid")
+      : undefined;
+  if (firstGrantOutFile !== undefined) {
+    assert(
+      firstGrantOutFile !== bootstrapOutFile && firstGrantOutFile !== bindingPolicyOutFile,
+      "web2_issuer_output_location_invalid",
+    );
+  }
   const attemptsRoot = join(absPath(cfg.directories.provisionStateDirectory), "attempts");
   const forbiddenOutRoots = [...provisionRoots, attemptsRoot, issuerDir];
-  for (const outPath of [bootstrapOutFile, bindingPolicyOutFile]) {
+  for (const outPath of [bootstrapOutFile, bindingPolicyOutFile, ...(firstGrantOutFile ? [firstGrantOutFile] : [])]) {
     await assertDisjointFromRoots(outPath, forbiddenOutRoots, "web2_issuer_output_location_invalid");
     await privateDirectory(dirname(outPath));
     try {
@@ -444,20 +462,130 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
     existingSigned[kind] = envelope as unknown as SignedRecord<unknown>;
   }
 
-  // 6. Sign any missing open kinds using 0600 48-byte DER PKCS8 key (zeroed in finally)
+  // 5b. Sign any missing open kinds first so the exact signed binding-policy
+  // record digest is available to bind into first-grant-bootstrap.json.
   const signedByKind: Partial<Record<Web2ProvisionSignatureKind, SignedRecord<unknown>>> = { ...existingSigned };
   const needed = KINDS.filter((k) => !signedByKind[k] && !approvedReuseKinds.has(k));
-  if (needed.length > 0) {
+  const existingFgRaw =
+    cfg.firstGrant !== undefined && firstGrantOutFile !== undefined
+      ? await readOptionalPrivateJSON<unknown>(firstGrantOutFile)
+      : null;
+
+  let firstGrantBody: FirstGrantBootstrapEvidence | undefined;
+  let existingFirstGrant: SignedRecord<FirstGrantBootstrapEvidence> | undefined;
+  let signedFirstGrant: SignedRecord<FirstGrantBootstrapEvidence> | undefined;
+  let needFirstGrant = false;
+
+  const buildFirstGrantBody = (signedBindingPolicy: SignedRecord<unknown>): FirstGrantBootstrapEvidence => {
+    const bp = rawBodies["binding-policy"] as {
+      origin: string;
+      issuedAt: number;
+      expiresAt: number;
+      preassignedCommunityKey?: string;
+      publisherCustody?: { publisher: string };
+      graph: { allowedOrigins: string[] };
+    };
+    assert(
+      bp.preassignedCommunityKey && bp.publisherCustody && cfg.wizard.controller,
+      "web2_issuer_request_body_invalid",
+    );
+    const parsedPolicy = parsePolicyDocument(cfg.wizard.policy);
+    const admissionPolicy = (
+      cfg.wizard.configuration as { policies?: { admission?: { version: string; sha256: `0x${string}` } } }
+    )?.policies?.admission;
+    assert(admissionPolicy, "web2_issuer_request_body_invalid");
+    return {
+      schema: FIRST_GRANT_BOOTSTRAP_SCHEMA,
+      installationId: cfg.installationId,
+      generation: 1,
+      serviceOrigin: cfg.firstGrant!.serviceOrigin,
+      ...(cfg.firstGrant!.managedOrigin !== cfg.firstGrant!.serviceOrigin
+        ? { managedOrigin: cfg.firstGrant!.managedOrigin }
+        : {}),
+      siteOrigin: bp.origin,
+      communityId: directoryInstanceId(
+        parsedPolicy.deployment.chainId,
+        sharedBytes32(bp.preassignedCommunityKey),
+      ).toLowerCase() as `0x${string}`,
+      directory: address(parsedPolicy.deployment.directory),
+      ownerWallet: address(cfg.wizard.controller),
+      publisher: address(bp.publisherCustody.publisher),
+      policy: {
+        version: admissionPolicy.version,
+        sha256: admissionPolicy.sha256,
+      },
+      credentialSha256: cfg.firstGrant!.credentialSha256,
+      inputsTrust: cfg.managedInputsTrust,
+      managedInputsFile: cfg.managedInputsFile,
+      bindingPolicyDigest: canonicalDigest(signedBindingPolicy),
+      publishingWindow: cfg.firstGrant!.publishingWindow,
+      issuedAt: bp.issuedAt,
+      expiresAt: bp.expiresAt,
+    };
+  };
+
+  const inspectExistingFirstGrant = (body: FirstGrantBootstrapEvidence) => {
+    if (existingFgRaw === null) return undefined;
+    const envelope = exactKeys(existingFgRaw, ["schema", "keyId", "body", "signature"], "web2_issuer_output_mismatch");
+    let verified: unknown;
+    try {
+      verified = verifyRecord(envelope as unknown as SignedRecord<unknown>, issuer.trust);
+    } catch {
+      assert.fail("web2_issuer_output_mismatch");
+    }
+    assert.equal(canonical(verified), canonical(body), "web2_issuer_output_mismatch");
+    return envelope as unknown as SignedRecord<FirstGrantBootstrapEvidence>;
+  };
+
+  if (cfg.firstGrant !== undefined && firstGrantOutFile !== undefined && signedByKind["binding-policy"]) {
+    firstGrantBody = buildFirstGrantBody(signedByKind["binding-policy"]);
+    existingFirstGrant = inspectExistingFirstGrant(firstGrantBody);
+    signedFirstGrant = existingFirstGrant;
+    needFirstGrant = signedFirstGrant === undefined;
+  } else if (cfg.firstGrant !== undefined && firstGrantOutFile !== undefined) {
+    needFirstGrant = true;
+  }
+
+  // 6. Sign any missing open kinds (and optional first-grant evidence) using the same 0600 Ed25519 key
+  if (needed.length > 0 || needFirstGrant) {
     await withIssuerKey(issuerDir, issuer, async pkcs8 => {
       for (const kind of needed) {
         const signed: SignedRecord<Record<string, unknown>> = signRecord(rawBodies[kind], issuer.trust, pkcs8);
         assert.equal(canonical(verifyRecord(signed, issuer.trust)), canonical(rawBodies[kind]));
         signedByKind[kind] = signed;
       }
+      if (cfg.firstGrant !== undefined && firstGrantOutFile !== undefined && firstGrantBody === undefined) {
+        assert(signedByKind["binding-policy"], "web2_issuer_output_mismatch");
+        firstGrantBody = buildFirstGrantBody(signedByKind["binding-policy"]);
+        existingFirstGrant = inspectExistingFirstGrant(firstGrantBody);
+        signedFirstGrant = existingFirstGrant;
+        needFirstGrant = signedFirstGrant === undefined;
+      }
+      if (needFirstGrant && firstGrantBody !== undefined) {
+        const signed = signRecord(firstGrantBody, issuer.trust, pkcs8);
+        verifyFirstGrantBootstrapEvidence(signed, issuer.trust, {
+          installationId: cfg.installationId,
+          attended: {
+            managedInputsFile: cfg.managedInputsFile,
+            inputsTrust: cfg.managedInputsTrust,
+          },
+          bindingPolicyDigest: firstGrantBody.bindingPolicyDigest,
+          siteOrigin: firstGrantBody.siteOrigin,
+          publisher: firstGrantBody.publisher,
+          communityId: firstGrantBody.communityId,
+          allowedOrigins: (rawBodies["binding-policy"] as { graph: { allowedOrigins: string[] } }).graph.allowedOrigins,
+          policyWindow: {
+            issuedAt: firstGrantBody.issuedAt,
+            expiresAt: firstGrantBody.expiresAt,
+          },
+          now,
+        });
+        signedFirstGrant = signed;
+      }
     });
   }
 
-  // 7. Verify full bootstrap release inventory BEFORE writing either output file
+  // 7. Verify full bootstrap release inventory BEFORE writing any output file
   await verifyWeb2BootstrapRelease(signedByKind.bootstrap as SignedRecord<Web2BootstrapRelease>, issuer.trust, input.verificationScope);
 
   // 8. Write newly signed outputs exclusively (never overwriting)
@@ -468,6 +596,9 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
   for (const kind of needed) {
     await writeExclusiveBytes(outByKind[kind], Buffer.from(canonical(signedByKind[kind]) + "\n"));
   }
+  if (needFirstGrant && firstGrantOutFile !== undefined && signedFirstGrant !== undefined) {
+    await writeExclusiveBytes(firstGrantOutFile, Buffer.from(canonical(signedFirstGrant) + "\n"));
+  }
 
   return {
     action: "sign" as const,
@@ -477,14 +608,17 @@ export async function signWeb2HostProvisionAttempt(input: SignWeb2HostProvisionI
     files: {
       bootstrap: statuses.bootstrap,
       bindingPolicy: statuses["binding-policy"],
+      ...(signedFirstGrant ? { firstGrant: existingFirstGrant ? ("reused" as const) : ("created" as const) } : {}),
     },
     digests: {
       bootstrapRecordDigest: canonicalDigest(signedByKind.bootstrap),
       bindingPolicyRecordDigest: canonicalDigest(signedByKind["binding-policy"]),
+      ...(signedFirstGrant ? { firstGrantRecordDigest: canonicalDigest(signedFirstGrant) } : {}),
     },
     paths: {
       bootstrapOut: bootstrapOutFile,
       bindingPolicyOut: bindingPolicyOutFile,
+      ...(firstGrantOutFile ? { firstGrantOut: firstGrantOutFile } : {}),
     },
   };
 }

@@ -516,7 +516,37 @@ export async function startManagedKeyAgent(input:{
           const {requireWeb2CollectorGraph}=await import("./web2-runtime-binding.ts");
           requireWeb2CollectorGraph(policy,body.graph as NativeGraph,plan,bootstrap);
         } else {
-          exactKeys(body,["schema","artifactDigest","sourceDigest","graph",...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[])]);
+          const plan=web2.admissions.find((a):a is Web2InstallPlanSigningAdmission=>
+            a.purpose==="install-plan" && a.generation===admission.generation);
+          const policyFile=plan?.registeredPlan?.bindingPolicyFile;
+          let approvedServiceCredentialSha256: string | undefined;
+          if(policyFile){
+            const policy=verifyRecord(await readPrivateJSON<SignedRecord<Web2RuntimeBindingPolicy>>(policyFile,16*1024**2),input.trust);
+            assert(policy.schema==="pirate.web2-runtime-binding-policy/1" && policy.generation===admission.generation &&
+              policy.installationId===input.installationId,"web2_record_signing_denied");
+            const credBindings=(policy.graph.applicationBindings??[]).filter((b):b is {name:string;text:string}=>
+              b.name==="SERVICE_CREDENTIAL_SHA256" && "text" in b && typeof b.text==="string");
+            assert(credBindings.length<=1,"web2_record_signing_denied");
+            if(credBindings.length===1){
+              const value=credBindings[0]!.text;
+              assert(/^0x[0-9a-f]{64}$/.test(value) && !/^0x0+$/.test(value),"web2_record_signing_denied");
+              approvedServiceCredentialSha256=value;
+            }
+          }
+          exactKeys(body,[
+            "schema","artifactDigest","sourceDigest","graph",
+            ...(Object.hasOwn(body,"publishingAttachmentDigest")?["publishingAttachmentDigest"]:[]),
+            ...(approvedServiceCredentialSha256!==undefined?["serviceCredentialSha256"]:[]),
+          ]);
+          if(approvedServiceCredentialSha256!==undefined){
+            assert(
+              typeof body.serviceCredentialSha256==="string" &&
+                /^0x[0-9a-f]{64}$/.test(body.serviceCredentialSha256) &&
+                !/^0x0+$/.test(body.serviceCredentialSha256) &&
+                body.serviceCredentialSha256===approvedServiceCredentialSha256,
+              "web2_record_signing_denied",
+            );
+          }
           exactKeys(graph!,["installationId","durableScope","directoryRuntimeBinding"]);
           assert(body.artifactDigest===bootstrap.artifactDigest && body.sourceDigest===bootstrap.sourceDigest,"web2_record_signing_denied");
         }

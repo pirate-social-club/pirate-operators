@@ -119,6 +119,57 @@ export function classifyObserveFailure(input: {
   };
 }
 
+export interface RevertedOperationsInput {
+  operations?: ReadonlyArray<{ kind: "registration" | "topup"; state: string; receipt?: unknown }>;
+  controllerInitialWei?: string;
+  recipients?: ReadonlyArray<{ address: string }>;
+  publisherAddress?: string | null;
+}
+
+export type RevertedOperationState =
+  | "none"
+  | "failed-registration"
+  | "failed-topup"
+  | "recoverable-publisher-topup";
+
+/** Classifies reverted enrollment operations. A failed registration is always
+ * terminal. A safely reverted publisher-only top-up after settled registration
+ * allows recovery via external funding and a fresh verified balance check,
+ * while planned, signed, or dispatched effects stay behind reconciliation. */
+export function classifyRevertedOperations(input: RevertedOperationsInput): RevertedOperationState {
+  const ops = input.operations ?? [];
+  const revertedNonTopup = ops.find((op) => op.kind !== "topup" && op.state === "reverted");
+  if (revertedNonTopup) return "failed-registration";
+  const topups = ops.filter((op) => op.kind === "topup");
+  if (!topups.some((op) => op.state === "reverted")) return "none";
+  const registration = ops.find((op) => op.kind === "registration");
+  const settlementPending = Boolean(
+    registration?.receipt &&
+      typeof registration.receipt === "object" &&
+      "settlementPending" in registration.receipt &&
+      (registration.receipt as { settlementPending?: unknown }).settlementPending === true,
+  );
+  const publisherOnly =
+    input.controllerInitialWei === "0" &&
+    typeof input.publisherAddress === "string" &&
+    input.publisherAddress.length > 0 &&
+    (input.recipients === undefined ||
+      input.recipients.length === 0 ||
+      input.recipients.every(
+        (r) => r.address.toLowerCase() === input.publisherAddress!.toLowerCase(),
+      ));
+  if (!publisherOnly) return "failed-topup";
+  if (
+    !registration ||
+    registration.state !== "consumed" ||
+    settlementPending ||
+    topups.some((op) => op.state === "planned" || op.state === "signed" || op.state === "dispatched")
+  ) {
+    return "none";
+  }
+  return "recoverable-publisher-topup";
+}
+
 export interface StoppedFailureBase {
   kind: "stopped";
   message: string;

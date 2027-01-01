@@ -73,6 +73,7 @@ import {
   PUBLISHING_DELIVERY_POLL_MS,
   PUBLISHING_GAP_POLL_MS,
   classifyObserveFailure,
+  classifyRevertedOperations,
   isActivationPendingError,
   isRecoverableSavedInstallView,
   isStaleSafeObserveError,
@@ -1911,6 +1912,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
         ];
       }
     | { page: "failed"; message: string }
+    | { page: "publisher-funding" }
     | {
         page: "approve";
         kind: "register" | "install" | "publish" | "activate";
@@ -2081,8 +2083,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     // after another, so an interruption can leave some recipients without one.
     const topups = operations("topup");
     const unsent = (op: { state: string }) => op.state === "planned" || op.state === "signed";
-    const reverted = v.enrollment?.operations.find((op) => op.state === "reverted");
-    if (reverted) return { page: "failed", message: `The ${reverted.kind} transaction reverted.` };
+    const publisherAddress = v.serverPublisher?.address ?? v.selection?.publisher ?? null;
+    const revertedState = classifyRevertedOperations({
+      operations: v.enrollment?.operations,
+      controllerInitialWei: v.policy.controllerInitialWei,
+      recipients: v.recipients,
+      publisherAddress,
+    });
+    if (revertedState === "failed-registration")
+      return { page: "failed", message: "The registration transaction reverted." };
+    if (revertedState === "failed-topup")
+      return { page: "failed", message: "The topup transaction reverted." };
     if (!registration && v.registrationRetryRequired)
       // A registration attempt ended without an acknowledgement. Read status
       // only; if nothing is recorded, stop. Only Try again resumes the
@@ -2154,7 +2165,18 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     if (topups.some((op) => op.state === "dispatched"))
       return { page: "wait", kind: "registering", auto: ["topup-confirm", () => send("reconcile"), { every: OBSERVE_MS }] };
     // Registration is recorded and nothing is pending, so the owner may leave.
+    if (revertedState === "recoverable-publisher-topup" && !publishing?.authorized && !revertedTopupCleared()) {
+      return { page: "publisher-funding" };
+    }
     if (!publishing?.authorized) {
+      if (!publishing && v.publishingDelivery === "refused") {
+        return {
+          page: "cant-continue",
+          detail: v.publishingDeliveryRefusal
+            ? `Publishing access was refused (${v.publishingDeliveryRefusal}). Check the setup log on this server.`
+            : "Publishing access was refused. Check the setup log on this server.",
+        };
+      }
       const shown = review();
       if ((!publishing && v.publishingDelivery === "waiting") || shown === "not-started") return { page: "publishing-gap" };
       if (shown === "expired" || shown === "unavailable") return { page: "publishing-stopped", kind: shown };
@@ -2562,6 +2584,35 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     });
   }
 
+  const [revertedTopupCleared, setRevertedTopupCleared] = createSignal(false);
+  const formatTestEth = (weiText: string): string => {
+    const wei = BigInt(weiText);
+    const whole = wei / 10n ** 18n;
+    const frac = (wei % 10n ** 18n).toString().padStart(18, "0").slice(0, 6).replace(/0+$/, "");
+    return `${whole}${frac ? "." + frac : ""} test ETH`;
+  };
+  const publisherFundingHelp = (v: Web2WizardView | undefined): FundingHelp | undefined => {
+    if (!v) return undefined;
+    const shortfall = v.publisherFundingShortfall;
+    const address = shortfall?.address ?? v.serverPublisher?.address ?? v.selection?.publisher;
+    if (!address) return undefined;
+    const chainId = shortfall?.chainId ?? v.policy.chainId;
+    const testnet = chainId === 6343;
+    return {
+      address,
+      network: testnet ? "MegaETH testnet" : chainId ? `Chain ${chainId}` : "Testnet",
+      ...(testnet ? { faucetUrl: "https://testnet.megaeth.com" } : {}),
+      ...(shortfall ? { needed: formatTestEth(shortfall.minimumWei), balance: formatTestEth(shortfall.balanceWei) } : {}),
+    };
+  };
+  function recheckPublisherFunding() {
+    setFailure(null);
+    void perform(async () => {
+      const next = await send("publisher-balance-check");
+      setRevertedTopupCleared(true);
+      return next;
+    });
+  }
   const [recheckError, setRecheckError] = createSignal<string>();
   function approveServer() {
     const current = view(), challenge = current?.primaryRecheck?.challenge;
@@ -2707,12 +2758,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   },
                 };
               };
-              const formatTestEth = (weiText: string): string => {
-                const wei = BigInt(weiText);
-                const whole = wei / 10n ** 18n;
-                const frac = (wei % 10n ** 18n).toString().padStart(18, "0").slice(0, 6).replace(/0+$/, "");
-                return `${whole}${frac ? "." + frac : ""} test ETH`;
-              };
               const fundingHelp = (): FundingHelp | undefined => {
                 const v = view();
                 const current = f();
@@ -2728,17 +2773,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                       current.code === "funding_unavailable"));
                 if (current.code !== "insufficient_publisher_balance" && !shortfall && !topupStopped)
                   return undefined;
-                const address =
-                  shortfall?.address ?? v?.serverPublisher?.address ?? v?.selection?.publisher;
-                if (!address) return undefined;
-                const chainId = shortfall?.chainId ?? v?.policy.chainId;
-                const testnet = chainId === 6343;
-                return {
-                  address,
-                  network: testnet ? "MegaETH testnet" : chainId ? `Chain ${chainId}` : "Testnet",
-                  ...(testnet ? { faucetUrl: "https://testnet.megaeth.com" } : {}),
-                  ...(shortfall ? { needed: formatTestEth(shortfall.minimumWei), balance: formatTestEth(shortfall.balanceWei) } : {}),
-                };
+                return publisherFundingHelp(v);
               };
               return (
                 <div data-reason={f().message}>
@@ -3032,6 +3067,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           </Match>
           <Match when={stage().page === "wait" && (stage() as Extract<Stage, { page: "wait" }>)}>
             {(s) => <WaitPage kind={s().kind} line={s().line} progress={progress(s().kind)} />}
+          </Match>
+          <Match when={stage().page === "publisher-funding"}>
+            <div data-reason="The initial network fee transfer reverted.">
+              <StatusPage
+                code="insufficient_publisher_balance"
+                detail="The initial network fee transfer failed. Fund the posting wallet below, then check the balance to continue."
+                fundingHelp={publisherFundingHelp(view())}
+                kind="stopped"
+                onAction={recheckPublisherFunding}
+              />
+            </div>
           </Match>
           <Match when={stage().page === "failed" && (stage() as Extract<Stage, { page: "failed" }>)}>
             {(s) => (

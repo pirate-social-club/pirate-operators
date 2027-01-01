@@ -40,15 +40,15 @@ PARTS = {
     "base": "596b472d44bac61869b29210496d9505bcdfa574b0c2bc05d8c7d35af5d5c60a",
     "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
-    "choices": "a993936688fb587b6299dc15e2c378df3f84700ea2a738cd32bdcb630a13be5a",
+    "choices": "ff21874aaff5282d72c432deb55a7f107d40e7ab3e50ed8b9dfab00cc9f26d7b",
     "record": "0dff23b91956dbc2276d317ae2cbefa991120d6618d4167dc161662f33559575",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "487ac0208864503e3280159dfeeb36e246478cb8ae8ecb42a01115d3845f427e",
-    "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
+    "release": "d3675df532b915b7fd83a3a1d4e521f22ab0eb3350eb4cac6c4a7ddbc9419c17",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
     "compose": "5c8df498f90c0ff5a5a36b11898c3d2fd6d576c55328b91742168d370f4ae90a",
-    "approval": "7e7fc0ca01c59f4b108db87e6d5ad2ecef08fe9deedf956b134023ffeb728dd9",
+    "approval": "850f982286fc0abe8c0f6512cc0c4ba1087f86611342f5273ccb0f0881306d67",
     "units": "ba55b0cc228fab9d226715afb9150b7e41224daae4fea9ee0495b2a2accab21e",
     "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
     "attended": "83d7a86051a0b9c0de73f05baeca6db56b5f764a88ea585d0b7b6c311a8ef387",
@@ -56,9 +56,9 @@ PARTS = {
     "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
     "supervisor": "8bd0f55ce0adf01a1b44a792de68d641372eec4c630155ec744f0b30cca1d1d8",
-    "host": "480f97913bff6c0c8a11554b1b2f563dcbb3ca854986f8b99e2d4d1100520f20",
-    "first_run": "8c7eb4a086c0fbb604c06d0f16b7fc644d22b931a5ce3d94c758dc9e7767e44b",
-    "site": "63dd195cf1bc39f16790c2b0979926a9d8108e17b9b5be9b975a2908e71365e8",
+    "host": "8863c8fc0cd9c097358a7caa41be9e1879b31bb8d36fe9e6d3b5eac38b22bb00",
+    "first_run": "eb38c558c26db1e84ac40ec281a7493ff9e110a8c00a83113ce9493d0c47797b",
+    "site": "aec90e9f76c1b02e0cdc282a47415cb1b8e878d01038d1347a7b66dc391ab5bd",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -309,6 +309,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
             self.sync_steps()  # Persist the approval before the issuer starts.
             self.require_current_settings()
         self.step("signed", self.sign)
+        if "shared" in self.c:
+            import web2_host_setup_site as site_mod
+            # Clear pending site-challenge state only once signing has durably committed.
+            site_mod.clear_pending_request(self.h, self.c["hostname"])
         if "returning" in self.c:
             self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
@@ -326,10 +330,40 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
             import web2_host_setup_local as local
             import web2_host_setup_machine as machine
             import web2_host_setup_start as start
+            # Record the independently verified review binding once under the site
+            # lock so stock Host.verified() reads it without trusting any draft.
+            if (getattr(getattr(self.h, "arm_setup_start", None), "__func__", None) is Supervisor.arm_setup_start
+                    and "installer" in self.fixed):
+                self.record_review(start)
             # Register once under the site lock. The watcher takes the lock
             # separately after the attended session starts, including on retry.
             self.h.arm_setup_start(self, self.saved, start.advance, start.reopen, machine.snapshot, local)
         self.attend()
+
+    def record_review(self, start_mod):
+        drop = self.h.system / (self.units["web"] + ".d/site.conf")
+        review = {
+            "installer": self.fixed["installer"],
+            "installationId": self.id,
+            "origin": "https://" + self.c["hostname"],
+            "controller": self.fixed["shared"]["controller"],
+            "commitment": self.done["review"],
+            "consent": self.done["consent"],
+            "communityId": self.done["identities"]["identities"]["communityId"],
+            "publisher": self.done["identities"]["identities"]["addresses"]["publisher"],
+            "releaseSourceHead": self.saved["review"]["sourceHead"],
+            "releaseArtifactDigest": self.saved["review"]["artifactDigest"],
+            "dropSha256": sha256(drop),
+            "funding": self.saved["review"]["funding"],
+            "signedReviewSha256": start_mod.digest(self.saved),
+        }
+        path = self.root / "review.json"
+        if os.path.lexists(path):
+            saved = json.loads(path.read_bytes())
+            require(saved == review, "setup_confirmation_mismatch")
+        else:
+            self.write(path, json.dumps(review, sort_keys=True), 0o600)
+            self.sync_steps()
 
 
 def check_return_choice(choices):
@@ -377,6 +411,65 @@ def main(args, host):
         if args[:1] in (["--private-setup"], ["--private-setup-status"]):
             from web2_host_setup_first_run import private_setup
             return private_setup(args, host)
+        if args[:1] == ["--private-site"]:
+            require(len(args) in (7, 8, 9), "private_site_args_invalid")
+            home_arg, uid_arg, identity, directory_arg, pin_arg, service_url = args[1:7]
+            require(re.fullmatch("[1-9][0-9]*", uid_arg), "private_site_args_invalid")
+            tail = args[7:]
+            confirm_site = confirm_setup = None
+            resume = False
+            if tail == ["--resume"]:
+                resume = True
+            elif len(tail) == 2 and tail[0] == "--confirm-site":
+                confirm_site = pinned(tail[1])
+            elif len(tail) == 2 and tail[0] == "--confirm-setup":
+                resume = True
+                confirm_setup = pinned(tail[1])
+            elif tail:
+                raise Stop("private_site_args_invalid")
+            from web2_host_setup_site import stage_protected_shipment
+            host.check()
+            expected_program = Setup(host, {"hostname": "a.example"}).program()
+            protected_dir = stage_protected_shipment(
+                host, Path(directory_arg), int(uid_arg), pinned(pin_arg), service_url, expected_program,
+            )
+            setup = private_site(
+                host, Path(home_arg), int(uid_arg), identity, protected_dir,
+                pinned(pin_arg), service_url, confirmation=confirm_site, resume=resume,
+            )
+            setup.confirmation = confirm_setup
+            setup.main()
+            return 0
+        if args[:1] == ["--setup-watcher"]:
+            require(len(args) == 2, "setup_watcher_args_invalid")
+            pin = pinned(args[1])
+            host.check()
+            watcher = setup_watcher(host)
+            require(host.setup_manager.registered() == pin, "watcher_binding_changed")
+            watcher.read()
+            r_fd, w_fd = os.pipe()
+            closed_w = [False]
+            def _stop(_sig, _frame):
+                if not closed_w[0]:
+                    closed_w[0] = True
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+            prev = {sig: signal.signal(sig, _stop) for sig in STOPS}
+            try:
+                watcher.serve(r_fd, lambda state: print(json.dumps({"watcher": state}), flush=True))
+            finally:
+                for sig, handler in prev.items():
+                    signal.signal(sig, handler)
+                if not closed_w[0]:
+                    closed_w[0] = True
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                os.close(r_fd)
+            return 0
         # Hold signals until the key file is gone. Every later exit, including
         # one that nothing can catch, then finds no key on the disk.
         held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)

@@ -697,7 +697,27 @@ export async function startWeb2HostAgent(
   options.signal?.throwIfAborted();
   let firstGrant: FirstGrantTransportConfig | undefined;
   let configuredFirstGrant = options.firstGrant;
-  if (configuredFirstGrant === undefined && resolved.cfg.firstGrant !== undefined) {
+  const serviceAuthForFirstGrant = resolved.validatedKeys.find(
+    (k) => k.ref === "service-auth" && k.generation === 1 && k.bytes === 43 && k.attended,
+  );
+  const firstGrantAlreadyImported = Boolean(
+    serviceAuthForFirstGrant?.attended &&
+      (await lstat(serviceAuthForFirstGrant.attended.managedInputsFile).then(
+        () => true,
+        () => false,
+      )),
+  );
+  // Once attended import completes (or on upgrade / post-gen-1 renewal), first-grant
+  // transport stays permanently closed and restarts must not depend on expired bootstrap evidence.
+  const firstGrantInactiveOnStart =
+    firstGrantAlreadyImported ||
+    resolved.cfg.upgrade !== undefined ||
+    resolved.policy.generation !== 1;
+  if (
+    configuredFirstGrant === undefined &&
+    resolved.cfg.firstGrant !== undefined &&
+    !firstGrantInactiveOnStart
+  ) {
     const evidenceRecord = await readPrivateJSON<SignedRecord<FirstGrantBootstrapEvidence>>(
       resolved.cfg.firstGrant.evidenceFile,
       256 * 1024,
@@ -720,9 +740,7 @@ export async function startWeb2HostAgent(
     };
   }
   if (configuredFirstGrant !== undefined) {
-    const serviceAuth = resolved.validatedKeys.find(
-      (k) => k.ref === "service-auth" && k.generation === 1 && k.bytes === 43 && k.attended,
-    );
+    const serviceAuth = serviceAuthForFirstGrant;
     if (
       resolved.cfg.upgrade !== undefined ||
       resolved.policy.generation !== 1 ||

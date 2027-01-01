@@ -51,8 +51,25 @@ class ApprovalSteps(Record):
             **{k: made[k] for k in ("communityId", "communityKey", "addresses", "rewardsProgramId")}}
         if "drawing" in public:
             intent["drawingWallet"] = public["drawing"]["drawingWallet"]
-        reply = self.node("web2-host-compose-cli.ts", "--action", "shared-settings", "--request", "/dev/stdin",
-                          installed=True, feed=json.dumps({**service, "intent": intent}).encode(), seconds=60)
+        def fetch_settings():
+            return self.node("web2-host-compose-cli.ts", "--action", "shared-settings", "--request", "/dev/stdin",
+                             installed=True, feed=json.dumps({**service, "intent": intent}).encode(), seconds=60)
+
+        try:
+            reply = fetch_settings()
+        except Stop as err:
+            reason = err.report.get("reason")
+            can_refresh = (
+                "signed" not in self.done
+                and getattr(self, "site_context", None) is not None
+                and err.report.get("error") == "command_failed"
+                and reason in ("site_not_approved", "site_evidence_expired", "site_evidence_required", "shared_settings_refused", None)
+            )
+            if not can_refresh:
+                raise
+            import web2_host_setup_site as site_mod
+            site_mod.refresh_site_evidence(self, service)
+            reply = fetch_settings()
         data = reply["services"].encode()
         pin = hashlib.sha256(data).hexdigest()
         if "prepare" in self.done:
@@ -63,8 +80,19 @@ class ApprovalSteps(Record):
 
     def require_current_settings(self):
         if "shared" in self.c and "signed" not in self.done:
-            require(time.time() < self.shared_proof["expiresAt"], "shared_evidence_expired",
-                    next="Run setup again to refresh the checks. Your saved choices and approval stay in place.")
+            now_fn = getattr(self.h, "clock", time.time)
+            if now_fn() < self.shared_proof["expiresAt"]:
+                return
+            ctx = getattr(self, "site_context", None)
+            if ctx is not None:
+                import web2_host_setup_site as site_mod
+                site_mod.refresh_site_evidence(self, ctx["service"])
+                self.shared_settings(ctx["service"])
+                require(now_fn() < self.shared_proof["expiresAt"], "shared_evidence_expired",
+                        next="Run setup again to refresh the checks. Your saved choices and approval stay in place.")
+                return
+            raise Stop("shared_evidence_expired",
+                       next="Run setup again to refresh the checks. Your saved choices and approval stay in place.")
 
     def shared_consent(self, commitment):
         settings = json.loads(self.services())

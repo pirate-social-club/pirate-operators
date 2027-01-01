@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import resource
 import secrets
+import shlex
 import signal
 from socketserver import TCPServer
 import stat
@@ -20,7 +21,7 @@ import time
 
 from web2_host_setup_attended import ATTENDED
 from web2_host_setup_base import require, sha256, Stop
-from web2_host_setup_choices import FEATURES, LABEL, closed, pinned
+from web2_host_setup_choices import FEATURES, LABEL, MAX_HOSTNAME_LENGTH, closed, pinned
 from web2_host_setup_space import shipment_index, staged_file
 
 GROUPS = Path("/sys/fs/cgroup/system.slice")
@@ -31,6 +32,10 @@ LIFETIME = 30 * 60
 UNSAFE = "private_setup_ownership_unverified"
 INVALID = "private_setup_invalid"
 CLI = "web2-host-setup-cli.py"
+# Supported choices for the first ordinary-domain songs-only shared install.
+# Comments, Live, Dance, Study, Karaoke, and Rewards are not supplied by the
+# current shared service profile; keep full FEATURES in choices.py for other modes.
+FIRST_INSTALL_FEATURES = ("telegram",)
 
 
 def unique(pairs):
@@ -51,15 +56,71 @@ def release(directory, pin, service):
     return body, index, files
 
 
-def validate(draft):
+def validate_saved(draft):
+    """Validate an already-saved draft without silently altering any stored choices."""
     closed(draft, ("hostname", "serverIpv4", "features", "comments"))
     name, ip, features = draft["hostname"], draft["serverIpv4"], draft["features"]
-    require(type(name) is str and len(name) <= 200 and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", name)
+    require(type(name) is str and len(name) <= MAX_HOSTNAME_LENGTH and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", name)
             and not name.split(".")[-1].isdigit() and type(ip) is str and str(ipaddress.IPv4Address(ip)) == ip
             and type(features) is list and all(f in FEATURES for f in features) and len(set(features)) == len(features)
             and ("dance" in features or not {"study", "karaoke"} & set(features))
             and type(draft["comments"]) is bool, INVALID)
     return draft
+
+
+def validate(draft):
+    """Validate new first-install draft choices against what the shared service supplies."""
+    validate_saved(draft)
+    require(draft["comments"] is False and all(f in FIRST_INSTALL_FEATURES for f in draft["features"]), INVALID)
+    return draft
+
+
+def validate_login(body):
+    closed(body, ("requestSha256", "controller", "issuedAt", "expiresAt", "signature"))
+    req_sha, ctrl, issued, expires, sig = (
+        body["requestSha256"], body["controller"], body["issuedAt"], body["expiresAt"], body["signature"]
+    )
+    require(type(req_sha) is str and re.fullmatch("[0-9a-f]{64}", req_sha)
+            and type(ctrl) is str and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)
+            and type(issued) is int and type(expires) is int and issued > 0
+            and issued < expires <= issued + 300
+            and type(sig) is str and re.fullmatch("0x[0-9a-fA-F]{2,4096}", sig), INVALID)
+    return body
+
+
+def validate_logout(body):
+    if set(body) == {"requestSha256"}:
+        require(type(body["requestSha256"]) is str and re.fullmatch("[0-9a-f]{64}", body["requestSha256"]), INVALID)
+        return body
+    closed(body, ("requestSha256", "controller", "issuedAt", "signature"))
+    require(type(body["requestSha256"]) is str and re.fullmatch("[0-9a-f]{64}", body["requestSha256"])
+            and type(body["controller"]) is str and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", body["controller"])
+            and type(body["issuedAt"]) is int and body["issuedAt"] > 0
+            and type(body["signature"]) is str and re.fullmatch("0x[0-9a-fA-F]{2,4096}", body["signature"]), INVALID)
+    return body
+
+
+def challenge_view(host, state):
+    """Read-only, non-authoritative challenge status published by the root host driver."""
+    if not state or not state.get("draft"):
+        return None
+    site = state["draft"]["hostname"].replace(".", "-")
+    path = Path(host.library) / "site-challenge" / site / "public-challenge.json"
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == ROOT_UID
+                    and not info.st_mode & 0o022 and info.st_size <= 8192):
+                return None
+            view = json.loads(stream.read(8193), object_pairs_hook=unique)
+    except (OSError, ValueError, Stop, RecursionError):
+        return None
+    if (not isinstance(view, dict) or view.get("schema") != "pirate.web2-site-challenge-view/1"
+            or not isinstance(view.get("request"), dict)
+            or view["request"].get("draft") != state["draft"]
+            or view["request"].get("installationId") != state["installationId"]):
+        return None
+    return view
 
 
 def read(path, owner):
@@ -144,7 +205,7 @@ def evidence(host, state):
     require(list(host.setup.iterdir()) == [folder], UNSAFE)
     proof = read(folder / "private-setup.json", ROOT_UID)
     unit, stage = proof.pop("unit"), proof.pop("stage")
-    require(proof == state and type(proof["uid"]) is int and validate(proof["draft"])
+    require(proof == state and type(proof["uid"]) is int and validate_saved(proof["draft"])
             and unit in (ATTENDED, f"pirate-web2-{site}.service") and stage in ("pending", "wizard"), UNSAFE)
     if sockets:
         check_unit(unit, sockets)
@@ -167,7 +228,7 @@ def draft_lock(home, uid, pin, service):
                     and type(state["uid"]) is int and state["uid"] == uid
                     and re.fullmatch("[0-9a-f]{32}", state["installationId"]), UNSAFE)
             if state["draft"] is not None:
-                validate(state["draft"])
+                validate_saved(state["draft"])
         yield state
 
 
@@ -188,51 +249,100 @@ fieldset{border:1px solid #555;border-radius:.5rem}fieldset label{display:inline
 </style><main><h1>Community setup</h1><p id="note" role="status">Open the private link from your SSH terminal.</p>
 <form hidden autocomplete="off"><label>Website hostname<input name="hostname" required placeholder="community.example"></label>
 <label>Public IPv4 address<input name="serverIpv4" required inputmode="decimal"></label>
-<label>Allow comments? This becomes permanent at installation.
-<select required name="comments"><option value="">Choose…</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+<p id="scope-note">First install sets up a songs-only community on your own domain (with optional Telegram bot). Comments, Live, Dance, Study, Karaoke, and Rewards are not available on this shared service and stay off for this install.</p>
+<label>Comments<select name="comments" disabled><option value="no" selected>Off (songs-only first install)</option></select></label>
 <fieldset><legend>Optional features</legend>OPTIONS</fieldset>
-<p>Study and Karaoke require Dance.</p><button>Save draft</button></form>
+<button>Save draft</button></form>
+<section id="verify" hidden><h2>Verify your domain</h2><p id="verify-note"></p>
+<div id="dns-box" hidden><p>Add these DNS records at your registrar:</p><pre id="dns-text"></pre></div>
+<button id="signin" type="button" hidden>Sign in with wallet</button>
+<button id="signout" type="button" hidden>Sign out</button></section>
+<section id="handoff" hidden><h2>Continue in your SSH terminal</h2>
+<p>Run this trusted command in your SSH terminal to verify your domain and approve installation:</p>
+<pre id="handoff-cmd"></pre></section>
 <p>Saving a draft does not install anything. After address checks and your approval in the terminal,
 the setup Wizard will guide you through launch. Never enter a server password here.</p></main>
 <script>
 const form=document.forms[0], note=document.querySelector('#note'), key='pirate-setup'
+const verify=document.querySelector('#verify'), verifyNote=document.querySelector('#verify-note')
+const dnsBox=document.querySelector('#dns-box'), dnsText=document.querySelector('#dns-text')
+const signinBtn=document.querySelector('#signin'), signoutBtn=document.querySelector('#signout')
+const handoff=document.querySelector('#handoff'), handoffCmd=document.querySelector('#handoff-cmd')
+let currentChallenge=null
 const code=location.hash.slice(1)
 history.replaceState(null,'','/')
+function signInMessage(origin,address,nonce,issuedAtMs){
+  return 'Sign in to Pirate community\\n\\nOrigin: '+origin+'\\nAddress: '+address+'\\nNonce: '+nonce+'\\nIssued At: '+new Date(issuedAtMs).toISOString()
+}
+function renderChallenge(challenge,loginSubmitted,stage,inspectOnly){
+  currentChallenge=challenge||null
+  if(!challenge||(stage!=='draft'&&stage!=='pending')||inspectOnly){verify.hidden=true;return}
+  verify.hidden=false
+  if(challenge.dns){
+    dnsBox.hidden=false
+    dnsText.textContent='A    '+challenge.request.draft.hostname+' -> '+challenge.dns.ipv4+'\\nTXT  '+challenge.dns.name+' -> '+challenge.dns.value
+  } else { dnsBox.hidden=true; dnsText.textContent='' }
+  signinBtn.hidden=false
+  signoutBtn.hidden=!loginSubmitted&&!challenge.controller
+  verifyNote.textContent=challenge.expired?'Your login expired while DNS, HTTPS, or server preparation was running. Sign in again to resume without changing your DNS record.':
+    challenge.status==='awaiting_dns'?'DNS instructions are ready. Add the records above, then continue in your SSH terminal.':
+    loginSubmitted?'Wallet sign-in saved. Continue in your SSH terminal to verify DNS and HTTPS.':
+    'Sign in with the controller wallet to get your DNS verification record.'
+}
 async function send(path,body) {
   try {
     const response=await fetch(path,{method:'POST',credentials:'omit',redirect:'error',body:JSON.stringify(body),
       headers:{'Content-Type':'application/json',Authorization:'Bearer '+(sessionStorage.getItem(key)||'')}})
-    if(response.status===400){note.textContent='Check the hostname, IPv4 address and feature requirements.'; return}
+    if(response.status===400){note.textContent='Check the hostname (54 chars max), IPv4 address, and supported songs-only choices.'; return}
     if(!response.ok) throw Error()
-    const {draft,token,readOnly,stage}=await response.json()
+    const {draft,token,readOnly,inspectOnly,stage,challenge,loginSubmitted,handoffCommand}=await response.json()
     if(token) sessionStorage.setItem(key,token)
     if(draft){
       form.hostname.value=draft.hostname
       form.serverIpv4.value=draft.serverIpv4
-      form.comments.value=draft.comments?'yes':'no'
+      form.comments.value='no'
       for(const box of form.querySelectorAll('input[type=checkbox]')) box.checked=draft.features.includes(box.value)
     }
-    for(const control of form.elements) control.disabled=readOnly
+    for(const control of form.elements) control.disabled=readOnly||control.name==='comments'
     form.querySelector('button').hidden=readOnly
     form.hidden=false
-    note.textContent=stage==='pending'?'A host operation is pending. You can review the draft here.':
+    renderChallenge(challenge,loginSubmitted,stage,Boolean(inspectOnly))
+    if(draft&&handoffCommand&&stage==='draft'&&!readOnly){handoff.hidden=false;handoffCmd.textContent=handoffCommand}
+    else{handoff.hidden=true;handoffCmd.textContent=''}
+    note.textContent=stage==='pending'&&(challenge&&challenge.expired)?'Your login expired while setup prepared this server. Sign in again below without changing your DNS record, then resume in your SSH terminal.':
+      stage==='pending'?'Site confirmed in the terminal. Setup is preparing your server for the Wizard.':
       stage==='wizard'?'Continue in the setup Wizard with its private link. This page cannot issue it.':
       readOnly?'Read only. Reconnect when the shared service is available.':
-      draft?'Draft saved. You can change it here. Host approval is unavailable.':'Choose a web address. You can edit this draft before approval.'
+      challenge?'Draft saved. Complete wallet sign-in and DNS verification below, then run the SSH terminal command.':
+      draft?'Draft saved. Run the SSH terminal command below to start domain verification and sign in.':'Choose a web address. You can edit this draft before approval.'
   } catch {
-    form.hidden=true
+    form.hidden=true; verify.hidden=true; handoff.hidden=true
     note.textContent='Reconnect over SSH and reload, or open a fresh private link if the session ended.'
   }
+}
+signinBtn.onclick=async()=>{
+  if(!currentChallenge||!window.ethereum){verifyNote.textContent='Open this page in a browser with a wallet to sign in.';return}
+  try{
+    const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
+    const controller=String(raw).toLowerCase()
+    const issuedAt=Math.floor(Date.now()/1000)
+    const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.request.nonce,issuedAt*1000)
+    const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
+    await send('/login',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,expiresAt:issuedAt+300,signature})
+  }catch{verifyNote.textContent='Wallet sign-in did not finish. Try again.'}
+}
+signoutBtn.onclick=()=>{
+  if(currentChallenge) send('/logout',{requestSha256:currentChallenge.requestSha256})
 }
 if(/^[A-Za-z0-9_-]{43}$/.test(code)) send('/pair',{code})
 else if(sessionStorage.getItem(key)) send('/session',{})
 form.onsubmit=e=>{
   e.preventDefault()
   send('/draft',{hostname:form.hostname.value.trim().toLowerCase(),serverIpv4:form.serverIpv4.value.trim(),
-    comments:form.comments.value==='yes',features:new FormData(form).getAll('features')})
+    comments:false,features:new FormData(form).getAll('features')})
 }
 </script></html>""".replace("OPTIONS", "".join(
-    f'<label><input type="checkbox" name="features" value="{f}"> {f.title()}</label>' for f in FEATURES)).encode()
+    f'<label><input type="checkbox" name="features" value="{f}"> {f.title()}</label>' for f in FIRST_INSTALL_FEATURES)).encode()
 
 class Browser(BaseHTTPRequestHandler):
     timeout = 5
@@ -265,11 +375,12 @@ class Browser(BaseHTTPRequestHandler):
         self.reply(403)
 
     def do_POST(self):
-        if not self.local() or self.path not in ("/pair", "/session", "/draft"):
+        if not self.local() or self.path not in ("/pair", "/session", "/draft", "/login", "/logout"):
             return self.reply(403)
         try:
             length, = self.headers.get_all("Content-Length", [])
-            if ("Transfer-Encoding" in self.headers or not 0 < int(length) <= 2048
+            limit = 4096 if self.path in ("/login", "/logout") else 2048
+            if ("Transfer-Encoding" in self.headers or not 0 < int(length) <= limit
                     or self.headers.get_all("Content-Type") != ["application/json"]):
                 return self.reply(400)
             raw = self.rfile.read(int(length))
@@ -278,6 +389,10 @@ class Browser(BaseHTTPRequestHandler):
             body = json.loads(raw, object_pairs_hook=unique)
             if self.path == "/draft":
                 validate(body)
+            elif self.path == "/login":
+                validate_login(body)
+            elif self.path == "/logout":
+                validate_logout(body)
         except (ValueError, Stop, RecursionError):
             return self.reply(400)
         server = self.server
@@ -296,11 +411,46 @@ class Browser(BaseHTTPRequestHandler):
                     server.token = result["token"] = secrets.token_urlsafe(32)
                 else:
                     require(server.token and self.headers.get_all("Authorization") == ["Bearer " + server.token], INVALID)
+                home_dir, host = server.context[0], server.context[1]
+                login_file, logout_file = home_dir / "login.json", home_dir / "logout.json"
                 if self.path == "/draft":
                     require(not server.inspect and stage == "draft", UNSAFE)
+                    if state["draft"] != body:
+                        login_file.unlink(missing_ok=True)
+                        logout_file.unlink(missing_ok=True)
                     state["draft"] = body
-                    write(server.link.parent / "draft.json", state)
-                result.update(draft=state["draft"], readOnly=server.inspect or stage != "draft", stage=stage)
+                    write(home_dir / "draft.json", state)
+                challenge = challenge_view(host, state)
+                if self.path == "/login":
+                    # Permit login refresh during stage == "pending" ONLY when root published
+                    # a matching challenge for the unchanged installation & draft (slow setup).
+                    require(not server.inspect and stage in ("draft", "pending") and challenge is not None
+                            and challenge.get("requestSha256") == body["requestSha256"], UNSAFE)
+                    logout_file.unlink(missing_ok=True)
+                    write(login_file, body)
+                elif self.path == "/logout":
+                    require(not server.inspect and stage == "draft", UNSAFE)
+                    login_file.unlink(missing_ok=True)
+                    write(logout_file, body)
+                login_submitted = False
+                if challenge is not None and login_file.is_file():
+                    try:
+                        saved_login = read(login_file, os.getuid())
+                        login_submitted = saved_login.get("requestSha256") == challenge.get("requestSha256")
+                    except (OSError, Stop, ValueError):
+                        login_submitted = False
+                handoff_command = None
+                if getattr(server, "inbox", None) is not None and state.get("draft") is not None:
+                    cli_path = Path(__file__).resolve().parent.parent / CLI
+                    handoff_command = " ".join(shlex.quote(part) for part in (
+                        "sudo", "/usr/bin/python3", "-I", "-B", str(cli_path), "--private-site",
+                        str(home_dir), str(os.getuid()), state["installationId"],
+                        str(server.inbox), state["shipmentSha256"], state["service"],
+                    ))
+                result.update(draft=state["draft"], readOnly=server.inspect or stage != "draft",
+                              inspectOnly=bool(server.inspect),
+                              stage=stage, challenge=challenge, loginSubmitted=login_submitted,
+                              handoffCommand=handoff_command)
         except (OSError, Stop, KeyError, TypeError, ValueError):
             return self.reply(403)
         self.reply(200, json.dumps(result).encode())
@@ -339,7 +489,7 @@ def detach(server):
         os._exit(0)
 
 
-def serve(context, state, inspect, fresh):
+def serve(context, state, inspect, fresh, inbox=None):
     identity, link = state["installationId"], context[0] / "pair.json"
     try:
         server = Listener(("127.0.0.1", PORT), Browser)
@@ -350,7 +500,7 @@ def serve(context, state, inspect, fresh):
         require(prior["installationId"] == identity and type(pid) is int and pid > 1, BUSY)
     else:
         with server:
-            server.context, server.link, server.identity = context, link, identity
+            server.context, server.link, server.identity, server.inbox = context, link, identity, inbox
             rows = [row for row in tcp() if row[0] == PORT]
             require(len(rows) == 1 and rows[0][1] == os.fstat(server.fileno()).st_ino, BUSY)
             if fresh:
@@ -415,5 +565,5 @@ def launch(args, host):
         else:
             require(state is None, UNSAFE)
             state = dict(installationId=secrets.token_hex(16), uid=os.getuid(), shipmentSha256=pin, service=service, draft=None)
-        serve(context, state, mode[:1] == ["--inspect"], not mode)
+        serve(context, state, mode[:1] == ["--inspect"], not mode, inbox=Path(directory).resolve())
     return 0

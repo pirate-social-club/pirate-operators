@@ -10,6 +10,9 @@ from web2_host_setup_base import Stop, require
 from web2_host_setup_download import https
 
 FEATURES = ("study", "karaoke", "dance", "live", "rewards", "telegram")
+# Unix domain socket paths are capped at 107 bytes; `/var/lib/pirate-web2-keys/<site>/agent/socket/temporary`
+# must stay below 104 bytes, which caps the hostname at 54 characters.
+MAX_HOSTNAME_LENGTH = 54
 KEY_FILE = "recognition-key.json"
 KEY_AGAIN = {"recognitionKey": "Every run removes " + KEY_FILE + ", also one that stops. The server removes it too when the last login of the account "
              "that sent it ends, so keep one open. Send the key again, then run setup again."}
@@ -72,6 +75,7 @@ def parse_choices(raw):
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
             and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", c["hostname"]), "choices_hostname_invalid")
+    require(len(c["hostname"]) <= MAX_HOSTNAME_LENGTH, "choices_hostname_too_long")
     if "hnsHostname" in c:
         require(hns_name(c["hnsHostname"], c["hostname"]), "choices_hns_hostname_invalid")
     try:

@@ -1,5 +1,6 @@
 """Every effect on the machine."""
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,15 +9,108 @@ import pwd
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_choices import choice_object, pinned
 from web2_host_setup_supervisor import Supervisor
 from web2_host_setup_updates import Updates
 
 UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of packages.
+WATCHER_UNIT = "pirate-web2-setup-watcher.service"
+
+
+def _read_private_json(path, *, max_bytes=256 * 1024, allow_non_root=False):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (allow_non_root or info.st_uid == os.geteuid())
+                and not info.st_mode & 0o022 and info.st_size <= max_bytes, "host_evidence_invalid")
+        return json.loads(stream.read(max_bytes + 1), object_pairs_hook=choice_object)
+
+
+class SystemdWatcherManager:
+    """Installs and verifies the pinned systemd setup-watcher unit."""
+    unit_name = WATCHER_UNIT
+
+    def __init__(self, host):
+        self.host = host
+
+    def cli_path(self):
+        return Path(__file__).resolve().parent.parent / "web2-host-setup-cli.py"
+
+    def unit_path(self):
+        return self.host.system / self.unit_name
+
+    def render_unit(self, pin):
+        pinned(pin)
+        cli = str(self.cli_path())
+        return (
+            f"# pirate-watcher-pin: {pin}\n"
+            "[Unit]\n"
+            "Description=Pirate Web2 Setup Watcher\n"
+            "After=network-online.target local-fs.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=simple\n"
+            "User=root\n"
+            f"ExecStart=/usr/bin/python3 -I -B {cli} --setup-watcher {pin}\n"
+            "Restart=always\n"
+            "RestartSec=5\n"
+            "UMask=0077\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+
+    def registered(self):
+        path = self.unit_path()
+        if not os.path.lexists(path):
+            return None
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+                        and info.st_size <= 16384, "watcher_binding_changed")
+                text = stream.read(16385).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise Stop("watcher_binding_changed") from None
+        header = re.search(r"^# pirate-watcher-pin: ([0-9a-f]{64})$", text, re.M)
+        exec_match = re.search(
+            r"^ExecStart=/usr/bin/python3 -I -B \S+ --setup-watcher ([0-9a-f]{64})$", text, re.M,
+        )
+        require(header is not None and exec_match is not None and header[1] == exec_match[1],
+                "watcher_binding_changed")
+        return header[1]
+
+    def register(self, pin):
+        pinned(pin)
+        text = self.render_unit(pin)
+        path = self.unit_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".watcher-unit-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(text)
+                out.flush()
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            os.replace(temp, path)
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+        self.host.root(["/usr/bin/systemctl", "daemon-reload"])
+        self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])
 
 
 class Host(Supervisor):
@@ -44,6 +138,8 @@ class Host(Supervisor):
 
     def __init__(self):
         self.home = "/"
+        self.setup_manager = SystemdWatcherManager(self)
+        self.public_ca = None
 
     def check(self):
         require(os.geteuid() == 0 and os.getuid() == 0, "root_required")
@@ -232,3 +328,102 @@ class Host(Supervisor):
         """Compact-JSON HTTPS POST for /v1/site-evidence{,/login,/logout}."""
         import web2_host_setup_site as site
         return site.post_json(origin, path, payload)
+
+    def clock(self):
+        return int(time.time())
+
+    def verified(self, s):
+        """Read the independently pinned review record written under site_lock."""
+        path = s.root / "review.json"
+        require(os.path.lexists(path), "setup_confirmation_mismatch")
+        return _read_private_json(path, max_bytes=256 * 1024)
+
+    def authority(self, s):
+        """Read current local registration/custody authority from verified host files."""
+        report = s.node("web2-host-inspect-cli.ts", s.done["provisioned"]["installation"], installed=True)
+        wizard = report.get("journals", {}).get("wizardOriginal", {})
+        pending = not (
+            wizard.get("present") is True
+            and wizard.get("initializedMarkerPresent") is True
+            and wizard.get("markerValid") is True
+            and wizard.get("registrationState") == "consumed"
+            and wizard.get("hasReselection") is False
+        )
+        proof_path = s.state / "control/activation-authority.json"
+        if os.path.lexists(proof_path):
+            row = _read_private_json(proof_path, max_bytes=256 * 1024, allow_non_root=True)
+            return dict(
+                pending=bool(pending or row.get("pending", False)),
+                communityId=row["communityId"],
+                installationId=row["installationId"],
+                controller=row["controller"],
+                publisher=row["publisher"],
+                planDigest=row["planDigest"],
+                custodyBindingDigest=row["custodyBindingDigest"],
+                registrationDigest=row["registrationDigest"],
+            )
+        plans = s.state / "plans/web2-original.json"
+        require(os.path.lexists(plans), "activation_authority_changed")
+        original = _read_private_json(plans, max_bytes=16 * 1024 * 1024, allow_non_root=True)
+        body = original.get("body", original)
+        cfg = body.get("config", {})
+        plan_digest = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        reg_digest = hashlib.sha256(
+            json.dumps(wizard, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        custody_digest = hashlib.sha256(
+            json.dumps(report.get("publisher", {}), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        return dict(
+            pending=pending,
+            communityId=cfg.get("communityId", report["installation"]["communityId"]),
+            installationId=report["installation"]["installationId"],
+            controller=cfg.get("controller", ""),
+            publisher=report["publisher"]["address"],
+            planDigest=plan_digest,
+            custodyBindingDigest=custody_digest,
+            registrationDigest=reg_digest,
+        )
+
+    def activation(self, s):
+        """Read local activation status, proof, and attended delivery paths."""
+        report = s.node("web2-host-inspect-cli.ts", s.done["provisioned"]["installation"], installed=True)
+        wizard = report.get("journals", {}).get("wizardOriginal", {})
+        if not wizard.get("present") or wizard.get("registrationState") != "consumed":
+            return "confirmation_required", None, None
+        revision = 2 if "dance" in s.fixed["features"] else 1
+        grant = report.get("ownerWindow", {}).get("activationGrant", {})
+        active_rev = report.get("installation", {}).get("configurationRevision", {}).get("activeRevision")
+        if not grant.get("present") or grant.get("status") != "active" or active_rev != revision:
+            return "activation_pending", None, None
+        receipt_path = s.state / "control/activation-proof.json"
+        if not os.path.lexists(receipt_path):
+            return "activation_pending", None, None
+        record = _read_private_json(receipt_path, max_bytes=256 * 1024, allow_non_root=True)
+        receiver = record.get("receiverPath")
+        packet = record.get("packetPath")
+        proof = record.get("proof")
+        if not (isinstance(receiver, str) and isinstance(packet, str) and isinstance(proof, dict)):
+            return "activation_pending", None, None
+        return "confirmed", proof, (receiver, packet)
+
+    def public(self, s, operation):
+        """Read-only local HTTPS readiness probe against the permanent site."""
+        hostname = s.c["hostname"]
+        cmd = ["/usr/bin/curl", "-q", "-fsS", "--proto", "=https", "--max-time", "10",
+               "--resolve", f"{hostname}:443:127.0.0.1"]
+        if self.public_ca:
+            cmd += ["--cacert", str(self.public_ca)]
+        cmd.append(f"https://{hostname}/.well-known/pirate-community.json")
+        status, output = self.root(cmd, allow=(0, 7, 22, 28, 35, 52, 56, 60), seconds=15)
+        if status != 0 or not output.strip():
+            return None
+        try:
+            row = json.loads(output, object_pairs_hook=choice_object)
+        except (ValueError, Stop, RecursionError):
+            return None
+        if not isinstance(row, dict):
+            return None
+        return row

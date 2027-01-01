@@ -6,7 +6,10 @@ import test from "node:test";
 import type { Address, Hex, PublicClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
-import { stoppedStatusPresentation } from "../apps/community-wizard/src/setup/setup-failure.ts";
+import {
+  classifyRevertedOperations,
+  stoppedStatusPresentation,
+} from "../apps/community-wizard/src/setup/setup-failure.ts";
 import {
   DirectBalanceShortfallError,
   readVerifiedFundingBalances,
@@ -169,6 +172,7 @@ test("permanent-start verified funding balance reader takes min(safe, latest) an
   const rows = await readVerifiedFundingBalances({
     rpcUrl: "https://rpc.example",
     accounts: [{ name: "publisher", address: PUBLISHER, minimumWei: "100000000000000" }],
+    nowSeconds: () => 1_750_000_030,
     client: fakeClient({ safeWei: 80_000_000_000_000n, latestWei: 200_000_000_000_000n }),
   });
   assert.equal(rows[0]!.balanceWei, "80000000000000");
@@ -178,6 +182,7 @@ test("permanent-start verified funding balance reader takes min(safe, latest) an
     readVerifiedFundingBalances({
       rpcUrl: "https://rpc.example",
       accounts: [{ name: "publisher", address: PUBLISHER, minimumWei: "100000000000000" }],
+      nowSeconds: () => 1_750_000_030,
       client: fakeClient({ recheckHash: REORG_HASH }),
     }),
     /host_setup_funding_unreadable/,
@@ -681,4 +686,422 @@ test("open shared publisher top-up exposes fundingAvailable, preserves settlemen
   assert.equal(topupCalls, 1);
   assert.equal(lastTopupRecipients.length, 1);
   assert.equal(lastTopupRecipients[0]!.recipient, publisherAddress);
+});
+
+test("readVerifiedFundingBalances fails closed on unavailable or stale safe block", async () => {
+  const nowSec = 1_800_000_000;
+  // Unavailable safe block must fail closed rather than falling back to latest.
+  await assert.rejects(
+    readVerifiedFundingBalances({
+      rpcUrl: "http://127.0.0.1:0",
+      expectedChainId: 6343,
+      accounts: [{ name: "publisher", address: PUBLISHER, minimumWei: "100" }],
+      nowSeconds: () => nowSec,
+      client: {
+        getChainId: async () => 6343,
+        getBlock: async () => {
+          throw new Error("safe_tag_unsupported");
+        },
+        getBalance: async () => 1_000n,
+      } as unknown as PublicClient,
+    }),
+    /host_setup_funding_unreadable/,
+  );
+
+  // Stale safe block must fail closed.
+  await assert.rejects(
+    readVerifiedFundingBalances({
+      rpcUrl: "http://127.0.0.1:0",
+      expectedChainId: 6343,
+      maxSafeBlockAgeSeconds: 600,
+      accounts: [{ name: "publisher", address: PUBLISHER, minimumWei: "100" }],
+      nowSeconds: () => nowSec,
+      client: {
+        getChainId: async () => 6343,
+        getBlock: async () => ({
+          number: 50n,
+          hash: SAFE_HASH,
+          timestamp: BigInt(nowSec - 601),
+        }),
+        getBalance: async () => 1_000n,
+      } as unknown as PublicClient,
+    }),
+    /host_setup_funding_unreadable/,
+  );
+
+  // Fresh non-reorged safe block returns min(safe, latest).
+  const ok = await readVerifiedFundingBalances({
+    rpcUrl: "http://127.0.0.1:0",
+    expectedChainId: 6343,
+    maxSafeBlockAgeSeconds: 600,
+    accounts: [{ name: "publisher", address: PUBLISHER, minimumWei: "100" }],
+    nowSeconds: () => nowSec,
+    client: {
+      getChainId: async () => 6343,
+      getBlock: async () => ({
+        number: 50n,
+        hash: SAFE_HASH,
+        timestamp: BigInt(nowSec - 30),
+      }),
+      getBalance: async ({ blockNumber }: { blockNumber?: bigint }) =>
+        blockNumber === 50n ? 120n : 200n,
+    } as unknown as PublicClient,
+  });
+  assert.deepEqual(ok, [
+    {
+      name: "publisher",
+      address: PUBLISHER,
+      minimumWei: "100",
+      chainId: 6343,
+      balanceWei: "120",
+      funded: true,
+    },
+  ]);
+});
+
+test("reverted publisher top-up recovers via external funding on prepare and attach while refusing uncertain effects and failed registration", async (t) => {
+  const controllerAccount = privateKeyToAccount(("0x" + "71".repeat(32)) as Hex);
+  const publisherAccount = privateKeyToAccount(("0x" + "72".repeat(32)) as Hex);
+  const controllerAddress = controllerAccount.address.toLowerCase() as Address;
+  const publisherAddress = publisherAccount.address.toLowerCase() as Address;
+
+  // UI classification checks.
+  assert.equal(
+    classifyRevertedOperations({
+      operations: [
+        { kind: "registration", state: "consumed", receipt: { settlementPending: false } },
+        { kind: "topup", state: "reverted" },
+      ],
+      controllerInitialWei: "0",
+      recipients: [{ address: publisherAddress }],
+      publisherAddress,
+    }),
+    "recoverable-publisher-topup",
+  );
+  assert.equal(
+    classifyRevertedOperations({
+      operations: [{ kind: "registration", state: "reverted" }],
+      controllerInitialWei: "0",
+      recipients: [{ address: publisherAddress }],
+      publisherAddress,
+    }),
+    "failed-registration",
+  );
+  assert.equal(
+    classifyRevertedOperations({
+      operations: [
+        { kind: "registration", state: "consumed", receipt: { settlementPending: true } },
+        { kind: "topup", state: "reverted" },
+      ],
+      controllerInitialWei: "0",
+      recipients: [{ address: publisherAddress }],
+      publisherAddress,
+    }),
+    "none",
+  );
+  assert.equal(
+    classifyRevertedOperations({
+      operations: [
+        { kind: "registration", state: "consumed", receipt: { settlementPending: false } },
+        { kind: "topup", state: "dispatched" },
+        { kind: "topup", state: "reverted" },
+      ],
+      controllerInitialWei: "0",
+      recipients: [{ address: publisherAddress }],
+      publisherAddress,
+    }),
+    "none",
+  );
+  // Invite-funded multi-recipient policy keeps legacy failed-topup behavior.
+  assert.equal(
+    classifyRevertedOperations({
+      operations: [
+        { kind: "registration", state: "consumed" },
+        { kind: "topup", state: "consumed" },
+        { kind: "topup", state: "reverted" },
+      ],
+      controllerInitialWei: "1000000000000000",
+      recipients: [{ address: controllerAddress }, { address: publisherAddress }],
+      publisherAddress,
+    }),
+    "failed-topup",
+  );
+
+  // Server checks across publisher-balance-check, publishing-prepare, and publishing-attach.
+  const dir = await mkdtemp(join(tmpdir(), "web2-reverted-topup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = await wizardInputs();
+  const policy = {
+    ...base.policy,
+    controllerInitialWei: "0",
+    publisherInitialWei: "100000000000000",
+  };
+  const nowSec = 1_750_000_030;
+  let currentWei = 10_000_000_000_000n;
+  let regState: "consumed" | "reverted" = "consumed";
+  let regSettlementPending = false;
+  let topupState: "reverted" | "planned" | "signed" | "dispatched" = "reverted";
+  let prepareCalls = 0;
+  let attachCalls = 0;
+  let topupCalls = 0;
+  let savedProfile: ReturnType<typeof parseWeb2ProfileDocument> | undefined;
+  let savedConfig: { communityId: Hex; installationId: Hex } | undefined;
+  let savedEnrollmentId = "" as Hex;
+  let savedUri = "";
+  const regTx = ("0x" + "99".repeat(32)) as Hex;
+
+  const transport: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const reqBody = init?.body ? JSON.parse(String(init.body)) : {};
+    const ok = (payload: unknown) =>
+      new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.endsWith("/readiness")) {
+      return ok({
+        schema: "pirate.hosted-enrollment-readiness/1",
+        enrollmentId: savedEnrollmentId,
+        registration: "open",
+      });
+    }
+    if (url.endsWith("/prepare")) {
+      const profile = parseWeb2ProfileDocument(reqBody.profile);
+      savedProfile = profile;
+      savedConfig = reqBody.config;
+      savedUri = reqBody.uri;
+      const plan = prepareWeb2Registration(
+        profile,
+        reqBody.config,
+        reqBody.uri,
+        policy.registrar,
+        BigInt(policy.registrarRevision),
+      );
+      savedEnrollmentId = hashText(`hosted-enrollment:${plan.commitment}`);
+      const expiresAt = nowSec + policy.challengeSeconds;
+      const enrollment = {
+        schema: "pirate.hosted-enrollment/1" as const,
+        id: savedEnrollmentId,
+        inviteId: null,
+        allowanceId: null,
+        expiresAt,
+        policyHash: policyHash(policy),
+        noticeSha256: policy.noticeSha256,
+        plan,
+      };
+      const typedData = JSON.parse(
+        JSON.stringify(enrollmentTypedData(enrollment), (_k, v) =>
+          typeof v === "bigint" ? String(v) : v,
+        ),
+      );
+      return ok({
+        schema: "pirate.hosted-enrollment/1",
+        enrollmentId: savedEnrollmentId,
+        expiresAt,
+        typedData,
+      });
+    }
+    if (url.endsWith("/initial-topup")) {
+      topupCalls++;
+      return ok({});
+    }
+    return ok({
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: savedEnrollmentId,
+      communityId: savedConfig!.communityId,
+      installationId: savedConfig!.installationId,
+      profile: { ...savedProfile!, deploymentBlock: String(savedProfile!.deploymentBlock) },
+      configurationUri: savedUri,
+      operations: [
+        {
+          kind: "registration",
+          state: regState,
+          transactionHash: regTx,
+          receipt: { blockNumber: "100", settlementPending: regSettlementPending },
+        },
+        {
+          kind: "topup",
+          state: topupState,
+          transactionHash: ("0x" + "aa".repeat(32)) as Hex,
+          receipt: topupState === "reverted" ? { blockNumber: "101", status: "reverted" } : null,
+        },
+      ],
+    });
+  };
+
+  const setup = await createWeb2Setup(dir, {
+    ...base,
+    policy,
+    controller: controllerAddress,
+    speechRequired: false,
+    speechCredential: undefined,
+    serviceHomeMatched: true,
+    publisherProof: {
+      selected: async () => ({
+        address: publisherAddress,
+        custodyBindingDigest: ("0x" + "e".repeat(64)) as Hex,
+      }),
+    } as never,
+    mediaStorage: {
+      status: async () => ({
+        generation: 1,
+        savedAt: 1,
+        check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1 },
+        observation: { outcome: "ok", checkedAt: 1, pinCount: 1 },
+      }),
+    } as never,
+    clock: () => nowSec,
+    pinConfiguration: async () => {},
+    dns: {
+      snapshot: () => ({
+        schema: "pirate.web2-dns-view/1",
+        serverIpv4: "203.0.113.10",
+        serverHostname: "reverted-topup.example",
+        verifiedHostname: "reverted-topup.example",
+        challenge: null,
+        verification: null,
+        routing: null,
+      }),
+      act: async () => {
+        throw new Error("unexpected_dns_act");
+      },
+      reset: async () => {},
+    } as never,
+    transport,
+    checkPaidStepBalance: async (req) => {
+      const verified = await verifyDirectPaidStepBalance({
+        client: fakeClient({
+          safeWei: currentWei,
+          latestWei: currentWei,
+          onchainController: controllerAddress,
+          onchainPublisher: publisherAddress,
+        }),
+        expectedChainId: 6343,
+        directory: policy.deployment.directory,
+        communityId: req.communityId,
+        controller: controllerAddress,
+        publisher: publisherAddress,
+        payer: req.payer,
+        role: "publisher",
+        minimumWei: 100_000_000_000_000n,
+        maxSafeBlockAgeSeconds: policy.maxSafeBlockAgeSeconds,
+        nowSeconds: () => nowSec,
+      });
+      return {
+        payer: verified.payer,
+        chainId: verified.chainId,
+        minimumWei: String(verified.minimumWei),
+        balanceWei: String(verified.effectiveWei),
+      };
+    },
+    publishing: {
+      authenticateEnrollment: async () => {
+        prepareCalls++;
+        throw new CommunityError("prepare_reached_after_balance_check", 503);
+      },
+      chain: {
+        client: fakeClient({
+          onchainController: controllerAddress,
+          onchainPublisher: publisherAddress,
+        }),
+        send: async () => new Response(null, { status: 404 }),
+        now: () => BigInt(nowSec),
+        maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
+        deployment: { ...policy.deployment, deploymentBlock: String(policy.deployment.deploymentBlock) },
+        registrar: policy.registrar,
+        registrarRevision: BigInt(policy.registrarRevision),
+      },
+      grants: {
+        prepare: async () => {
+          prepareCalls++;
+          throw new CommunityError("prepare_reached_after_balance_check", 503);
+        },
+        attach: async () => {
+          attachCalls++;
+          throw new CommunityError("attach_reached_after_balance_check", 503);
+        },
+        reconcile: async () => null,
+      } as never,
+    },
+  });
+
+  await setup.send("identity-save", { revision: setup.snapshot().revision, name: "Reverted Topup" });
+  const prepared = await setup.send("prepare", {
+    revision: setup.snapshot().revision,
+    controller: controllerAddress,
+    publisher: publisherAddress,
+    noticeAccepted: true,
+  });
+  const sig = await controllerAccount.signTypedData(prepared.challenge as never);
+  await setup.send("authorize", { revision: setup.snapshot().revision, signature: sig });
+  await setup.send("registration-status", { revision: setup.snapshot().revision });
+  assert(savedProfile);
+
+  // 1. With reverted top-up and unfunded publisher: balance check, prepare, and attach all report shortfall (never replay topup).
+  for (const [action, body] of [
+    ["publisher-balance-check", {}],
+    ["publishing-prepare", { ownerWallet: controllerAddress, rolesReviewed: true }],
+    ["publishing-attach", {}],
+  ] as const) {
+    await assert.rejects(
+      setup.send(action, { revision: setup.snapshot().revision, ...body }),
+      (err: unknown) => err instanceof CommunityError && err.code === "insufficient_publisher_balance",
+    );
+  }
+  assert.equal(setup.snapshot().publisherFundingShortfall?.address, publisherAddress);
+  assert.equal(topupCalls, 0);
+
+  // 2. Once externally funded: balance check succeeds, and BOTH publishing-prepare and publishing-attach pass the balance gate!
+  currentWei = 200_000_000_000_000n;
+  const checked = await setup.send("publisher-balance-check", { revision: setup.snapshot().revision });
+  assert.equal(checked.publisherFundingShortfall, undefined);
+  await assert.rejects(
+    setup.send("publishing-prepare", {
+      revision: setup.snapshot().revision,
+      ownerWallet: controllerAddress,
+      rolesReviewed: true,
+    }),
+    (err: unknown) => err instanceof CommunityError && err.code === "prepare_reached_after_balance_check",
+  );
+  assert.equal(prepareCalls, 1);
+  await assert.rejects(
+    setup.send("publishing-attach", { revision: setup.snapshot().revision }),
+    (err: unknown) => err instanceof CommunityError && err.code === "web2_publishing_review_required",
+  );
+  assert.equal(attachCalls, 0);
+  assert.equal(topupCalls, 0);
+
+  // 3. Planned, signed, and dispatched top-ups remain behind reconciliation (refused BEFORE balance check).
+  for (const state of ["planned", "signed", "dispatched"] as const) {
+    topupState = state;
+    await setup.send("registration-status", { revision: setup.snapshot().revision });
+    for (const [action, body] of [
+      ["publisher-balance-check", {}],
+      ["publishing-prepare", { ownerWallet: controllerAddress, rolesReviewed: true }],
+      ["publishing-attach", {}],
+    ] as const) {
+      await assert.rejects(
+        setup.send(action, { revision: setup.snapshot().revision, ...body }),
+        (err: unknown) => err instanceof CommunityError && err.code === "web2_balance_registration_unreconciled",
+      );
+    }
+  }
+
+  // 4. Unsettled or reverted registration is always refused with safe_registration_required.
+  topupState = "reverted";
+  regSettlementPending = true;
+  await setup.send("registration-status", { revision: setup.snapshot().revision });
+  await assert.rejects(
+    setup.send("publisher-balance-check", { revision: setup.snapshot().revision }),
+    (err: unknown) => err instanceof CommunityError && err.code === "safe_registration_required",
+  );
+  regSettlementPending = false;
+  regState = "reverted";
+  await setup.send("registration-status", { revision: setup.snapshot().revision });
+  await assert.rejects(
+    setup.send("publishing-prepare", {
+      revision: setup.snapshot().revision,
+      ownerWallet: controllerAddress,
+      rolesReviewed: true,
+    }),
+    (err: unknown) => err instanceof CommunityError && err.code === "safe_registration_required",
+  );
+  assert.equal(topupCalls, 0);
 });

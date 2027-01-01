@@ -46,7 +46,7 @@ import type { CollectorConfigurationPin, CollectorManagedReading } from "./web2-
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery, type AttendedReceiver } from "./web2-attended-import.ts";
-import { createWeb2GrantClient } from "./web2-grant-client.ts";
+import { createWeb2GrantClient, GrantTransportUnknown } from "./web2-grant-client.ts";
 import { TEN_YEAR_OWNER_WINDOW_SECONDS, type ReviewedPublishingWindow } from "./web2-grant-contract.ts";
 import { createFirstGrantTransport } from "./web2-grant-transport.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs, createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
@@ -1463,14 +1463,33 @@ export async function createProductionWeb2BootstrapInputs(
             if (installed !== "waiting" || !firstGrantCfg || !policyCustody || bindingPolicy.generation !== 1) {
               return installed;
             }
+            let original: Awaited<ReturnType<typeof consumedOriginal>>;
             try {
-              const original = await consumedOriginal();
-              if (original.plan?.generation !== 1) return "waiting";
+              original = await consumedOriginal();
+            } catch (error) {
+              if (
+                (error as NodeJS.ErrnoException)?.code === "ENOENT" ||
+                (error instanceof CommunityError &&
+                  (error.message === "web2_original_installation_required" ||
+                    error.message === "web2_publishing_registration_required"))
+              ) {
+                return "waiting";
+              }
+              throw error;
+            }
+            if (original.plan?.generation !== 1) return "waiting";
+            try {
               const grantClient = await openFirstGrantClient(original.draft);
               const offer = await grantClient.fetchOffer();
               return offer.terms ?? "waiting";
-            } catch {
-              return "waiting";
+            } catch (error) {
+              if (
+                error instanceof GrantTransportUnknown ||
+                (error instanceof CommunityError && error.status === 503)
+              ) {
+                return "waiting";
+              }
+              throw error;
             }
           },
           ...(bindingPolicy.preassignedCommunityKey

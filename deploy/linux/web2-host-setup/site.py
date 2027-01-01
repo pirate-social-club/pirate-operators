@@ -8,12 +8,16 @@ import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -21,7 +25,7 @@ import time
 
 from web2_host_setup_attended import ATTENDED
 from web2_host_setup_base import require, sha256, Stop
-from web2_host_setup_choices import closed, parse_choices, service_user
+from web2_host_setup_choices import MAX_HOSTNAME_LENGTH, closed, parse_choices, service_user
 import web2_host_setup_first_run as first
 from web2_host_setup_release import CADDY
 from web2_host_setup_space import staged_file
@@ -120,7 +124,7 @@ def render_challenge_caddyfile(*, hostname, http_value, https_value, data_direct
                                http_port=80, https_port=443, bind_address=None):
     """Render a minimal challenge-only Caddyfile. Never enables the app or
     self-signed TLS; reuses persistent ACME account and certificate storage."""
-    require(isinstance(hostname, str) and len(hostname) <= 200 and HOSTNAME.fullmatch(hostname)
+    require(isinstance(hostname, str) and len(hostname) <= MAX_HOSTNAME_LENGTH and HOSTNAME.fullmatch(hostname)
             and not hostname.endswith((".eth", ".localhost")), "web2_name_required")
     require(isinstance(http_value, str) and HEX64.fullmatch(http_value)
             and isinstance(https_value, str) and HEX64.fullmatch(https_value), INVALID)
@@ -235,11 +239,62 @@ def verify_pinned_caddy(caddy_path, *, expected_sha256=CADDY):
     return path
 
 
-def challenge_state_dir(host, hostname):
+def _ensure_public_dir(path):
+    path.mkdir(mode=0o755, parents=True, exist_ok=True)
+    info = path.lstat()
+    require(path.resolve() == path and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.geteuid() and not info.st_mode & 0o022, "directory_unsafe")
+    return path
+
+
+def challenge_public_dir(host, hostname):
     site = hostname.replace(".", "-")
-    base = Path(host.library) / "site-challenge"
-    _ensure_private_dir(base)
-    return _ensure_private_dir(base / site)
+    base = _ensure_public_dir(Path(host.library) / "site-challenge")
+    return _ensure_public_dir(base / site)
+
+
+def challenge_state_dir(host, hostname):
+    return _ensure_private_dir(challenge_public_dir(host, hostname) / "private")
+
+
+def challenge_view_path(host, hostname):
+    return challenge_public_dir(host, hostname) / "public-challenge.json"
+
+
+def publish_challenge_view(host, hostname, view):
+    path = challenge_view_path(host, hostname)
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(view, out, separators=(",", ":"), allow_nan=False)
+            out.flush()
+            os.fchmod(fd, 0o644)
+            os.fsync(fd)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def clear_challenge_view(host, hostname):
+    challenge_view_path(host, hostname).unlink(missing_ok=True)
+
+
+def read_user_login(home, uid):
+    path = Path(home) / "login.json"
+    try:
+        row = first.read(path, uid)
+        return first.validate_login(row)
+    except (OSError, Stop, ValueError, KeyError, TypeError):
+        return None
+
+
+def read_user_logout(home, uid):
+    path = Path(home) / "logout.json"
+    try:
+        row = first.read(path, uid)
+        return first.validate_logout(row)
+    except (OSError, Stop, ValueError, KeyError, TypeError):
+        return None
 
 
 def pending_request_path(host, hostname):
@@ -248,6 +303,7 @@ def pending_request_path(host, hostname):
 
 def clear_pending_request(host, hostname):
     pending_request_path(host, hostname).unlink(missing_ok=True)
+    clear_challenge_view(host, hostname)
 
 
 def _write_pending_request(path, row):
@@ -277,30 +333,45 @@ def pending_site_request(host, service, state, *, reset=False):
                 require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
                         and not info.st_mode & 0o077 and info.st_size <= 8192, INVALID)
                 saved = json.loads(stream.read(8193), object_pairs_hook=first.unique)
-            closed(saved, ("stateDigest", "request", "controller"))
-            req = saved["request"]
-            ctrl = saved["controller"]
-            expected_base = site_request(service, state)
-            if (saved["stateDigest"] == state_digest
-                    and isinstance(req, dict) and isinstance(req.get("nonce"), str) and HEX64.fullmatch(req["nonce"])
-                    and {k: v for k, v in req.items() if k != "nonce"} == {k: v for k, v in expected_base.items() if k != "nonce"}
-                    and (ctrl is None or (isinstance(ctrl, str) and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)))):
-                return json.loads(json.dumps(req)), ctrl
+            if set(saved) <= {"stateDigest", "request", "controller", "dns"} and {"stateDigest", "request", "controller"} <= set(saved):
+                req = saved["request"]
+                ctrl = saved["controller"]
+                expected_base = site_request(service, state)
+                if (saved["stateDigest"] == state_digest
+                        and isinstance(req, dict) and isinstance(req.get("nonce"), str) and HEX64.fullmatch(req["nonce"])
+                        and {k: v for k, v in req.items() if k != "nonce"} == {k: v for k, v in expected_base.items() if k != "nonce"}
+                        and (ctrl is None or (isinstance(ctrl, str) and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)))):
+                    return json.loads(json.dumps(req)), ctrl
         except (OSError, Stop, ValueError, KeyError, TypeError, RecursionError):
             pass
     path.unlink(missing_ok=True)
     fresh_request = site_request(service, state)
-    _write_pending_request(path, {"stateDigest": state_digest, "request": fresh_request, "controller": None})
+    _write_pending_request(path, {"stateDigest": state_digest, "request": fresh_request, "controller": None, "dns": None})
     return json.loads(json.dumps(fresh_request)), None
 
 
-def save_pending_request(host, service, state, request, controller_address):
+def pending_dns(host, hostname):
+    path = pending_request_path(host, hostname)
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                    and not info.st_mode & 0o077 and info.st_size <= 8192):
+                return None
+            saved = json.loads(stream.read(8193), object_pairs_hook=first.unique)
+            return saved.get("dns")
+    except (OSError, ValueError, Stop, TypeError):
+        return None
+
+
+def save_pending_request(host, service, state, request, controller_address, *, dns=None):
     path = pending_request_path(host, state["draft"]["hostname"])
     state_digest = digest([service["origin"], state]).hex()
     _write_pending_request(path, {
         "stateDigest": state_digest,
         "request": json.loads(json.dumps(request)),
         "controller": controller_address,
+        "dns": dns,
     })
 
 
@@ -315,11 +386,146 @@ def sign_out_site_evidence(host, service, state, logout_payload):
         clear_pending_request(host, state["draft"]["hostname"])
 
 
+def _check_challenge_endpoint(*, scheme, hostname, connect_host, port, expected_value, ca_file=None, timeout=5.0):
+    """Verify live HTTP or TLS 1.3 HTTPS challenge response with strict CA trust."""
+    conn = None
+    try:
+        if scheme == "https":
+            ctx = ssl.create_default_context(cafile=str(ca_file) if ca_file else None)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            raw = socket.create_connection((connect_host, port), timeout=timeout)
+            try:
+                sock = ctx.wrap_socket(raw, server_hostname=hostname)
+            except Exception:
+                raw.close()
+                return False
+            conn = http.client.HTTPSConnection(hostname, port, timeout=timeout, context=ctx)
+            conn.sock = sock
+        else:
+            conn = http.client.HTTPConnection(connect_host, port, timeout=timeout)
+        conn.request("GET", CHALLENGE_PATH, headers={"Host": hostname, "Cache-Control": "no-cache"})
+        resp = conn.getresponse()
+        body = resp.read(256)
+        cc = (resp.getheader("Cache-Control") or "").lower()
+        return resp.status == 200 and "no-store" in cc and body.decode("utf-8", errors="strict") == expected_value
+    except (OSError, http.client.HTTPException, ssl.SSLError, UnicodeDecodeError):
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def wait_for_challenge_ready(proc, *, hostname, http_port, https_port, http_value, https_value,
+                             bind_address=None, ca_file=None, timeout=60.0, poll_interval=0.25,
+                             deadline_epoch=None, now=time.time):
+    """Wait until challenge-only Caddy serves BOTH the expected HTTP and trusted
+    TLS 1.3 HTTPS challenge bodies, or until timeout / login expiry."""
+    connect_host = bind_address or "127.0.0.1"
+    wait_until = time.monotonic() + timeout
+    while True:
+        require(proc.poll() is None, "challenge_caddy_failed")
+        http_ok = _check_challenge_endpoint(
+            scheme="http", hostname=hostname, connect_host=connect_host,
+            port=http_port, expected_value=http_value,
+        )
+        https_ok = http_ok and _check_challenge_endpoint(
+            scheme="https", hostname=hostname, connect_host=connect_host,
+            port=https_port, expected_value=https_value, ca_file=ca_file,
+        )
+        if http_ok and https_ok:
+            return True
+        if deadline_epoch is not None and now() >= deadline_epoch:
+            return False
+        if time.monotonic() >= wait_until:
+            return False
+        time.sleep(min(poll_interval, max(0.01, wait_until - time.monotonic())))
+
+
+def stage_protected_shipment(host, directory, uid, pin, url, expected_program):
+    """Verify an unprivileged user's shipment inbox against the pinned release
+    and copy it into a root-owned 0700 directory under host.library/shipments."""
+    source = Path(directory)
+    folder = source.lstat()
+    require(source.resolve() == source and stat.S_ISDIR(folder.st_mode)
+            and folder.st_uid in (os.geteuid(), uid) and not folder.st_mode & 0o022, "directory_unsafe")
+    body, index, files = first.release(source, pin, url)
+    require(all(row.st_uid in (os.geteuid(), uid) and not row.st_mode & 0o022 for row in files.values()),
+            "shipment_file_unsafe")
+    require(body["files"].get("service-interface.json") == hashlib.sha256(INTERFACE).hexdigest(),
+            "shared_interface_mismatch")
+    require(all(body["files"].get(name) == expected for name, expected in expected_program.items()),
+            "setup_program_not_from_this_release")
+    require(set(files) == {"shipment.json", *index["files"]}, "shipment_conflict")
+    if folder.st_uid == os.geteuid() and all(row.st_uid == os.geteuid() for row in files.values()):
+        for name, row in index["files"].items():
+            staged_file(source, files, name, row["sha256"], row["size"])
+        return source
+    base = _ensure_private_dir(Path(host.library) / "shipments")
+    dest = base / pin
+    if os.path.lexists(dest):
+        dinfo = dest.lstat()
+        require(dest.resolve() == dest and stat.S_ISDIR(dinfo.st_mode)
+                and dinfo.st_uid == os.geteuid() and not dinfo.st_mode & 0o077, "directory_unsafe")
+        dbody, dindex, dfiles = first.release(dest, pin, url)
+        require(set(dfiles) == {"shipment.json", *dindex["files"]}
+                and all(row.st_uid == os.geteuid() and not row.st_mode & 0o077 for row in dfiles.values()),
+                "shipment_file_unsafe")
+        for name, row in dindex["files"].items():
+            staged_file(dest, dfiles, name, row["sha256"], row["size"])
+        return dest
+    staging = Path(tempfile.mkdtemp(prefix=f".stage-{pin[:12]}-", dir=base))
+    try:
+        staging.chmod(0o700)
+        to_copy = {"shipment.json": (pin, None), **{name: (row["sha256"], row["size"]) for name, row in index["files"].items()}}
+        for name, (expected_sha, expected_size) in to_copy.items():
+            src_info = files[name]
+            require(stat.S_ISREG(src_info.st_mode) and src_info.st_nlink == 1, "shipment_file_unsafe")
+            src_fd = os.open(source / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            digest_hash = hashlib.sha256()
+            copied_size = 0
+            try:
+                require(os.path.samestat(os.fstat(src_fd), src_info), "shipment_file_unsafe")
+                dst_fd = os.open(staging / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(src_fd, "rb") as src_stream, os.fdopen(dst_fd, "wb") as out:
+                    src_fd = -1
+                    while chunk := src_stream.read(1024 * 1024):
+                        digest_hash.update(chunk)
+                        copied_size += len(chunk)
+                        out.write(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+            finally:
+                if src_fd >= 0:
+                    os.close(src_fd)
+            require(digest_hash.hexdigest() == expected_sha
+                    and (expected_size is None or copied_size == expected_size), "shipment_conflict")
+        with first.closing_directory(staging) as sfd:
+            os.fsync(sfd)
+        try:
+            os.rename(staging, dest)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+            return stage_protected_shipment(host, dest, os.geteuid(), pin, url, expected_program)
+        with first.closing_directory(base) as bfd:
+            os.fsync(bfd)
+        return dest
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
 @contextmanager
 def challenge_caddy(host, *, caddy_path, hostname, http_value, https_value,
                     acme_ca=DEFAULT_ACME_CA, acme_ca_root=None,
                     http_port=80, https_port=443, bind_address=None,
-                    expected_caddy_sha256=CADDY, wait_ready=None):
+                    expected_caddy_sha256=CADDY, wait_ready=None,
+                    ready_timeout=60.0, poll_interval=0.25,
+                    deadline_epoch=None, now=time.time):
     """Run the pinned Caddy binary in challenge-only mode for pre-install site
     evidence, reusing persistent ACME account/certificate state across retries
     and always releasing both ports on exit or interruption."""
@@ -357,11 +563,17 @@ def challenge_caddy(host, *, caddy_path, hostname, http_value, https_value,
         pid_file.chmod(0o600)
     try:
         if wait_ready is not None:
-            wait_ready(proc, data_dir, caddyfile)
+            ready = wait_ready(proc, data_dir, caddyfile)
+            ready = True if ready is None else bool(ready)
         else:
-            time.sleep(0.2)
-            require(proc.poll() is None, "challenge_caddy_failed")
-        yield {"dataDirectory": data_dir, "caddyfile": caddyfile, "pid": proc.pid}
+            ready = wait_for_challenge_ready(
+                proc, hostname=hostname, http_port=http_port, https_port=https_port,
+                http_value=http_value, https_value=https_value,
+                bind_address=bind_address, ca_file=acme_ca_root,
+                timeout=ready_timeout, poll_interval=poll_interval,
+                deadline_epoch=deadline_epoch, now=now,
+            )
+        yield {"dataDirectory": data_dir, "caddyfile": caddyfile, "pid": proc.pid, "ready": ready}
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)
@@ -381,7 +593,7 @@ def challenge_caddy(host, *, caddy_path, hostname, http_value, https_value,
             require(not first.listeners(), CONFLICT)
 
 
-def verify_site_evidence(service, request, signed):
+def verify_site_evidence(service, request, signed, *, now=time.time):
     require(signed is not None, "site_evidence_unavailable")
     try:
         trust = service["trust"]
@@ -389,10 +601,11 @@ def verify_site_evidence(service, request, signed):
         body = closed(signed["body"], ("schema", "request", "issuedAt", "expiresAt", "controller",
                                       "nameControlled", "reachable"))
         issued, expires = body["issuedAt"], body["expiresAt"]
+        current = now()
         require(signed["schema"] == "pirate.local-signed-record/1" and signed["keyId"] == trust["keyId"]
                 and body["schema"] == "pirate.web2-site-evidence/1" and digest(body["request"]) == digest(request)
                 and body["nameControlled"] is True and body["reachable"] is True
-                and type(issued) is int and type(expires) is int and issued <= time.time() < expires <= issued + 300
+                and type(issued) is int and type(expires) is int and issued <= current < expires <= issued + 300
                 and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", body["controller"]), INVALID)
         # Same Ed25519 envelope as installed-records.ts. The machine has
         # OpenSSL but no installed Node runtime until after site confirmation.
@@ -409,21 +622,25 @@ def verify_site_evidence(service, request, signed):
             result = subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER",
                                      "-inkey", public, "-rawin", "-in", message, "-sigfile", proof],
                                     env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-        require(result.returncode == 0 and time.time() < expires, INVALID)
+        require(result.returncode == 0 and now() < expires, INVALID)
         return body["controller"]
     except (Stop, KeyError, ValueError, TypeError, RecursionError):
         raise Stop(INVALID) from None
 
 
 def observe_with_challenge_caddy(host, service, state, *, caddy_path, login,
-                                 prepare_dns=None, acme_ca=DEFAULT_ACME_CA, acme_ca_root=None,
+                                 prepare_dns=None, logout=None, acme_ca=DEFAULT_ACME_CA, acme_ca_root=None,
                                  http_port=80, https_port=443, bind_address=None,
                                  expected_caddy_sha256=CADDY, wait_ready=None, max_logins=3,
+                                 ready_timeout=60.0, poll_interval=0.25,
+                                 evidence_attempts=3, evidence_retry_interval=1.0,
                                  now=time.time):
     """Obtain site evidence using pinned challenge-only Caddy. Preserves the
-    pending request nonce across login expiry on the unchanged site/controller
-    so DNS does not need to be edited twice; cancels and rotates the nonce on
-    controller, draft, installation, hostname, or sign-out changes."""
+    pending request nonce across login expiry and through proposal/confirmation
+    on the unchanged site/controller so DNS does not need to be edited twice;
+    cancels and rotates the nonce on controller, draft, installation, hostname,
+    or sign-out changes. Caller clears pending request only after choices are
+    durably persisted."""
     direct_observe = getattr(host, "site_evidence", None)
     post = getattr(host, "site_evidence_post", None)
     if callable(direct_observe):
@@ -439,6 +656,8 @@ def observe_with_challenge_caddy(host, service, state, *, caddy_path, login,
         reset_next = False
         challenges = parse_site_challenges(login(json.loads(json.dumps(request))), request)
         if saved_controller is not None and challenges["controller"] != saved_controller:
+            if callable(logout):
+                logout(json.loads(json.dumps(request)), challenges["controller"])
             clear_pending_request(host, hostname)
             reset_next = True
             continue
@@ -451,14 +670,23 @@ def observe_with_challenge_caddy(host, service, state, *, caddy_path, login,
             acme_ca=acme_ca, acme_ca_root=acme_ca_root,
             http_port=http_port, https_port=https_port, bind_address=bind_address,
             expected_caddy_sha256=expected_caddy_sha256, wait_ready=wait_ready,
-        ):
-            if now() >= challenges["expiresAt"]:
+            ready_timeout=ready_timeout, poll_interval=poll_interval,
+            deadline_epoch=challenges["expiresAt"], now=now,
+        ) as running:
+            if not running["ready"] or now() >= challenges["expiresAt"]:
                 continue
-            signed = observe(json.loads(json.dumps(request)))
+            signed = None
+            for attempt in range(max(1, evidence_attempts)):
+                if now() >= challenges["expiresAt"]:
+                    break
+                signed = observe(json.loads(json.dumps(request)))
+                if signed is not None:
+                    break
+                if attempt + 1 < evidence_attempts and now() < challenges["expiresAt"]:
+                    time.sleep(evidence_retry_interval)
             if signed is None and now() >= challenges["expiresAt"]:
                 continue
-            account = verify_site_evidence(service, request, signed)
-            clear_pending_request(host, hostname)
+            account = verify_site_evidence(service, request, signed, now=now)
             return account, signed
     raise Stop("site_evidence_unavailable")
 
@@ -468,26 +696,167 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).digest()
 
 
-def controller(host, service, state, *, setup=None):
+def observe_from_private_setup(host, service, state, *, setup, home, uid):
+    """Production host driver path using Host.site_evidence_post, untrusted
+    login.json/logout.json from the paired private page, owner-visible DNS
+    projection in public-challenge.json, and pinned challenge-only Caddy."""
+    post = getattr(host, "site_evidence_post", None)
+    require(callable(post), "site_evidence_unavailable")
+    options = dict(getattr(host, "site_challenge_options", None) or {})
+    now = options.pop("now", time.time)
+    caddy_path = options.pop("caddy_path", None)
+    evidence_attempts = options.pop("evidence_attempts", 3)
+    evidence_retry_interval = options.pop("evidence_retry_interval", 1.0)
+    hostname = state["draft"]["hostname"]
+    server_ipv4 = state["draft"]["serverIpv4"]
+
+    logout = read_user_logout(home, uid)
+    if logout is not None:
+        if set(logout) == {"requestSha256", "controller", "issuedAt", "signature"}:
+            post(service["origin"], "/v1/site-evidence/logout",
+                 {"schema": "pirate.web2-site-logout/1", **logout})
+        clear_pending_request(host, hostname)
+        (Path(home) / "logout.json").unlink(missing_ok=True)
+
+    request, saved_controller = pending_site_request(host, service, state)
+    req_sha = digest(request).hex()
+    prior_dns = pending_dns(host, hostname)
+    user_login = read_user_login(home, uid)
+    if user_login is not None and saved_controller is not None and user_login["controller"] != saved_controller:
+        clear_pending_request(host, hostname)
+        (Path(home) / "login.json").unlink(missing_ok=True)
+        request, saved_controller = pending_site_request(host, service, state, reset=True)
+        req_sha = digest(request).hex()
+        prior_dns = None
+        user_login = None
+
+    expired = user_login is not None and user_login["requestSha256"] == req_sha and now() >= user_login["expiresAt"]
+    if user_login is None or user_login["requestSha256"] != req_sha or expired:
+        view = {
+            "schema": "pirate.web2-site-challenge-view/1",
+            "status": "login_expired" if expired else "awaiting_login",
+            "requestSha256": req_sha,
+            "request": request,
+            "expired": bool(expired),
+            **({"dns": prior_dns} if prior_dns else {}),
+        }
+        publish_challenge_view(host, hostname, view)
+        raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=bool(expired),
+                   **({"dns": prior_dns} if prior_dns else {}),
+                   prompt="Sign in with the controller wallet on the private setup page, then run this command again.")
+
+    login_payload = {
+        "schema": "pirate.web2-site-login/1",
+        "request": request,
+        "controller": user_login["controller"],
+        "issuedAt": user_login["issuedAt"],
+        "expiresAt": user_login["expiresAt"],
+        "signature": user_login["signature"],
+    }
+    raw_challenges = post(service["origin"], "/v1/site-evidence/login", login_payload)
+    require(raw_challenges is not None, "site_evidence_unavailable")
+    challenges = parse_site_challenges(raw_challenges, request)
+    dns_info = {**challenges["dns"], "ipv4": server_ipv4}
+    save_pending_request(host, service, state, request, challenges["controller"], dns=dns_info)
+    publish_challenge_view(host, hostname, {
+        "schema": "pirate.web2-site-challenge-view/1",
+        "status": "awaiting_dns",
+        "requestSha256": req_sha,
+        "request": request,
+        "controller": challenges["controller"],
+        "expiresAt": challenges["expiresAt"],
+        "expired": False,
+        "dns": dns_info,
+    })
+
+    if caddy_path is None:
+        require(setup is not None, "site_evidence_unavailable")
+        caddy_path = setup.caddy(work_parent=challenge_state_dir(host, hostname))
+    with challenge_caddy(
+        host, caddy_path=caddy_path, hostname=hostname,
+        http_value=challenges["http"]["value"], https_value=challenges["https"]["value"],
+        deadline_epoch=challenges["expiresAt"], now=now, **options,
+    ) as running:
+        if not running["ready"] or now() >= challenges["expiresAt"]:
+            if now() >= challenges["expiresAt"]:
+                publish_challenge_view(host, hostname, {
+                    "schema": "pirate.web2-site-challenge-view/1",
+                    "status": "login_expired",
+                    "requestSha256": req_sha,
+                    "request": request,
+                    "controller": challenges["controller"],
+                    "expired": True,
+                    "dns": dns_info,
+                })
+                raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=dns_info,
+                           prompt="Your login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
+            raise Stop("awaiting_site_verification", 3, requestSha256=req_sha, dns=dns_info,
+                       expiresAt=challenges["expiresAt"],
+                       prompt="Waiting for DNS and HTTPS challenge responses on this server. Check your DNS A and TXT records, then run this command again.")
+        signed = None
+        for attempt in range(max(1, evidence_attempts)):
+            if now() >= challenges["expiresAt"]:
+                break
+            signed = post(service["origin"], "/v1/site-evidence", request)
+            if signed is not None:
+                break
+            if attempt + 1 < evidence_attempts and now() < challenges["expiresAt"]:
+                time.sleep(evidence_retry_interval)
+        if signed is None:
+            if now() >= challenges["expiresAt"]:
+                publish_challenge_view(host, hostname, {
+                    "schema": "pirate.web2-site-challenge-view/1",
+                    "status": "login_expired",
+                    "requestSha256": req_sha,
+                    "request": request,
+                    "controller": challenges["controller"],
+                    "expired": True,
+                    "dns": dns_info,
+                })
+                raise Stop("awaiting_site_login", 3, requestSha256=req_sha, expired=True, dns=dns_info,
+                           prompt="Your login expired while DNS or HTTPS was updating. Sign in again on the private setup page without changing your DNS record.")
+            raise Stop("awaiting_site_verification", 3, requestSha256=req_sha, dns=dns_info,
+                       expiresAt=challenges["expiresAt"],
+                       prompt="Publish the DNS A and TXT records shown on the private setup page, then run this command again.")
+        account = verify_site_evidence(service, request, signed, now=now)
+        return account
+
+
+def controller(host, service, state, *, setup=None, home=None, uid=None):
+    observe = getattr(host, "site_evidence", None)
+    if callable(observe):
+        request = site_request(service, state)
+        # The verifier must prove the connected account, name control, DNS and
+        # public reachability for this exact request. Neither settings nor a wallet
+        # address returned by the private page qualifies.
+        signed = observe(json.loads(json.dumps(request)))
+        return verify_site_evidence(service, request, signed)
     login = getattr(host, "site_login", None)
     if callable(login):
         options = dict(getattr(host, "site_challenge_options", None) or {})
         caddy_path = options.pop("caddy_path", None)
         if caddy_path is None:
             require(setup is not None, "site_evidence_unavailable")
-            caddy_path = setup.caddy()
+            caddy_path = setup.caddy(work_parent=challenge_state_dir(host, state["draft"]["hostname"]))
         account, _ = observe_with_challenge_caddy(
             host, service, state, caddy_path=caddy_path, login=login, **options,
         )
         return account
-    observe = getattr(host, "site_evidence", None)
-    require(callable(observe), "site_evidence_unavailable")
-    request = site_request(service, state)
-    # The verifier must prove the connected account, name control, DNS and
-    # public reachability for this exact request. Neither settings nor a wallet
-    # address returned by the private page qualifies.
-    signed = observe(json.loads(json.dumps(request)))
-    return verify_site_evidence(service, request, signed)
+    require(home is not None and uid is not None, "site_evidence_unavailable")
+    return observe_from_private_setup(host, service, state, setup=setup, home=home, uid=uid)
+
+
+def refresh_site_evidence(setup, service):
+    """Refresh site evidence before signing when slow setup steps (e.g. image
+    import) outlast the 60-second DNS-TTL-bounded site proof. Keeps the exact
+    same pending request nonce and DNS TXT value and enforces the already
+    consented controller address."""
+    ctx = getattr(setup, "site_context", None)
+    require(ctx is not None and "signed" not in setup.done, "shared_evidence_expired")
+    expected_controller = setup.fixed["shared"]["controller"]
+    account = controller(setup.h, service, ctx["state"], setup=setup, home=ctx["home"], uid=ctx["uid"])
+    require(account == expected_controller, "site_controller_changed")
+    return account
 
 
 def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, confirmation=None, resume=False):
@@ -525,7 +894,7 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
             require(root.is_dir() and root.resolve() == root and journal.exists(), CONFLICT)
         else:
             require(not first.listeners() and not os.path.lexists(journal), CONFLICT)
-            account = controller(host, service, state, setup=setup)
+            account = controller(host, service, state, setup=setup, home=home, uid=uid)
             select(setup, state, owner, directory, account)
             setup.confirm_site(confirmation)
             require(setup.site_approved, "site_consent_required")
@@ -554,6 +923,10 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
                     setup.step("choices", lambda: setup.fixed)
                     setup.sync_steps()
                     os.fsync(parent)
+                # Keep pending-request.json until signing completes so slow setup
+                # steps (image import, resume) can refresh 60s site evidence without
+                # forcing a second DNS edit; store the bound refresh context.
+                setup.site_context = {"home": Path(home), "uid": uid, "state": state, "service": service}
                 # The journal is authoritative. A lost reply or interrupted
                 # publication recovers this view without another approval.
                 view = root / "private-setup.json"

@@ -205,6 +205,8 @@ export async function readVerifiedFundingBalances(input: {
   rpcUrl: string;
   accounts: readonly { name: string; address: string; minimumWei: string }[];
   expectedChainId?: number;
+  maxSafeBlockAgeSeconds?: number;
+  nowSeconds?: () => number;
   client?: PublicClient;
 }): Promise<
   Array<{
@@ -217,21 +219,32 @@ export async function readVerifiedFundingBalances(input: {
   }>
 > {
   const network = web2NetworkByChainId(input.expectedChainId ?? 6343);
+  const maxSafeBlockAgeSeconds = input.maxSafeBlockAgeSeconds ?? 600;
+  const nowSec = (input.nowSeconds ?? (() => Math.floor(Date.now() / 1000)))();
   const client =
     input.client ?? createPublicClient({ transport: http(input.rpcUrl, { timeout: 20_000, retryCount: 2 }) });
   try {
     insist((await client.getChainId()) === network.chainId, "web2_balance_chain_mismatch", 503);
-    const safeBlock = await client.getBlock({ blockTag: "safe" }).catch(() => null);
-    const useSafe = Boolean(
-      safeBlock && safeBlock.number !== null && typeof safeBlock.hash === "string" && isBytes32(safeBlock.hash),
+    const safeBlock = await client.getBlock({ blockTag: "safe" });
+    insist(
+      safeBlock !== null &&
+        safeBlock.number !== null &&
+        typeof safeBlock.hash === "string" &&
+        isBytes32(safeBlock.hash),
+      "web2_balance_safe_block_unavailable",
+      503,
+    );
+    const safeTimestamp = Number(safeBlock.timestamp);
+    insist(
+      Number.isSafeInteger(safeTimestamp) && nowSec - safeTimestamp <= maxSafeBlockAgeSeconds,
+      "web2_balance_safe_block_stale",
+      503,
     );
     const rows = await Promise.all(
       input.accounts.map(async (row) => {
         const addr = row.address as Address;
         const latestWei = await client.getBalance({ address: addr, blockTag: "latest" });
-        const safeWei = useSafe
-          ? await client.getBalance({ address: addr, blockNumber: safeBlock!.number! })
-          : latestWei;
+        const safeWei = await client.getBalance({ address: addr, blockNumber: safeBlock.number! });
         const effectiveWei = safeWei < latestWei ? safeWei : latestWei;
         return {
           ...row,
@@ -241,10 +254,8 @@ export async function readVerifiedFundingBalances(input: {
         };
       }),
     );
-    if (useSafe) {
-      const rechecked = await client.getBlock({ blockNumber: safeBlock!.number! });
-      insist(rechecked.hash === safeBlock!.hash, "web2_balance_reorg_detected", 503);
-    }
+    const rechecked = await client.getBlock({ blockNumber: safeBlock.number! });
+    insist(rechecked.hash === safeBlock.hash, "web2_balance_reorg_detected", 503);
     return rows;
   } catch {
     throw new Error("host_setup_funding_unreadable");

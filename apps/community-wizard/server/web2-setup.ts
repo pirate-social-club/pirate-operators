@@ -231,7 +231,9 @@ export interface Web2WizardView {
   publishing: Web2PublishingView;
   /** Whether the operator has delivered publishing to this host. For display
    * only: preparing publishing still makes every check. */
-  publishingDelivery?: "waiting" | "ready";
+  publishingDelivery?: "waiting" | "ready" | "refused";
+  /** Terminal refusal code when first-grant / publishing delivery was refused. */
+  publishingDeliveryRefusal?: string;
   /** The delivered limits and dates, until publishing has been prepared. Nothing
    * is accepted by reading them. The page compares them with the prepared ones. */
   publishingTerms?: OwnerBudgetGrant;
@@ -1419,15 +1421,18 @@ export async function createWeb2Setup(
   }
   let delivery: "waiting" | OwnerBudgetGrant = "waiting";
   let deliveryRefusal: string | undefined;
+  let deliveryTerminal = false;
   /** Runs before each state read and each action, until publishing has been prepared. */
   async function refreshPublishingDelivery() {
     if (!input.publishingDelivery || publishing.snapshot() !== null) return;
     try {
       delivery = await input.publishingDelivery();
       deliveryRefusal = undefined;
+      deliveryTerminal = false;
     } catch (error) {
       delivery = "waiting";
       const code = error instanceof CommunityError ? error.code : "publishing_delivery_unreadable";
+      deliveryTerminal = error instanceof CommunityError && error.status !== 503;
       // The page reads often. Log each reason once.
       if (code !== deliveryRefusal) console.error(JSON.stringify({ event: "publishing_delivery_refused", code }));
       deliveryRefusal = code;
@@ -1517,9 +1522,11 @@ export async function createWeb2Setup(
       ...(input.publishingDelivery
         ? publishingView !== null
           ? { publishingDelivery: "ready" as const }
-          : delivery === "waiting"
-            ? { publishingDelivery: delivery }
-            : { publishingDelivery: "ready" as const, publishingTerms: delivery }
+          : deliveryTerminal && deliveryRefusal
+            ? { publishingDelivery: "refused" as const, publishingDeliveryRefusal: deliveryRefusal }
+            : delivery === "waiting"
+              ? { publishingDelivery: delivery }
+              : { publishingDelivery: "ready" as const, publishingTerms: delivery }
         : {}),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
@@ -2285,15 +2292,97 @@ export async function createWeb2Setup(
                   )
                 ? "registered"
                 : "pending";
-      } else if (action.startsWith("publishing-")) {
+      } else if (action === "publisher-balance-check") {
+        exact(body, []);
+        const reg = journal.enrollment?.operations.find(
+          (op) => op.kind === "registration" && op.state === "consumed",
+        );
+        const settlementPending = Boolean(
+          reg?.receipt &&
+            typeof reg.receipt === "object" &&
+            "settlementPending" in reg.receipt &&
+            (reg.receipt as { settlementPending?: unknown }).settlementPending === true,
+        );
         insist(
           journal.request &&
             journal.enrollment &&
             journal.deployment &&
             journal.plan &&
-            journal.enrollment.operations.some(
-              (op) => op.kind === "registration" && op.state === "consumed",
+            reg &&
+            !settlementPending,
+          "safe_registration_required",
+          409,
+        );
+        insist(
+          journal.pending === null &&
+            !registrationAmbiguous() &&
+            !journal.enrollment.operations.some(
+              (op) =>
+                (op.kind === "registration" && op.state !== "consumed") ||
+                (op.kind === "topup" && op.state !== "consumed" && op.state !== "reverted"),
             ),
+          "web2_balance_registration_unreconciled",
+          409,
+        );
+        if (input.checkPaidStepBalance) {
+          const config = journal.plan.config;
+          const payer = (serverPublisher?.address ?? config.publisher) as Hex;
+          insist(
+            payer.toLowerCase() === config.publisher.toLowerCase(),
+            "web2_balance_payer_mismatch",
+            409,
+          );
+          try {
+            await input.checkPaidStepBalance({
+              role: "publisher",
+              payer,
+              communityId: config.communityId,
+              installationId: config.installationId,
+              controller: config.controller,
+              publisher: config.publisher,
+            });
+            publisherFundingShortfall = undefined;
+          } catch (error) {
+            const shortfall =
+              error && typeof error === "object" && "shortfall" in error
+                ? (error as {
+                    shortfall?: {
+                      payer: Hex;
+                      chainId: number;
+                      minimumWei: string;
+                      balanceWei: string;
+                    };
+                  }).shortfall
+                : undefined;
+            if (shortfall) {
+              publisherFundingShortfall = {
+                address: shortfall.payer,
+                chainId: shortfall.chainId,
+                minimumWei: shortfall.minimumWei,
+                balanceWei: shortfall.balanceWei,
+              };
+            }
+            throw error;
+          }
+        }
+        observeOnly = true;
+      } else if (action.startsWith("publishing-")) {
+        const reg = journal.enrollment?.operations.find(
+          (op) => op.kind === "registration" && op.state === "consumed",
+        );
+        const settlementPending = Boolean(
+          reg?.receipt &&
+            typeof reg.receipt === "object" &&
+            "settlementPending" in reg.receipt &&
+            (reg.receipt as { settlementPending?: unknown }).settlementPending === true,
+        );
+        insist(
+          journal.request &&
+            journal.enrollment &&
+            journal.deployment &&
+            journal.plan &&
+            reg &&
+            !settlementPending,
           "safe_registration_required",
           409,
         );
@@ -2308,8 +2397,8 @@ export async function createWeb2Setup(
               !registrationAmbiguous() &&
               !journal.enrollment.operations.some(
                 (op) =>
-                  (op.kind === "registration" || op.kind === "topup") &&
-                  op.state !== "consumed",
+                  (op.kind === "registration" && op.state !== "consumed") ||
+                  (op.kind === "topup" && op.state !== "consumed" && op.state !== "reverted"),
               ),
             "web2_balance_registration_unreconciled",
             409,

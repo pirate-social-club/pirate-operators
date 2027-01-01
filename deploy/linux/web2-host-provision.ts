@@ -12,6 +12,16 @@ import { connect } from "node:net";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, normalize, resolve as resolvePath } from "node:path";
 import { canonical } from "../../packages/community/common.ts";
+import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
+import { address } from "../../packages/community/manifest-core.ts";
+import { directoryInstanceId, sharedBytes32 } from "../../packages/community/shared-identity.ts";
+import {
+  type ReviewedPublishingWindow,
+} from "./web2-grant-contract.ts";
+import {
+  verifyFirstGrantBootstrapEvidence,
+  type FirstGrantBootstrapEvidence,
+} from "./web2-grant-transport.ts";
 import {
   installationReference,
   privateDirectory,
@@ -164,6 +174,14 @@ export interface Web2HostProvisionConfig {
   runtime: { frontPort: number; innerPort: number };
   ensMirrorAdmissionFile?: string;
   publisherMinimumWei?: string;
+  firstGrant?: {
+    stateDirectory: string;
+    evidenceFile: string;
+    serviceOrigin: string;
+    managedOrigin: string;
+    credentialSha256: `0x${string}`;
+    publishingWindow: ReviewedPublishingWindow;
+  };
   wizard: { controller?: string; notice: string; deployment: unknown; configuration: unknown; policy: unknown };
   bootstrapBody: Web2BootstrapRelease;
   bindingPolicyBody: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt"> & {
@@ -998,6 +1016,45 @@ async function preflight(
       "web2_provision_publisher_minimum_wei_invalid",
     );
   }
+  if (cfg.firstGrant !== undefined) {
+    const fg = cfg.firstGrant;
+    assert(
+      fg !== null && typeof fg === "object" && !Array.isArray(fg),
+      "web2_provision_first_grant_invalid",
+    );
+    assert.deepEqual(
+      Object.keys(fg).sort(),
+      ["credentialSha256", "evidenceFile", "managedOrigin", "publishingWindow", "serviceOrigin", "stateDirectory"],
+      "web2_provision_first_grant_invalid",
+    );
+    absPath(fg.stateDirectory, "web2_provision_first_grant_invalid");
+    absPath(fg.evidenceFile, "web2_provision_first_grant_invalid");
+    assert(
+      typeof fg.serviceOrigin === "string" &&
+        fg.serviceOrigin.startsWith("https://") &&
+        new URL(fg.serviceOrigin).origin === fg.serviceOrigin &&
+        typeof fg.managedOrigin === "string" &&
+        fg.managedOrigin.startsWith("https://") &&
+        new URL(fg.managedOrigin).origin === fg.managedOrigin &&
+        typeof fg.credentialSha256 === "string" &&
+        /^0x[0-9a-f]{64}$/.test(fg.credentialSha256) &&
+        fg.publishingWindow !== null &&
+        typeof fg.publishingWindow === "object" &&
+        !Array.isArray(fg.publishingWindow) &&
+        Number.isSafeInteger(fg.publishingWindow.validFrom) &&
+        Number.isSafeInteger(fg.publishingWindow.expiresAt) &&
+        fg.publishingWindow.expiresAt - fg.publishingWindow.validFrom === TEN_YEAR_OWNER_WINDOW_SECONDS &&
+        cfg.bindingPolicyBody.generation === 1 &&
+        Boolean(cfg.bindingPolicyBody.publisherCustody) &&
+        typeof cfg.wizard.controller === "string" &&
+        cfg.bindingPolicyBody.graph.allowedOrigins.includes(fg.serviceOrigin) &&
+        cfg.bindingPolicyBody.graph.allowedOrigins.includes(fg.managedOrigin) &&
+        cfg.bindingPolicyBody.graph.applicationBindings.some(
+          (b) => b.name === "SERVICE_CREDENTIAL_SHA256" && b.text === fg.credentialSha256,
+        ),
+      "web2_provision_first_grant_invalid",
+    );
+  }
   screenProvisionConfig(cfg);
   validateBeeSelection(cfg.bindingPolicyBody);
   await verifyPaidLiveRelease(cfg.bindingPolicyBody, cfg.bootstrapBody);
@@ -1362,6 +1419,7 @@ async function preflight(
       tlsBindingDigest,
       runtimeBindingDigest,
       ...(cfg.publisherMinimumWei !== undefined ? { publisherMinimumWei: cfg.publisherMinimumWei } : {}),
+      ...(cfg.firstGrant !== undefined ? { firstGrant: cfg.firstGrant } : {}),
     });
     return { systemdSpec, runtimeBindingDigest, commitmentDigest };
   }
@@ -1805,6 +1863,49 @@ export async function runWeb2HostProvision(
   const bindingPolicyRecord = collected["binding-policy"] as SignedRecord<Web2RuntimeBindingPolicy>;
   await verifyWeb2BootstrapRelease(bootstrapRecord, cfg.trust, options.verificationScope);
 
+  if (cfg.firstGrant !== undefined) {
+    const evidenceRecord = await readPrivateJSON<SignedRecord<FirstGrantBootstrapEvidence>>(
+      absPath(cfg.firstGrant.evidenceFile, "web2_provision_first_grant_invalid"),
+      256 * 1024,
+    );
+    const parsedPolicy = parsePolicyDocument(cfg.wizard.policy);
+    const expectedCommunityId =
+      bindingPolicyRecord.body.preassignedCommunityKey !== undefined
+        ? (directoryInstanceId(
+            parsedPolicy.deployment.chainId,
+            sharedBytes32(bindingPolicyRecord.body.preassignedCommunityKey),
+          ).toLowerCase() as `0x${string}`)
+        : undefined;
+    const verifiedEvidence = verifyFirstGrantBootstrapEvidence(evidenceRecord, cfg.trust, {
+      installationId: cfg.installationId,
+      attended: {
+        managedInputsFile: cfg.managedInputsFile,
+        inputsTrust: cfg.managedInputsTrust,
+      },
+      bindingPolicyDigest: canonicalDigest(bindingPolicyRecord),
+      siteOrigin: bindingPolicyRecord.body.origin,
+      publisher: address(bindingPolicyRecord.body.publisherCustody!.publisher),
+      ...(expectedCommunityId ? { communityId: expectedCommunityId } : {}),
+      allowedOrigins: bindingPolicyRecord.body.graph.allowedOrigins,
+      policyWindow: {
+        issuedAt: bindingPolicyRecord.body.issuedAt,
+        expiresAt: bindingPolicyRecord.body.expiresAt,
+      },
+      now,
+    });
+    await ensurePrivateDir(absPath(cfg.firstGrant.stateDirectory, "web2_provision_first_grant_invalid"), true);
+    assert(
+      verifiedEvidence.serviceOrigin === cfg.firstGrant.serviceOrigin &&
+        (verifiedEvidence.managedOrigin ?? verifiedEvidence.serviceOrigin) === cfg.firstGrant.managedOrigin &&
+        verifiedEvidence.credentialSha256 === cfg.firstGrant.credentialSha256 &&
+        verifiedEvidence.ownerWallet === address(cfg.wizard.controller!) &&
+        verifiedEvidence.directory === address(parsedPolicy.deployment.directory) &&
+        verifiedEvidence.publishingWindow.validFrom === cfg.firstGrant.publishingWindow.validFrom &&
+        verifiedEvidence.publishingWindow.expiresAt === cfg.firstGrant.publishingWindow.expiresAt,
+      "web2_provision_first_grant_invalid",
+    );
+  }
+
   const backendConfig = {
     schema: "pirate.production-web2-bootstrap/1" as const,
     installationId: cfg.installationId,
@@ -1825,6 +1926,17 @@ export async function runWeb2HostProvision(
     canonicalIngress: { port: cfg.tls.canonicalIngressPort, caFile: cfg.tls.canonicalIngressCaFile },
     ...(cfg.ensMirrorAdmissionFile ? { ensMirrorAdmissionFile: cfg.ensMirrorAdmissionFile } : {}),
     ...(cfg.publisherMinimumWei !== undefined ? { publisherMinimumWei: cfg.publisherMinimumWei } : {}),
+    ...(cfg.firstGrant !== undefined
+      ? {
+          firstGrant: {
+            stateDirectory: cfg.firstGrant.stateDirectory,
+            serviceOrigin: cfg.firstGrant.serviceOrigin,
+            managedOrigin: cfg.firstGrant.managedOrigin,
+            credentialSha256: cfg.firstGrant.credentialSha256,
+            publishingWindow: cfg.firstGrant.publishingWindow,
+          },
+        }
+      : {}),
     wizard: cfg.wizard,
   };
   await validateProductionWeb2BootstrapConfiguration(backendConfig);

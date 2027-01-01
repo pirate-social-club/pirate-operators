@@ -310,9 +310,11 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
             controller_box["controller"] = signed["body"]["controller"]
             return signed
 
-        # First verify stock Host refuses shared setup immediately when supervisor dependencies are absent.
+        # First verify a host explicitly missing its watcher manager refuses shared setup immediately.
         bare = cli.Host()
         bare.setup = self.home / "bare-host"
+        bare.library = self.home / "bare-lib"
+        bare.setup_manager = None
         bare.check = lambda: None
         bare.identity = lambda: {}
         bare.resident = lambda: "pirate"
@@ -346,7 +348,7 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
             review=dict(
                 installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
                 sourceHead=SOURCE_HEAD, artifactDigest=ARTIFACT, addresses=identities["addresses"],
-                features=["live"], issuerDigest=ISSUER_DIGEST, servicesSha256=services_sha,
+                features=["telegram"], issuerDigest=ISSUER_DIGEST, servicesSha256=services_sha,
                 provisionSha256=PROVISION_SHA,
                 funding=[dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000")],
                 serverIpv4="203.0.113.9", signingOrigin="https://community.example",
@@ -686,6 +688,346 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         host.web_state = "inactive"
         with self.assertRaisesRegex(cli.Stop, "start_state_conflict"):
             cli.setup_watcher(host).tick()
+
+    def test_stock_host_real_manager_and_hooks_through_cli(self):
+        """Exercise an UNSUBCLASSED stock cli.Host() through Setup.main(),
+        SystemdWatcherManager, Host.verified/authority/activation/public/clock,
+        and --setup-watcher with ZERO hand-attached verification methods."""
+        keys = SITE_TEST["issue"]()
+        draft_dir = self.home / ".pirate-private-setup"
+        probe_host = cli.Host()
+        files = cli.Setup(probe_host, DRAFT).program()
+        files["service-interface.json"] = BASE["digest"](
+            runpy.run_path(str(LINUX.parents[1] / "installer/fixture.py"))["SERVICE"])
+        body = json.dumps(dict(sourceHead=SOURCE_HEAD, files=files)).encode()
+        (self.inbox / "bootstrap-body.json").write_bytes(body)
+        index = json.loads((self.inbox / "shipment.json").read_bytes())
+        index["files"]["bootstrap-body.json"] = dict(size=len(body), sha256=BASE["digest"](body))
+        for name in index["files"]:
+            (self.inbox / name).touch()
+        data = json.dumps(index).encode()
+        (self.inbox / "shipment.json").write_bytes(data)
+        for file in self.inbox.iterdir():
+            file.chmod(0o600)
+        self.pin = BASE["digest"](data)
+
+        self.invoke()
+        self.pair()
+        self.save(DRAFT)
+        install_id = self.invoke(status=True)["installationId"]
+        installer_info = dict(uid=os.getuid(), installationId=install_id, shipmentSha256=self.pin)
+
+        self.enterContext(patch.object(first, "ROOT_UID", os.getuid()))
+        self.enterContext(patch.object(first, "listeners", lambda: []))
+        self.enterContext(patch.object(cli, "SHARED_SERVICE", dict(origin="https://service.example", trust=keys["trust"])))
+
+        # Unsubclassed stock cli.Host()! Confirm real setup_manager & all 6 hooks exist natively.
+        stock = cli.Host()
+        folder = self.home / "stock-machine"
+        stock.setup = folder / "host"
+        stock.keys = folder / "keys"
+        stock.library = folder / "library"
+        stock.runtime = folder / "run"
+        stock.system = folder / "system"
+        stock.commands = folder / "commands"
+        proc_dir = folder / "proc"
+        groups_dir = folder / "groups"
+        state_dir = folder / "state"
+        release_dir = folder / "release"
+        host_cfg = folder / "host-cfg"
+        for d in (stock.keys, stock.library, stock.runtime, stock.system, stock.commands,
+                  proc_dir / "net", groups_dir, state_dir / "plans", state_dir / "control",
+                  state_dir / "inputs", host_cfg, release_dir / "source/deploy/linux/web2-upgrade-host",
+                  release_dir / "toolchain"):
+            d.mkdir(parents=True, exist_ok=True)
+        open_bytes = (LINUX / "web2-upgrade-host/open.py").read_bytes()
+        (release_dir / "source/deploy/linux/web2-upgrade-host/open.py").write_bytes(open_bytes)
+        (stock.commands / "community-open").write_bytes(open_bytes)
+        (stock.commands / "community-open").chmod(0o755)
+        emitted_agent = folder / "emitted-agent.service"
+        emitted_web = folder / "emitted-web.service"
+        agent_unit_bytes = b"[Unit]\n[Service]\nUser=pirate\nExecStart=/bin/true\n"
+        web_unit_bytes = b"[Unit]\n[Service]\nUser=pirate\nExecStart=/bin/true\n"
+        emitted_agent.write_bytes(agent_unit_bytes)
+        emitted_web.write_bytes(web_unit_bytes)
+
+        # Verify stock Host passes Watcher.__init__ natively without any hand-attached hooks!
+        self.assertIsNotNone(cli.setup_watcher(stock))
+
+        # Simulate ONLY external boundaries (systemctl, curl, node, check/account/updates),
+        # NEVER overriding verified, authority, activation, public, clock, or setup_manager!
+        controller_addr = "0x" + "1" * 40
+        state_box = dict(agent="inactive", attended="inactive", web="inactive",
+                         enabled_watcher=False, public_ready=False, registration_consumed=False,
+                         grant_active=False)
+        readback = dict(commitment=RECEIPT_HEX, handbackDigest=RECEIPT_HEX, sealDigest=RECEIPT_HEX,
+                        recordDigest=RECEIPT_HEX, credentialDigest=RECEIPT_HEX)
+        units_info = {}
+
+        def refresh_proc():
+            prefix, linux = ["/usr/bin/node"], release_dir / "source/deploy/linux"
+            agent_argv = [*prefix, str(linux / "web2-host-agent-cli.ts"), "--action", "serve",
+                          "--config", str(host_cfg / "agent.json")]
+            web_argv = [*prefix, str(linux / "web2-service-boot.ts"), str(state_dir / "service/install.json")]
+            for name, st, pid, argv in (
+                (AGENT, state_box["agent"], 41, agent_argv),
+                (ATTENDED, state_box["attended"], 51, web_argv),
+                (WEB, state_box["web"], 61, web_argv),
+            ):
+                live = st == "active"
+                units_info[name] = dict(
+                    Id=name, ActiveState=st, LoadState="loaded", User="pirate",
+                    MainPID=str(pid if live else 0), Job="", NeedDaemonReload="no",
+                    ExecStart="{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ; }",
+                    ControlGroup="/system.slice/" + name if live else "",
+                    FragmentPath=str(stock.system / name),
+                    DropInPaths=str(stock.system / (WEB + ".d/site.conf")) if name == WEB else "",
+                )
+                grp = groups_dir / name
+                grp.mkdir(parents=True, exist_ok=True)
+                (grp / "cgroup.procs").write_text(str(pid) if live else "")
+                pdir = proc_dir / str(pid)
+                fds = pdir / "fd"
+                fds.mkdir(parents=True, exist_ok=True)
+                for link in fds.iterdir():
+                    link.unlink()
+                if not live:
+                    continue
+                (pdir / "exe").unlink(missing_ok=True)
+                (pdir / "exe").symlink_to(argv[0])
+                (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+                (pdir / "status").write_text("Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n")
+                if name != AGENT:
+                    for inode in (91, 92, 93):
+                        (fds / str(inode)).symlink_to(f"socket:[{inode}]")
+            rows = "header\n"
+            if state_box["attended"] == "active" or state_box["web"] == "active":
+                rows += "0: 0100007F:2255 peer 0A - - - 1000 - 91\n"
+                rows += "1: 00000000:01BB peer 0A - - - 1000 - 92\n"
+                rows += "2: 00000000:0050 peer 0A - - - 1000 - 93\n"
+            (proc_dir / "net/tcp").write_text(rows)
+
+        def fake_root(argv, **options):
+            if argv == ["/usr/bin/systemctl", "daemon-reload"]:
+                return 0, ""
+            if argv[:2] == ["/usr/bin/systemctl", "enable"]:
+                if "pirate-web2-setup-watcher.service" in argv:
+                    state_box["enabled_watcher"] = True
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "is-enabled", WEB]:
+                return 1, "disabled"
+            if argv[:3] == ["/usr/bin/systemctl", "show", "--all"]:
+                return 0, "\n".join(k + "=" + v for k, v in units_info[argv[-1]].items())
+            if argv == ["/usr/bin/systemctl", "show", "--property=ActiveState", ATTENDED]:
+                return 0, f"ActiveState={state_box['attended']}\n"
+            if argv[:2] == ["/usr/bin/systemctl", "is-active"]:
+                unit = argv[2]
+                st = state_box["agent"] if unit == AGENT else state_box["web"] if unit == WEB else state_box["attended"]
+                return (0 if st == "active" else 3), st + "\n"
+            if argv == ["/usr/bin/systemctl", "start", AGENT]:
+                state_box["agent"] = "active"
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "start", WEB]:
+                state_box["web"] = "active"
+                return 0, ""
+            if argv == ["/usr/bin/systemctl", "kill", "--kill-whom=main", "--signal=SIGTERM", ATTENDED]:
+                state_box["attended"] = "inactive"
+                return 0, ""
+            if argv[0] == "/usr/bin/systemd-run":
+                output = next(arg.split("file:", 1)[1] for arg in argv if arg.startswith("--property=StandardOutput=file:"))
+                Path(output).write_text("Private pairing code: " + "Y" * 43 + "\n")
+                state_box["attended"] = "active"
+                return 0, ""
+            if argv[0] == "/usr/bin/curl":
+                if not state_box["public_ready"]:
+                    return 7, ""
+                op = "web2-service-" + "b" * 36
+                return 0, json.dumps(dict(
+                    installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
+                    releaseSourceHead=SOURCE_HEAD, releaseArtifactDigest=ARTIFACT, revision=1,
+                    operationId=op, infrastructure="provisioned", signIn="available",
+                    signedOut=True, ownerAccess=True,
+                ))
+            raise AssertionError(f"unexpected stock root cmd: {argv}")
+
+        def fake_node(self_setup, script, *args, **kwargs):
+            if script == "web2-host-agent-cli.ts" and "verify-unit" in args:
+                return dict(self_setup.done["agent_unit"])
+            if script == "web2-host-compose-cli.ts" and "funding" in args:
+                return [dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000",
+                             balanceWei="2000000000000000", funded=True, chainId=6343)]
+            if script == "web2-host-inspect-cli.ts":
+                active_pid = 51 if state_box["attended"] == "active" else 61 if state_box["web"] == "active" else None
+                op = "web2-service-" + ("a" if state_box["attended"] == "active" else "b") * 36
+                lease = (dict(present=True, ownerKind="web2-service", installationIdMatch=True, operationId=op,
+                              holder=dict(lifetime="alive", uid=1000, hostPid=active_pid))
+                         if active_pid else dict(present=False))
+                ops = [dict(installationIdMatch=True, operationId=op, holder=lease["holder"])] if active_pid else []
+                now_ts = stock.clock()
+                return dict(
+                    schema="pirate.web2-host-inspect/1", readOnly=True,
+                    installation=dict(origin="https://community.example", installationId=SITE,
+                                      communityId=COMMUNITY, releaseSourceHead=SOURCE_HEAD,
+                                      releaseArtifactDigest=ARTIFACT, generation=1,
+                                      configurationRevision=dict(activeRevision=1, planRevision=1, source="web2-original.json")),
+                    publisher=dict(address=PUBLISHER),
+                    policy=dict(activeAtInspection=True, admission=dict(activeAtInspection=True)),
+                    journals=dict(
+                        upgradeJournal=dict(present=False), restoreJournal=dict(present=False),
+                        wizardOriginal=dict(present=state_box["registration_consumed"],
+                                            initializedMarkerPresent=state_box["registration_consumed"],
+                                            markerValid=state_box["registration_consumed"],
+                                            phase="running" if state_box["registration_consumed"] else "empty",
+                                            registrationState="consumed" if state_box["registration_consumed"] else "pending",
+                                            hasReselection=False),
+                    ),
+                    leases=dict(controlLock=lease, operationLeases=ops, maintenanceGuard=dict(present=False)),
+                    ownerWindow=dict(activationGrant=dict(present=state_box["grant_active"],
+                                                          status="active" if state_box["grant_active"] else "missing",
+                                                          managedProfileGeneration=1,
+                                                          validFrom=now_ts - 60, expiresAt=now_ts + 3600)),
+                    application=dict(status="no_open_stop" if active_pid else "not_running", failure=None),
+                )
+            if script == "web2-managed-delivery-cli.ts":
+                return readback
+            raise AssertionError(f"unexpected node call: {script} {args}")
+
+        self.enterContext(patch.object(stock, "check", lambda: None))
+        self.enterContext(patch.object(stock, "identity", lambda: {}))
+        self.enterContext(patch.object(stock, "resident", lambda: "pirate"))
+        self.enterContext(patch.object(stock, "own", lambda p: None))
+        self.enterContext(patch.object(stock, "account", lambda *a: None))
+        self.enterContext(patch.object(stock, "hold_updates", lambda: None))
+        self.enterContext(patch.object(stock, "low_ports_restricted", lambda: False))
+        self.enterContext(patch.object(stock, "port_free", lambda port: not (state_box["attended"] == "active" or state_box["web"] == "active")))
+        self.enterContext(patch.object(stock, "interactive", lambda: False))
+        self.enterContext(patch.object(stock, "tools", lambda rel: (["/usr/bin/node"], rel / "source/deploy/linux")))
+        self.enterContext(patch.object(stock, "root", fake_root))
+        self.enterContext(patch.object(stock.updates, "write_rules", lambda *a: None))
+        self.enterContext(patch.object(stock.updates, "release", lambda *a: None))
+
+        # Bind site via real private_site + Ed25519 evidence.
+        def observe_stock(request):
+            signed = SITE_TEST["issue"](request=request, keys=keys, change={"controller": controller_addr})
+            return signed
+        self.enterContext(patch.object(stock, "site_evidence", observe_stock, create=True))
+        with self.assertRaises(cli.Stop) as prop:
+            cli.private_site(stock, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE)
+        setup = cli.private_site(stock, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE,
+                                 confirmation=prop.exception.report["confirmation"])
+
+        services_file = setup.root / "shared-services.json"
+        services_file.write_text('{"songEngagement":{"requested":true,"veryAppId":"app-1"}}')
+        services_sha = hashlib.sha256(services_file.read_bytes()).hexdigest()
+        identities = dict(communityId=COMMUNITY, addresses=dict(publisher=PUBLISHER))
+        saved_compose = dict(
+            review=dict(
+                installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
+                sourceHead=SOURCE_HEAD, artifactDigest=ARTIFACT, addresses=identities["addresses"],
+                features=["telegram"], issuerDigest=ISSUER_DIGEST, servicesSha256=services_sha,
+                provisionSha256=PROVISION_SHA,
+                funding=[dict(name="publisher", address=PUBLISHER, minimumWei="1000000000000000")],
+                serverIpv4="203.0.113.9", signingOrigin="https://community.example",
+            ),
+            files={"provision.json": PROVISION_SHA},
+        )
+        with setup.site_lock():
+            setup.recorded(adopt=False)
+            setup.done.update(
+                shipment=self.pin,
+                verify=dict(action="verify", shipmentSha256=self.pin,
+                            release=str(release_dir), plans=str(state_dir / "plans")),
+                clear=True, tools=str(release_dir), image=True, folders=True,
+                engine=dict(gid=1001), issuer=dict(issuerDigest=ISSUER_DIGEST),
+                identities=dict(identities=identities), measure=True, install=True,
+                recognition=dict(servicesSha256=services_sha, checkedSha256=PROVISION_SHA),
+                prepare=dict(host=str(host_cfg), commitment=COMMITMENT),
+                review=COMMITMENT, signed=True, temporary_agent=["--agent"],
+                provisioned=dict(unitName=WEB, emittedUnitPath=str(emitted_web),
+                                 unitSha256=hashlib.sha256(web_unit_bytes).hexdigest(),
+                                 installation=str(state_dir / "service/install.json")),
+                credential=dict(ref="service-auth"),
+                agent_unit=dict(unitName=AGENT, emittedUnitPath=str(emitted_agent),
+                                unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest()),
+                ready=True,
+            )
+            setup.saved = saved_compose
+            setup.shared_proof = setup.done["recognition"]
+            setup.shared_settings(None)
+            with self.assertRaises(cli.Stop):
+                setup.shared_consent(COMMITMENT)
+            setup.save("ready", True)
+            setup.sync_steps()
+
+        orig_snapshot = machine.snapshot
+        self.enterContext(patch.object(cli.Setup, "node", fake_node))
+        self.enterContext(patch.object(cli.Setup, "state_owner", lambda s: SITE))
+        self.enterContext(patch.object(cli.Setup, "owned", lambda s, adopt=True: None))
+        def fake_compose(s):
+            s.host = host_cfg
+            return saved_compose
+        self.enterContext(patch.object(cli.Setup, "compose", fake_compose))
+        self.enterContext(patch.object(cli.Setup, "space", lambda s: None))
+        self.enterContext(patch.object(cli.Setup, "together", lambda s, *a: None))
+        self.enterContext(patch.object(cli.Setup, "check_names", lambda s: None))
+        self.enterContext(patch.object(cli.Setup, "ens", lambda s: None))
+        self.enterContext(patch.object(machine, "snapshot", lambda s: (refresh_proc(), orig_snapshot(s, proc_dir, groups_dir, lambda u: (1000, 1000)))[1]))
+
+        # Run real Setup.main() on stock Host(): writes review.json, installs systemd watcher unit
+        # via real SystemdWatcherManager.register(), and starts attended Wizard!
+        with redirect_stdout(io.StringIO()):
+            setup.main()
+        self.assertTrue((setup.root / "review.json").is_file())
+        self.assertTrue(state_box["enabled_watcher"])
+        unit_file = stock.system / "pirate-web2-setup-watcher.service"
+        self.assertTrue(unit_file.is_file())
+        pin = stock.setup_manager.registered()
+        self.assertRegex(pin, r"^[0-9a-f]{64}$")
+        self.assertIn(f"--setup-watcher {pin}", unit_file.read_text())
+
+        # Before registration/grant confirmation, stock Host.activation() returns confirmation_required.
+        watcher = cli.setup_watcher(stock)
+        self.assertEqual(watcher.tick(), "confirmation_required")
+
+        # Now write durable local authority + activation proof files in state/control and mark public ready.
+        now_ts = stock.clock()
+        authority_doc = dict(
+            pending=False, communityId=COMMUNITY, installationId=SITE,
+            controller=controller_addr, publisher=PUBLISHER, planDigest=PLAN_DIGEST,
+            custodyBindingDigest=CUSTODY_DIGEST, registrationDigest=REGISTRATION_DIGEST,
+        )
+        (state_dir / "control/activation-authority.json").write_text(json.dumps(authority_doc))
+        (state_dir / "control/activation-authority.json").chmod(0o600)
+        attached = dict(activationDigest=ACTIVATION_DIGEST, handbackDigest=RECEIPT_HEX, sealDigest=RECEIPT_HEX)
+        proof_doc = dict(
+            receiverPath=str(folder / "receiver.json"),
+            packetPath=str(folder / "packet.json"),
+            proof=dict(
+                installationId=SITE, origin="https://community.example", communityId=COMMUNITY,
+                releaseSourceHead=SOURCE_HEAD, releaseArtifactDigest=ARTIFACT,
+                publisher=PUBLISHER, controller=controller_addr, commitment=COMMITMENT,
+                chainId=6343, revision=1, planDigest=PLAN_DIGEST, activationDigest=ACTIVATION_DIGEST,
+                practiceDigest=None, grant=dict(validFrom=now_ts - 60, expiresAt=now_ts + 3600),
+                delivery=readback, attached=attached, healthy=attached, authority=authority_doc,
+            ),
+        )
+        (state_dir / "control/activation-proof.json").write_text(json.dumps(proof_doc))
+        (state_dir / "control/activation-proof.json").chmod(0o600)
+        state_box["registration_consumed"] = True
+        state_box["grant_active"] = True
+        state_box["public_ready"] = True
+
+        # Stock Watcher + stock Host.verified/authority/activation/public completes cutover to permanent_ready!
+        self.assertEqual(watcher.tick(), "permanent_ready")
+        self.assertEqual(state_box["web"], "active")
+        self.assertEqual(state_box["attended"], "inactive")
+
+        # Tampering with the watcher unit pin is refused by --setup-watcher CLI entry!
+        out_err = io.StringIO()
+        with patch("sys.stderr", out_err):
+            rc = cli.main(["--setup-watcher", "0" * 64], stock)
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out_err.getvalue())["error"], "watcher_binding_changed")
 
 
 if __name__ == "__main__":

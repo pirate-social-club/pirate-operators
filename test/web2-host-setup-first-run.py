@@ -21,7 +21,7 @@ import unittest
 LINUX = Path(__file__).resolve().parents[1] / "deploy/linux"
 CLI = "web2-host-setup-cli.py"
 SERVICE = "https://service.example/install/v1/" + "a"*40
-DRAFT = dict(hostname="community.example", serverIpv4="203.0.113.9", comments=True, features=["live"])
+DRAFT = dict(hostname="community.example", serverIpv4="203.0.113.9", comments=False, features=["telegram"])
 
 # Map one real unprivileged socket to port 80. Simulate root ownership
 # only for the fixture journal, and use a disposable systemd membership list.
@@ -48,6 +48,7 @@ cli = runpy.run_path(sys.argv[1])
 from web2_host_setup_host import Host
 import web2_host_setup_first_run as first
 Host.setup = home / 'host'
+Host.library = home / 'lib'
 first.GROUPS = home / 'groups'
 first.ROOT_UID = os.getuid()
 first.PORT = int(os.environ['PRIVATE_PORT'])
@@ -138,7 +139,12 @@ class PrivateSetup(unittest.TestCase):
         self.invoke("--resume", "absent", fail=True)
         self.invoke("--inspect", "absent", fail=True)
         self.invoke()
-        self.assertIn(b"Community setup", self.request())
+        page = self.request()
+        self.assertIn(b"Community setup", page)
+        self.assertIn(b"songs-only", page)
+        self.assertIn(b'value="telegram"', page)
+        for unsupported in (b'value="live"', b'value="dance"', b'value="study"', b'value="karaoke"', b'value="rewards"', b'value="yes"'):
+            self.assertNotIn(unsupported, page)
         self.request(expected=403, Host="foreign.example")
         self.request("/pair", dict(code=self.code), 403, Origin="null")
         self.request("/pair", dict(code=self.code), 403, **{"Sec-Fetch-Site": "same-site"})
@@ -148,7 +154,10 @@ class PrivateSetup(unittest.TestCase):
         self.save(dict(DRAFT, command="unexpected"), 400)
         self.save(dict(DRAFT, hostname="bad/path"), 400)
         self.save(dict(DRAFT, features=["karaoke"]), 400)
-        self.save(dict(DRAFT, comments=False))
+        self.save(dict(DRAFT, features=["live"]), 400)
+        self.save(dict(DRAFT, features=["dance"]), 400)
+        self.save(dict(DRAFT, comments=True), 400)
+        self.save(dict(DRAFT, features=[]))
         self.assertEqual(self.save(DRAFT)["draft"], DRAFT)
         row = self.invoke(status=True)
         identity = row["installationId"]
@@ -173,6 +182,13 @@ class PrivateSetup(unittest.TestCase):
         self.request("/draft", DRAFT, 403, Authorization="Bearer "+token)
         self.assertEqual(self.pair()["draft"], DRAFT)
         self.save(DRAFT)
+        # Never silently strip features from a previously saved draft on disk.
+        draft_path = self.home / ".pirate-private-setup/draft.json"
+        saved_row = json.loads(draft_path.read_bytes())
+        legacy_draft = dict(DRAFT, comments=True, features=["live"])
+        draft_path.write_text(json.dumps(dict(saved_row, draft=legacy_draft)))
+        self.assertEqual(self.request("/session", {}, Authorization="Bearer " + self.token)["draft"], legacy_draft)
+        draft_path.write_text(json.dumps(saved_row))
 
     def test_expiry(self):
         self.lifetime = 20
