@@ -48,6 +48,7 @@ import {
   SignInCancelledByUser,
 } from "./sign-in-attempt.ts";
 import { watchHiddenMossFrame } from "./moss-frame-watch.ts";
+import { startMoss } from "./moss-start.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   createDelayedLoading,
@@ -226,27 +227,10 @@ const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), 
   export: "LiveBroadcastMount",
 });
 
-type MossWalletSdk = (typeof import("@megaeth-labs/wallet-sdk"))["mega"];
-let mossPending: Promise<MossWalletSdk> | null = null;
-function moss(): Promise<MossWalletSdk> {
-  if (!mossPending) {
-    const task = (async () => {
-      const { mega } = await import("@megaeth-labs/wallet-sdk");
-      await mega.initialise({
-        network: "testnet",
-        logging: "error",
-        debug: false,
-        handshakeTimeoutMs: 45000,
-      });
-      return mega;
-    })();
-    mossPending = task;
-    const clear = () => {
-      if (mossPending === task) mossPending = null;
-    };
-    void task.then(clear, clear);
-  }
-  return mossPending;
+async function moss() {
+  const { mega } = await import("@megaeth-labs/wallet-sdk");
+  await startMoss(mega);
+  return mega;
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
@@ -2297,7 +2281,7 @@ function CommunityPage(props: {
     address: string;
     waitedForChain: boolean;
     second: boolean;
-    mega: MossWalletSdk;
+    mega: Awaited<ReturnType<typeof moss>>;
     known?: `0x${string}`;
   };
   let pendingVerification: Verification | undefined;
