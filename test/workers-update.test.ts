@@ -1,5 +1,5 @@
 // The owner's command for the hosted Workers, against the stand-in for Cloudflare of managed-worker-update.fixture.mjs. No
-// network, account or token. The package build is replaced here; test/managed-worker-build.test.ts runs the real one.
+// network, account or token. The package build is replaced here, except for the site with a Mailbox; test/managed-worker-build.test.ts runs the real one too.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -8,8 +8,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { A, CANARY, ORIGIN, P, R, TID, TOKEN, pack, reply, root, uuid, world } from "../harness/managed-worker-update.fixture.mjs";
-import { codeDigest, explain, updateWorkers } from "../harness/workers-update.ts";
+import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
+import { build, codeDigest, explain, updateWorkers } from "../harness/workers-update.ts";
 import { isShippedSource } from "../harness/linux-full-target/build-local-installation.ts";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { collectorInstallation } from "./fixtures/collector-package.ts";
 
 const profile = { publishing: { origin: ORIGIN, registrations: [{ body: { scope: { communityId: "0x" + "7".repeat(64) }, grant: { sha256: "0x" + "8".repeat(64) } } }] } };
 const OLD = pack("old", { extra: profile }), NEW = pack("new", { extra: profile });
@@ -297,4 +300,89 @@ print(json.dumps(cli.workers(sys.argv[2], {"root": sys.argv[3], "sourceHead": "c
     assert.deepEqual([workers!.reason, workers!.sourceHead], [reason, "c".repeat(40)]);
     assert(workers!.command!.endsWith(` --workers ${codeDigest()}`));
   }
+});
+
+// A site with a Handshake address: its recognition Worker has a Mailbox, and its package holds a policy of the host that has
+// long expired. Ways this can fail: the package cannot be built again; it is built without the Mailbox; an expired policy
+// opens the way for a first installation; the policy of another or a changed package is taken; the owner is told to repeat.
+async function mailboxSite(t: test.TestContext) {
+  const day = 86_400_000, before = Date.now() - 30 * day;
+  t.mock.timers.enable({ apis: ["Date"], now: before });
+  const { selected } = await collectorInstallation({ prefix: P, expiresAt: before + day });
+  const made = await managedWeb2ServicesPackage(selected, "owned"), dir = await writeManagedWeb2ServicesPackage(join(mkdtempSync(join(root, "mailbox-")), "package"), made);
+  t.mock.timers.reset();
+  // The first installation ran older code of both Workers.
+  const file = join(dir, "managed-web2-package.json"), p = JSON.parse(readFileSync(file, "utf8")), scripts: Record<string, string> = {};
+  for (const [i, role] of ["publish", "recognition"].entries()) {
+    const path = join(dir, p.bundles[i].path);
+    scripts[role] = readFileSync(path, "utf8") + "\n// older\n";
+    writeFileSync(path, scripts[role]!);
+    Object.assign(p.bundles[i], { sha256: hashText(scripts[role]!), bytes: Buffer.byteLength(scripts[role]!) });
+  }
+  writeFileSync(file, canonical(p));
+  const old = { dir, p, code: (role: string) => scripts[role]!, hash: hashText(canonical(p)) }, w = world({ old, next: old }), origin = p.publishing.origin as string;
+  const set = (name: string, key: string, text: string) => { w.versionOf(name).bindings.find((b: any) => b.name === key).text = text; };
+  for (const [name, role] of [[P, "publishing"], [R, "recognition"]] as const) {
+    set(name, "MANAGED_CONFIGURATION_DIGEST", p.configurationDelivery[role]);
+    set(name, "SERVICE_CONFIGURATION_TRUST_JSON", JSON.stringify(p.trust));
+  }
+  set(P, "SERVICE_ORIGIN", origin);
+  for (const [id, folder] of [[uuid(11), "migrations"], [uuid(12), "recognition-migrations"]] as const)
+    w.dbs[id].ledger = readdirSync(join(dir, folder)).sort().map((name, i) => ({ id: i + 1, name, hash: createHash("sha256").update(readFileSync(join(dir, folder, name))).digest("hex") }));
+  const folder = mkdtempSync(join(root, "first-")), state = join(folder, "state");
+  mkdirSync(state);
+  const put = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+  put(join(folder, "config.json"), { accountId: A, cloudTokenId: "e".repeat(32), bootstrapTokenId: "f".repeat(32), packageDir: dir, stateDir: state, profileHash: old.hash });
+  put(join(state, "deployment-verified.json"), { profileHash: old.hash, publishingDatabase: { id: uuid(11) } });
+  w.state = join(folder, "workers-update-" + P, "state");
+  const start = () => updateWorkers({ install: folder, workers: codeDigest() }, { wait: async () => {}, token: async () => TOKEN, say: () => {}, build,
+    fetch: (async (url: string, options: any) => String(url).startsWith(origin) ? reply(200, { service: "pirate-managed-web2/1", profileHash: old.hash }) : w.fetch(url, options)) as unknown as typeof fetch });
+  return { selected, made, dir, p, old, w, folder, start };
+}
+
+test("a site with a Mailbox gets the new code from the real package build, long after its host policy expired", { timeout: 150_000 }, async t => {
+  const { selected, made, dir, p, old, w, folder, start } = await mailboxSite(t);
+  const mailbox = () => { const v = w.versionOf(R); return [v.exports, v.bindings.find((b: any) => b.name === "RECOGNITION_MAILBOX")]; }, was = structuredClone(mailbox());
+  // A first installation still needs a policy that is valid now.
+  await assert.rejects(managedWeb2ServicesPackage(selected, "owned"), /managed_host_policy_changed/);
+  const done = await start();
+  assert.deepEqual([done.status, done.changed, w.writes], ["updated", [R, P], both]);
+  assert.deepEqual(mailbox(), was);
+  const code = [P, R].map(name => hashText(Buffer.from(w.versionOf(name).modules[0].content_base64, "base64").toString()));
+  assert.deepEqual(code, made.profile.bundles.map(b => b.sha256));
+  const home = join(folder, "workers-update-" + P), built = JSON.parse(readFileSync(join(home, readdirSync(home).find(name => name.startsWith("package-"))!, "deployment/managed-web2-package.json"), "utf8"));
+  assert.deepEqual([built.recognitionPolicy, built.configurationDelivery], [p.recognitionPolicy, p.configurationDelivery]);
+  assert.equal((await start()).status, "current");
+
+  // The policy comes only from the whole installed package with this digest, and only for the same values.
+  const { packageInputs } = await import("../harness/workers-update.ts"), installed = { packageDir: dir, profileHash: old.hash }, inputs = packageInputs(p);
+  const refused = async (reason: string, input: object) => {
+    const path = join(mkdtempSync(join(root, "input-")), "input.json");
+    writeFileSync(path, JSON.stringify({ directory: join(path, "../made"), ...input }), { mode: 0o600 });
+    await assert.rejects(build(path), (e: any) => { assert.equal(e.more.reason, reason); return true; });
+  };
+  await Promise.all([
+    refused("collector_selection_unexpected", { inputs }),
+    refused("collector_selection_unexpected", { inputs: { ...inputs, recognitionPolicy: p.recognitionPolicy } }),
+    refused("managed_host_policy_changed", { inputs: { ...inputs, installation: selected.installation } }),
+    refused("managed_installed_package_differs", { inputs: { ...inputs, installation: selected.installation }, installed }),
+    refused("managed_installed_package_differs", { inputs: { ...inputs, planId: hashText("another") }, installed }),
+    refused("managed_installed_package_differs", { inputs: { ...inputs, prefix: "pirate-another" }, installed }),
+    refused("managed_web2_package_changed", { inputs, installed: { ...installed, profileHash: hashText("another") } }),
+  ]);
+  writeFileSync(join(dir, "worker/recognition.mjs"), "changed");
+  await refused("managed_web2_bundle_digest_mismatch", { inputs, installed });
+});
+
+test("a refusal about the Mailbox never tells the owner to repeat the command", async t => {
+  const f = await mailboxSite(t);
+  f.w.hooks.upload = (v: any, name: string) => { if (name === R) v.exports_reconciliation.created = ["Mailbox"]; };
+  const upload = await stops(f.start(), "update_failed");
+  assert.deepEqual([upload.cause.code, upload.rolledBack, f.w.serving(R)], ["upload_changes_the_mailbox", true, uuid(2)]);
+  assert(!f.w.writes.some((x: string) => x.startsWith("deploy")));
+  f.w.hooks = {};
+  f.w.versionOf(R).exports.Mailbox.storage = "legacy-kv";
+  const live = await stops(f.start(), "mailbox_unexpected");
+  for (const { next } of [upload, live]) { assert.match(next, /Mailbox/); assert.match(next, /Do not repeat/); }
+  assert.match(upload.next, /^The old code serves again\./);
 });

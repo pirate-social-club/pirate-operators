@@ -24,6 +24,7 @@ const ORDER = Object.keys(ROLES)
 const PER_VERSION = ["annotations", "author_email", "author_id", "bindings", "created_by", "created_on", "env", "id", "metadata", "modules", "number", "source",
   "startup_time_ms", "urls"]
 // Settings that a version can carry. They are copied into the new one when present. Any other field, such as assets, stops the plan.
+// The Mailbox, `exports`, is no plain copy: see below.
 const COPIED = ["compatibility_date", "compatibility_flags", "limits", "logpush", "main_module", "observability", "placement", "tail_consumers", "usage_model"]
 
 export const sha = x => createHash("sha256").update(x).digest("hex")
@@ -44,6 +45,32 @@ export function differences(a, b, at = "", depth = 4) {
 }
 
 const compare = (was, now, code) => { const at = differences(was, now); need(!at.length, code, { differs: at }) }
+
+// ---- the Mailbox, a Durable Object of the recognition Worker
+
+const MAILBOX = { Mailbox: { type: "durable-object", storage: "sqlite" } }, MAILBOX_BINDING = "RECOGNITION_MAILBOX"
+const present = x => Object.fromEntries(Object.entries(x).filter(([, v]) => v != null)), empty = x => x == null || Array.isArray(x) && !x.length
+/** What Cloudflare reports about the `exports` of an upload. It belongs to that upload and is no setting.
+ * `classes` may have been created or updated by it. Every other change, warning or remark counts as unclean, also one under a name that is new here. */
+const REPORT = ["created", "deleted", "info", "removable_entries", "renamed", "transfer_pending", "transferred", "updated", "warnings"]
+export const cleanReconciliation = (report, classes) => report == null || typeof report === "object" && [report.warnings, report.info].every(x => Array.isArray(x) && !x.length) &&
+  ["deleted", "renamed", "removable_entries", "transfer_pending", "transferred"].every(k => empty(report[k])) && ["created", "updated"].every(k => empty(report[k]) || same(report[k], classes)) &&
+  Object.keys(report).every(k => REPORT.includes(k) || empty(report[k]))
+/** For our own upload, before it gets traffic: nothing changed, and not even an empty entry that this program does not know. */
+const changesNothing = report => cleanReconciliation(report, []) && Object.keys(report ?? {}).every(k => REPORT.includes(k))
+/** The binding, or null when this Worker has no Mailbox. Declaration and binding count only together, and only in the form that the package makes.
+ * Cloudflare may also say what goes without saying: the state "created" and the Worker's own name. Both are left out, so that versions compare. */
+function mailboxOf(v, role, name) {
+  const bound = v.bindings.filter(b => b.name === MAILBOX_BINDING || b.type === "durable_object_namespace"), declared = v.exports ?? {}
+  const none = !bound.length && same(declared, {})
+  need(cleanReconciliation(v.exports_reconciliation, none ? [] : ["Mailbox"]), "mailbox_unexpected", { role })
+  if (none) return null
+  const { state = "created", ...entry } = present(declared.Mailbox ?? {}), { script_name = name, ...b } = present(bound[0] ?? {})
+  need(role === "recognition" && bound.length === 1 && same({ ...declared, Mailbox: entry }, MAILBOX) && state === "created" && script_name === name &&
+    same(Object.keys(b).sort(), ["class_name", "name", "namespace_id", "type"]) && b.name === MAILBOX_BINDING && b.type === "durable_object_namespace" && b.class_name === "Mailbox" &&
+    typeof b.namespace_id === "string" && b.namespace_id && b.namespace_id.trim() === b.namespace_id, "mailbox_unexpected", { role })
+  return b
+}
 
 // ---- files on disk
 
@@ -109,7 +136,7 @@ export function readPackage(dir, prefix) {
     need(embedded.length && embedded.every(d => d === configuration), "bundle_configuration_digest_mismatch", { role })
     roles[role] = { sha256: sha(code), configuration, code, migrations: migrations(r.migrations) }
   }
-  return { profileHash: "0x" + sha(bytes), trust: p.trust, stackSource: p.sourceHashes?.["apps/managed-moderation/alchemy.run.ts"], roles }
+  return { profileHash: "0x" + sha(bytes), trust: p.trust, stackSource: p.sourceHashes?.["apps/managed-moderation/alchemy.run.ts"], policy: p.recognitionPolicy, roles }
 }
 
 export function readPackages(t) {
@@ -118,6 +145,7 @@ export function readPackages(t) {
     // The databases, bindings and settings stay, so a release that changes one of them cannot be delivered this way.
     need(p.stackSource && p.stackSource === installed.stackSource, "release_changes_the_resource_program")
     need(same(p.trust, installed.trust), "release_changes_trust")
+    need(same(p.policy, installed.policy), "release_changes_the_mailbox")
     for (const role of ORDER) {
       need(p.roles[role].configuration === installed.roles[role].configuration, "release_changes_configuration", { role })
       need(same(p.roles[role].migrations, installed.roles[role].migrations), "release_changes_migrations", { role })
@@ -159,7 +187,9 @@ export function guard(t, method, path, body, armed) {
   if (/^\/d1\/database\/[0-9a-f-]{36}\/query$/.test(m)) return need(same(body, { sql: LEDGER }), "request_not_allowed")
   need(armed, "write_not_armed")
   const check = rightsCheck(t); if (path === check.path) return need(same(body, check.body), "request_not_allowed")
-  if (ids.some(i => m === `/workers/workers/${i}/versions`)) return need(Object.keys(body).every(k => [...COPIED, "annotations", "bindings", "modules"].includes(k)) &&
+  if (ids.some(i => m === `/workers/workers/${i}/versions`)) return need(Object.keys(body).every(k => [...COPIED, "annotations", "bindings", "exports", "modules"].includes(k)) &&
+    // A version that has the Mailbox must declare it again, unchanged. Without that Cloudflare refuses the version or takes the Mailbox away.
+    same(body.exports, body.bindings.some(b => b.name === MAILBOX_BINDING) ? MAILBOX : undefined) && (!body.exports || m.includes(t.workerIds.recognition)) &&
     body.modules.length === 1 && body.bindings.length && body.bindings.every(b => same(Object.keys(b).sort(), ["name", "type", "version_id"]) && b.type === "inherit" && UUID.test(b.version_id)), "request_not_allowed")
   need(names.some(n => m === `/workers/scripts/${n}/deployments`) && same(Object.keys(body).sort(), ["annotations", "strategy", "versions"]) && body.strategy === "percentage" &&
     body.versions.length === 1 && body.versions[0].percentage === 100 && UUID.test(body.versions[0].version_id), "request_not_allowed")
@@ -200,9 +230,10 @@ export function reader(t, api) {
     need(v?.id === id && Number.isSafeInteger(v.number) && Array.isArray(v.bindings), "version_unreadable", { role })
     const m = one(v.modules, "modules_unexpected")
     need(m.name === r.module && v.main_module === m.name && typeof m.content_base64 === "string" && typeof m.content_type === "string", "modules_unexpected", { role })
-    const settings = Object.fromEntries(Object.entries(without(v, PER_VERSION)).filter(([, x]) => x != null)), unknown = Object.keys(settings).filter(k => !COPIED.includes(k))
+    const settings = Object.fromEntries(Object.entries(without(v, [...PER_VERSION, "exports", "exports_reconciliation"])).filter(([, x]) => x != null)), unknown = Object.keys(settings).filter(k => !COPIED.includes(k))
     need(!unknown.length, "version_has_unknown_setting", { role, fields: unknown })
-    const bindings = Object.fromEntries(v.bindings.map(b => [b.name, { type: b.type, sha256: b.type === "secret_text" ? null : digestOf(b) }]))
+    const mailbox = mailboxOf(v, role, nameOf(role)); if (mailbox) settings.exports = MAILBOX
+    const bindings = Object.fromEntries(v.bindings.map(b => [b.name, { type: b.type, sha256: b.type === "secret_text" ? null : digestOf(b.name === mailbox?.name ? mailbox : b) }]))
     need(Object.keys(bindings).length === v.bindings.length && v.bindings.every(b => b.type !== "secret_text" || Object.keys(b).every(k => ["name", "type"].includes(k))), "bindings_unexpected", { role })
     return { raw: v, view: { id, number: v.number, sha256: sha(Buffer.from(m.content_base64, "base64")), contentType: m.content_type, bindings, settings } }
   }
@@ -247,6 +278,7 @@ export function reader(t, api) {
       need(ledger.results.length === Object.keys(installed.migrations).length && ledger.results.every(x => installed.migrations[x.name] === x.hash), "database_ledger_differs_from_package", { role })
       need(bound("MANAGED_CONFIGURATION_DIGEST").text === installed.configuration && same(JSON.parse(bound("SERVICE_CONFIGURATION_TRUST_JSON").text), packages.installed.trust) &&
         (role !== "publish" || bound("SERVICE_PROFILE_HASH").text === packages.installed.profileHash), "install_is_not_the_installed_package", { role })
+      need(role !== "recognition" || (view.settings.exports !== undefined) === (packages.installed.policy !== undefined), "install_is_not_the_installed_package", { role })
       // Later reads only compare with this state, so it has to be healthy at the start.
       need([undefined, false].includes(queue.settings?.delivery_paused) && consumers[0].settings?.batch_size === 1 && consumers[0].settings.max_concurrency === 1, "queue_settings_unexpected", { role })
       need(!media || media.managed.enabled === false && media.custom.domains.length === 0, "media_bucket_is_public")
@@ -274,6 +306,7 @@ const message = digest => "managed-worker-update " + digest.slice(0, 16)
 export const versionBody = (raw, id, code, digest) => ({ ...Object.fromEntries(COPIED.filter(k => raw[k] != null).map(k => [k, raw[k]])),
   // "inherit" from the exact serving version. The default is the newest one, which can be an upload that never served.
   bindings: raw.bindings.map(b => ({ name: b.name, type: "inherit", version_id: id })),
+  ...(raw.bindings.some(b => b.name === MAILBOX_BINDING) ? { exports: MAILBOX } : {}),
   modules: [{ name: raw.modules[0].name, content_type: raw.modules[0].content_type, content_base64: Buffer.from(code).toString("base64") }],
   annotations: { "workers/message": message(digest) } })
 export const deploymentBody = (id, why, digest) => ({ strategy: "percentage", versions: [{ version_id: id, percentage: 100 }], annotations: { "workers/message": `${why} ${digest.slice(0, 16)}` } })
@@ -488,10 +521,13 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
     for (const role of plan.steps) {
       seen("upload-" + role); const { raw, view } = await cf.version(role, old(role).id); compare(old(role), view, "old_version_changed")
       need(!(await foreign(cf, role, view.number)).length, "a_newer_version_exists", { role })
-      const id = (await cf.api("POST", `${cf.a}/workers/workers/${t.workerIds[role]}/versions`, versionBody(raw, view.id, packages.target.roles[role].code, approve), true))?.id
+      const uploaded = await cf.api("POST", `${cf.a}/workers/workers/${t.workerIds[role]}/versions`, versionBody(raw, view.id, packages.target.roles[role].code, approve), true), id = uploaded?.id
       need(UUID.test(id ?? "") && id !== view.id, "upload_unconfirmed", { role })
       save(`staged-${n}-${role}`, done({ role, version: id })) // before any check, so that a rollback record can name it
-      await settle(async () => checkVersion(role, (await cf.version(role, id)).view, id))
+      // The installation may create its Mailbox. An upload that creates or changes one would leave the waiting work behind.
+      // The answer to the upload counts too: a real later read of a version that had created its Mailbox did not say so.
+      need(changesNothing(uploaded.exports_reconciliation), "upload_changes_the_mailbox", { role })
+      await settle(async () => { const { raw, view } = await cf.version(role, id); need(changesNothing(raw.exports_reconciliation), "upload_changes_the_mailbox", { role }); checkVersion(role, view, id) })
       await settle(async () => { need((await cf.newer(role, view.number)).includes(id), "upload_not_listed", { role }); need(!(await foreign(cf, role, view.number, [id])).length, "another_version_was_uploaded", { role }) }); versions[role] = id
     }
     save("uploaded-" + n, done({ versions }))

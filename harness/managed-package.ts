@@ -4,7 +4,7 @@ import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
 import { ownedModuleGraph } from "./owned-module-graph.ts";
-import { chmod, lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
+import { lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, basename } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -239,10 +239,9 @@ export async function managedPackage(
   };
   return { profile, profileHash: hashJson(profile), bytes };
 }
-/** copyFile keeps the mode of the source, which depends on the umask of the checkout. */
+/** Not copyFile: it keeps the mode of the source, which depends on the umask of the checkout, and for root also its owner. */
 async function copyMigration(source: string, target: string) {
-  await copyFile(source, target);
-  await chmod(target, 0o600);
+  await writeFile(target, await readFile(source), { mode: 0o600 });
 }
 export async function writeManagedPackage(
   directory: string,
@@ -351,6 +350,17 @@ function installedPolicy(input: Installation | undefined, publishing: ManagedPub
     return { kind: ingress.tls.kind, hostPolicyHash, issuerHash, registrationDigest: hashJson(registration) };
 }
 
+/** An update builds the package of an installed site again. The policy was checked, also its end, when that package was made,
+ * and the signed registration still names it. By now it has usually expired, and nothing keeps the signed policy itself. So the
+ * selection is taken from the installed package, and only for the same values. A new installation always needs a valid policy. */
+function carriedPolicy(installed: InstalledPackage, selected: PackageInput): RecognitionPolicy | undefined {
+  const { identity, prefix, publishing, recognition, trust, recognitionPolicy } = installed;
+  insist(selected.installation === undefined && canonical({ planId: identity.planId, prefix, publishing, recognition, trust }) ===
+    canonical({ planId: selected.planId, prefix: selected.prefix, publishing: selected.publishing, recognition: selected.recognition,
+      trust: selected.trust }), "managed_installed_package_differs", 409);
+  return recognitionPolicy;
+}
+
 // Called after both configurations have been authenticated, on build and on pinned reload.
 export function checkRecognitionPolicy(policy: RecognitionPolicy | undefined, publishing: ManagedPublishingConfiguration,
   recognition: SharedRecognitionConfiguration & { collector?: CollectorRevisions }, trust: TrustAnchor) {
@@ -435,16 +445,23 @@ export async function buildManagedWeb2DeliveryModules(
   return { bundles, deliveryModules };
 }
 
-/** Separate fresh-service selection. The deployed historical plan above is never
- * rewritten. Migration names are supplied by integration after ordinal review. */
-export async function managedWeb2ServicesPackage(input: {
+interface PackageInput {
   prefix: string; planId: Hex; operatorSigning?: OperatorSigningBuildInputs; publishing: ManagedPublishingConfiguration;
   recognition: SignedRecord<SharedRecognitionConfiguration>; trust: TrustAnchor;
   installation?: Installation;
   admissionMigrationName: string; admissionWindowRotationMigrationName: string; recognitionMigrationName: string;
   /** Integration may select another ordinal. It must follow the schema it extends. */
   recognitionOperationsMigrationName?: string;
-}, dependencies?: ManagedPackageDependencyInput | "owned", workerBuild?: WorkerBuildPin) {
+}
+type InstalledPackage = Pick<PackageInput, "prefix" | "publishing" | "recognition" | "trust"> &
+  { identity: { planId: Hex }; recognitionPolicy?: RecognitionPolicy };
+
+/** Separate fresh-service selection. The deployed historical plan above is never
+ * rewritten. Migration names are supplied by integration after ordinal review.
+ * `installed` is only for an update: the profile that loadManagedWeb2Package has
+ * authenticated against the digest of the installed package. */
+export async function managedWeb2ServicesPackage(input: PackageInput, dependencies?: ManagedPackageDependencyInput | "owned",
+  workerBuild?: WorkerBuildPin, installed?: InstalledPackage) {
   const selected = structuredClone(input), identity = managedFreshStackIdentity({ prefix: input.prefix, planId: input.planId,
     packageProfile: "managed-web2", state: { store: "pirate-encrypted-local", stack: input.prefix } });
   // A newly selected owned graph is already verified. External inputs still
@@ -481,7 +498,7 @@ export async function managedWeb2ServicesPackage(input: {
   );
   insist(recognition.communities.every(r => publishing.registrations.some(p => hashJson(p) === hashJson(r))),
     "managed_recognition_admission_changed");
-  const recognitionPolicy = installedPolicy(selected.installation, publishing);
+  const recognitionPolicy = installed ? carriedPolicy(installed, selected) : installedPolicy(selected.installation, publishing);
   checkRecognitionPolicy(recognitionPolicy, publishing, recognition, selected.trust);
   const collector = recognitionPolicy !== undefined;
   const prepared = workerBuild && await loadWorkerBuild(workerBuild, collector);
