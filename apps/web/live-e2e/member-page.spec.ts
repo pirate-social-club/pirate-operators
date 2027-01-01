@@ -1693,11 +1693,12 @@ for (const status of [403, 404]) test("a community " + status + " with stalled J
   expect(visitor.reads).not.toContain(probe);
 });
 
-import { botJourney, prizeJourney, profileJourney } from "./fixtures/member-profile.ts";
+import { botJourney, mossJourney, prizeJourney, profileJourney } from "./fixtures/member-profile.ts";
 for (const [label, journey] of [
   ["edit, reload and share a profile", profileJourney],
   ["read a prize notification and return from verification to claim", prizeJourney],
   ["open the bot’s song buttons without native resolution", botJourney],
+  ["start MOSS from Sign in with the address of the page", mossJourney],
 ] as const) {
   test("packed gateway can " + label, async ({ page }) => {
     await phone(page, host);

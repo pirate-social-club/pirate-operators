@@ -111,6 +111,20 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
   return { calls, verify() { verified = true; }, accepted: () => accepted };
 }
 
+/** MOSS answers only a page that tells it its address. The community service is never told (see `member`). */
+export async function mossJourney(page: Page, site: Site) {
+  await member(page, site, false);
+  const told: (string | undefined)[] = [];
+  await page.route("https://account.megaeth.com/**", async route => {
+    told.push((await route.request().allHeaders()).referer);
+    return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>MOSS</title>" });
+  });
+  await page.goto(site.host + "/#/community");
+  await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
+  await expect.poll(() => told.length).toBeGreaterThan(0);
+  expect(told[0]).toBe(site.host + "/");
+}
+
 export async function profileJourney(page: Page, site: Site) {
   const state = await member(page, site);
   await page.goto(site.host + "/#/account");
