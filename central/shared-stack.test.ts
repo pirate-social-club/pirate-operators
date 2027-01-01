@@ -427,7 +427,30 @@ test("unified shared testnet stack via default public handlers: live availabilit
     assert.ok(byId.get("Registration")!.bindings.includes(b), `Registration must bind ${b}`);
   }
   assert.ok(!byId.get("Registration")!.bindings.includes("ACRCLOUD_ACCESS_SECRET"));
+  assert.ok(!byId.get("Registration")!.bindings.includes("DISARMED_VERIFIER_PROBE"));
   assert.ok(byId.get("Recognition")!.bindings.includes("RECOGNITION_SERVICE_POLICY_JSON"));
+
+  const disarmedProbePlan = await plan("testnet", stackConfig, { DISARMED_VERIFIER_PROBE: "1" });
+  assert.ok(
+    disarmedProbePlan.find((r) => r.id === "Registration")!.bindings.includes("DISARMED_VERIFIER_PROBE"),
+    "opt-in DISARMED_VERIFIER_PROBE=1 must bind on Registration when all active secrets are absent",
+  );
+  await assert.rejects(
+    () => plan("testnet", stackConfig, { DISARMED_VERIFIER_PROBE: "true" }),
+    /disarmed_verifier_probe_invalid/,
+  );
+  await assert.rejects(
+    () => plan("testnet", stackConfig, { DISARMED_VERIFIER_PROBE: "1", INSTALLATION_VERIFIER_KEYS: "{}" }),
+    /disarmed_verifier_probe_active_config_forbidden/,
+  );
+  await assert.rejects(
+    () => plan("testnet", stackConfig, { DISARMED_VERIFIER_PROBE: "1", CENTRAL_SERVICE_SIGNING_KEY: "{}" }),
+    /disarmed_verifier_probe_active_config_forbidden/,
+  );
+  await assert.rejects(
+    () => plan("testnet", stackConfig, { DISARMED_VERIFIER_PROBE: "1", FILEBASE_IPFS_TOKEN: "tok" }),
+    /disarmed_verifier_probe_active_config_forbidden/,
+  );
   assert.ok(byId.get("Recognition")!.bindings.includes("ADMISSION_DB"));
 
   assert.throws(() => selectedNetwork("mainnet"), /central_network_disabled/);
@@ -3255,7 +3278,7 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
   assert.equal((await postSettings()).status, 200);
 });
 
-test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidence/logout closed before RPC or D1 writes", async (t) => {
+test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidence/logout closed before RPC or D1 writes", { timeout: 10_000 }, async (t) => {
   const journalDb = openSqliteD1(":memory:");
   const communitiesDb = openSqliteD1(":memory:");
   const availabilityDb = openSqliteD1(":memory:");
@@ -3689,4 +3712,408 @@ test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidenc
   const afterLogoutReplay = await post("/v1/site-evidence/login", validLoginBody, armedEnv);
   assert.equal(afterLogoutReplay.status, 403);
   assert.deepEqual(await afterLogoutReplay.json(), { error: "site_login_invalid" });
+});
+
+test("opt-in disarmed scheduled verifier probe verifies exact closed binding reply and rejects absent, mixed, wrong-reply, timeout, and ordinary mode", { timeout: 10_000 }, async (t) => {
+  const journalDb = openSqliteD1(":memory:");
+  const communitiesDb = openSqliteD1(":memory:");
+  const availabilityDb = openSqliteD1(":memory:");
+  const publishingDb = openSqliteD1(":memory:");
+  const recognitionDb = openSqliteD1(":memory:");
+  t.after(() => {
+    journalDb.close();
+    communitiesDb.close();
+    availabilityDb.close();
+    publishingDb.close();
+    recognitionDb.close();
+  });
+
+  const dbs = {
+    journal: journalDb as unknown as D1Database,
+    communities: communitiesDb as unknown as D1Database,
+    availability: availabilityDb as unknown as D1Database,
+    publishing: publishingDb as unknown as D1Database,
+    recognition: recognitionDb as unknown as D1Database,
+  };
+  const schemaContext = await migrateSharedStack(dbs);
+
+  const serviceOrigin = "https://register.testnet.example";
+  const publishingOrigin = "https://publish.testnet.example";
+  const signingOrigin = "https://sign.testnet.example";
+  const recognitionOrigin = "https://recognize.testnet.example";
+  const verifierId = "testnet-disarmed-probe-verifier";
+  const verifierEndpoint = "https://verifier.private-probe.internal/observe";
+  const rpcUrl = "https://rpc.disarmed-probe.invalid/";
+  const gatewayUrl = "https://gateway.disarmed-probe.invalid/ipfs/";
+
+  const serviceIssuer = makeEd25519("probe-service-key");
+  const primaryIssuer = makeEd25519("probe-primary-key");
+  const registrarAccount = privateKeyToAccount(generatePrivateKey());
+  const moderationSigner = privateKeyToAccount(generatePrivateKey());
+  const recognitionSigner = privateKeyToAccount(generatePrivateKey());
+  const sourceHead = "d".repeat(40);
+  const shipmentSha256 = "e".repeat(64);
+  const noticeText = "Disarmed probe test notice";
+
+  const examplePolicy = (
+    JSON.parse(readFileSync("central/prepare-v1.json", "utf8")) as { policy: Record<string, unknown> }
+  ).policy;
+  const livePolicy = {
+    ...examplePolicy,
+    serviceOrigin,
+    registrar: lower(registrarAccount.address),
+    registrarRevision: String(networks.testnet.registrar.revision),
+    deployment: {
+      ...(examplePolicy.deployment as Record<string, unknown>),
+      chainId: 6343,
+    },
+    noticeSha256: hashText(noticeText),
+    controllerInitialWei: "0",
+    publisherInitialWei: "50000000000000",
+    recipientCeiling: "500000000000000000",
+    communityCeiling: "500000000000000000",
+    globalCeiling: "1000000000000000000",
+    maxSafeBlockAgeSeconds: 300,
+  };
+  await ensureBudgetNamespace(dbs.journal, parsePolicyDocument(livePolicy));
+
+  const regConfigJson = canonical({
+    schema: "pirate.hosted-community-runtime/1",
+    policy: livePolicy,
+    rpcUrl,
+    configurationGateway: gatewayUrl,
+    schemaContext,
+    primary: {
+      keyId: primaryIssuer.trust.keyId,
+      spki: primaryIssuer.trust.spki,
+      routes: [],
+      shared: true,
+    },
+  });
+
+  const recognitionBinding = {
+    schema: "pirate.recognition-provider-binding/1",
+    provider: "acrcloud-file-scanning",
+    identifyHost: "identify.probe.invalid",
+    catalogEndpoint: "https://api.probe.invalid/v1/buckets/test/files",
+    bucketName: "test-bucket",
+  };
+  const recognitionProfileBase = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: hashText("probe-rec-ns"),
+    origin: recognitionOrigin,
+    signer: lower(recognitionSigner.address),
+    providerBindingSha256: hashJson(recognitionBinding),
+  };
+  const recognitionProfile = { ...recognitionProfileBase, sha256: hashJson(recognitionProfileBase) };
+  const pubJournal = { epoch: hashText("probe-pub-epoch"), restoreAnchorSha256: hashText("probe-pub-anchor") };
+  const grantConfigJson = canonical({
+    publishingOrigin,
+    journal: pubJournal,
+    managedProfileHash: hashText("probe-pub-profile"),
+    deployment: {
+      freshness: "2026-01-01",
+      ipfsGateways: [gatewayUrl],
+      postingPeriod: "daily",
+      posts: 2,
+    },
+    moderation: { budgetPeriod: "local", requestCap: 5 },
+    maxCommunities: 10,
+  });
+  const hostSettingsConfigJson = canonical({
+    schema: "pirate.central-host-settings-config/1",
+    sourceHead,
+    shipmentSha256,
+    serviceInterfaceSha256: CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256,
+    signingOrigin,
+    signingClosureSha256: hashText("probe-signing-closure"),
+    publisherMinimumWei: "50000000000000",
+    notice: noticeText,
+    signingKeyId: serviceIssuer.trust.keyId,
+    moderationSigner: lower(moderationSigner.address),
+    recognition: {
+      profile: recognitionProfile,
+      binding: recognitionBinding,
+    },
+  });
+  const verifierConfigJson = canonical({ network: "testnet", verifierId, endpoint: verifierEndpoint });
+
+  const probeLogs: string[] = [];
+  t.mock.method(console, "info", (...args: unknown[]) => {
+    const line = args.map(String).join(" ");
+    if (line.includes('"disarmed_verifier_probe"')) probeLogs.push(line);
+  });
+  const takeLogs = () => probeLogs.splice(0, probeLogs.length).map((line) => ({
+    raw: line,
+    parsed: JSON.parse(line) as Record<string, unknown>,
+  }));
+
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    assert.fail("disarmed probe must never use global fetch: " + raw);
+  });
+
+  const noopService = { async fetch() { return new Response(null, { status: 503 }); } };
+  let bindingCalls = 0;
+  let observedRequest: { url: string; method?: string; redirect?: string; cache?: string; hasSignal: boolean; hasKeyHeader: boolean } | null = null;
+  let responder: (url: string | Request, init?: RequestInit) => Promise<Response> = async () =>
+    new Response(null, {
+      status: 503,
+      headers: { "cache-control": "no-store", "x-pirate-verifier": "central_verifier_unavailable" },
+    });
+
+  const verifierBinding = {
+    async fetch(url: string | Request, init?: RequestInit): Promise<Response> {
+      bindingCalls++;
+      const headers = new Headers(init?.headers);
+      observedRequest = {
+        url: typeof url === "string" ? url : url.url,
+        method: init?.method,
+        redirect: init?.redirect,
+        cache: init?.cache,
+        hasSignal: init?.signal instanceof AbortSignal,
+        hasKeyHeader: headers.has("x-pirate-request"),
+      };
+      return responder(url, init);
+    },
+  };
+
+  const baseDisarmedEnv: Env = {
+    NETWORK: "testnet",
+    DB: dbs.journal,
+    COMMUNITIES: dbs.communities,
+    INSTALL_AVAILABILITY: dbs.availability,
+    PUBLISHING_DB: dbs.publishing,
+    INSTALLATION_VERIFIER: verifierBinding,
+    SIGNING_SERVICE: noopService,
+    PUBLISHING_SERVICE: noopService,
+    RECOGNITION_SERVICE: noopService,
+    INSTALLATION_VERIFIER_CONFIG: verifierConfigJson,
+    CONTRACT_REGISTRAR_VALID_UNTIL: String(networks.testnet.registrar.validUntil),
+    DAILY_SETTINGS_READS: "60",
+    REQUIRE_CREDENTIAL_BINDING: "true",
+    HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+    HOSTED_COMMUNITY_CONFIGURATION_JSON: regConfigJson,
+    HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(regConfigJson),
+    SERVICE_CONFIGURATION_TRUST_JSON: canonical(serviceIssuer.trust),
+    GRANT_SERVICE_CONFIG_JSON: grantConfigJson,
+    HOST_SETTINGS_CONFIG_JSON: hostSettingsConfigJson,
+    ACRCLOUD_HOST: recognitionBinding.identifyHost,
+  };
+
+  // 1) Ordinary mode (default off, "", "0"): zero binding calls, zero probe logs, readiness stays closed.
+  for (const flag of [undefined, "", "0"] as const) {
+    await centralDefaultWorker.scheduled({} as ScheduledController, {
+      ...baseDisarmedEnv,
+      DISARMED_VERIFIER_PROBE: flag,
+    });
+  }
+  assert.equal(bindingCalls, 0);
+  assert.deepEqual(takeLogs(), []);
+  assert.equal(
+    (await centralDefaultWorker.fetch(new Request(`${serviceOrigin}/install/v1/${sourceHead}`), baseDisarmedEnv)).status,
+    503,
+  );
+
+  // 2) Opt-in disarmed probe: exact fixed keyless POST, bounded signal, manual redirect, exact closed reply verified.
+  const probeEnv: Env = { ...baseDisarmedEnv, DISARMED_VERIFIER_PROBE: "1" };
+  await centralDefaultWorker.scheduled({} as ScheduledController, probeEnv);
+  assert.equal(bindingCalls, 1);
+  assert.deepEqual(observedRequest, {
+    url: verifierEndpoint,
+    method: "POST",
+    redirect: "manual",
+    cache: "no-store",
+    hasSignal: true,
+    hasKeyHeader: false,
+  });
+  const okLogs = takeLogs();
+  assert.equal(okLogs.length, 1);
+  assert.equal(okLogs[0]!.raw.includes(verifierEndpoint), false, "operator log must not leak endpoint URL");
+  assert.equal(okLogs[0]!.raw.includes("private-probe.internal"), false, "operator log must not leak hostname");
+  assert.deepEqual(okLogs[0]!.parsed, {
+    event: "disarmed_verifier_probe",
+    network: "testnet",
+    verifierId,
+    outcome: "closed_verified",
+    status: 503,
+    verifierHeader: "central_verifier_unavailable",
+  });
+  // Probe result must NEVER grant readiness.
+  assert.equal(
+    (await centralDefaultWorker.fetch(new Request(`${serviceOrigin}/install/v1/${sourceHead}`), probeEnv)).status,
+    503,
+  );
+  assert.equal(
+    await dbs.availability.prepare("SELECT snapshot FROM install_state WHERE id=1").first<string | null>("snapshot"),
+    null,
+  );
+
+  // 3) Invalid flag, absent binding/config, and mixed/active config are rejected with zero binding calls.
+  bindingCalls = 0;
+  for (const [label, env, expectedReason] of [
+    ["invalid flag", { ...baseDisarmedEnv, DISARMED_VERIFIER_PROBE: "true" }, "invalid_flag"],
+    ["missing binding", { ...probeEnv, INSTALLATION_VERIFIER: undefined }, "binding_or_config_invalid"],
+    ["missing config", { ...probeEnv, INSTALLATION_VERIFIER_CONFIG: undefined }, "binding_or_config_invalid"],
+    [
+      "wrong network in config",
+      {
+        ...probeEnv,
+        INSTALLATION_VERIFIER_CONFIG: canonical({ network: "mainnet", verifierId, endpoint: verifierEndpoint }),
+      },
+      "binding_or_config_invalid",
+    ],
+    [
+      "mixed INSTALLATION_VERIFIER_KEYS",
+      {
+        ...probeEnv,
+        INSTALLATION_VERIFIER_KEYS: JSON.stringify({
+          verifierId,
+          requestKey: randomBytes(32).toString("hex"),
+          answerKey: randomBytes(32).toString("hex"),
+        }),
+      },
+      "active_config_forbidden",
+    ],
+    [
+      "mixed CENTRAL_SERVICE_SIGNING_KEY",
+      { ...probeEnv, CENTRAL_SERVICE_SIGNING_KEY: serviceIssuer.secretJson },
+      "active_config_forbidden",
+    ],
+    [
+      "mixed HOSTED_REGISTRAR_PRIVATE_KEY",
+      { ...probeEnv, HOSTED_REGISTRAR_PRIVATE_KEY: generatePrivateKey() },
+      "active_config_forbidden",
+    ],
+    [
+      "mixed HOSTED_PRIMARY_KEYS",
+      { ...probeEnv, HOSTED_PRIMARY_KEYS: JSON.stringify({ privateKey: primaryIssuer.pkcs8.toString("base64") }) },
+      "active_config_forbidden",
+    ],
+    [
+      "mixed ACRCLOUD_ACCESS_KEY",
+      { ...probeEnv, ACRCLOUD_ACCESS_KEY: "active-key" },
+      "active_config_forbidden",
+    ],
+    [
+      "mixed INSTALL_APPROVED_RELEASES",
+      {
+        ...probeEnv,
+        INSTALL_APPROVED_RELEASES: JSON.stringify([
+          { sourceHead, files: { "service-interface.json": CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256 } },
+        ]),
+      },
+      "active_config_forbidden",
+    ],
+  ] as const) {
+    await centralDefaultWorker.scheduled({} as ScheduledController, env);
+    const logs = takeLogs();
+    assert.equal(logs.length, 1, label);
+    assert.equal(logs[0]!.parsed.outcome, "rejected", label);
+    assert.equal(logs[0]!.parsed.reason, expectedReason, label);
+  }
+  assert.equal(bindingCalls, 0, "rejected probe configs must never invoke verifier binding");
+
+  // 4) Wrong replies (generic 503, wrong header, 200, missing no-store, 302 redirect) fail with no retry.
+  for (const [label, makeReply, expectedReason] of [
+    ["generic 503 without verifier header", () => new Response(null, { status: 503, headers: { "cache-control": "no-store" } }), "unexpected_response"],
+    [
+      "wrong verifier header",
+      () => new Response(null, { status: 503, headers: { "cache-control": "no-store", "x-pirate-verifier": "other_reason" } }),
+      "unexpected_response",
+    ],
+    [
+      "missing cache-control no-store",
+      () => new Response(null, { status: 503, headers: { "x-pirate-verifier": "central_verifier_unavailable" } }),
+      "unexpected_response",
+    ],
+    [
+      "200 OK instead of 503",
+      () => new Response("ok", { status: 200, headers: { "cache-control": "no-store", "x-pirate-verifier": "central_verifier_unavailable" } }),
+      "unexpected_response",
+    ],
+    [
+      "302 redirect",
+      () => new Response(null, { status: 302, headers: { location: "https://attacker.invalid/" } }),
+      "unexpected_redirect",
+    ],
+  ] as const) {
+    bindingCalls = 0;
+    responder = async () => makeReply();
+    await centralDefaultWorker.scheduled({} as ScheduledController, probeEnv);
+    assert.equal(bindingCalls, 1, `${label}: must not retry`);
+    const logs = takeLogs();
+    assert.equal(logs.length, 1, label);
+    assert.equal(logs[0]!.parsed.outcome, "failed", label);
+    assert.equal(logs[0]!.parsed.reason, expectedReason, label);
+  }
+
+  // 5) Bounded timeout aborts cleanly with no retry (both when fetch honors signal AND when fetch ignores signal),
+  //    and transport errors never leak raw details.
+  const fastTimeoutWorker = createCentralWorker({ disarmedProbeTimeoutMs: 25 });
+  bindingCalls = 0;
+  let observedSignal: AbortSignal | undefined;
+  responder = async (_url, init) => {
+    observedSignal = init?.signal ?? undefined;
+    return await new Promise<Response>((_resolve, reject) => {
+      if (init?.signal?.aborted) {
+        reject(init.signal.reason ?? new Error("aborted"));
+        return;
+      }
+      init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")), { once: true });
+    });
+  };
+  const tAbortStart = Date.now();
+  await fastTimeoutWorker.scheduled({} as ScheduledController, probeEnv);
+  assert.ok(Date.now() - tAbortStart < 2_000, "signal-honoring timeout must return promptly");
+  assert.equal(observedSignal?.aborted, true);
+  assert.equal(bindingCalls, 1, "timed out probe must not retry");
+  const timeoutLogs = takeLogs();
+  assert.equal(timeoutLogs.length, 1);
+  assert.deepEqual(timeoutLogs[0]!.parsed, {
+    event: "disarmed_verifier_probe",
+    network: "testnet",
+    verifierId,
+    outcome: "failed",
+    reason: "timeout",
+  });
+
+  // Even if binding.fetch ignores init.signal and never settles, scheduled() must still return within the bound.
+  bindingCalls = 0;
+  let ignoredSignal: AbortSignal | undefined;
+  responder = async (_url, init) => {
+    ignoredSignal = init?.signal ?? undefined;
+    return await new Promise<Response>(() => {});
+  };
+  const tIgnoreStart = Date.now();
+  await fastTimeoutWorker.scheduled({} as ScheduledController, probeEnv);
+  assert.ok(Date.now() - tIgnoreStart < 2_000, "signal-ignoring stalled fetch must still return within bounded timeout");
+  assert.equal(ignoredSignal?.aborted, true);
+  assert.equal(bindingCalls, 1, "signal-ignoring timed out probe must not retry");
+  const ignoredTimeoutLogs = takeLogs();
+  assert.equal(ignoredTimeoutLogs.length, 1);
+  assert.deepEqual(ignoredTimeoutLogs[0]!.parsed, {
+    event: "disarmed_verifier_probe",
+    network: "testnet",
+    verifierId,
+    outcome: "failed",
+    reason: "timeout",
+  });
+
+  bindingCalls = 0;
+  responder = async () => {
+    throw new Error("secret-internal-socket:10.0.0.9");
+  };
+  await fastTimeoutWorker.scheduled({} as ScheduledController, probeEnv);
+  assert.equal(bindingCalls, 1);
+  const errLogs = takeLogs();
+  assert.equal(errLogs.length, 1);
+  assert.equal(errLogs[0]!.raw.includes("secret-internal-socket"), false);
+  assert.deepEqual(errLogs[0]!.parsed, {
+    event: "disarmed_verifier_probe",
+    network: "testnet",
+    verifierId,
+    outcome: "failed",
+    reason: "transport_error",
+  });
 });

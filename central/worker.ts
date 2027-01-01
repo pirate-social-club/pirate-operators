@@ -68,6 +68,7 @@ export interface VerifierBindings {
   INSTALLATION_VERIFIER?: SharedVerifierBinding;
   INSTALLATION_VERIFIER_CONFIG?: string;
   INSTALLATION_VERIFIER_KEYS?: string;
+  DISARMED_VERIFIER_PROBE?: string;
 }
 
 export interface GrantServiceConfig {
@@ -125,6 +126,187 @@ export type Env = HostedCommunityEnv & AvailabilityBindings & VerifierBindings &
 
 export interface CentralWorkerOverrides {
   now?: () => number;
+  disarmedProbeTimeoutMs?: number;
+}
+
+const DISARMED_VERIFIER_PROBE_TIMEOUT_MS = 5_000;
+const ACTIVE_REGISTRATION_CONFIG_KEYS = [
+  "INSTALLATION_VERIFIER_KEYS",
+  "HOSTED_REGISTRAR_PRIVATE_KEY",
+  "HOSTED_REGISTRAR_UNTIL",
+  "HOSTED_FUNDER_PRIVATE_KEY",
+  "HOSTED_PRIMARY_KEYS",
+  "CENTRAL_SERVICE_SIGNING_KEY",
+  "INSTALL_APPROVED_RELEASES",
+  "ACRCLOUD_ACCESS_KEY",
+] as const;
+
+function parseDisarmedProbeFlag(value: string | undefined): "off" | "on" | "invalid" {
+  if (value === undefined || value === "" || value === "0") return "off";
+  if (value === "1") return "on";
+  return "invalid";
+}
+
+function hasActiveRegistrationConfig(env: Env): boolean {
+  return ACTIVE_REGISTRATION_CONFIG_KEYS.some((key) => secretPresent(env, key));
+}
+
+function logDisarmedProbeResult(result: {
+  event: "disarmed_verifier_probe";
+  outcome: "closed_verified" | "failed" | "rejected";
+  network?: string;
+  verifierId?: string;
+  status?: number;
+  verifierHeader?: "central_verifier_unavailable";
+  reason?:
+    | "invalid_flag"
+    | "testnet_only"
+    | "active_config_forbidden"
+    | "binding_or_config_invalid"
+    | "unexpected_redirect"
+    | "unexpected_response"
+    | "timeout"
+    | "transport_error";
+}) {
+  console.info(JSON.stringify(result));
+}
+
+async function runDisarmedVerifierProbe(env: Env, overrides: CentralWorkerOverrides) {
+  const mode = parseDisarmedProbeFlag(env.DISARMED_VERIFIER_PROBE);
+  if (mode === "off") return;
+  if (mode === "invalid") {
+    logDisarmedProbeResult({ event: "disarmed_verifier_probe", outcome: "rejected", reason: "invalid_flag" });
+    return;
+  }
+  let network: ActiveNetworkProfile;
+  try {
+    network = selectedNetwork(env.NETWORK);
+  } catch {
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      outcome: "rejected",
+      reason: "binding_or_config_invalid",
+    });
+    return;
+  }
+  if (network.stage !== "testnet") {
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      network: network.stage,
+      outcome: "rejected",
+      reason: "testnet_only",
+    });
+    return;
+  }
+  if (hasActiveRegistrationConfig(env)) {
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      network: network.stage,
+      outcome: "rejected",
+      reason: "active_config_forbidden",
+    });
+    return;
+  }
+  let binding: SharedVerifierBinding;
+  let verifierId: string;
+  let endpoint: string;
+  try {
+    const { runtime } = baseRuntime(env);
+    const candidate = env.INSTALLATION_VERIFIER;
+    insist(candidate && typeof candidate.fetch === "function", "central_verifier_unavailable", 503);
+    const parsed = parseVerifierConfig(env.INSTALLATION_VERIFIER_CONFIG, network.stage, runtime.policy.serviceOrigin);
+    binding = candidate;
+    verifierId = parsed.verifierId;
+    endpoint = parsed.endpoint;
+  } catch {
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      network: network.stage,
+      outcome: "rejected",
+      reason: "binding_or_config_invalid",
+    });
+    return;
+  }
+  const timeoutMs =
+    typeof overrides.disarmedProbeTimeoutMs === "number" &&
+      Number.isFinite(overrides.disarmedProbeTimeoutMs) &&
+      overrides.disarmedProbeTimeoutMs >= 1
+      ? Math.min(Math.floor(overrides.disarmedProbeTimeoutMs), DISARMED_VERIFIER_PROBE_TIMEOUT_MS)
+      : DISARMED_VERIFIER_PROBE_TIMEOUT_MS;
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error("disarmed_verifier_probe_timeout"));
+      reject(new Error("disarmed_verifier_probe_timeout"));
+    }, timeoutMs);
+  });
+  try {
+    const fetchPromise = Promise.resolve().then(() =>
+      binding.fetch(endpoint, {
+        method: "POST",
+        redirect: "manual",
+        cache: "no-store",
+        signal: controller.signal,
+        body: new Uint8Array(0),
+      }),
+    );
+    fetchPromise.catch(() => {});
+    const response = await Promise.race([fetchPromise, timeoutPromise]);
+    void response.body?.cancel().catch(() => {});
+    if (response.redirected || (response.status >= 300 && response.status < 400)) {
+      logDisarmedProbeResult({
+        event: "disarmed_verifier_probe",
+        network: network.stage,
+        verifierId,
+        outcome: "failed",
+        reason: "unexpected_redirect",
+        status: response.status,
+      });
+      return;
+    }
+    const header = response.headers.get("x-pirate-verifier");
+    const cacheControl = response.headers.get("cache-control");
+    if (
+      response.status === 503 &&
+      header === "central_verifier_unavailable" &&
+      cacheControl === "no-store"
+    ) {
+      logDisarmedProbeResult({
+        event: "disarmed_verifier_probe",
+        network: network.stage,
+        verifierId,
+        outcome: "closed_verified",
+        status: 503,
+        verifierHeader: "central_verifier_unavailable",
+      });
+      return;
+    }
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      network: network.stage,
+      verifierId,
+      outcome: "failed",
+      reason: "unexpected_response",
+      status: response.status,
+    });
+  } catch (error) {
+    const aborted =
+      timedOut ||
+      controller.signal.aborted ||
+      (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
+    logDisarmedProbeResult({
+      event: "disarmed_verifier_probe",
+      network: network.stage,
+      verifierId,
+      outcome: "failed",
+      reason: aborted ? "timeout" : "transport_error",
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 function secretPresent(env: object, key: string) {
@@ -219,6 +401,7 @@ function parseHostSettingsConfig(input: unknown): HostSettingsConfig {
 
 function verifierReadyForGet(env: Env, network: ActiveNetworkProfile, serviceOrigin: string) {
   try {
+    if (parseDisarmedProbeFlag(env.DISARMED_VERIFIER_PROBE) !== "off") return false;
     const binding = env.INSTALLATION_VERIFIER;
     if (!binding || typeof binding.fetch !== "function") return false;
     parseVerifierConfig(env.INSTALLATION_VERIFIER_CONFIG, network.stage, serviceOrigin);
@@ -1172,6 +1355,7 @@ export function createCentralWorker(overrides: CentralWorkerOverrides = {}) {
       await refreshAvailability(
         env,
         async () => {
+          insist(parseDisarmedProbeFlag(env.DISARMED_VERIFIER_PROBE) === "off", "central_verifier_unavailable", 503);
           const { network, runtime, primary } = baseRuntime(env);
           validRegistrarUntil(env.HOSTED_REGISTRAR_UNTIL, env.CONTRACT_REGISTRAR_VALID_UNTIL);
           const verifier = sharedVerifier(env, network, runtime.policy.serviceOrigin);
@@ -1193,6 +1377,7 @@ export function createCentralWorker(overrides: CentralWorkerOverrides = {}) {
           ? async (runtime) => observeStackAvailability(env, selectedNetwork(env.NETWORK), runtime, clock)
           : undefined,
       );
+      await runDisarmedVerifierProbe(env, overrides);
     },
     async fetch(request: Request, env: Env) {
       const path = new URL(request.url).pathname;
@@ -1222,6 +1407,7 @@ export function createCentralWorker(overrides: CentralWorkerOverrides = {}) {
           });
           let ready = false;
           try {
+            insist(parseDisarmedProbeFlag(env.DISARMED_VERIFIER_PROBE) === "off", "central_verifier_unavailable", 503);
             validRegistrarUntil(env.HOSTED_REGISTRAR_UNTIL, env.CONTRACT_REGISTRAR_VALID_UNTIL);
             sharedVerifier(env, network, runtime.policy.serviceOrigin);
             await runtime.primary!.sign({ schema: "pirate.availability-check/1" });

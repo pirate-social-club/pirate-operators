@@ -300,6 +300,32 @@ export const resources = Effect.gen(function* () {
   const acrAccessKey = yield* Config.option(Config.Redacted("ACRCLOUD_ACCESS_KEY"));
   const acrAccessSecret = yield* Config.option(Config.Redacted("ACRCLOUD_ACCESS_SECRET"));
   const acrCatalogToken = yield* Config.option(Config.Redacted("ACRCLOUD_CATALOG_TOKEN"));
+  const disarmedVerifierProbe = yield* Config.option(Config.String("DISARMED_VERIFIER_PROBE"));
+
+  if (Option.isSome(disarmedVerifierProbe)) {
+    const rawProbe = disarmedVerifierProbe.value;
+    insist(rawProbe === "" || rawProbe === "0" || rawProbe === "1", "disarmed_verifier_probe_invalid");
+    if (rawProbe === "1") {
+      insist(network.stage === "testnet", "disarmed_verifier_probe_testnet_only");
+      const activeConfigs: ReadonlyArray<Option.Option<unknown>> = [
+        verifierKeysSecret,
+        registrarKey,
+        registrarUntil,
+        funderKey,
+        primaryKeys,
+        serviceSigningKey,
+        approvedReleases,
+        moderationSignerKey,
+        filebaseToken,
+        recognitionSignerKey,
+        acrAccessKey,
+        acrAccessSecret,
+        acrCatalogToken,
+      ];
+      const anyActiveConfig = activeConfigs.some((opt) => Option.isSome(opt));
+      insist(!anyActiveConfig, "disarmed_verifier_probe_active_config_forbidden");
+    }
+  }
 
   if (Option.isSome(registrarKey) !== Option.isSome(registrarUntil)) {
     throw new Error("registrar_end_time_required");
@@ -462,6 +488,9 @@ export const resources = Effect.gen(function* () {
       ...(Option.isSome(primaryKeys) ? { HOSTED_PRIMARY_KEYS: primaryKeys.value } : {}),
       ...(Option.isSome(serviceSigningKey) ? { CENTRAL_SERVICE_SIGNING_KEY: serviceSigningKey.value } : {}),
       ...(Option.isSome(approvedReleases) ? { INSTALL_APPROVED_RELEASES: approvedReleases.value } : {}),
+      ...(Option.isSome(disarmedVerifierProbe) && disarmedVerifierProbe.value === "1"
+        ? { DISARMED_VERIFIER_PROBE: "1" }
+        : {}),
       ...vpcBindings,
     },
   });
