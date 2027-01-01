@@ -67,6 +67,9 @@ let wallet: {
   signMessageCalls: number;
   initialiseCalls: number;
   initialise?: () => Promise<void>;
+  /** The settings of each start. The real SDK reads only the first. */
+  settings?: unknown[];
+  connects?: number;
   status?: () => Promise<void>;
   disconnect?: () => Promise<void>;
   connect?: () => Promise<void>;
@@ -75,8 +78,9 @@ let wallet: {
 };
 
 const walletStub = {
-  initialise: async () => {
+  initialise: async (settings?: unknown) => {
     wallet.initialiseCalls++;
+    wallet.settings?.push(settings);
     if (wallet.initialise) await wallet.initialise();
   },
   status: async () => {
@@ -91,12 +95,15 @@ const walletStub = {
     return { status: "disconnected" as const, network: "testnet" as const };
   },
   connect: async (request?: { address?: `0x${string}` }) => {
+    wallet.connects = (wallet.connects ?? 0) + 1;
     if (wallet.connect) await wallet.connect();
     if (wallet.connectFail) throw wallet.connectFail;
     const address = request?.address ?? wallet.connected ?? wallet.connectAddress;
     wallet.connected = address;
     return { status: "connected" as const, address, network: "testnet" as const };
   },
+  open: async () => {},
+  callContract: async () => ({ status: "cancelled" as const }),
   signMessage: async () => {
     wallet.signMessageCalls++;
     if (wallet.signMessage) await wallet.signMessage();
@@ -2061,4 +2068,42 @@ test.each(["offline", "stalled"] as const)("shared Live guest retries a failed c
   } finally {
     vi.doUnmock("../src/media/live-watch.tsx");
   }
+});
+
+// The SDK reads the settings of its first start only, and a second start made
+// while the first is open returns before the wallet can be used.
+test("signing in and opening the wallet share one start with the settings a payment needs", async () => {
+  let fail!: (error: Error) => void;
+  wallet.settings = [];
+  wallet.initialise = () => new Promise<void>((_, reject) => { fail = reject; });
+  await open();
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const { openRewardWallet } = await import("../src/live/reward-wallet.ts");
+  const view = { address: WALLET_A, chainId: 6343 } as Parameters<typeof openRewardWallet>[0];
+
+  signIn.click();
+  await until(() => document.querySelector('[data-sign-in-state="opening"]'));
+  const opening = openRewardWallet(view, async () => walletStub).then(() => "open", () => "failed");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(wallet.settings).toEqual([{
+    network: "testnet",
+    logging: "error",
+    debug: false,
+    sponsorMode: "explicit",
+    handshakeTimeoutMs: 45000,
+  }]);
+  expect(wallet.connects).toBeUndefined();
+
+  // A start that failed fails for both, and the next press starts again.
+  fail(new Error("Handshake timed out"));
+  expect(await opening).toBe("failed");
+  await until(() => document.querySelector('[data-sign-in-state="open-failed"]'));
+  wallet.initialise = undefined;
+  button("Try again")!.click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(wallet.settings).toHaveLength(2);
+  expect(wallet.settings[1]).toEqual(wallet.settings[0]);
+  await openRewardWallet(view, async () => walletStub);
 });

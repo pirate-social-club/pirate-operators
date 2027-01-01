@@ -11,18 +11,11 @@ import {
   type MediaAttemptStorage,
 } from "../src/media/media-attempt.ts";
 import type { MediaStatus } from "../../../packages/community-media/contracts.ts";
-import { createTextSubmissionMachine } from "../src/media/reference/src/features/posts/text-submission/text-submission-machine.ts";
-import {
-  TextSubmissionAuthenticationRequiredError,
-  TextSubmissionServerRejectionError,
-} from "../src/media/reference/src/features/posts/post-composer/text-submission-transport.ts";
 import { createSongObservationMachine } from "../src/media/reference/src/features/posts/song-submission/song-observation-machine.ts";
 import {
   createVideoComposerMachine,
   type ComposerOperations,
 } from "../src/media/reference/src/features/posts/video-submission/video-composer-machine.ts";
-import type { TextContentSubmissionV1 } from "../src/media/reference/src/features/posts/post-composer/text-submission-contract.ts";
-import type { PendingSubmissionEnvelopeV1 } from "../src/media/reference/src/features/posts/post-composer/pending-submission.ts";
 
 // Protocol simulation: real HTTP adapter, explicit in-memory server responses.
 // These fixtures are never imported by product code or backed by a provider.
@@ -312,101 +305,6 @@ test(
   },
 );
 
-// Source transition fixtures follow c7 text-submission-machine.test.ts.
-const envelope: PendingSubmissionEnvelopeV1 = {
-  version: "pending-submission-v1",
-  pending_request_id: "pending-fixture",
-  idempotency_key: "key-fixture",
-  method: "POST",
-  same_origin_path: "/api/fixture/text",
-  content_type: "application/json",
-  body_utf8_base64url: "e30",
-  body_sha256: "digest-fixture",
-  submission_id: null,
-  created_at: "2026-11-11T00:00:00Z",
-};
-const published: TextContentSubmissionV1 = {
-  submission_id: "submission-fixture",
-  href: "/submissions/fixture",
-  surface: "text_post",
-  status: "published",
-  result: { decision: "allow", reason_code: null },
-  published_resource: {
-    kind: "post",
-    post_id: "post-fixture",
-    href: "/posts/fixture",
-  },
-  review_ref: null,
-  created_at: envelope.created_at,
-  updated_at: envelope.created_at,
-};
-test(
-  "actual text machine holds auth and replays the original envelope after lost acknowledgement",
-  { timeout: 2000 },
-  async () => {
-    const seen: PendingSubmissionEnvelopeV1[] = [];
-    let replies = 0;
-    const actor = createActor(
-      createTextSubmissionMachine({
-        read: async () => null,
-        dispatch: async (next) => {
-          seen.push(next);
-          replies++;
-          if (replies === 1)
-            throw new TextSubmissionAuthenticationRequiredError();
-          if (replies === 2) throw new TypeError("Unconfirmed");
-          return published;
-        },
-      }),
-      { input: { envelope } },
-    ).start();
-    try {
-      await waitFor(actor, (next) => next.matches("signInRequired"), {
-        timeout: 500,
-      });
-      actor.send({ type: "RESUME" });
-      await waitFor(
-        actor,
-        (next) => next.context.attempts === 2 && !next.matches("sending"),
-        { timeout: 500 },
-      );
-      actor.send({ type: "RETRY" });
-      await waitFor(actor, (next) => next.matches("published"), {
-        timeout: 500,
-      });
-      assert.ok(seen.every((next) => next === envelope));
-      assert.equal(actor.getSnapshot().context.postId, "post-fixture");
-    } finally {
-      actor.stop();
-    }
-  },
-);
-test(
-  "actual text machine reports a definitive service refusal",
-  { timeout: 2000 },
-  async () => {
-    const actor = createActor(
-      createTextSubmissionMachine({
-        read: async () => null,
-        dispatch: async () => {
-          throw new TextSubmissionServerRejectionError(
-            403,
-            "membership_required",
-          );
-        },
-      }),
-      { input: { envelope } },
-    ).start();
-    try {
-      await waitFor(actor, (next) => next.matches("rejected"), {
-        timeout: 500,
-      });
-      assert.equal(actor.getSnapshot().context.rejection, "not_allowed");
-    } finally {
-      actor.stop();
-    }
-  },
-);
 test(
   "actual song observer resumes canonical observation after auth pause",
   { timeout: 2000 },

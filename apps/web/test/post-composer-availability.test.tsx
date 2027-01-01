@@ -21,7 +21,6 @@ const song = (allowed: boolean, chooseFile = vi.fn()) =>
   ({
     owner: { items: () => [] },
     capability: { allowed, reason: "fixture" },
-    composer: {},
     publish: vi.fn(),
     chooseFile,
     unresolved: () => false,

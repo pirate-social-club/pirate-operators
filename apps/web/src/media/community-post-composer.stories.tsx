@@ -30,7 +30,6 @@ const song = (allowed: boolean) =>
   ({
     owner: { items: () => [] },
     capability: { allowed, reason: "story" },
-    composer: {},
     publish: fn(),
     chooseFile: fn(),
     unresolved: () => false,

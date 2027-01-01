@@ -1705,3 +1705,59 @@ test("a shared video stops after five empty pages until the viewer asks for more
   expect(host.querySelectorAll("[data-media-post]")).toHaveLength(1);
   expect(host.textContent).toContain("Load more");
 });
+
+// A phone that wakes can show Try again before the overdue timer has run.
+test("Try again on a page kept too long asks for the list once and lets that request finish", async () => {
+  const kept = keepHome();
+  kept.keep(kept.reading(), { items: [makeItem(1)], cursor: null });
+  const fresh = makeItem(2);
+  const signals: AbortSignal[] = [];
+  const answer = deferred<MediaFeedPage>();
+  const { host } = mountFeed({
+    feed: async (_after, signal) => {
+      signals.push(signal!);
+      if (signals.length === 1) throw new MediaHttpError(503, "unavailable");
+      return answer.promise;
+    },
+  }, { kept });
+  await settle();
+  const again = host.querySelector<HTMLButtonElement>("[data-refresh-notice] button");
+  expect(again).not.toBeNull();
+  const now = performance.now();
+  vi.spyOn(performance, "now").mockImplementation(() => now + 11 * 60_000);
+  again!.click();
+  await vi.advanceTimersByTimeAsync(0);
+  await settle();
+  expect(signals).toHaveLength(2);
+  expect(signals[1]!.aborted).toBe(false);
+  expect(videoIds(host)).toEqual([]);
+  answer.resolve({ version: MEDIA_VERSION, items: [fresh], cursor: null });
+  await settle();
+  expect(videoIds(host)).toEqual([fresh.id]);
+});
+
+test("a list that starts over gets its own automatic second try", async () => {
+  const first = makeItem(1), second = makeItem(2);
+  const [linked, setLinked] = createSignal<string | undefined>(undefined);
+  let reads = 0;
+  const { host } = mountFeed({
+    linked: async () => ({ version: MEDIA_VERSION, items: [], cursor: null }),
+    feed: async () => {
+      reads++;
+      // The first answer of each list fails.
+      if (reads % 2) throw new MediaHttpError(503, "unavailable");
+      return { version: MEDIA_VERSION, items: [reads === 2 ? first : second], cursor: null };
+    },
+  }, { get linked() { return linked(); } });
+  await settle();
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(videoIds(host)).toEqual([first.id]);
+  setLinked("missing-video");
+  await settle();
+  expect(reads).toBe(3);
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(reads).toBe(4);
+  expect(videoIds(host)).toEqual([second.id]);
+});

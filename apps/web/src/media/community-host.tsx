@@ -309,7 +309,6 @@ function CommunityHostView(
     get capability() {
       return capability();
     },
-    composer,
     hasSong: () =>
       !!r.record() || r.drafting() || r.items().some((item) => item.submissionId === r.selectedId()),
     chooseFile: (file) => {

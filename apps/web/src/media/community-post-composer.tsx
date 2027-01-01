@@ -20,13 +20,7 @@ import {
   emptyTextPostDraft,
   type TextPostDraft,
 } from "./reference/src/features/posts/text-submission/text-post-panel.tsx";
-import type { TextSubmissionStore } from "./reference/src/features/posts/text-submission/text-submission-store.tsx";
 import { ReleaseStopped } from "./community-song-controller.ts";
-import { PostComposer } from "./reference/src/features/posts/post-composer/post-composer.tsx";
-import type {
-  PostComposerProps,
-  SongFlowRuntime,
-} from "./reference/src/features/posts/post-composer/types.ts";
 import { SONG_NOT_POSTED } from "./reference/src/features/posts/song-submission/song-failure.ts";
 import { PostedSong, type PostedSongProps } from "./reference/src/features/posts/song-submission/posted-song.tsx";
 import type {
@@ -36,15 +30,26 @@ import type {
 
 export interface TextComposerPort {
   /** Application-owned: keeps delivering after this composer unmounts. */
-  readonly owner: TextSubmissionStore;
+  readonly owner: {
+    items(): readonly {
+      readonly id: string;
+      readonly accountId: string;
+      readonly communityId: string;
+      readonly status: string;
+      readonly postHref: string | null;
+    }[];
+    submit(
+      post: TextPostDraft & {
+        readonly accountId: string;
+        readonly communityId: string;
+      },
+    ): void;
+  };
   readonly capability: MediaCapability;
 }
 export interface SongComposerPort {
   readonly owner: SongSubmissionStore;
   readonly capability: MediaCapability;
-  readonly composer: PostComposerProps & {
-    readonly songFlowRuntime: SongFlowRuntime;
-  };
   /** Actual coordinator submit/reconciliation; never an optimistic receipt. */
   readonly publish: () => Promise<SongSubmissionHandover>;
   readonly savedSongs?: () => JSX.Element;
@@ -55,8 +60,7 @@ export interface SongComposerPort {
   /** The song form is up without a file chosen first. */
   readonly opened?: () => void;
   readonly unresolved: () => boolean;
-  /** Owned backend-specific composition; defaults to the preserved reference. */
-  readonly render?: (events: {
+  readonly render: (events: {
     close(): void;
     publish(): void;
     busy(): boolean;
@@ -295,46 +299,16 @@ function ComposerSession(props: CommunityPostComposerProps) {
                   />
                 }
               >
-                {(port) => (
-                  <Show
-                    when={port().render}
-                    fallback={
-                      <PostComposer
-                        {...port().composer}
-                        presentation="inline"
-                        attachmentBarPlacement="inline"
-                        availableCapabilities={["song"]}
-                        canCreateSongPost={port().capability.allowed}
-                        onClose={close}
-                        validateDraftBeforeSubmit
-                        submit={{
-                          ...port().composer.submit,
-                          label: "Post",
-                          disabled:
-                            songBusy() ||
-                            !port().capability.allowed ||
-                            port().composer.submit?.disabled,
-                          loading: songBusy() || port().composer.submit?.loading,
-                          error: songError() ?? port().composer.submit?.error,
-                          onSubmit: () => {
-                            void postSong();
-                          },
-                        }}
-                      />
-                    }
-                  >
-                    {(render) =>
-                      render()({
-                        close,
-                        publish: () => {
-                          void postSong();
-                        },
-                        busy: songBusy,
-                        error: songError,
-                      })
-                    }
-                  </Show>
-                )}
+                {(port) =>
+                  port().render({
+                    close,
+                    publish: () => {
+                      void postSong();
+                    },
+                    busy: songBusy,
+                    error: songError,
+                  })
+                }
               </Show>
             }
           >
@@ -432,7 +406,6 @@ function CommunityVideoSession(
   );
 }
 
-export { createTextSubmissionStore } from "./reference/src/features/posts/text-submission/text-submission-store.tsx";
 export { createSongSubmissionStore } from "./reference/src/features/posts/song-submission/song-submission-store.tsx";
 export { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
 export { PostedSong } from "./reference/src/features/posts/song-submission/posted-song.tsx";

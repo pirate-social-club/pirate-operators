@@ -220,10 +220,9 @@ test("only the parts tier may disable page-level rules", () => {
   );
 });
 
-// The walk skipped every path containing `reference/`. No vendored story under
-// `src` uses that suffix (the vendored catalog sits in test/ as `.reference`
-// files), but app-owned code copied from the reference client lives in
-// `src/shell/reference/`, so its stories went unchecked.
+// The walk skipped every path containing `reference/`, but app-owned code
+// copied from the reference client lives in `src/shell/reference/`, so its
+// stories went unchecked.
 test("a story under a reference directory in src is checked like any other", async () => {
   const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");

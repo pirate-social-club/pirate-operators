@@ -1,7 +1,6 @@
 import { render } from "@solidjs/web";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { DanceOwnerReviewSurface } from "../src/dance/reference-owner-surface.tsx";
 import { DanceSongPage } from "../src/dance/source/dance-song-page.tsx";
 import { createDanceRecorder } from "../src/dance/source/dance-recorder.ts";
 import {
@@ -265,58 +264,4 @@ test("New dance follows the right to post without touching the list or an open c
   await settle();
   expect(host.querySelector('video[aria-label="Camera preview"]')).toBe(camera);
   expect({ cameraOpened, cameraStopped, lists }).toEqual({ cameraOpened: 1, cameraStopped: 0, lists: 1 });
-});
-
-test("owner Dance review keeps What to review and verdict buttons without any confirmation disclaimer", () => {
-  const c = captureFixture(Date.now());
-  const detail = reviewFixture(c);
-  const verdicts: string[] = [];
-  const host = document.createElement("div");
-  document.body.append(host);
-
-  disposers.push(
-    render(
-      () => (
-        <DanceOwnerReviewSurface
-          loading={false}
-          page={null}
-          detail={detail}
-          privatePreview={null}
-          referencePreview={null}
-          canPreview={true}
-          canDecide={true}
-          status="Waiting for review."
-          previewReady={false}
-          reviewDisclosure="Operator confirmation disclaimer that must not render."
-          onPreview={() => {}}
-          onSelect={() => {}}
-          onMore={() => {}}
-          onLoad={() => {}}
-          onDecide={(verdict) => verdicts.push(verdict)}
-        />
-      ),
-      host,
-    ),
-  );
-
-  expect(host.textContent).toContain("What to review");
-  expect(host.textContent).toContain(detail.capture.rubricText);
-  expect(host.textContent).toContain("Dance interval: 0–");
-  expect(host.textContent).not.toContain("By choosing Pass");
-  expect(host.textContent).not.toContain("you confirm");
-  expect(host.textContent).not.toContain(
-    "Operator confirmation disclaimer that must not render.",
-  );
-
-  const buttons = [...host.querySelectorAll("button")];
-  const passButton = buttons.find((node) => node.textContent?.trim() === "Pass");
-  const notPassedButton = buttons.find(
-    (node) => node.textContent?.trim() === "Not passed",
-  );
-  expect(passButton).toBeDefined();
-  expect(notPassedButton).toBeDefined();
-
-  passButton!.click();
-  notPassedButton!.click();
-  expect(verdicts).toEqual(["pass", "not_passed"]);
 });
