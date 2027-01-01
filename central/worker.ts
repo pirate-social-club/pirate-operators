@@ -336,10 +336,19 @@ function buildGrants(
   });
 }
 
-function buildSiteLoginSource(env: Env, clock?: () => number) {
+function siteEvidencePrerequisites(env: Env) {
   const { network, runtime } = baseRuntime(env);
   const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
+  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust.keyId);
   const settingsCfg = parseHostSettingsConfig(env.HOST_SETTINGS_CONFIG_JSON);
+  const verifierBinding = env.INSTALLATION_VERIFIER;
+  insist(verifierBinding && typeof verifierBinding.fetch === "function", "site_evidence_unavailable", 503);
+  const { verifierId, endpoint } = parseVerifierConfig(
+    env.INSTALLATION_VERIFIER_CONFIG,
+    network.stage,
+    runtime.policy.serviceOrigin,
+  );
+  const { requestKey, answerKey } = parseVerifierSecrets(env.INSTALLATION_VERIFIER_KEYS, verifierId);
   const release: SiteRelease = {
     network: network.stage,
     audience: runtime.policy.serviceOrigin,
@@ -347,6 +356,22 @@ function buildSiteLoginSource(env: Env, clock?: () => number) {
     shipmentSha256: settingsCfg.shipmentSha256,
     trust: serviceTrust,
   };
+  return {
+    network,
+    runtime,
+    serviceTrust,
+    keyBytes,
+    verifierBinding,
+    verifierId,
+    endpoint,
+    requestKey,
+    answerKey,
+    release,
+  };
+}
+
+function buildSiteLoginSource(env: Env, clock?: () => number) {
+  const { runtime, release } = siteEvidencePrerequisites(env);
   return {
     release,
     verifyLogin: (account: Address, message: string, signature: Hex) =>
@@ -510,25 +535,18 @@ function buildSiteLoginSource(env: Env, clock?: () => number) {
 }
 
 function buildSiteEvidenceSource(env: Env, clock?: () => number) {
-  const { network, runtime } = baseRuntime(env);
-  const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
-  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust.keyId);
-  const settingsCfg = parseHostSettingsConfig(env.HOST_SETTINGS_CONFIG_JSON);
-  const verifierBinding = env.INSTALLATION_VERIFIER;
-  insist(verifierBinding && typeof verifierBinding.fetch === "function", "site_evidence_unavailable", 503);
-  const { verifierId, endpoint } = parseVerifierConfig(
-    env.INSTALLATION_VERIFIER_CONFIG,
-    network.stage,
-    runtime.policy.serviceOrigin,
-  );
-  const { requestKey, answerKey } = parseVerifierSecrets(env.INSTALLATION_VERIFIER_KEYS, verifierId);
-  const release: SiteRelease = {
-    network: network.stage,
-    audience: runtime.policy.serviceOrigin,
-    sourceHead: settingsCfg.sourceHead,
-    shipmentSha256: settingsCfg.shipmentSha256,
-    trust: serviceTrust,
-  };
+  const {
+    network,
+    runtime,
+    serviceTrust,
+    keyBytes,
+    verifierBinding,
+    verifierId,
+    endpoint,
+    requestKey,
+    answerKey,
+    release,
+  } = siteEvidencePrerequisites(env);
   const now = clock ?? (() => Math.floor(Date.now() / 1000));
 
   return {

@@ -3254,3 +3254,407 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
   assert.equal((await getInstall()).status, 200);
   assert.equal((await postSettings()).status, 200);
 });
+
+test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidence/logout closed before RPC or D1 writes", async (t) => {
+  const journalDb = openSqliteD1(":memory:");
+  const communitiesDb = openSqliteD1(":memory:");
+  const availabilityDb = openSqliteD1(":memory:");
+  const publishingDb = openSqliteD1(":memory:");
+  const recognitionDb = openSqliteD1(":memory:");
+  t.after(() => {
+    journalDb.close();
+    communitiesDb.close();
+    availabilityDb.close();
+    publishingDb.close();
+    recognitionDb.close();
+  });
+
+  const dbs = {
+    journal: journalDb as unknown as D1Database,
+    communities: communitiesDb as unknown as D1Database,
+    availability: availabilityDb as unknown as D1Database,
+    publishing: publishingDb as unknown as D1Database,
+    recognition: recognitionDb as unknown as D1Database,
+  };
+  const schemaContext = await migrateSharedStack(dbs);
+
+  const serviceOrigin = "https://register.testnet.example";
+  const publishingOrigin = "https://publish.testnet.example";
+  const signingOrigin = "https://sign.testnet.example";
+  const recognitionOrigin = "https://recognize.testnet.example";
+  const verifierId = "testnet-disarmed-verifier";
+  const verifierEndpoint = "https://verifier.testnet.internal/observe";
+  const verifierRequestKey = randomBytes(32).toString("hex");
+  const verifierAnswerKey = randomBytes(32).toString("hex");
+  const rpcUrl = "https://rpc.disarmed.invalid/";
+  const gatewayUrl = "https://gateway.disarmed.invalid/ipfs/";
+
+  const serviceIssuer = makeEd25519("disarmed-service-key");
+  const primaryIssuer = makeEd25519("disarmed-primary-key");
+  const registrarAccount = privateKeyToAccount(generatePrivateKey());
+  const moderationSigner = privateKeyToAccount(generatePrivateKey());
+  const recognitionSigner = privateKeyToAccount(generatePrivateKey());
+  const controller = privateKeyToAccount(generatePrivateKey());
+
+  const sourceHead = "b".repeat(40);
+  const shipmentSha256 = "c".repeat(64);
+  const noticeText = "Disarmed stage regression notice";
+
+  const examplePolicy = (
+    JSON.parse(readFileSync("central/prepare-v1.json", "utf8")) as { policy: Record<string, unknown> }
+  ).policy;
+  const livePolicy = {
+    ...examplePolicy,
+    serviceOrigin,
+    registrar: lower(registrarAccount.address),
+    registrarRevision: String(networks.testnet.registrar.revision),
+    deployment: {
+      ...(examplePolicy.deployment as Record<string, unknown>),
+      chainId: 6343,
+    },
+    noticeSha256: hashText(noticeText),
+    controllerInitialWei: "0",
+    publisherInitialWei: "50000000000000",
+    recipientCeiling: "500000000000000000",
+    communityCeiling: "500000000000000000",
+    globalCeiling: "1000000000000000000",
+    maxSafeBlockAgeSeconds: 300,
+  };
+  await ensureBudgetNamespace(dbs.journal, parsePolicyDocument(livePolicy));
+
+  const regConfigJson = canonical({
+    schema: "pirate.hosted-community-runtime/1",
+    policy: livePolicy,
+    rpcUrl,
+    configurationGateway: gatewayUrl,
+    schemaContext,
+    primary: {
+      keyId: primaryIssuer.trust.keyId,
+      spki: primaryIssuer.trust.spki,
+      routes: [],
+      shared: true,
+    },
+  });
+
+  const recognitionBinding = {
+    schema: "pirate.recognition-provider-binding/1",
+    provider: "acrcloud-file-scanning",
+    identifyHost: "identify.disarmed.invalid",
+    catalogEndpoint: "https://api.disarmed.invalid/v1/buckets/test/files",
+    bucketName: "test-bucket",
+  };
+  const recognitionProfileBase = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: hashText("disarmed-rec-ns"),
+    origin: recognitionOrigin,
+    signer: lower(recognitionSigner.address),
+    providerBindingSha256: hashJson(recognitionBinding),
+  };
+  const recognitionProfile = { ...recognitionProfileBase, sha256: hashJson(recognitionProfileBase) };
+  const pubJournal = { epoch: hashText("disarmed-pub-epoch"), restoreAnchorSha256: hashText("disarmed-pub-anchor") };
+  const grantConfigJson = canonical({
+    publishingOrigin,
+    journal: pubJournal,
+    managedProfileHash: hashText("disarmed-pub-profile"),
+    deployment: {
+      freshness: "2026-01-01",
+      ipfsGateways: [gatewayUrl],
+      postingPeriod: "daily",
+      posts: 2,
+    },
+    moderation: { budgetPeriod: "local", requestCap: 5 },
+    maxCommunities: 10,
+  });
+  const hostSettingsConfigJson = canonical({
+    schema: "pirate.central-host-settings-config/1",
+    sourceHead,
+    shipmentSha256,
+    serviceInterfaceSha256: CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256,
+    signingOrigin,
+    signingClosureSha256: hashText("disarmed-signing-closure"),
+    publisherMinimumWei: "50000000000000",
+    notice: noticeText,
+    signingKeyId: serviceIssuer.trust.keyId,
+    moderationSigner: lower(moderationSigner.address),
+    recognition: {
+      profile: recognitionProfile,
+      binding: recognitionBinding,
+    },
+  });
+
+  const verifierConfigJson = canonical({ network: "testnet", verifierId, endpoint: verifierEndpoint });
+  const verifierKeysJson = JSON.stringify({
+    verifierId,
+    requestKey: verifierRequestKey,
+    answerKey: verifierAnswerKey,
+  });
+  let rpcCalls = 0;
+  let verifierBindingCalls = 0;
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (raw === rpcUrl) {
+      rpcCalls++;
+      return Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "rpc_forbidden" } });
+    }
+    assert.fail("unexpected external fetch: " + raw);
+  });
+
+  const verifierBinding = {
+    async fetch() {
+      verifierBindingCalls++;
+      return new Response(null, { status: 503 });
+    },
+  };
+  const noopService = {
+    async fetch() {
+      return new Response(null, { status: 503 });
+    },
+  };
+
+  // Exact disarmed stage env shape from central/stack/alchemy.run.ts (all 13 optional secrets omitted).
+  const disarmedEnv: Env = {
+    NETWORK: "testnet",
+    DB: dbs.journal,
+    COMMUNITIES: dbs.communities,
+    INSTALL_AVAILABILITY: dbs.availability,
+    PUBLISHING_DB: dbs.publishing,
+    INSTALLATION_VERIFIER: verifierBinding,
+    SIGNING_SERVICE: noopService,
+    PUBLISHING_SERVICE: noopService,
+    RECOGNITION_SERVICE: noopService,
+    INSTALLATION_VERIFIER_CONFIG: verifierConfigJson,
+    CONTRACT_REGISTRAR_VALID_UNTIL: String(networks.testnet.registrar.validUntil),
+    DAILY_SETTINGS_READS: "60",
+    REQUIRE_CREDENTIAL_BINDING: "true",
+    HOSTED_COMMUNITY_PROFILE: "hosted-enrollment",
+    HOSTED_COMMUNITY_CONFIGURATION_JSON: regConfigJson,
+    HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(regConfigJson),
+    SERVICE_CONFIGURATION_TRUST_JSON: canonical(serviceIssuer.trust),
+    GRANT_SERVICE_CONFIG_JSON: grantConfigJson,
+    HOST_SETTINGS_CONFIG_JSON: hostSettingsConfigJson,
+    ACRCLOUD_HOST: recognitionBinding.identifyHost,
+  };
+
+  const armedEnv: Env = {
+    ...disarmedEnv,
+    INSTALLATION_VERIFIER_KEYS: verifierKeysJson,
+    CENTRAL_SERVICE_SIGNING_KEY: serviceIssuer.secretJson,
+  };
+
+  const now = Math.floor(Date.now() / 1000);
+  const hostname = "disarmed-site.example";
+  const origin = `https://${hostname}`;
+  const siteReq: SiteRequest = {
+    schema: "pirate.web2-site-request/1",
+    chainId: 6343,
+    audience: serviceOrigin,
+    nonce: randomBytes(32).toString("hex"),
+    origin,
+    hostnameMode: "web2",
+    installationId: randomBytes(16).toString("hex"),
+    shipmentSha256,
+    uid: 1000,
+    service: `${serviceOrigin}/install/v1/${sourceHead}`,
+    draft: { hostname, serverIpv4: "93.184.216.34", features: [], comments: false },
+  };
+  const requestSha256 = canonicalDigest(siteReq);
+  const issuedAt = now - 5;
+  const loginMsg = ordinarySignInMessage(origin, controller.address, siteReq.nonce, issuedAt * 1000);
+  const loginSig = await controller.signMessage({ message: loginMsg });
+  const validLoginBody = {
+    schema: "pirate.web2-site-login/1",
+    request: siteReq,
+    controller: lower(controller.address),
+    issuedAt,
+    expiresAt: issuedAt + 240,
+    signature: loginSig,
+  };
+  // Non-EOA-shaped signature would force an eth_call RPC if verifyLogin were reached.
+  const smartWalletLoginBody = {
+    ...validLoginBody,
+    signature: ("0x" + "11".repeat(96)) as Hex,
+  };
+  const logoutIssuedAt = now - 2;
+  const logoutMsg = ordinarySignInMessage(origin, controller.address, requestSha256, logoutIssuedAt * 1000);
+  const logoutSig = await controller.signMessage({ message: logoutMsg });
+  const validLogoutBody = {
+    schema: "pirate.web2-site-logout/1",
+    requestSha256,
+    controller: lower(controller.address),
+    issuedAt: logoutIssuedAt,
+    signature: logoutSig,
+  };
+
+  const post = (path: string, body: unknown, env: Env) =>
+    centralDefaultWorker.fetch(
+      new Request(`${serviceOrigin}${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+      env,
+    );
+
+  const countLogins = async () =>
+    (await dbs.communities.prepare("SELECT COUNT(*) AS n FROM site_evidence_logins").first<number>("n")) ?? 0;
+
+  // 1) Fully disarmed default Worker refuses valid, smart-wallet, and malformed login/logout with 503
+  //    before any verification RPC or D1 write.
+  for (const [label, path, body] of [
+    ["valid login", "/v1/site-evidence/login", validLoginBody],
+    ["smart-wallet login", "/v1/site-evidence/login", smartWalletLoginBody],
+    ["malformed login", "/v1/site-evidence/login", {}],
+    ["valid logout", "/v1/site-evidence/logout", validLogoutBody],
+    ["malformed logout", "/v1/site-evidence/logout", {}],
+  ] as const) {
+    const res = await post(path, body, disarmedEnv);
+    assert.equal(res.status, 503, `${label}: expected 503, got ${res.status}`);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await res.json(), { error: "site_evidence_unavailable" }, label);
+  }
+  assert.equal(rpcCalls, 0, "disarmed login/logout must not invoke verification RPC");
+  assert.equal(verifierBindingCalls, 0);
+  assert.equal(await countLogins(), 0, "disarmed login/logout must not write to site_evidence_logins");
+
+  // 2) All other default disarmed public POST routes also fail closed with zero D1 writes.
+  for (const path of [
+    "/v1/site-evidence",
+    "/v1/host-settings",
+    "/v1/publishing-grants/offer",
+    "/v1/publishing-grants/deliver",
+    "/initial-topup",
+    "/prepare",
+    "/redeem",
+    "/status",
+    "/settings",
+    "/primary-recheck",
+  ]) {
+    const res = await post(path, {}, disarmedEnv);
+    assert.equal(res.status, 503, `${path} should fail closed with 503 when disarmed`);
+  }
+  assert.equal(rpcCalls, 0);
+  assert.equal(await countLogins(), 0);
+  assert.equal(await dbs.journal.prepare("SELECT COUNT(*) AS n FROM hosted_enrollments").first<number>("n"), 0);
+
+  // 3) Every absent, incomplete, or invalid site-proof signing/verifier prerequisite fails closed with 503.
+  const brokenConfigs: Array<[string, Partial<Env>]> = [
+    ["missing CENTRAL_SERVICE_SIGNING_KEY", { CENTRAL_SERVICE_SIGNING_KEY: undefined }],
+    [
+      "wrong keyId in CENTRAL_SERVICE_SIGNING_KEY",
+      {
+        CENTRAL_SERVICE_SIGNING_KEY: JSON.stringify({
+          keyId: "wrong-key-id",
+          pkcs8: serviceIssuer.pkcs8.toString("base64"),
+        }),
+      },
+    ],
+    [
+      "invalid base64 in CENTRAL_SERVICE_SIGNING_KEY",
+      {
+        CENTRAL_SERVICE_SIGNING_KEY: JSON.stringify({
+          keyId: serviceIssuer.trust.keyId,
+          pkcs8: "not-valid-base64!!!",
+        }),
+      },
+    ],
+    ["missing INSTALLATION_VERIFIER", { INSTALLATION_VERIFIER: undefined }],
+    ["missing INSTALLATION_VERIFIER_CONFIG", { INSTALLATION_VERIFIER_CONFIG: undefined }],
+    [
+      "wrong network in INSTALLATION_VERIFIER_CONFIG",
+      {
+        INSTALLATION_VERIFIER_CONFIG: canonical({
+          network: "mainnet",
+          verifierId,
+          endpoint: verifierEndpoint,
+        }),
+      },
+    ],
+    ["missing INSTALLATION_VERIFIER_KEYS", { INSTALLATION_VERIFIER_KEYS: undefined }],
+    [
+      "mismatched verifierId in INSTALLATION_VERIFIER_KEYS",
+      {
+        INSTALLATION_VERIFIER_KEYS: JSON.stringify({
+          verifierId: "wrong-verifier-id",
+          requestKey: verifierRequestKey,
+          answerKey: verifierAnswerKey,
+        }),
+      },
+    ],
+    [
+      "invalid key length in INSTALLATION_VERIFIER_KEYS",
+      {
+        INSTALLATION_VERIFIER_KEYS: JSON.stringify({
+          verifierId,
+          requestKey: "abcd",
+          answerKey: verifierAnswerKey,
+        }),
+      },
+    ],
+    ["missing SERVICE_CONFIGURATION_TRUST_JSON", { SERVICE_CONFIGURATION_TRUST_JSON: undefined }],
+    ["missing HOST_SETTINGS_CONFIG_JSON", { HOST_SETTINGS_CONFIG_JSON: undefined }],
+  ];
+  for (const [label, override] of brokenConfigs) {
+    const brokenEnv: Env = { ...armedEnv, ...override };
+    for (const [path, body] of [
+      ["/v1/site-evidence/login", smartWalletLoginBody],
+      ["/v1/site-evidence/logout", validLogoutBody],
+    ] as const) {
+      const res = await post(path, body, brokenEnv);
+      assert.equal(res.status, 503, `${label} on ${path}: expected 503, got ${res.status}`);
+      assert.deepEqual(await res.json(), { error: "site_evidence_unavailable" }, `${label} on ${path}`);
+    }
+  }
+  assert.equal(rpcCalls, 0);
+  assert.equal(await countLogins(), 0);
+
+  // 4) Armed default Worker preserves working login, replay refusal, refresh, and logout,
+  //    while a disarmed logout refuses without revoking an existing row.
+  const armedLoginRes = await post("/v1/site-evidence/login", validLoginBody, armedEnv);
+  assert.equal(armedLoginRes.status, 200, await armedLoginRes.clone().text());
+  assert.equal(await countLogins(), 1);
+
+  // Replay of identical login is refused (403).
+  const replayRes = await post("/v1/site-evidence/login", validLoginBody, armedEnv);
+  assert.equal(replayRes.status, 403);
+  assert.deepEqual(await replayRes.json(), { error: "site_login_invalid" });
+
+  // Refresh with strictly newer issuedAt succeeds (200).
+  const refreshIssuedAt = issuedAt + 1;
+  const refreshSig = await controller.signMessage({
+    message: ordinarySignInMessage(origin, controller.address, siteReq.nonce, refreshIssuedAt * 1000),
+  });
+  const refreshRes = await post(
+    "/v1/site-evidence/login",
+    { ...validLoginBody, issuedAt: refreshIssuedAt, expiresAt: refreshIssuedAt + 240, signature: refreshSig },
+    armedEnv,
+  );
+  assert.equal(refreshRes.status, 200, await refreshRes.clone().text());
+
+  // Disarmed logout fails closed with 503 and leaves the active login row unrevoked.
+  const rpcCallsBeforeDisarmedLogout = rpcCalls;
+  const disarmedLogoutRes = await post("/v1/site-evidence/logout", validLogoutBody, disarmedEnv);
+  assert.equal(disarmedLogoutRes.status, 503);
+  assert.deepEqual(await disarmedLogoutRes.json(), { error: "site_evidence_unavailable" });
+  assert.equal(
+    await dbs.communities
+      .prepare("SELECT revoked FROM site_evidence_logins WHERE request_sha256=?")
+      .bind(requestSha256)
+      .first<number>("revoked"),
+    0,
+  );
+  assert.equal(rpcCalls, rpcCallsBeforeDisarmedLogout);
+
+  // Armed logout revokes the login row (200) and blocks post-logout replay (403).
+  const armedLogoutRes = await post("/v1/site-evidence/logout", validLogoutBody, armedEnv);
+  assert.equal(armedLogoutRes.status, 200, await armedLogoutRes.clone().text());
+  assert.equal(
+    await dbs.communities
+      .prepare("SELECT revoked FROM site_evidence_logins WHERE request_sha256=?")
+      .bind(requestSha256)
+      .first<number>("revoked"),
+    1,
+  );
+  const afterLogoutReplay = await post("/v1/site-evidence/login", validLoginBody, armedEnv);
+  assert.equal(afterLogoutReplay.status, 403);
+  assert.deepEqual(await afterLogoutReplay.json(), { error: "site_login_invalid" });
+});
