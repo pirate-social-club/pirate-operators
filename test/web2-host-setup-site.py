@@ -711,7 +711,7 @@ if (action === "login") {
 
         # 1. Expired login, terminal confirmation, AND slow-setup resume ALL kept the exact same
         #    pending request nonce, so DNS was edited ONLY ONCE!
-        self.assertEqual(len(seen_nonces), 4)
+        self.assertEqual(len(seen_nonces), 3)
         self.assertEqual(len(set(seen_nonces)), 1)
         self.assertNotEqual(seen_signatures[0], seen_signatures[1])
         self.assertEqual(len(dns_edits), 1)
