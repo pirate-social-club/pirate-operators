@@ -271,8 +271,42 @@ const handoff=document.querySelector('#handoff'), handoffCmd=document.querySelec
 let currentChallenge=null
 const code=location.hash.slice(1)
 history.replaceState(null,'','/')
-function signInMessage(origin,address,nonce,issuedAtMs){
-  return 'Sign in to Pirate community\\n\\nOrigin: '+origin+'\\nAddress: '+address+'\\nNonce: '+nonce+'\\nIssued At: '+new Date(issuedAtMs).toISOString()
+function keccak256Hex(ascii){
+  const M=0xffffffffffffffffn,R=[[0,36,3,41,18],[1,44,10,45,2],[62,6,43,15,61],[28,55,25,21,56],[27,20,39,8,14]]
+  const C=[0x1n,0x8082n,0x800000000000808an,0x8000000080008000n,0x808bn,0x80000001n,0x8000000080008081n,0x8000000000008009n,
+    0x8an,0x88n,0x80008009n,0x8000000an,0x8000808bn,0x800000000000008bn,0x8000000000008089n,0x8000000000008003n,
+    0x8000000000008002n,0x8000000000000080n,0x800an,0x800000008000000an,0x8000000080008081n,0x8000000000008080n,0x80000001n,0x8000000080008008n]
+  const rot=(v,n)=>((v<<BigInt(n))|(v>>BigInt(64-n)))&M
+  const b=new Uint8Array(136); for(let i=0;i<ascii.length;i++) b[i]=ascii.charCodeAt(i)
+  b[ascii.length]=0x01; b[135]|=0x80
+  const s=Array.from({length:25},()=>0n)
+  for(let i=0;i<17;i++){let v=0n;for(let j=0;j<8;j++)v|=BigInt(b[i*8+j])<<BigInt(8*j);s[i]=v}
+  for(let r=0;r<24;r++){
+    const c=Array.from({length:5},(_,x)=>s[x]^s[x+5]^s[x+10]^s[x+15]^s[x+20])
+    const d=Array.from({length:5},(_,x)=>c[(x+4)%5]^rot(c[(x+1)%5],1))
+    for(let i=0;i<25;i++) s[i]^=d[i%5]
+    const t=Array(25)
+    for(let x=0;x<5;x++)for(let y=0;y<5;y++) t[y+5*((2*x+3*y)%5)]=rot(s[x+5*y],R[x][y])
+    for(let x=0;x<5;x++)for(let y=0;y<5;y++) s[x+5*y]=t[x+5*y]^((~t[(x+1)%5+5*y]&M)&t[(x+2)%5+5*y])
+    s[0]^=C[r]
+  }
+  let out=''
+  for(let i=0;i<4;i++)for(let j=0;j<8;j++) out+=Number((s[i]>>BigInt(8*j))&0xffn).toString(16).padStart(2,'0')
+  return out
+}
+function checksumAddress(raw){
+  const s=String(raw)
+  if(!/^0x[0-9a-fA-F]{40}$/.test(s)||/^0x0{40}$/.test(s)) throw Error('invalid address')
+  const hex=s.slice(2).toLowerCase(), h=keccak256Hex(hex)
+  let out='0x'
+  for(let i=0;i<40;i++) out+=parseInt(h[i],16)>=8?hex[i].toUpperCase():hex[i]
+  return out
+}
+function signInMessage(origin,address,nonce,issuedAtMs,chainId=6343){
+  const url=new URL(origin), issued=new Date(issuedAtMs).toISOString(), expires=new Date(issuedAtMs+300000).toISOString()
+  return url.host+' wants you to sign in with your Ethereum account:\\n'+checksumAddress(address)+'\\n\\n'+
+    'Sign in to this community. This does not join, create a creator wallet or authorize spending.\\n\\n'+
+    'URI: '+origin+'\\nVersion: 1\\nChain ID: '+chainId+'\\nNonce: '+nonce+'\\nIssued At: '+issued+'\\nExpiration Time: '+expires
 }
 function renderChallenge(challenge,loginSubmitted,stage,inspectOnly){
   currentChallenge=challenge||null
@@ -326,7 +360,7 @@ signinBtn.onclick=async()=>{
     const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
     const controller=String(raw).toLowerCase()
     const issuedAt=Math.floor(Date.now()/1000)
-    const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.request.nonce,issuedAt*1000)
+    const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.request.nonce,issuedAt*1000,currentChallenge.request.chainId)
     const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
     await send('/login',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,expiresAt:issuedAt+300,signature})
   }catch{verifyNote.textContent='Wallet sign-in did not finish. Try again.'}
@@ -338,7 +372,7 @@ signoutBtn.onclick=async()=>{
       const [raw]=await window.ethereum.request({method:'eth_requestAccounts'})
       const controller=String(raw).toLowerCase()
       const issuedAt=Math.floor(Date.now()/1000)
-      const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.requestSha256,issuedAt*1000)
+      const msg=signInMessage(currentChallenge.request.origin,String(raw),currentChallenge.requestSha256,issuedAt*1000,currentChallenge.request.chainId)
       const signature=await window.ethereum.request({method:'personal_sign',params:[msg,String(raw)]})
       await send('/logout',{requestSha256:currentChallenge.requestSha256,controller,issuedAt,signature})
       return

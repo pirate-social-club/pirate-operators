@@ -22,7 +22,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { sha256, type Hex } from "viem";
+import vm from "node:vm";
+import { getAddress, sha256, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 
 import * as hostNetworkProfile from "../deploy/linux/web2-network-profile.ts";
@@ -980,10 +981,61 @@ except cli.Stop as err:
     await readFile(join(pyLibDir, "site-challenge", hostInstallationId, "public-challenge.json"), "utf8"),
   ) as { requestSha256: string; request: SiteRequest };
 
-  // Step A2: Sign initial login with controller wallet -> observe succeeds and returns DNS TXT
+  // Extract and execute the ACTUAL rendered signInMessage from first_run.py's PAGE
+  // so login, slow-setup renewal, and logout are proven end-to-end with the real page JS!
+  const { stdout: renderedHtml } = await runFile(
+    "python3",
+    [
+      "-I",
+      "-B",
+      "-c",
+      `import importlib.util
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("web2_cli", Path("deploy/linux/web2-host-setup-cli.py").resolve())
+cli = importlib.util.module_from_spec(spec); spec.loader.exec_module(cli)
+import web2_host_setup_first_run as fr
+print(fr.PAGE.decode("utf-8"), end="")`,
+    ],
+    { cwd: join(import.meta.dirname, "..") },
+  );
+  const renderedScript = renderedHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+  assert(renderedScript, "first_run.py PAGE must contain inline script");
+  const pageFnSource = renderedScript.slice(
+    renderedScript.indexOf("function keccak256Hex("),
+    renderedScript.indexOf("function renderChallenge("),
+  );
+  const pageVm = vm.createContext({ URL, Date, BigInt, Uint8Array, Array, Number, String, Error, parseInt });
+  vm.runInContext(pageFnSource, pageVm);
+  const pageSignInMessage = pageVm.signInMessage as (
+    origin: string,
+    address: string,
+    nonce: string,
+    issuedAtMs: number,
+    chainId?: number,
+  ) => string;
+  const pageChecksumAddress = pageVm.checksumAddress as (raw: string) => string;
+
+  // Verify exact canonical SIWE match against packages/community/ordinary-sign-in.ts
+  const canonicalRef = ordinarySignInMessage(
+    "https://site.example",
+    getAddress("0x1111111111111111111111111111111111111111"),
+    "a".repeat(64),
+    1_800_000_000_000,
+  );
+  const renderedRef = pageSignInMessage(
+    "https://site.example",
+    "0x1111111111111111111111111111111111111111",
+    "a".repeat(64),
+    1_800_000_000_000,
+  );
+  assert.equal(renderedRef, canonicalRef);
+  assert.equal(renderedRef.length, 402);
+  assert.equal(pageChecksumAddress(controller.address.toLowerCase()), getAddress(controller.address));
+
+  // Step A2: Sign initial login using the ACTUAL rendered page's signInMessage (lowercase wallet address)
   const iat1 = nowSec() - 1;
   const sig1 = await controller.signMessage({
-    message: ordinarySignInMessage(origin, controller.address, view1.request.nonce, iat1 * 1000),
+    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.request.nonce, iat1 * 1000, view1.request.chainId),
   });
   await writeFile(
     join(pyHomeDir, "login.json"),
@@ -1096,11 +1148,10 @@ except cli.Stop as err:
   assert.equal(a5Expired.report?.expired, true);
   assert.equal((a5Expired.report?.dns as { value?: string } | undefined)?.value, dns1);
 
-  // Bound controller signs a fresh login on the SAME request -> refresh_site_evidence succeeds
-  // with ONE DNS TXT edit, and restarted central returns BYTE-IDENTICAL services JSON!
+  // Bound controller signs a fresh login using the ACTUAL rendered page's signInMessage on the SAME request
   const iat2 = nowSec() - 1;
   const sig2 = await controller.signMessage({
-    message: ordinarySignInMessage(origin, controller.address, view1.request.nonce, iat2 * 1000),
+    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.request.nonce, iat2 * 1000, view1.request.chainId),
   });
   await writeFile(
     join(pyHomeDir, "login.json"),
@@ -1133,10 +1184,10 @@ except cli.Stop as err:
   };
   assert.equal(JSON.stringify(verifiedSettings2.services), servicesJson1, "services bytes must stay identical across delayed refresh and restart");
 
-  // Step A6: Signed logout via Python site.py ends authorization to obtain POST /v1/host-settings!
+  // Step A6: Signed logout using the ACTUAL rendered page's signInMessage ends authorization for POST /v1/host-settings!
   const logoutAt = nowSec() - 1;
   const logoutSig = await controller.signMessage({
-    message: ordinarySignInMessage(origin, controller.address, view1.requestSha256, logoutAt * 1000),
+    message: pageSignInMessage(origin, controller.address.toLowerCase(), view1.requestSha256, logoutAt * 1000, view1.request.chainId),
   });
   await writeFile(
     join(pyHomeDir, "logout.json"),
