@@ -53,6 +53,7 @@ else
     central/enrollment.test.ts \
     central/worker.test.ts \
     central/installation-verifier/verifier.test.ts \
+    central/installation-verifier/server-tls.test.ts \
     central/availability/*.test.ts \
     central/availability-route/*.test.ts \
     central/site-evidence/*.test.ts \
