@@ -2129,6 +2129,20 @@ export class DancePrivateReviewService {
     return review;
   }
 
+  /** Dances that nobody judged in time keep waiting in their table for good.
+   * One read names them all, so none is opened only to be left out. */
+  private async expiredReviews(ids: readonly string[]): Promise<ReadonlySet<string>> {
+    if (!ids.length) return new Set();
+    const { results } = await this.db
+      .prepare(
+        `SELECT review_id FROM dance_reviews WHERE community_id=? AND state='awaiting_review' AND local_denied=0
+          AND review_id IN (SELECT value FROM json_each(?)) AND json_extract(receipt_json,'$.reviewDeadlineMs')<=?`,
+      )
+      .bind(this.communityId, JSON.stringify(ids), await this.clockNow())
+      .all<{ review_id: string }>();
+    return new Set(results.map((row) => row.review_id));
+  }
+
   async queue(
     cursor: string | null = null,
     limit = 25,
@@ -2152,11 +2166,13 @@ export class DancePrivateReviewService {
         this.store.scan(this.communityId, after, Math.min(50, 200 - scanned)),
       );
       more = page.hasMore;
+      const expired = await this.observed(this.expiredReviews(page.ids));
       for (let i = 0; i < page.ids.length; i++) {
         const id = page.ids[i]!;
         after = id;
         scanned++;
         try {
+          insist(!expired.has(id), "dance_review_expired", 410);
           const item = await this.operatorReview(id);
           items.push(item);
         } catch (error) {

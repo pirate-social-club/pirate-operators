@@ -3,7 +3,8 @@
 import type { Address, Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { insist } from "../packages/community/common.ts";
-import { digest, verify, type Signed, type Ticket } from "../packages/protocol/index.ts";
+import { provenMember } from "../packages/community/proven.ts";
+import { digest, sign, verify, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import { quoteIdOf, type AttemptStart, type KaraokeManifest, type OperatorQuote } from "../packages/protocol/payments.ts";
 import { signReservedTicket, type Reservation, type WalletState } from "./community-purchases.ts";
 import type { KaraokeLearner, KaraokePorts } from "./karaoke-community.ts";
@@ -122,8 +123,13 @@ export async function preparePrivateTicket(
   const priorState = await privateDispatch(store, ticket);
   const unexposed = priorState === "unexposed";
   async function prepare(existingOnly: boolean) {
+    // Beside the ticket, which the browser gets too: what the site's own records
+    // say about the singer now, signed for this ticket. Left out if not proven.
+    const proven = await provenMember(ports.db, ports.config.communityId, learner.account_id!);
     const reply = await call<{prepared: boolean}>(env.OPERATOR, "/prepare", {
       ticket, manifest, ...(existingOnly ? { existingOnly: true } : {}),
+      ...(proven ? { provenSinger:
+        await sign("karaoke_singer_proven", { ticketId: id }, env.PRIVATE_KEY, signatureChainId(env)) } : {}),
     });
     insist(reply?.prepared === true, "karaoke_prepare_unconfirmed", 503);
   }

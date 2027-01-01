@@ -87,6 +87,7 @@ export function eraseLearnerHistory(store: Store, ticketId: string) {
   store.delete(`audioRelay:${ticketId}`);
   store.delete(`feedback:${ticketId}`);
   store.delete(`feedbackWatermark:${ticketId}`);
+  store.delete(`karaokeSingerProven:${ticketId}`);
 }
 export function expireLearnerHistory(store: Store) {
   for (const { key, value } of store.entries("history:")) {
