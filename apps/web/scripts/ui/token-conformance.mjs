@@ -20,10 +20,6 @@ export const ALLOWED = [
       "pinned reference provenance tree copied as evidence, not product styling authority",
   },
   {
-    path: "src/media/reference-capture.tsx",
-    reason: "reference capture provenance surface for the same pinned tree",
-  },
-  {
     path: "src/dance/source/dance-song-page.tsx",
     reason:
       "dance fork dark media backdrop; removed by task-record item 7 (fork-drift reconciliation) of pirate-ui-design-lock-20261121, not a permanent exemption",
