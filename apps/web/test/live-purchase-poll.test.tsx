@@ -11,6 +11,8 @@ const community = "0x" + "c".repeat(64), purchase = "0x" + "6".repeat(64);
 const payer = "0x" + "2".repeat(40), otherPayer = "0x" + "3".repeat(40);
 const handle = "7".repeat(64), otherHandle = "8".repeat(64);
 const confirmation = "POST /api/live/payment-confirmation/" + handle;
+// Taken before time is simulated.
+const { setImmediate: realTurn, setTimeout: realTimeout, clearTimeout: realClear } = globalThis;
 let dispose: (() => void) | undefined;
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => {
@@ -77,6 +79,16 @@ async function order(...phases: Phase[]) {
   const button = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   const pass = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); flush(); };
   for (let turn = 0; turn < 4; turn++) await pass(0);
+  // Before Pay opens, the page looks for an earlier purchase. Its name is a hash
+  // from a real thread, which simulated time cannot hurry. A Pay that stays
+  // closed is left to the test.
+  let late = false;
+  const limit = realTimeout(() => { late = true; }, 2_000);
+  while (!late && button("Pay")?.disabled) {
+    await new Promise<void>(resolve => { realTurn(() => resolve()); });
+    await pass(0);
+  }
+  realClear(limit);
   return {
     reads, state, button, pass, ready, released, setWho, setLink,
     text: () => host.textContent!,
