@@ -1045,6 +1045,113 @@ test("broadcast-limit truncation is reported accurately when more expired broadc
   }
 });
 
+test("broadcasts that the cleanup cannot read do not keep it from the readable ones", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const cid = f.configuration.communityId, until = f.now() + REPLAY_WINDOW_MS;
+    const seed = async (index: number, broadcastId: string) => {
+      const postId = "0x" + index.toString(16).padStart(64, "0");
+      await seedBroadcastRow(f.community.db, {
+        communityId: cid, broadcastId, setupId: crypto.randomUUID(), accountId: f.accountId, postId,
+        slug: `unreadable-${postId}`, admissionState: "ended", title: "Replay", state: "ended",
+        startedAtMs: f.now(), endedAtMs: f.now() + 1_000, replayUntilMs: until,
+      });
+      await f.community.media.put(`live/${cid}/broadcast/${broadcastId}/media/segment-1.m4s`, "segment");
+    };
+    const faults = [["$.id", '"another"'], ["$.communityId", '"another"'], ["$.state", '"live"'], ["$.replayUntilMs", "true"]] as const;
+    const bodyOf = (id: string) => f.community.db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+      .bind(id).first<string>("broadcast_json");
+    const unreadable: [string, string | null][] = [];
+    for (let index = 0; index < 25; index++) {
+      const id = index % 5 === 4 ? `unsafe/${index}` : crypto.randomUUID(), fault = faults[index % 5];
+      await seed(index + 1, id);
+      // Each of them would come before the readable one.
+      await f.community.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayUntilMs',1) WHERE broadcast_id=?")
+        .bind(id).run();
+      if (fault) await f.community.db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,?,json(?)) WHERE broadcast_id=?")
+        .bind(...fault, id).run();
+      unreadable.push([id, await bodyOf(id)]);
+    }
+    const readable = crypto.randomUUID();
+    await seed(99, readable);
+    f.setNow(until);
+
+    const result = await cleanupExpiredLiveReplayMedia(f.community.db, f.community.media, cid, f.now);
+    assert.deepEqual(result, { broadcastsChecked: 1, broadcastsCleaned: 1, objectsDeleted: 1, truncated: false });
+    assert.equal(await f.community.media.head(`live/${cid}/broadcast/${readable}/media/segment-1.m4s`), null);
+    for (const [id, body] of unreadable) {
+      assert.ok(await f.community.media.head(`live/${cid}/broadcast/${id}/media/segment-1.m4s`), "its files stay");
+      assert.equal(await bodyOf(id), body, "its record stays");
+    }
+  } finally {
+    await f.community.dispose();
+  }
+});
+
+test("the journal of a cleaned replay goes, and what a recording, a repair or a claim needs stays", async () => {
+  const f = await setupCommunityFixture();
+  try {
+    const { db, media } = f.community, cid = f.configuration.communityId, until = f.now() + REPLAY_WINDOW_MS;
+    let index = 0;
+    const seed = async (
+      admissionState: "live" | "ended" | "unpublished",
+      over: { replayUntilMs?: number; replayPending?: boolean; retired?: boolean; cleaned?: boolean; last?: string; events?: number } = {},
+    ) => {
+      const broadcastId = crypto.randomUUID(), setupId = crypto.randomUUID(), postId = "0x" + (++index).toString(16).padStart(64, "0");
+      await seedBroadcastRow(db, {
+        communityId: cid, broadcastId, setupId: over.retired ? `${setupId}:retired:${broadcastId}` : setupId,
+        accountId: f.accountId, postId, slug: `journal-${postId}`, admissionState, title: "Replay",
+        state: admissionState === "live" ? "live" : "ended", startedAtMs: f.now(), endedAtMs: f.now() + 1_000,
+        replayUntilMs: over.replayUntilMs ?? until, replayPending: over.replayPending,
+      });
+      // An earlier release cleaned the files and left the journal.
+      if (over.cleaned) await db.prepare("UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.replayMediaCleanedAtMs',1) WHERE broadcast_id=?")
+        .bind(broadcastId).run();
+      await db.prepare(`INSERT INTO live_swarm_publications
+        (community_id,broadcast_id,feed_owner,feed_topic,gateway_url,next_sequence,final_sequence,created_at_ms,updated_at_ms)
+        VALUES(?,?,'owner','topic','https://gateway.example',9,8,1,1)`).bind(cid, broadcastId).run();
+      const count = over.events ?? 2;
+      await db.batch(Array.from({ length: count }, (_, at) => db.prepare(`INSERT INTO live_swarm_publication_events
+        (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms) VALUES(?,?,?,?,?,?,7,1)`)
+        .bind(cid, broadcastId, at + 1, at === count - 1 ? "live.m3u8" : `segment-${at + 1}.m4s`, at === count - 1 ? "playlist" : "media",
+          at === count - 1 ? over.last ?? "confirmed" : "confirmed")));
+      return broadcastId;
+    };
+    const events = (id: string) => db.prepare("SELECT count(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=?")
+      .bind(id).first<number>("n");
+    const gone = {
+      "expired now": await seed("ended"),
+      "cleaned by an earlier release": await seed("ended", { cleaned: true }),
+      "a failed start whose order is free again": await seed("unpublished", { retired: true }),
+    };
+    const stays = {
+      "still recording": await seed("live"),
+      "can still be watched": await seed("ended", { replayUntilMs: until + HOUR_MS }),
+      "its replay is still being finished": await seed("ended", { replayPending: true }),
+      "a file is still on its way": await seed("ended", { last: "uploading" }),
+      "proof for the order that paid for it": await seed("unpublished"),
+    };
+    f.setNow(until);
+    await cleanupExpiredLiveReplayMedia(db, media, cid, f.now);
+    for (const [what, id] of Object.entries(gone)) assert.equal(await events(id), 0, what);
+    for (const [what, id] of Object.entries(stays)) assert.equal(await events(id), 2, what);
+    assert.equal(await db.prepare("SELECT count(*) AS n FROM live_swarm_publications WHERE final_sequence=8").first<number>("n"), index,
+      "how each feed ended stays");
+
+    const long = await seed("ended", { events: 5 });
+    await cleanupExpiredLiveReplayMedia(db, media, cid, f.now, { eventLimit: 3 });
+    assert.equal(await events(long), 2, "a long journal goes in steps");
+    await cleanupExpiredLiveReplayMedia(db, media, cid, f.now, { eventLimit: 3 });
+    assert.equal(await events(long), 0);
+
+    // A site can have the broadcasts without this journal.
+    await db.prepare("DROP TABLE live_swarm_publication_events").run();
+    await cleanupExpiredLiveReplayMedia(db, media, cid, f.now);
+  } finally {
+    await f.community.dispose();
+  }
+});
+
 test("Web2 communityScheduled bounds live replay cleanup on total R2 delete outage without starving sibling scheduled tasks", async () => {
   const f = await setupCommunityFixture();
   try {
