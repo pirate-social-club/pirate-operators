@@ -12,6 +12,7 @@ export function acceptReceipt(input: {
   workers: { publish: InstalledWorker; recognition: InstalledWorker };
 }, send: (path: string, body?: unknown) => Promise<any>): Promise<VerifiedWorkerUpdate | null>;
 export function isVerifiedUpdate(value: unknown): boolean;
+export function cleanReconciliation(report: unknown, classes: readonly string[]): boolean;
 export type Role = "publish" | "recognition";
 export interface Target { accountId: string; tokenId: string; prefix: string; workerIds: Partial<Record<Role, string>>; zoneIds: string[] }
 export type Api = (method: string, path: string, body?: unknown, armed?: boolean) => Promise<any>;

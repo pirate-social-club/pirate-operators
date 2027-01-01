@@ -16,7 +16,7 @@ const STAND_INS = {
   "../packages/community/hosted-enrollment.ts": `export const parsePlan = x => x, parsePolicyDocument = x => x`,
   "../services/shared-recognition-configuration.ts": `export const trustedRecognitionConfiguration = x => x, readPinnedManagedCommunity = async r => ({ configurationRevision: 1, policies: r.registrationOriginal.plan.config.policies })`,
   "./managed-install-stack.ts": `export const required = k => { if (!process.env[k]) throw Error("missing " + k); return process.env[k] }; export const stack = async () => structuredClone(globalThis.installedStack), preflightStack = async () => {}`,
-  "./managed-package.ts": `export const managedFreshStackIdentity = x => x`,
+  "./managed-package.ts": `export { checkRecognitionPolicy, reviewedWorkerKind } from ${JSON.stringify(new URL("managed-package.ts", import.meta.url).href)}; export const managedFreshStackIdentity = x => x`,
   "../packages/recognition/operator-recovery.ts": `export const inspectRecognition = async () => ({ status: "gate_open" }), resolveRecognition = async () => { throw Error("not used") }`,
 }
 registerHooks({ resolve: (name, context, next) => STAND_INS[name] && OURS.some(f => context.parentURL?.endsWith("/harness/" + f))
