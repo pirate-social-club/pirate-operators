@@ -112,17 +112,29 @@ async function member(page: Page, { host, origin, communityId, canonicalOrigin }
 }
 
 /** MOSS answers only a page that tells it its address. The community service is never told (see `member`). */
-export async function mossJourney(page: Page, site: Site) {
-  await member(page, site, false);
+async function mossHears(page: Page, { host }: Site, open: () => Promise<void>) {
   const told: (string | undefined)[] = [];
   await page.route("https://account.megaeth.com/**", async route => {
     told.push((await route.request().allHeaders()).referer);
     return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>MOSS</title>" });
   });
-  await page.goto(site.host + "/#/community");
-  await page.getByRole("button", { name: "Sign in", exact: true }).first().click();
+  await open();
   await expect.poll(() => told.length).toBeGreaterThan(0);
-  expect(told[0]).toBe(site.host + "/");
+  expect(told[0]).toBe(host + "/");
+}
+
+export async function signInJourney(page: Page, site: Site) {
+  await member(page, site, false);
+  await page.goto(site.host + "/#/community");
+  await mossHears(page, site, () => page.getByRole("button", { name: "Sign in", exact: true }).first().click());
+}
+
+export async function sendJourney(page: Page, site: Site) {
+  await member(page, site);
+  await page.goto(site.host + "/wallet");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await mossHears(page, site, () => page.getByRole("dialog", { name: /^Send/ })
+    .getByRole("button", { name: "Continue in wallet", exact: true }).click());
 }
 
 export async function profileJourney(page: Page, site: Site) {
