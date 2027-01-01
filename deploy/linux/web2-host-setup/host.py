@@ -227,3 +227,8 @@ class Host(Supervisor):
     def ask(self, prompt):
         with self.updates.on(self.hold_updates):  # A person can take days.
             return input(prompt).strip()
+
+    def site_evidence_post(self, origin, path, payload):
+        """Compact-JSON HTTPS POST for /v1/site-evidence{,/login,/logout}."""
+        import web2_host_setup_site as site
+        return site.post_json(origin, path, payload)

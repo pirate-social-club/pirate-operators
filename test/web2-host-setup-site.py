@@ -223,7 +223,7 @@ class Permanent(unittest.TestCase):
             self.assertTrue(host.out.exists())
 
 
-class ChallengeCaddy(unittest.TestCase):
+class ChallengeCaddy(BASE["PrivateSetup"]):
     def test_challenge_only_caddy_reuses_acme_state_resumes_expired_login_and_releases_ports(self):
         import hashlib
         import http.client
@@ -236,149 +236,314 @@ class ChallengeCaddy(unittest.TestCase):
                 sock.bind(("127.0.0.1", 0))
                 return sock.getsockname()[1]
 
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            machine = Machine()
-            machine.library = root / "lib"
-            machine.setup = root / "host"
-            machine.library.mkdir(mode=0o755)
-            # Simulated pinned Caddy executable: parses the challenge-only Caddyfile,
-            # writes persistent ACME account state under XDG_DATA_HOME once, and serves
-            # only /.well-known/pirate-site-challenge on the configured loopback HTTP port.
-            sim_caddy = machine.library / "caddy"
-            sim_caddy.write_text(
-                "#!/usr/bin/python3\n"
-                "import http.server, os, pathlib, re, signal, sys\n"
-                "cfg = pathlib.Path(sys.argv[sys.argv.index('--config') + 1]).read_text()\n"
-                "port = int(re.search(r'http_port (\\d+)', cfg)[1])\n"
-                "value = re.search(r'respond \"([0-9a-f]{64})\" 200', cfg)[1]\n"
-                "data = pathlib.Path(os.environ['XDG_DATA_HOME'])\n"
-                "acct = data / 'acme-account.txt'\n"
-                "if not acct.exists(): acct.write_text('account-1')\n"
-                "else: acct.write_text(acct.read_text() + '+reused')\n"
-                "class H(http.server.BaseHTTPRequestHandler):\n"
-                "    def log_message(self, *a): pass\n"
-                "    def do_GET(self):\n"
-                "        if self.path == '/.well-known/pirate-site-challenge':\n"
-                "            body = value.encode()\n"
-                "            self.send_response(200)\n"
-                "            self.send_header('Cache-Control', 'no-store')\n"
-                "            self.send_header('Content-Type', 'text/plain; charset=utf-8')\n"
-                "            self.send_header('Content-Length', str(len(body)))\n"
-                "            self.end_headers()\n"
-                "            self.wfile.write(body)\n"
-                "        else:\n"
-                "            self.send_response(404); self.end_headers()\n"
-                "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
-                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
-                "srv.serve_forever()\n",
-                encoding="utf-8",
+        # Real Node issuer computing canonicalDigest({ purpose, requestSha256, controller })
+        # and verifying ordinarySignInMessage + fresh login expiry (no constant TXT values).
+        real_issuer_js = """
+import { readFileSync } from "node:fs";
+import { getAddress } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { canonicalDigest, signRecord } from "./deploy/linux/installed-records.ts";
+import { ordinarySignInMessage } from "./packages/community/ordinary-sign-in.ts";
+import { verifyLoginOffline } from "./harness/login-verifier.ts";
+
+const input = JSON.parse(readFileSync(0, "utf8"));
+const { action, request, keys, issuedAt, expiresAt, now, dnsTxt, httpBody, httpsBody, loginSig } = input;
+const wallet = privateKeyToAccount(keys.account);
+const controller = wallet.address.toLowerCase();
+const requestSha256 = canonicalDigest(request);
+const challenge = (purpose) => canonicalDigest({ purpose, requestSha256, controller });
+
+if (action === "login") {
+  const message = ordinarySignInMessage(request.origin, getAddress(controller), request.nonce, issuedAt * 1000);
+  const signature = loginSig ?? await wallet.signMessage({ message });
+  if (!await verifyLoginOffline(getAddress(controller), message, signature)) throw Error("login_invalid");
+  console.log(JSON.stringify({
+    signature,
+    challenges: {
+      schema: "pirate.web2-site-challenges/1",
+      requestSha256,
+      controller,
+      issuedAt,
+      expiresAt,
+      dns: { recordType: "TXT", name: "_pirate-site." + request.draft.hostname, value: challenge("pirate.web2-site-dns/1") },
+      http: { url: "http://" + request.draft.hostname + "/.well-known/pirate-site-challenge", value: challenge("pirate.web2-site-http/1") },
+      https: { url: "https://" + request.draft.hostname + "/.well-known/pirate-site-challenge", value: challenge("pirate.web2-site-https/1") },
+    },
+  }));
+} else if (action === "issue") {
+  const message = ordinarySignInMessage(request.origin, getAddress(controller), request.nonce, issuedAt * 1000);
+  const ok = await verifyLoginOffline(getAddress(controller), message, loginSig);
+  if (!ok || !(issuedAt <= now && now < expiresAt && expiresAt <= issuedAt + 300)) {
+    console.log(JSON.stringify({ refused: "login_expired" }));
+    process.exit(0);
+  }
+  if (dnsTxt !== challenge("pirate.web2-site-dns/1")
+      || httpBody !== challenge("pirate.web2-site-http/1")
+      || httpsBody !== challenge("pirate.web2-site-https/1")) {
+    console.log(JSON.stringify({ refused: "challenge_mismatch" }));
+    process.exit(0);
+  }
+  const body = {
+    schema: "pirate.web2-site-evidence/1",
+    request,
+    issuedAt: now,
+    expiresAt: Math.min(expiresAt, now + 120),
+    controller,
+    nameControlled: true,
+    reachable: true,
+  };
+  console.log(JSON.stringify({ signed: signRecord(body, keys.trust, Buffer.from(keys.key, "base64")) }));
+}
+"""
+
+        def run_issuer(**fields):
+            return json.loads(subprocess.check_output(
+                ["node", "--input-type=module", "-e", real_issuer_js],
+                input=json.dumps(fields).encode(), timeout=30,
+            ))
+
+        machine = Machine()
+        machine.library = self.home / "lib"
+        machine.setup = self.home / "host"
+        machine.library.mkdir(mode=0o755)
+        draft_dir = self.home / ".pirate-private-setup"
+        # Prepare verified release shipment for the real cli.private_site (bind) driver.
+        files = cli.Setup(machine, DRAFT).program()
+        files["service-interface.json"] = BASE["digest"](
+            runpy.run_path(str(LINUX.parents[1] / "installer/fixture.py"))["SERVICE"])
+        body_bytes = json.dumps(dict(sourceHead="a" * 40, files=files)).encode()
+        (self.inbox / "bootstrap-body.json").write_bytes(body_bytes)
+        index = json.loads((self.inbox / "shipment.json").read_bytes())
+        index["files"]["bootstrap-body.json"] = dict(size=len(body_bytes), sha256=BASE["digest"](body_bytes))
+        for name in index["files"]:
+            (self.inbox / name).touch()
+        shipment_bytes = json.dumps(index).encode()
+        (self.inbox / "shipment.json").write_bytes(shipment_bytes)
+        for file in self.inbox.iterdir():
+            file.chmod(0o600)
+        self.pin = BASE["digest"](shipment_bytes)
+        self.invoke()
+        self.pair()
+        self.save(DRAFT)
+        install_id = self.invoke(status=True)["installationId"]
+        self.enterContext(patch.object(first, "ROOT_UID", os.getuid()))
+        self.enterContext(patch.object(first, "listeners", lambda: []))
+
+        # Simulated pinned Caddy executable: parses the challenge-only Caddyfile,
+        # persists ACME account state under XDG_DATA_HOME, and serves only
+        # /.well-known/pirate-site-challenge on the configured loopback HTTP port.
+        sim_caddy = machine.library / "caddy"
+        sim_caddy.write_text(
+            "#!/usr/bin/python3\n"
+            "import http.server, os, pathlib, re, signal, sys\n"
+            "cfg = pathlib.Path(sys.argv[sys.argv.index('--config') + 1]).read_text()\n"
+            "port = int(re.search(r'http_port (\\d+)', cfg)[1])\n"
+            "value = re.search(r'respond \"([0-9a-f]{64})\" 200', cfg)[1]\n"
+            "data = pathlib.Path(os.environ['XDG_DATA_HOME'])\n"
+            "acct = data / 'acme-account.txt'\n"
+            "if not acct.exists(): acct.write_text('account-1')\n"
+            "else: acct.write_text(acct.read_text() + '+reused')\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/.well-known/pirate-site-challenge':\n"
+            "            body = value.encode()\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Cache-Control', 'no-store')\n"
+            "            self.send_header('Content-Type', 'text/plain; charset=utf-8')\n"
+            "            self.send_header('Content-Length', str(len(body)))\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(body)\n"
+            "        else:\n"
+            "            self.send_response(404); self.end_headers()\n"
+            "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "srv.serve_forever()\n",
+            encoding="utf-8",
+        )
+        sim_caddy.chmod(0o755)
+        sim_sha = hashlib.sha256(sim_caddy.read_bytes()).hexdigest()
+
+        # Default pin check refuses any unpinned binary.
+        with self.assertRaisesRegex(cli.Stop, "caddy_digest_mismatch"):
+            site_mod.verify_pinned_caddy(sim_caddy)
+
+        # Rendered Caddyfile stays strictly challenge-only with TLS 1.3 and ACME.
+        rendered = site_mod.render_challenge_caddyfile(
+            hostname="community.example",
+            http_value="a" * 64,
+            https_value="b" * 64,
+            data_directory=self.home / "data",
+            acme_ca="https://acme.example/dir",
+            acme_ca_root=self.home / "ca.pem",
+            http_port=8080,
+            https_port=8443,
+            bind_address="127.0.0.1",
+        )
+        self.assertIn("protocols tls1.3", rendered)
+        self.assertIn("strict_sni_host on", rendered)
+        self.assertIn("auto_https disable_redirects", rendered)
+        self.assertIn('acme_ca "https://acme.example/dir"', rendered)
+        self.assertIn("header Cache-Control no-store", rendered)
+        self.assertNotIn("tls internal", rendered)
+        self.assertNotIn("reverse_proxy", rendered)
+
+        http_port = free_port()
+        https_port = free_port()
+        keys = issue()
+        other_keys = issue()
+        service = dict(origin="https://service.example", trust=keys["trust"])
+        self.enterContext(patch.object(cli, "SHARED_SERVICE", service))
+
+        # No manually attached host.site_evidence! Exercise the real bind() ->
+        # controller() -> observe_with_challenge_caddy() -> Host.site_evidence_post path.
+        self.assertFalse(hasattr(machine, "site_evidence"))
+
+        dns_edits = []
+        dns_txt_zone = {}
+        active_login = {}
+        seen_signatures = []
+        seen_nonces = []
+        observed_http = []
+        now_box = [int(time.time())]
+
+        def wait_http(proc, _data_dir, _caddyfile):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                self.assertIsNone(proc.poll())
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=1)
+                    conn.request("GET", "/.well-known/pirate-site-challenge")
+                    res = conn.getresponse()
+                    body = res.read().decode()
+                    conn.close()
+                    if res.status == 200 and res.getheader("Cache-Control") == "no-store":
+                        observed_http.append(body)
+                        return
+                except OSError:
+                    time.sleep(0.05)
+            raise AssertionError("challenge caddy did not become ready")
+
+        def site_login(req):
+            seen_nonces.append(req["nonce"])
+            attempt = len(seen_nonces)
+            # Attempt 1 simulates a short login that expires while DNS/ACME settles.
+            # Attempt 2 signs a fresh login at a newer timestamp on the SAME pending request.
+            issued_at = now_box[0] - 20 if attempt == 1 else now_box[0]
+            expires_at = issued_at + 10 if attempt == 1 else issued_at + 120
+            out = run_issuer(
+                action="login", request=req, keys=keys,
+                issuedAt=issued_at, expiresAt=expires_at,
             )
-            sim_caddy.chmod(0o755)
-            sim_sha = hashlib.sha256(sim_caddy.read_bytes()).hexdigest()
-
-            # Default pin check refuses any unpinned binary.
-            with self.assertRaisesRegex(cli.Stop, "caddy_digest_mismatch"):
-                site_mod.verify_pinned_caddy(sim_caddy)
-
-            # Rendered Caddyfile stays strictly challenge-only with TLS 1.3 and ACME.
-            rendered = site_mod.render_challenge_caddyfile(
-                hostname="community.example",
-                http_value="a" * 64,
-                https_value="b" * 64,
-                data_directory=root / "data",
-                acme_ca="https://acme.example/dir",
-                acme_ca_root=root / "ca.pem",
-                http_port=8080,
-                https_port=8443,
-                bind_address="127.0.0.1",
+            seen_signatures.append(out["signature"])
+            active_login.clear()
+            active_login.update(
+                issuedAt=issued_at, expiresAt=expires_at, signature=out["signature"],
+                httpsBody=out["challenges"]["https"]["value"],
             )
-            self.assertIn("protocols tls1.3", rendered)
-            self.assertIn("strict_sni_host on", rendered)
-            self.assertIn("auto_https disable_redirects", rendered)
-            self.assertIn('acme_ca "https://acme.example/dir"', rendered)
-            self.assertIn("header Cache-Control no-store", rendered)
-            self.assertNotIn("tls internal", rendered)
-            self.assertNotIn("reverse_proxy", rendered)
+            return out["challenges"]
 
-            http_port = free_port()
-            https_port = free_port()
-            keys = issue()
-            service = dict(origin="https://service.example", trust=keys["trust"])
-            state = dict(
-                installationId="a" * 32,
-                shipmentSha256="b" * 64,
-                uid=os.getuid(),
-                service="https://service.example/install/v1/" + "c" * 40,
-                draft=dict(DRAFT),
+        def prepare_dns(challenges):
+            # Owner edits DNS ONLY if the TXT record does not already match.
+            name = challenges["dns"]["name"]
+            val = challenges["dns"]["value"]
+            if dns_txt_zone.get(name) != val:
+                dns_txt_zone[name] = val
+                dns_edits.append(val)
+
+        def fake_post_json(origin, path, payload):
+            self.assertEqual(origin, "https://service.example")
+            if path == "/v1/site-evidence/logout":
+                active_login.clear()
+                return {"ok": True}
+            self.assertEqual(path, "/v1/site-evidence")
+            res = run_issuer(
+                action="issue",
+                request=payload,
+                keys=keys,
+                issuedAt=active_login["issuedAt"],
+                expiresAt=active_login["expiresAt"],
+                now=now_box[0],
+                dnsTxt=dns_txt_zone.get("_pirate-site." + payload["draft"]["hostname"]),
+                httpBody=observed_http[-1],
+                httpsBody=active_login["httpsBody"],
+                loginSig=active_login["signature"],
             )
-            logins = 0
-            dns_prepared = []
-            seen_http = []
+            return res.get("signed")
 
-            def wait_http(proc, data_dir, _caddyfile):
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline:
-                    self.assertIsNone(proc.poll())
-                    try:
-                        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=1)
-                        conn.request("GET", "/.well-known/pirate-site-challenge")
-                        res = conn.getresponse()
-                        body = res.read().decode()
-                        conn.close()
-                        if res.status == 200 and res.getheader("Cache-Control") == "no-store":
-                            seen_http.append(body)
-                            return
-                    except OSError:
-                        time.sleep(0.05)
-                raise AssertionError("challenge caddy did not become ready")
+        machine.site_login = site_login
+        machine.site_challenge_options = dict(
+            caddy_path=sim_caddy,
+            expected_caddy_sha256=sim_sha,
+            prepare_dns=prepare_dns,
+            acme_ca="https://acme.example/dir",
+            http_port=http_port,
+            https_port=https_port,
+            bind_address="127.0.0.1",
+            wait_ready=wait_http,
+            now=lambda: now_box[0],
+        )
+        # Patch only the network transport inside Host.site_evidence_post (post_json).
+        with patch.object(site_mod, "post_json", side_effect=fake_post_json):
+            with self.assertRaises(cli.Stop) as consent:
+                cli.private_site(machine, draft_dir, os.getuid(), install_id, self.inbox, self.pin, SERVICE)
+            self.assertEqual(str(consent.exception), "awaiting_site_consent")
 
-            def login(req):
-                nonlocal logins
-                logins += 1
-                now_sec = int(time.time())
-                req_sha = site_mod.digest(req).hex()
-                # First login simulates expiry during DNS/ACME prep; second login succeeds.
-                expires = now_sec - 1 if logins == 1 else now_sec + 120
-                return {
-                    "schema": "pirate.web2-site-challenges/1",
-                    "requestSha256": req_sha,
-                    "controller": "0x" + "1" * 40,
-                    "issuedAt": expires - 10,
-                    "expiresAt": expires,
-                    "dns": {"recordType": "TXT", "name": "_pirate-site.community.example", "value": "1" * 64},
-                    "http": {"url": "http://community.example/.well-known/pirate-site-challenge", "value": f"{logins:064x}"},
-                    "https": {"url": "https://community.example/.well-known/pirate-site-challenge", "value": "2" * 64},
-                }
+        # 1. Expired login forced a fresh signature on the SAME pending request nonce,
+        #    so the real issuer returned the identical DNS TXT digest and DNS was edited ONLY ONCE!
+        self.assertEqual(len(seen_nonces), 2)
+        self.assertEqual(seen_nonces[0], seen_nonces[1])
+        self.assertNotEqual(seen_signatures[0], seen_signatures[1])
+        self.assertEqual(len(dns_edits), 1)
+        self.assertEqual(len(observed_http), 2)
+        self.assertEqual(observed_http[0], observed_http[1])
 
-            def observe(req):
-                return issue(request=req, keys=keys, change={})
+        # 2. Replaying the expired login signature is refused by the real issuer.
+        replayed = run_issuer(
+            action="issue",
+            request=site_mod.site_request(service, json.loads((draft_dir / "draft.json").read_bytes())),
+            keys=keys,
+            issuedAt=now_box[0] - 20,
+            expiresAt=now_box[0] - 10,
+            now=now_box[0],
+            dnsTxt=dns_edits[0],
+            httpBody=observed_http[0],
+            httpsBody=active_login["httpsBody"],
+            loginSig=seen_signatures[0],
+        )
+        self.assertEqual(replayed.get("refused"), "login_expired")
 
-            machine.site_evidence = observe
-            account, signed = site_mod.observe_with_challenge_caddy(
-                machine, service, state,
-                caddy_path=sim_caddy, expected_caddy_sha256=sim_sha,
-                login=login, prepare_dns=lambda ch: dns_prepared.append(ch["dns"]["value"]),
-                acme_ca="https://acme.example/dir",
-                http_port=http_port, https_port=https_port, bind_address="127.0.0.1",
-                wait_ready=wait_http,
-            )
-            self.assertEqual(logins, 2)
-            self.assertEqual(len(dns_prepared), 2)
-            self.assertEqual(seen_http, [f"{1:064x}", f"{2:064x}"])
-            self.assertTrue(account.startswith("0x"))
-            self.assertEqual(signed["body"]["controller"], account)
-            # Persistent ACME account state was reused across login refresh, and
-            # ephemeral Caddyfile/pid were removed while host.setup stayed clean.
-            state_dir = site_mod.challenge_state_dir(machine, "community.example")
-            self.assertEqual((state_dir / "ingress-data" / "acme-account.txt").read_text(), "account-1+reused")
-            self.assertFalse((state_dir / "challenge.pid").exists())
-            self.assertFalse((state_dir / "Caddyfile").exists())
-            self.assertFalse(machine.setup.exists())
-            # Port is released after shutdown (SO_REUSEADDR matches Host.port_free across TIME_WAIT).
-            with socket.socket() as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind(("127.0.0.1", http_port))
+        # 3. Persistent ACME state was reused, ephemeral files cleared, ports released.
+        state_dir = site_mod.challenge_state_dir(machine, "community.example")
+        self.assertEqual((state_dir / "ingress-data" / "acme-account.txt").read_text(), "account-1+reused")
+        self.assertFalse((state_dir / "challenge.pid").exists())
+        self.assertFalse((state_dir / "Caddyfile").exists())
+        self.assertFalse((state_dir / "pending-request.json").exists())
+        self.assertFalse(machine.setup.exists())
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", http_port))
+
+        # 4. Invalidation on changed draft, sign-out, or changed controller forces a brand-new nonce & TXT.
+        saved_state = json.loads((draft_dir / "draft.json").read_bytes())
+        req1, _ = site_mod.pending_site_request(machine, service, saved_state)
+        req1_same, _ = site_mod.pending_site_request(machine, service, saved_state)
+        self.assertEqual(req1["nonce"], req1_same["nonce"])
+        # Changed draft (e.g. comments flipped) rotates nonce immediately.
+        changed_state = dict(saved_state, draft=dict(saved_state["draft"], comments=False))
+        req_changed, _ = site_mod.pending_site_request(machine, service, changed_state)
+        self.assertNotEqual(req_changed["nonce"], req1["nonce"])
+        # Sign-out clears pending request and forces a new nonce.
+        with patch.object(site_mod, "post_json", side_effect=fake_post_json):
+            site_mod.sign_out_site_evidence(machine, service, changed_state, {"schema": "pirate.web2-site-logout/1"})
+        req_after_logout, _ = site_mod.pending_site_request(machine, service, changed_state)
+        self.assertNotEqual(req_after_logout["nonce"], req_changed["nonce"])
+        # Changed controller cannot reuse prior challenge and rotates nonce.
+        first_ctrl = run_issuer(action="login", request=req_after_logout, keys=keys,
+                                issuedAt=now_box[0], expiresAt=now_box[0] + 120)["challenges"]
+        second_ctrl = run_issuer(action="login", request=req_after_logout, keys=other_keys,
+                                 issuedAt=now_box[0], expiresAt=now_box[0] + 120)["challenges"]
+        self.assertNotEqual(first_ctrl["dns"]["value"], second_ctrl["dns"]["value"])
 
 
 def interrupted(write):

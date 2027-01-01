@@ -242,6 +242,79 @@ def challenge_state_dir(host, hostname):
     return _ensure_private_dir(base / site)
 
 
+def pending_request_path(host, hostname):
+    return challenge_state_dir(host, hostname) / "pending-request.json"
+
+
+def clear_pending_request(host, hostname):
+    pending_request_path(host, hostname).unlink(missing_ok=True)
+
+
+def _write_pending_request(path, row):
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(row, out, separators=(",", ":"), allow_nan=False)
+            out.flush()
+            os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def pending_site_request(host, service, state, *, reset=False):
+    """Keep one pending request nonce for an unchanged (service, draft, installation)
+    so a fresh login after timeout preserves the exact DNS TXT digest. Any draft,
+    hostname, installation, service, sign-out, or controller change replaces it."""
+    hostname = state["draft"]["hostname"]
+    path = pending_request_path(host, hostname)
+    state_digest = digest([service["origin"], state]).hex()
+    if not reset and os.path.lexists(path):
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                        and not info.st_mode & 0o077 and info.st_size <= 8192, INVALID)
+                saved = json.loads(stream.read(8193), object_pairs_hook=first.unique)
+            closed(saved, ("stateDigest", "request", "controller"))
+            req = saved["request"]
+            ctrl = saved["controller"]
+            expected_base = site_request(service, state)
+            if (saved["stateDigest"] == state_digest
+                    and isinstance(req, dict) and isinstance(req.get("nonce"), str) and HEX64.fullmatch(req["nonce"])
+                    and {k: v for k, v in req.items() if k != "nonce"} == {k: v for k, v in expected_base.items() if k != "nonce"}
+                    and (ctrl is None or (isinstance(ctrl, str) and re.fullmatch("0x(?!0{40})[0-9a-f]{40}", ctrl)))):
+                return json.loads(json.dumps(req)), ctrl
+        except (OSError, Stop, ValueError, KeyError, TypeError, RecursionError):
+            pass
+    path.unlink(missing_ok=True)
+    fresh_request = site_request(service, state)
+    _write_pending_request(path, {"stateDigest": state_digest, "request": fresh_request, "controller": None})
+    return json.loads(json.dumps(fresh_request)), None
+
+
+def save_pending_request(host, service, state, request, controller_address):
+    path = pending_request_path(host, state["draft"]["hostname"])
+    state_digest = digest([service["origin"], state]).hex()
+    _write_pending_request(path, {
+        "stateDigest": state_digest,
+        "request": json.loads(json.dumps(request)),
+        "controller": controller_address,
+    })
+
+
+def sign_out_site_evidence(host, service, state, logout_payload):
+    """Revoke active login at the issuer and cancel the pending host request
+    so a subsequent attempt must generate a fresh nonce and challenge."""
+    post = getattr(host, "site_evidence_post", None)
+    require(callable(post), "site_evidence_unavailable")
+    try:
+        return post(service["origin"], "/v1/site-evidence/logout", logout_payload)
+    finally:
+        clear_pending_request(host, state["draft"]["hostname"])
+
+
 @contextmanager
 def challenge_caddy(host, *, caddy_path, hostname, http_value, https_value,
                     acme_ca=DEFAULT_ACME_CA, acme_ca_root=None,
@@ -345,16 +418,31 @@ def verify_site_evidence(service, request, signed):
 def observe_with_challenge_caddy(host, service, state, *, caddy_path, login,
                                  prepare_dns=None, acme_ca=DEFAULT_ACME_CA, acme_ca_root=None,
                                  http_port=80, https_port=443, bind_address=None,
-                                 expected_caddy_sha256=CADDY, wait_ready=None, max_logins=3):
-    """Obtain site evidence using pinned challenge-only Caddy. Allows DNS and
-    ACME preparation before a short login expires; a fresh login resumes the
-    same verified draft and certificate state without resetting DNS."""
-    observe = getattr(host, "site_evidence", None)
-    require(callable(observe), "site_evidence_unavailable")
+                                 expected_caddy_sha256=CADDY, wait_ready=None, max_logins=3,
+                                 now=time.time):
+    """Obtain site evidence using pinned challenge-only Caddy. Preserves the
+    pending request nonce across login expiry on the unchanged site/controller
+    so DNS does not need to be edited twice; cancels and rotates the nonce on
+    controller, draft, installation, hostname, or sign-out changes."""
+    direct_observe = getattr(host, "site_evidence", None)
+    post = getattr(host, "site_evidence_post", None)
+    if callable(direct_observe):
+        observe = direct_observe
+    elif callable(post):
+        observe = lambda req: post(service["origin"], "/v1/site-evidence", req)
+    else:
+        raise Stop("site_evidence_unavailable")
     hostname = state["draft"]["hostname"]
+    reset_next = False
     for _ in range(max_logins):
-        request = site_request(service, state)
+        request, saved_controller = pending_site_request(host, service, state, reset=reset_next)
+        reset_next = False
         challenges = parse_site_challenges(login(json.loads(json.dumps(request))), request)
+        if saved_controller is not None and challenges["controller"] != saved_controller:
+            clear_pending_request(host, hostname)
+            reset_next = True
+            continue
+        save_pending_request(host, service, state, request, challenges["controller"])
         if prepare_dns is not None:
             prepare_dns(challenges)
         with challenge_caddy(
@@ -364,12 +452,14 @@ def observe_with_challenge_caddy(host, service, state, *, caddy_path, login,
             http_port=http_port, https_port=https_port, bind_address=bind_address,
             expected_caddy_sha256=expected_caddy_sha256, wait_ready=wait_ready,
         ):
-            if time.time() >= challenges["expiresAt"]:
+            if now() >= challenges["expiresAt"]:
                 continue
             signed = observe(json.loads(json.dumps(request)))
-            if signed is None and time.time() >= challenges["expiresAt"]:
+            if signed is None and now() >= challenges["expiresAt"]:
                 continue
-            return verify_site_evidence(service, request, signed), signed
+            account = verify_site_evidence(service, request, signed)
+            clear_pending_request(host, hostname)
+            return account, signed
     raise Stop("site_evidence_unavailable")
 
 
@@ -378,7 +468,18 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).digest()
 
 
-def controller(host, service, state):
+def controller(host, service, state, *, setup=None):
+    login = getattr(host, "site_login", None)
+    if callable(login):
+        options = dict(getattr(host, "site_challenge_options", None) or {})
+        caddy_path = options.pop("caddy_path", None)
+        if caddy_path is None:
+            require(setup is not None, "site_evidence_unavailable")
+            caddy_path = setup.caddy()
+        account, _ = observe_with_challenge_caddy(
+            host, service, state, caddy_path=caddy_path, login=login, **options,
+        )
+        return account
     observe = getattr(host, "site_evidence", None)
     require(callable(observe), "site_evidence_unavailable")
     request = site_request(service, state)
@@ -424,7 +525,7 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
             require(root.is_dir() and root.resolve() == root and journal.exists(), CONFLICT)
         else:
             require(not first.listeners() and not os.path.lexists(journal), CONFLICT)
-            account = controller(host, service, state)
+            account = controller(host, service, state, setup=setup)
             select(setup, state, owner, directory, account)
             setup.confirm_site(confirmation)
             require(setup.site_approved, "site_consent_required")

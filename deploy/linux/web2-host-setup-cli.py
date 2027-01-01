@@ -56,9 +56,9 @@ PARTS = {
     "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
     "supervisor": "8bd0f55ce0adf01a1b44a792de68d641372eec4c630155ec744f0b30cca1d1d8",
-    "host": "bfa77bfdef021a59da10b7847a3ad9f6fdf6c61698c4b46c81fbf5dc543e502e",
+    "host": "480f97913bff6c0c8a11554b1b2f563dcbb3ca854986f8b99e2d4d1100520f20",
     "first_run": "8c7eb4a086c0fbb604c06d0f16b7fc644d22b931a5ce3d94c758dc9e7767e44b",
-    "site": "8ee5f0152ea99cbb6c441c45a7c79a288e26397aa087862129d46d1f1b1fcadf",
+    "site": "63dd195cf1bc39f16790c2b0979926a9d8108e17b9b5be9b975a2908e71365e8",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
