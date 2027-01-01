@@ -6,6 +6,7 @@ export interface LiveReplayCleanupOptions {
   readonly objectLimit?: number;
   readonly pageLimit?: number;
   readonly scanPageLimit?: number;
+  readonly eventLimit?: number;
 }
 
 export interface LiveReplayCleanupResult {
@@ -17,13 +18,39 @@ export interface LiveReplayCleanupResult {
 
 const SAFE_BROADCAST_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
-async function liveBroadcastTableExists(db: D1Database) {
-  const row = await db
+async function liveTables(db: D1Database) {
+  const { results } = await db
     .prepare(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
+      `SELECT name FROM sqlite_master WHERE type='table'
+       AND name IN ('live_broadcasts','live_swarm_publication_events')`,
     )
-    .first<Record<string, unknown>>();
-  return !!row;
+    .all<{ name: string }>();
+  return new Set(results.map((row) => row.name));
+}
+
+/** Once the replay files are gone, nobody reads the journal of their upload.
+ * It stays while a file is still on its way, and for an unpublished start
+ * whose setup can still name a paid order: a return from a copy reads there
+ * whether that order was used. A retired setup names no order any more. */
+async function deleteReplayJournals(db: D1Database, communityId: string, limit: number) {
+  await db
+    .prepare(
+      `DELETE FROM live_swarm_publication_events WHERE rowid IN (
+         SELECT e.rowid FROM live_broadcasts b CROSS JOIN live_swarm_publication_events e
+           ON e.community_id=b.community_id AND e.broadcast_id=b.broadcast_id
+         WHERE b.community_id=?
+           AND (b.admission_state='ended' OR (b.admission_state='unpublished'
+             AND substr(b.setup_id,-length(':retired:'||b.broadcast_id))=':retired:'||b.broadcast_id))
+           AND json_valid(b.broadcast_json)
+           AND json_extract(b.broadcast_json,'$.replayMediaCleanedAtMs') IS NOT NULL
+           AND COALESCE(json_extract(b.broadcast_json,'$.replayPending'), 0) = 0
+           AND NOT EXISTS (SELECT 1 FROM live_swarm_publication_events o
+             WHERE o.community_id=b.community_id AND o.broadcast_id=b.broadcast_id
+               AND o.status IN ('pending','uploading'))
+         LIMIT ?)`,
+    )
+    .bind(communityId, limit)
+    .run();
 }
 
 function ownedReplayPrefixes(communityId: string, broadcastId: string) {
@@ -89,7 +116,7 @@ async function deleteOwnedKeys(
 
 /** Bounded scheduled reclamation for owned replay media after the 72-hour cutoff.
  * Removes only `media/` and `swarm-version/` objects under expired ended/unpublished
- * broadcasts for the target community; preserves broadcast metadata, active broadcasts,
+ * broadcasts for the target community, and then their upload journal; preserves broadcast metadata, active broadcasts,
  * replay-pending broadcasts, shared media and unrelated objects. */
 export async function cleanupExpiredLiveReplayMedia(
   db: D1Database,
@@ -102,6 +129,7 @@ export async function cleanupExpiredLiveReplayMedia(
   const objectLimit = options?.objectLimit ?? 250;
   const pageLimit = options?.pageLimit ?? 100;
   const scanPageLimit = options?.scanPageLimit ?? 50;
+  const eventLimit = options?.eventLimit ?? 1000;
   const nowMs = now();
   insist(
     /^0x[0-9a-f]{64}$/.test(communityId) &&
@@ -122,11 +150,15 @@ export async function cleanupExpiredLiveReplayMedia(
       pageLimit <= 1000 &&
       Number.isInteger(scanPageLimit) &&
       scanPageLimit > 0 &&
-      scanPageLimit <= 1000,
+      scanPageLimit <= 1000 &&
+      Number.isInteger(eventLimit) &&
+      eventLimit > 0 &&
+      eventLimit <= 10_000,
     "invalid_live_cleanup_bounds",
     500,
   );
-  if (!bucket || !(await liveBroadcastTableExists(db))) {
+  const tables = bucket ? await liveTables(db) : undefined;
+  if (!bucket || !tables?.has("live_broadcasts")) {
     return {
       broadcastsChecked: 0,
       broadcastsCleaned: 0,
@@ -134,6 +166,8 @@ export async function cleanupExpiredLiveReplayMedia(
       truncated: false,
     };
   }
+  // A row that the loop below would pass over must not take a place here, or
+  // enough of them would keep it from every other broadcast for good.
   const rows = await db
     .prepare(
       `SELECT broadcast_id, admission_state, broadcast_json
@@ -143,7 +177,14 @@ export async function cleanupExpiredLiveReplayMedia(
          AND json_valid(broadcast_json)
          AND json_extract(broadcast_json,'$.replayMediaCleanedAtMs') IS NULL
          AND COALESCE(json_extract(broadcast_json,'$.replayPending'), 0) = 0
+         AND json_type(broadcast_json,'$.replayUntilMs') IN ('integer','real')
          AND json_extract(broadcast_json,'$.replayUntilMs') <= ?
+         AND json_extract(broadcast_json,'$.id') = broadcast_id
+         AND json_extract(broadcast_json,'$.communityId') = community_id
+         AND json_extract(broadcast_json,'$.state') = 'ended'
+         AND length(broadcast_id) <= 128
+         AND broadcast_id GLOB '[A-Za-z0-9]*'
+         AND broadcast_id NOT GLOB '*[^A-Za-z0-9._-]*'
        ORDER BY COALESCE(json_extract(broadcast_json,'$.replayCleanupAttempts'), 0) ASC,
                 json_extract(broadcast_json,'$.replayUntilMs') ASC,
                 broadcast_id ASC
@@ -304,6 +345,9 @@ export async function cleanupExpiredLiveReplayMedia(
       if (marked.meta.changes === 1) broadcastsCleaned += 1;
     }
   }
+
+  if (tables.has("live_swarm_publication_events"))
+    await deleteReplayJournals(db, communityId, eventLimit).catch((error: unknown) => failures.push(error));
 
   if (failures.length > 1) {
     throw new AggregateError(failures, "live_replay_cleanup_failed");

@@ -129,6 +129,10 @@ test("the bytes of a lost song go out once, and only while that is proven and pe
   const later = { clock: () => now + 300_000 };
   await Promise.all([freeOutdatedNonce(posting, later), freeOutdatedNonce(posting, later)]);
   assert.equal(sent(), 1, "two workers send it once");
+  assert.equal(await reservations(), 1, "only the last two intervals are ever read");
+  await freeOutdatedNonce(posting, { clock: () => now + 900_000 });
+  assert.equal(sent(), 1);
+  assert.equal(await reservations(), 0, "and none once nothing is sent again");
 });
 
 for (const fate of ["posted late", "never claimed its nonce"] as const)

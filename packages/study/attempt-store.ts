@@ -161,9 +161,16 @@ export class StudyAttemptStore {
       .bind(digest, durationMs, id, owner.accountId, owner.communityId, now)
       .run();
     if (result.meta.changes !== 1) {
+      const present = await this.get(owner, id);
+      if (present.audio_digest === null) {
+        // No other recording came first. The attempt has ended, and its row
+        // says why, or the time of its lesson is over and no row says so yet.
+        studyCheck(present.state !== "ready", "study_lesson_changed", 409);
+        return false;
+      }
       studyCheck(
-        (await this.get(owner, id)).audio_digest === digest &&
-          (await this.get(owner, id)).audio_duration_ms === durationMs,
+        present.audio_digest === digest &&
+          present.audio_duration_ms === durationMs,
         "study_audio_conflict",
         409,
       );
