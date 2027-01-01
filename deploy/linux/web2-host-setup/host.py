@@ -467,20 +467,6 @@ class Host(Supervisor):
         return "confirmed", proof, (receiver, packet)
 
     def public(self, s, operation):
-        """Read-only local HTTPS readiness probe against the permanent site."""
-        hostname = s.c["hostname"]
-        cmd = ["/usr/bin/curl", "-q", "-fsS", "--proto", "=https", "--max-time", "10",
-               "--resolve", f"{hostname}:443:127.0.0.1"]
-        if self.public_ca:
-            cmd += ["--cacert", str(self.public_ca)]
-        cmd.append(f"https://{hostname}/.well-known/pirate-community.json")
-        status, output = self.root(cmd, allow=(0, 7, 22, 28, 35, 52, 56, 60), seconds=15)
-        if status != 0 or not output.strip():
-            return None
-        try:
-            row = json.loads(output, object_pairs_hook=choice_object)
-        except (ValueError, Stop, RecursionError):
-            return None
-        if not isinstance(row, dict):
-            return None
-        return row
+        """Read-only local HTTPS and owner-access readiness verification."""
+        import web2_host_setup_readiness as readiness
+        return readiness.public(self, s, operation)
