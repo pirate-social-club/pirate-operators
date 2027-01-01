@@ -474,3 +474,211 @@ test("joined Wizard enforces effective publisherMinimumWei distinct from publish
     fundedWei: 100_000_000_000_000n,
   });
 });
+
+test("open shared publisher top-up exposes fundingAvailable, preserves settlementPending, and posts publisher proof to /initial-topup", async (t) => {
+  const controllerAccount = privateKeyToAccount(("0x" + "33".repeat(32)) as Hex);
+  const publisherAccount = privateKeyToAccount(("0x" + "44".repeat(32)) as Hex);
+  const controllerAddress = controllerAccount.address.toLowerCase() as Address;
+  const publisherAddress = publisherAccount.address.toLowerCase() as Address;
+  const dir = await mkdtemp(join(tmpdir(), "open-publisher-topup-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const base = await wizardInputs();
+  const policy = {
+    ...base.policy,
+    registrarRevision: "10",
+    controllerInitialWei: "0",
+    publisherInitialWei: "100000000000000",
+  };
+  const nowSec = 1_750_000_030;
+  const registrationTx = hashText("open-topup-reg-tx");
+  const topupTx = hashText("open-topup-tx");
+  let savedEnrollmentId = "" as Hex;
+  let savedProfile: ReturnType<typeof parseWeb2ProfileDocument> | undefined;
+  let savedUri = "";
+  let settled = false;
+  let topupCalls = 0;
+  let lastTopupRecipients: Array<{ recipient: string; signature: string }> = [];
+
+  const transport: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    if (url.endsWith("/readiness")) {
+      return Response.json({
+        schema: "pirate.hosted-enrollment-readiness/1",
+        enrollmentId: savedEnrollmentId,
+        registration: "open",
+      });
+    }
+    if (url.endsWith("/prepare")) {
+      const profile = parseWeb2ProfileDocument(body.profile);
+      savedProfile = profile;
+      savedUri = body.uri;
+      const plan = prepareWeb2Registration(
+        profile,
+        body.config,
+        body.uri,
+        policy.registrar,
+        BigInt(policy.registrarRevision),
+      );
+      savedEnrollmentId = hashText(`hosted-enrollment:${plan.commitment}`);
+      const expiresAt = nowSec + policy.challengeSeconds;
+      const enrollment = {
+        schema: "pirate.hosted-enrollment/1" as const,
+        id: savedEnrollmentId,
+        inviteId: null,
+        allowanceId: null,
+        expiresAt,
+        policyHash: policyHash(policy),
+        noticeSha256: policy.noticeSha256,
+        plan,
+      };
+      const typedData = JSON.parse(
+        JSON.stringify(enrollmentTypedData(enrollment), (_k, v) =>
+          typeof v === "bigint" ? String(v) : v,
+        ),
+      );
+      return Response.json({
+        schema: "pirate.hosted-enrollment/1",
+        enrollmentId: savedEnrollmentId,
+        expiresAt,
+        typedData,
+      });
+    }
+    if (url.endsWith("/initial-topup")) {
+      topupCalls++;
+      lastTopupRecipients = body.recipientProofs;
+      return Response.json({
+        schema: "pirate.hosted-enrollment-status/1",
+        enrollmentId: savedEnrollmentId,
+        communityId: savedProfile!.communityId,
+        installationId: savedProfile!.installationId,
+        profile: { ...savedProfile!, deploymentBlock: String(savedProfile!.deploymentBlock) },
+        configurationUri: savedUri,
+        operations: [
+          {
+            kind: "registration",
+            state: "consumed",
+            transactionHash: registrationTx,
+            receipt: { blockNumber: "100", settlementPending: false },
+          },
+          {
+            kind: "topup",
+            state: "consumed",
+            transactionHash: topupTx,
+            receipt: null,
+          },
+        ],
+      });
+    }
+    return Response.json({
+      schema: "pirate.hosted-enrollment-status/1",
+      enrollmentId: savedEnrollmentId,
+      communityId: savedProfile!.communityId,
+      installationId: savedProfile!.installationId,
+      profile: { ...savedProfile!, deploymentBlock: String(savedProfile!.deploymentBlock) },
+      configurationUri: savedUri,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: registrationTx,
+          receipt: { blockNumber: "100", settlementPending: !settled },
+        },
+      ],
+    });
+  };
+
+  const setup = await createWeb2Setup(dir, {
+    ...base,
+    policy,
+    controller: controllerAddress,
+    speechRequired: false,
+    speechCredential: undefined,
+    serviceHomeMatched: true,
+    publisherProof: {
+      selected: async () => ({
+        address: publisherAddress,
+        custodyBindingDigest: ("0x" + "e".repeat(64)) as Hex,
+      }),
+      signEnrollment: async ({ prepared }: { prepared: { typedData: unknown } }) => {
+        const sig = await publisherAccount.signTypedData(
+          prepared.typedData as Parameters<typeof publisherAccount.signTypedData>[0],
+        );
+        return { recipient: publisherAddress, signature: sig };
+      },
+    } as never,
+    mediaStorage: {
+      status: async () => ({
+        generation: 1,
+        savedAt: 1,
+        check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1 },
+        observation: { outcome: "ok", checkedAt: 1, pinCount: 1 },
+      }),
+    } as never,
+    clock: () => nowSec,
+    pinConfiguration: async () => {},
+    dns: {
+      snapshot: () => ({
+        schema: "pirate.web2-dns-view/1",
+        serverIpv4: "203.0.113.10",
+        serverHostname: "open-topup.example",
+        verifiedHostname: "open-topup.example",
+        challenge: null,
+        verification: null,
+        routing: null,
+      }),
+      act: async () => {
+        throw new Error("unexpected_dns_act");
+      },
+      reset: async () => {},
+    } as never,
+    transport,
+  });
+
+  await setup.send("identity-save", {
+    revision: setup.snapshot().revision,
+    name: "Open Topup Community",
+  });
+  await setup.send("prepare", {
+    revision: setup.snapshot().revision,
+    controller: controllerAddress,
+    publisher: publisherAddress,
+    noticeAccepted: true,
+  });
+  const preparedSnap = setup.snapshot();
+  assert.equal(preparedSnap.fundingAvailable, true);
+  assert.deepEqual(preparedSnap.recipients, [
+    { address: publisherAddress, value: "100000000000000" },
+  ]);
+
+  const controllerSig = await controllerAccount.signTypedData(
+    preparedSnap.challenge as Parameters<typeof controllerAccount.signTypedData>[0],
+  );
+  await setup.send("authorize", {
+    revision: setup.snapshot().revision,
+    signature: controllerSig,
+  });
+  await setup.send("registration-status", {
+    revision: setup.snapshot().revision,
+  });
+  // settlementPending MUST be preserved (not stripped by unfunded background observer) so the Wizard waits before /initial-topup.
+  const regOp = setup.snapshot().enrollment?.operations.find((op) => op.kind === "registration");
+  assert.equal(
+    (regOp?.receipt as { settlementPending?: boolean } | null)?.settlementPending,
+    true,
+  );
+
+  settled = true;
+  await setup.send("registration-status", { revision: setup.snapshot().revision });
+  const settledReg = setup.snapshot().enrollment?.operations.find((op) => op.kind === "registration");
+  assert.equal(
+    (settledReg?.receipt as { settlementPending?: boolean } | null)?.settlementPending,
+    false,
+  );
+
+  await setup.send("topup", { revision: setup.snapshot().revision });
+  assert.equal(topupCalls, 1);
+  assert.equal(lastTopupRecipients.length, 1);
+  assert.equal(lastTopupRecipients[0]!.recipient, publisherAddress);
+});

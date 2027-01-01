@@ -80,6 +80,7 @@ export interface GrantAttachmentObservation {
  * the validator's numeric ceilings never supply a grant or an issuer. */
 export interface ManagedOwnerGrantPort {
   prepare(scope: OwnerGrantScope, draft?: LinuxWeb2Draft): Promise<ConfiguredGrantSelection>;
+  deliver?(authorization: SignedOwnerAuthorization, draft?: LinuxWeb2Draft): Promise<void>;
   attach(selectionDigest: Hex, draft?: LinuxWeb2Draft): Promise<GrantAttachmentObservation>;
   reconcile(selectionDigest: Hex, draft?: LinuxWeb2Draft): Promise<GrantAttachmentObservation>;
 }

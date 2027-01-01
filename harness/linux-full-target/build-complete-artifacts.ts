@@ -102,10 +102,10 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  assert(!input.rawOutputDirectory.startsWith(input.output+"/") && input.rawOutputDirectory!==input.output);
  await mkdir(input.output,{mode:0o700});
- // The installed verifier requires the two application sources. Build-only
- // inputs, including the whole client tree, stay in the producer's inventory.
+ // The installed verifier requires package.json and the two application sources.
+ // Build-only inputs, including the whole client tree, stay in the producer's inventory.
  if(web2)await checkApplication(input.sourceRoot,owning.bytes);
- const sources=web2?["services/linux-community.ts","services/community-application.ts"].map(
+ const sources=web2?["package.json","services/linux-community.ts","services/community-application.ts"].map(
   name=>[name,owning.sourceHashes[name]] as const):Object.entries(owning.sourceHashes);
  const files:Record<string,string>={},sourceHashes=Object.fromEntries(sources.map(([k,v])=>{assert(typeof v==="string","owning_source_hash_type_required");return [k,v.replace(/^0x/,"")];})),write=async(name:string,bytes:Uint8Array)=>{
    assert(!name.startsWith("/") && name.split("/").every(x=>x && x!=="." && x!==".."));

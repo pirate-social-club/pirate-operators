@@ -1026,16 +1026,19 @@ test("funding is read from the right chain and never sent", async t => {
 
 function sharedFixture(baseServices: Awaited<ReturnType<typeof hostServicesFixture>>,
   identities: Awaited<ReturnType<typeof createHostIdentities>>, facts: HostFacts) {
+  const keys = generateKeyPairSync("ed25519");
+  const trust = { keyId: "offline-settings", spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64") };
+  const key = keys.privateKey.export({ type: "pkcs8", format: "der" });
+  const validFrom = baseServices.publishingWindow.validFrom;
   const services = {
     ...baseServices,
+    managedInputsTrust: trust,
+    publishingWindow: { validFrom, expiresAt: validFrom + 315_360_000 },
     enrollment: {
       ...baseServices.enrollment,
       policy: { ...baseServices.enrollment.policy, registrarRevision: "10" },
     },
   };
-  const keys = generateKeyPairSync("ed25519");
-  const trust = { keyId: "offline-settings", spki: keys.publicKey.export({ type: "spki", format: "der" }).toString("base64") };
-  const key = keys.privateKey.export({ type: "pkcs8", format: "der" });
   const binding = recognitionBinding();
   const recognition = checkRecognitionBinding(services.recognition, binding, { accessKey: recognitionKey, host: binding.identifyHost });
   const input = { trust, origin: services.enrollment.policy.serviceOrigin, intent: {
@@ -1074,23 +1077,35 @@ test("shared setup authenticates the exact request and provider evidence before 
   const good = await verify(record => prior = record);
   assert.deepEqual(JSON.parse(good.services), fixture.services);
   assert.equal(good.recognition.profileSha256, fixture.services.recognition.sha256);
-  // Stale registrar revision 9 must be refused for new shared installations.
-  await assert.rejects(
-    sharedSettings(input, async (_, options) => {
-      const record = sign(String(options?.body));
-      return Response.json(fixture.issue({
-        ...record.body,
-        services: {
-          ...fixture.services,
-          enrollment: {
-            ...fixture.services.enrollment,
-            policy: { ...fixture.services.enrollment.policy, registrarRevision: "9" },
-          },
-        },
-      }));
-    }),
-    /shared_settings_mismatch/,
-  );
+  // Stale registrar revision 9, mismatched single issuer, and non-10-year windows must be refused.
+  for (const broken of [
+    {
+      ...fixture.services,
+      enrollment: {
+        ...fixture.services.enrollment,
+        policy: { ...fixture.services.enrollment.policy, registrarRevision: "9" },
+      },
+    },
+    {
+      ...fixture.services,
+      managedInputsTrust: other.input.trust,
+    },
+    {
+      ...fixture.services,
+      publishingWindow: {
+        validFrom: fixture.services.publishingWindow.validFrom,
+        expiresAt: fixture.services.publishingWindow.validFrom + 86_400,
+      },
+    },
+  ]) {
+    await assert.rejects(
+      sharedSettings(input, async (_, options) => {
+        const record = sign(String(options?.body));
+        return Response.json(fixture.issue({ ...record.body, services: broken }));
+      }),
+      /shared_settings_mismatch/,
+    );
+  }
   await assert.rejects(sharedSettings(input, async () => new Response(null, { status: 503 })), /shared_settings_unavailable/);
   await assert.rejects(sharedSettings(input, async () => Response.json(prior)), /shared_request_mismatch/);
   const discussion = { ...input, intent: { ...input.intent, discussion: true } };

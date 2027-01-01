@@ -2722,6 +2722,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                   (Boolean(v?.fundingAvailable) &&
                     registrationConsumed() &&
                     (current.code === "hosted_request_refused" ||
+                      current.code === "hosted_acknowledgement_unknown" ||
                       current.code === "hosted_status_unavailable" ||
                       current.code === "funder_disabled" ||
                       current.code === "funding_unavailable"));

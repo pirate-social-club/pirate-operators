@@ -101,6 +101,10 @@ export interface FirstGrantBootstrapEvidence {
   installationId: string;
   generation: 1;
   serviceOrigin: string;
+  /** Optional distinct publishing worker origin when grant endpoints are
+   * served on `serviceOrigin` and managed publishing runs on `managedOrigin`.
+   * Defaults to `serviceOrigin` when omitted. */
+  managedOrigin?: string;
   siteOrigin: string;
   communityId: Hex;
   directory: Address;
@@ -226,6 +230,7 @@ export function verifyFirstGrantBootstrapEvidence(
       "installationId",
       "generation",
       "serviceOrigin",
+      ...(Object.hasOwn(body, "managedOrigin") ? ["managedOrigin"] : []),
       "siteOrigin",
       "communityId",
       "directory",
@@ -258,6 +263,10 @@ export function verifyFirstGrantBootstrapEvidence(
     );
 
     const serviceOrigin = httpsOrigin(body.serviceOrigin);
+    const managedOrigin =
+      body.managedOrigin === undefined
+        ? serviceOrigin
+        : httpsOrigin(body.managedOrigin);
     const siteOrigin = httpsOrigin(body.siteOrigin);
     const communityId = managedDigest(body.communityId);
     const directory = address(body.directory);
@@ -272,6 +281,8 @@ export function verifyFirstGrantBootstrapEvidence(
         installationReference(body.installationId) &&
         body.installationId === expected.installationId &&
         serviceOrigin === body.serviceOrigin &&
+        (body.managedOrigin === undefined ||
+          managedOrigin === body.managedOrigin) &&
         siteOrigin === body.siteOrigin &&
         communityId === body.communityId &&
         directory === body.directory &&
@@ -301,7 +312,8 @@ export function verifyFirstGrantBootstrapEvidence(
         (expected.communityId === undefined ||
           communityId === expected.communityId) &&
         (expected.allowedOrigins === undefined ||
-          expected.allowedOrigins.includes(serviceOrigin)) &&
+          (expected.allowedOrigins.includes(serviceOrigin) &&
+            expected.allowedOrigins.includes(managedOrigin))) &&
         Number.isSafeInteger(body.issuedAt) &&
         body.issuedAt >= MIN_EPOCH_MS &&
         Number.isSafeInteger(body.expiresAt) &&
@@ -317,6 +329,7 @@ export function verifyFirstGrantBootstrapEvidence(
       installationId: body.installationId,
       generation: 1,
       serviceOrigin,
+      ...(body.managedOrigin !== undefined ? { managedOrigin } : {}),
       siteOrigin,
       communityId,
       directory,
@@ -629,13 +642,15 @@ function validateDeliveryResponse(
       evidence.inputsTrust,
       evidence.installationId,
     );
+    const expectedManagedOrigin =
+      evidence.managedOrigin ?? evidence.serviceOrigin;
+    managedDigest(body.managedProfileHash);
     insist(
       body.managedProfileGeneration === 1 &&
-        typeof body.managedProfileHash === "string" &&
         canonical(body.serviceTrust) === canonical(evidence.inputsTrust) &&
         r.admissionReference === "initial:" + commitment &&
-        r.serviceOrigin === evidence.serviceOrigin &&
-        r.deployment.managedOrigin === evidence.serviceOrigin &&
+        r.serviceOrigin === expectedManagedOrigin &&
+        r.deployment.managedOrigin === expectedManagedOrigin &&
         r.deployment.directoryProfile.directory === evidence.directory &&
         r.scope.hostInstallationId === evidence.installationId &&
         r.scope.communityId === evidence.communityId &&
@@ -925,6 +940,33 @@ export async function executeFirstGrantOperation(input: {
     if (timer !== undefined) cancel(timer);
     input.stopSignal.removeEventListener("abort", onStop);
   }
+}
+
+/** Pinned no-redirect HTTPS transport restricted to the two exact first-grant
+ * endpoints on the host-issuer-pinned `serviceOrigin`. */
+export function createPinnedHttpsFirstGrantTransport(
+  serviceOriginInput: string,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): FirstGrantHttpTransport {
+  const origin = httpsOrigin(serviceOriginInput);
+  const allowedUrls = new Set([
+    `${origin}/v1/publishing-grants/offer`,
+    `${origin}/v1/publishing-grants/deliver`,
+  ]);
+  return async (request: Request): Promise<Response> => {
+    insist(
+      request.method === "POST" && allowedUrls.has(request.url),
+      "first_grant_request_invalid",
+      400,
+    );
+    const response = await fetchImpl(request, {
+      redirect: "error",
+      credentials: "omit",
+      cache: "no-store",
+    });
+    insist(!response.redirected, "first_grant_transport_uncertain", 503);
+    return response;
+  };
 }
 
 /** Narrow client wrapper exposing only the two first-grant operations over the

@@ -451,10 +451,11 @@ export async function createWeb2PublishingSetup(
     } else exact(body, []);
     const { j, c, readback } = await reselect(draft);
     if (action === "publishing-authorize") {
-      if (j.accepted) return;
-      const accepted=ownerAuthorizationRecord({authorization:j.authorization,signature:body.signature});
-      await requireAuthorizedOwner(accepted,c.config,j.authorization.ownerWallet,undefined,c.verification);
-      await journal.save({ ...j, accepted });
+      if (!j.accepted) {
+        const accepted=ownerAuthorizationRecord({authorization:j.authorization,signature:body.signature});
+        await requireAuthorizedOwner(accepted,c.config,j.authorization.ownerWallet,undefined,c.verification);
+        await journal.save({ ...j, accepted });
+      }
       return;
     }
     insist(
@@ -468,6 +469,7 @@ export async function createWeb2PublishingSetup(
       return;
     }
     await validateOwnerAuthorization(j.accepted, c.config, c.verification);
+    if (port.deliver) await port.deliver(j.accepted, draft);
     // Retain before attach. After an unknown reply, reconcile the original
     // before any retry. The configured service owns its idempotency/admission.
     let observation = readback ?? requireGrantObservation(

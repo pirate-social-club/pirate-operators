@@ -35,7 +35,9 @@ import {
 import { createWeb2GrantClient } from "../deploy/linux/web2-grant-client.ts";
 import {
   createFirstGrantTransport,
+  createPinnedHttpsFirstGrantTransport,
   FIRST_GRANT_BOOTSTRAP_SCHEMA,
+  verifyFirstGrantBootstrapEvidence,
   type FirstGrantBootstrapEvidence,
   type FirstGrantHttpTransport,
 } from "../deploy/linux/web2-grant-transport.ts";
@@ -631,5 +633,89 @@ test("single-key ten-year first publishing grant over managed-key IPC enforces w
   await assert.rejects(
     transport.offer({ communityId: scope.communityId }),
     /first_grant_already_completed/,
+  );
+});
+
+test("pinned HTTPS first-grant transport refuses unpinned paths, methods, and redirects, and supports split serviceOrigin/managedOrigin", async () => {
+  const serviceOrigin = "https://central.example";
+  const managedOrigin = "https://publishing.example";
+  const seen: Array<{ url: string; method: string; redirect?: RequestRedirect }> = [];
+  const transport = createPinnedHttpsFirstGrantTransport(
+    serviceOrigin,
+    async (input, init) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      seen.push({ url: req.url, method: req.method, redirect: init?.redirect });
+      return new Response("{}", { status: 200 });
+    },
+  );
+  await transport(new Request(`${serviceOrigin}/v1/publishing-grants/offer`, { method: "POST", body: "{}" }));
+  await transport(new Request(`${serviceOrigin}/v1/publishing-grants/deliver`, { method: "POST", body: "{}" }));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.redirect, "error");
+  assert.equal(seen[1]!.redirect, "error");
+  await assert.rejects(
+    transport(new Request(`${serviceOrigin}/v1/publishing-grants/offer`, { method: "GET" })),
+    /first_grant_request_invalid/,
+  );
+  await assert.rejects(
+    transport(new Request(`${managedOrigin}/v1/publishing-grants/offer`, { method: "POST", body: "{}" })),
+    /first_grant_request_invalid/,
+  );
+  await assert.rejects(
+    transport(new Request(`${serviceOrigin}/v1/other`, { method: "POST", body: "{}" })),
+    /first_grant_request_invalid/,
+  );
+  const redirecting = createPinnedHttpsFirstGrantTransport(serviceOrigin, async () => {
+    const res = new Response("{}", { status: 200 });
+    Object.defineProperty(res, "redirected", { value: true });
+    return res;
+  });
+  await assert.rejects(
+    redirecting(new Request(`${serviceOrigin}/v1/publishing-grants/offer`, { method: "POST", body: "{}" })),
+    /first_grant_transport_uncertain/,
+  );
+
+  // Split-origin bootstrap evidence requires both serviceOrigin and managedOrigin in allowedOrigins.
+  const issuer = makeEd25519Issuer("host-issuer-split");
+  const service = makeEd25519Issuer("service-issuer-split");
+  const nowMs = 1_750_000_050_000;
+  const body: FirstGrantBootstrapEvidence = {
+    schema: FIRST_GRANT_BOOTSTRAP_SCHEMA,
+    installationId: "split-example",
+    generation: 1,
+    serviceOrigin,
+    managedOrigin,
+    siteOrigin: "https://split.example",
+    communityId: hashText("split-community"),
+    directory: "0x1111111111111111111111111111111111111111",
+    ownerWallet: "0x2222222222222222222222222222222222222222",
+    publisher: "0x3333333333333333333333333333333333333333",
+    policy: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+    credentialSha256: hashText("a".repeat(43)),
+    inputsTrust: service.trust,
+    managedInputsFile: "/var/lib/pirate/managed-inputs.json",
+    bindingPolicyDigest: "b".repeat(64),
+    publishingWindow: { validFrom: 1_750_000_000, expiresAt: 1_750_000_000 + TEN_YEAR_OWNER_WINDOW_SECONDS },
+    issuedAt: nowMs - 60_000,
+    expiresAt: nowMs + 60_000,
+  };
+  const signed = signRecord(body, issuer.trust, issuer.pkcs8);
+  const verified = verifyFirstGrantBootstrapEvidence(signed, issuer.trust, {
+    installationId: "split-example",
+    attended: { managedInputsFile: body.managedInputsFile, inputsTrust: service.trust },
+    allowedOrigins: [serviceOrigin, managedOrigin],
+    now: () => nowMs,
+  });
+  assert.equal(verified.serviceOrigin, serviceOrigin);
+  assert.equal(verified.managedOrigin, managedOrigin);
+  assert.throws(
+    () =>
+      verifyFirstGrantBootstrapEvidence(signed, issuer.trust, {
+        installationId: "split-example",
+        attended: { managedInputsFile: body.managedInputsFile, inputsTrust: service.trust },
+        allowedOrigins: [serviceOrigin],
+        now: () => nowMs,
+      }),
+    /first_grant_bootstrap_invalid/,
   );
 });

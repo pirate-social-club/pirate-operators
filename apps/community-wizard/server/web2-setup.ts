@@ -833,8 +833,21 @@ export async function createWeb2Setup(
       busy = false;
     }
   });
+  const fundingEnabled = (
+    enrollment: ReturnType<typeof parseEnrollment> | null,
+  ) =>
+    Boolean(
+      enrollment &&
+        (enrollment.allowanceId !== null ||
+          (enrollment.inviteId === null &&
+            BigInt(policy.controllerInitialWei) === 0n &&
+            BigInt(policy.publisherInitialWei) > 0n &&
+            enrollment.plan.config.publisher !==
+              enrollment.plan.config.controller)),
+    );
   const unfunded = () =>
-    journal.prepared !== null && parseEnrollment(journal.prepared.enrollment).allowanceId === null;
+    journal.prepared !== null &&
+    !fundingEnabled(parseEnrollment(journal.prepared.enrollment));
   // A funded status keeps the flag: its page waits on it before funding.
   const observed = (status: HostedEnrollmentStatus) => unfunded() ? settlement.observe(status) : status;
   const client: typeof registrar = {
@@ -1570,9 +1583,9 @@ export async function createWeb2Setup(
       ...(renewal ? { approvalRenewal: renewal } : {}),
       registrationRetryRequired: !busy && registrationAmbiguous(),
       installationUnconfirmed: !busy && journal.pending === "install",
-      fundingAvailable: Boolean(e?.allowanceId),
+      fundingAvailable: fundingEnabled(e),
       fundingAuthorized: Boolean(journal.recipientProofs),
-      recipients: e?.allowanceId
+      recipients: fundingEnabled(e) && e
         ? initialRecipients(e, policy)
             .filter((r) => r.value > 0n)
             .map((r) => ({ address: r.address, value: String(r.value) }))

@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { bytes32, exact, jsonBody, object } from "../../packages/community/common.ts";
 import { hash } from "./backend-state.ts";
-import { verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { canonicalDigest, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { canonicalProfile } from "./profile-canonical.ts";
+import { TEN_YEAR_OWNER_WINDOW_SECONDS } from "./web2-grant-contract.ts";
 import { hostServices, refusePlaceholders, type HostFacts } from "./web2-host-compose.ts";
 import { selectedWeb2Network } from "./web2-network-profile.ts";
 import { serviceInterfaceBytes } from "./web2-service-interface.ts";
@@ -44,9 +45,14 @@ export async function sharedSettings({ origin, trust, intent }: SettingsRequest,
     "shared_evidence_expired");
 
   refusePlaceholders(body.services);
-  const { row, policy, controller, recognition, songEngagement } = hostServices(body.services, intent.features,
+  const { row, policy, controller, recognition, songEngagement, trust: managedTrust, window } = hostServices(body.services, intent.features,
     { rewardsProgramId: intent.rewardsProgramId });
-  assert(policy.deployment.chainId === network.chainId &&
+  assert(canonicalDigest(trust) !== intent.issuerDigest &&
+    canonicalDigest(managedTrust) === canonicalDigest(trust) &&
+    typeof window.validFrom === "number" && Number.isSafeInteger(window.validFrom) &&
+    typeof window.expiresAt === "number" && Number.isSafeInteger(window.expiresAt) &&
+    window.expiresAt - window.validFrom === TEN_YEAR_OWNER_WINDOW_SECONDS &&
+    policy.deployment.chainId === network.chainId &&
     policy.registrarRevision === network.sharedRegistrarRevision &&
     policy.serviceOrigin === origin &&
     row.communityId === intent.communityId && controller === intent.controller, "shared_settings_mismatch");

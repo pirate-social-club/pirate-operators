@@ -37,7 +37,11 @@ import { installedExecutionPaths, verifyWeb2BootstrapRelease, type InstalledArti
 import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.ts";
 import { startManagedKeyAgent, type ManagedKeyChannelClock, type Web2SigningAdmission } from "./managed-key-channel.ts";
 import {
+  createPinnedHttpsFirstGrantTransport,
+  FIRST_GRANT_TRANSPORT_TIMEOUT_MS,
   validateFirstGrantTransportConfig,
+  type FirstGrantBootstrapEvidence,
+  type FirstGrantHttpTransport,
   type FirstGrantTransportConfig,
 } from "./web2-grant-transport.ts";
 import { selectedWeb2Network } from "./web2-network-profile.ts";
@@ -94,6 +98,15 @@ export interface Web2HostAgentConfig {
   };
   registrationAuthority: RegisteredPlanPolicy["registrationAuthority"];
   keys: Web2HostAgentKeyEntry[];
+  /** Optional first-grant bootstrap evidence file for generation-1 shared
+   * installations before attended import completes. Never uses ambient fetch:
+   * requires either `allowLiveHttps: true` (pinned strictly to the signed
+   * `serviceOrigin` grant routes) or an explicit `firstGrantTransport`. */
+  firstGrant?: {
+    evidenceFile: string;
+    allowLiveHttps?: boolean;
+    timeoutMs?: number;
+  };
   capturedRoots?: string[];
   systemd?: Web2HostAgentSystemdConfig;
 }
@@ -362,6 +375,7 @@ export async function resolveWeb2HostAgentConfig(
     ...(raw && typeof raw === "object" && Object.hasOwn(raw, "upgrade") ? ["upgrade"] : []),
     "registrationAuthority",
     "keys",
+    ...(raw && typeof raw === "object" && Object.hasOwn(raw, "firstGrant") ? ["firstGrant"] : []),
     ...(raw && typeof raw === "object" && Object.hasOwn(raw, "capturedRoots") ? ["capturedRoots"] : []),
     ...(raw && typeof raw === "object" && Object.hasOwn(raw, "systemd") ? ["systemd"] : []),
   ];
@@ -490,12 +504,38 @@ export async function resolveWeb2HostAgentConfig(
     if (ingress.tls.kind === "hns-primary")
       assert(requireCanonicalTrust(ingress)?.hostFingerprint === policy.hostFingerprint, "hns_primary_binding_changed");
   }
+  let firstGrantEvidenceFile: string | undefined;
+  if (cfg.firstGrant !== undefined) {
+    exactKeys(
+      cfg.firstGrant,
+      [
+        "evidenceFile",
+        ...(Object.hasOwn(cfg.firstGrant, "allowLiveHttps") ? ["allowLiveHttps"] : []),
+        ...(Object.hasOwn(cfg.firstGrant, "timeoutMs") ? ["timeoutMs"] : []),
+      ],
+      "web2_agent_config_invalid",
+    );
+    firstGrantEvidenceFile = absPath(cfg.firstGrant.evidenceFile);
+    if (cfg.firstGrant.allowLiveHttps !== undefined) {
+      assert(typeof cfg.firstGrant.allowLiveHttps === "boolean", "web2_agent_config_invalid");
+    }
+    if (cfg.firstGrant.timeoutMs !== undefined) {
+      assert(
+        typeof cfg.firstGrant.timeoutMs === "number" &&
+          Number.isSafeInteger(cfg.firstGrant.timeoutMs) &&
+          cfg.firstGrant.timeoutMs >= 100 &&
+          cfg.firstGrant.timeoutMs <= FIRST_GRANT_TRANSPORT_TIMEOUT_MS,
+        "web2_agent_config_invalid",
+      );
+    }
+  }
   for (const privatePath of [
     controlDirectory,
     agentDirectory,
     web2SigningDirectory,
     signingKeyFile,
     keyAuthenticationFile,
+    ...(firstGrantEvidenceFile ? [firstGrantEvidenceFile] : []),
   ]) {
     await assertDisjointFromRoots(privatePath, capturedList);
   }
@@ -624,9 +664,11 @@ export interface StartWeb2HostAgentOptions {
   /** The signal ends the start only while it still reads and checks files. */
   signal?: AbortSignal;
   /** Optional verified first-grant transport binding for generation-1 attended
-   * installations before import completes. Never read from configFile and never
-   * uses ambient network fetch; omitted keeps the first-grant path closed. */
+   * installations before import completes. */
   firstGrant?: FirstGrantTransportConfig;
+  /** Optional explicit HTTP transport for `cfg.firstGrant` when configured in
+   * `agent.json` without `allowLiveHttps`. */
+  firstGrantTransport?: FirstGrantHttpTransport;
   clock?: ManagedKeyChannelClock;
 }
 
@@ -654,7 +696,30 @@ export async function startWeb2HostAgent(
   });
   options.signal?.throwIfAborted();
   let firstGrant: FirstGrantTransportConfig | undefined;
-  if (options.firstGrant !== undefined) {
+  let configuredFirstGrant = options.firstGrant;
+  if (configuredFirstGrant === undefined && resolved.cfg.firstGrant !== undefined) {
+    const evidenceRecord = await readPrivateJSON<SignedRecord<FirstGrantBootstrapEvidence>>(
+      resolved.cfg.firstGrant.evidenceFile,
+      256 * 1024,
+    );
+    const body = verifyRecord(evidenceRecord, resolved.cfg.trust);
+    const send =
+      options.firstGrantTransport ??
+      (resolved.cfg.firstGrant.allowLiveHttps === true
+        ? createPinnedHttpsFirstGrantTransport(body.serviceOrigin)
+        : undefined);
+    if (!send) {
+      throw new CommunityError("first_grant_transport_unavailable", 503);
+    }
+    configuredFirstGrant = {
+      evidence: evidenceRecord,
+      send,
+      ...(resolved.cfg.firstGrant.timeoutMs !== undefined
+        ? { timeoutMs: resolved.cfg.firstGrant.timeoutMs }
+        : {}),
+    };
+  }
+  if (configuredFirstGrant !== undefined) {
     const serviceAuth = resolved.validatedKeys.find(
       (k) => k.ref === "service-auth" && k.generation === 1 && k.bytes === 43 && k.attended,
     );
@@ -676,7 +741,7 @@ export async function startWeb2HostAgent(
           ).toLowerCase() as Hex)
         : undefined;
     const validated = await validateFirstGrantTransportConfig(
-      options.firstGrant,
+      configuredFirstGrant,
       resolved.cfg.trust,
       {
         installationId: resolved.cfg.installationId,
@@ -693,9 +758,9 @@ export async function startWeb2HostAgent(
         now,
       },
     );
-    const callerBeforeRequest = options.firstGrant.beforeRequest;
+    const callerBeforeRequest = configuredFirstGrant.beforeRequest;
     firstGrant = {
-      ...options.firstGrant,
+      ...configuredFirstGrant,
       evidence: validated.evidenceRecord,
       beforeRequest: async () => {
         const at = now();

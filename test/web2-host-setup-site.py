@@ -223,6 +223,164 @@ class Permanent(unittest.TestCase):
             self.assertTrue(host.out.exists())
 
 
+class ChallengeCaddy(unittest.TestCase):
+    def test_challenge_only_caddy_reuses_acme_state_resumes_expired_login_and_releases_ports(self):
+        import hashlib
+        import http.client
+        import socket
+        import time
+        import web2_host_setup_site as site_mod
+
+        def free_port():
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                return sock.getsockname()[1]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            machine = Machine()
+            machine.library = root / "lib"
+            machine.setup = root / "host"
+            machine.library.mkdir(mode=0o755)
+            # Simulated pinned Caddy executable: parses the challenge-only Caddyfile,
+            # writes persistent ACME account state under XDG_DATA_HOME once, and serves
+            # only /.well-known/pirate-site-challenge on the configured loopback HTTP port.
+            sim_caddy = machine.library / "caddy"
+            sim_caddy.write_text(
+                "#!/usr/bin/python3\n"
+                "import http.server, os, pathlib, re, signal, sys\n"
+                "cfg = pathlib.Path(sys.argv[sys.argv.index('--config') + 1]).read_text()\n"
+                "port = int(re.search(r'http_port (\\d+)', cfg)[1])\n"
+                "value = re.search(r'respond \"([0-9a-f]{64})\" 200', cfg)[1]\n"
+                "data = pathlib.Path(os.environ['XDG_DATA_HOME'])\n"
+                "acct = data / 'acme-account.txt'\n"
+                "if not acct.exists(): acct.write_text('account-1')\n"
+                "else: acct.write_text(acct.read_text() + '+reused')\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *a): pass\n"
+                "    def do_GET(self):\n"
+                "        if self.path == '/.well-known/pirate-site-challenge':\n"
+                "            body = value.encode()\n"
+                "            self.send_response(200)\n"
+                "            self.send_header('Cache-Control', 'no-store')\n"
+                "            self.send_header('Content-Type', 'text/plain; charset=utf-8')\n"
+                "            self.send_header('Content-Length', str(len(body)))\n"
+                "            self.end_headers()\n"
+                "            self.wfile.write(body)\n"
+                "        else:\n"
+                "            self.send_response(404); self.end_headers()\n"
+                "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "srv.serve_forever()\n",
+                encoding="utf-8",
+            )
+            sim_caddy.chmod(0o755)
+            sim_sha = hashlib.sha256(sim_caddy.read_bytes()).hexdigest()
+
+            # Default pin check refuses any unpinned binary.
+            with self.assertRaisesRegex(cli.Stop, "caddy_digest_mismatch"):
+                site_mod.verify_pinned_caddy(sim_caddy)
+
+            # Rendered Caddyfile stays strictly challenge-only with TLS 1.3 and ACME.
+            rendered = site_mod.render_challenge_caddyfile(
+                hostname="community.example",
+                http_value="a" * 64,
+                https_value="b" * 64,
+                data_directory=root / "data",
+                acme_ca="https://acme.example/dir",
+                acme_ca_root=root / "ca.pem",
+                http_port=8080,
+                https_port=8443,
+                bind_address="127.0.0.1",
+            )
+            self.assertIn("protocols tls1.3", rendered)
+            self.assertIn("strict_sni_host on", rendered)
+            self.assertIn("auto_https disable_redirects", rendered)
+            self.assertIn('acme_ca "https://acme.example/dir"', rendered)
+            self.assertIn("header Cache-Control no-store", rendered)
+            self.assertNotIn("tls internal", rendered)
+            self.assertNotIn("reverse_proxy", rendered)
+
+            http_port = free_port()
+            https_port = free_port()
+            keys = issue()
+            service = dict(origin="https://service.example", trust=keys["trust"])
+            state = dict(
+                installationId="a" * 32,
+                shipmentSha256="b" * 64,
+                uid=os.getuid(),
+                service="https://service.example/install/v1/" + "c" * 40,
+                draft=dict(DRAFT),
+            )
+            logins = 0
+            dns_prepared = []
+            seen_http = []
+
+            def wait_http(proc, data_dir, _caddyfile):
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    self.assertIsNone(proc.poll())
+                    try:
+                        conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=1)
+                        conn.request("GET", "/.well-known/pirate-site-challenge")
+                        res = conn.getresponse()
+                        body = res.read().decode()
+                        conn.close()
+                        if res.status == 200 and res.getheader("Cache-Control") == "no-store":
+                            seen_http.append(body)
+                            return
+                    except OSError:
+                        time.sleep(0.05)
+                raise AssertionError("challenge caddy did not become ready")
+
+            def login(req):
+                nonlocal logins
+                logins += 1
+                now_sec = int(time.time())
+                req_sha = site_mod.digest(req).hex()
+                # First login simulates expiry during DNS/ACME prep; second login succeeds.
+                expires = now_sec - 1 if logins == 1 else now_sec + 120
+                return {
+                    "schema": "pirate.web2-site-challenges/1",
+                    "requestSha256": req_sha,
+                    "controller": "0x" + "1" * 40,
+                    "issuedAt": expires - 10,
+                    "expiresAt": expires,
+                    "dns": {"recordType": "TXT", "name": "_pirate-site.community.example", "value": "1" * 64},
+                    "http": {"url": "http://community.example/.well-known/pirate-site-challenge", "value": f"{logins:064x}"},
+                    "https": {"url": "https://community.example/.well-known/pirate-site-challenge", "value": "2" * 64},
+                }
+
+            def observe(req):
+                return issue(request=req, keys=keys, change={})
+
+            machine.site_evidence = observe
+            account, signed = site_mod.observe_with_challenge_caddy(
+                machine, service, state,
+                caddy_path=sim_caddy, expected_caddy_sha256=sim_sha,
+                login=login, prepare_dns=lambda ch: dns_prepared.append(ch["dns"]["value"]),
+                acme_ca="https://acme.example/dir",
+                http_port=http_port, https_port=https_port, bind_address="127.0.0.1",
+                wait_ready=wait_http,
+            )
+            self.assertEqual(logins, 2)
+            self.assertEqual(len(dns_prepared), 2)
+            self.assertEqual(seen_http, [f"{1:064x}", f"{2:064x}"])
+            self.assertTrue(account.startswith("0x"))
+            self.assertEqual(signed["body"]["controller"], account)
+            # Persistent ACME account state was reused across login refresh, and
+            # ephemeral Caddyfile/pid were removed while host.setup stayed clean.
+            state_dir = site_mod.challenge_state_dir(machine, "community.example")
+            self.assertEqual((state_dir / "ingress-data" / "acme-account.txt").read_text(), "account-1+reused")
+            self.assertFalse((state_dir / "challenge.pid").exists())
+            self.assertFalse((state_dir / "Caddyfile").exists())
+            self.assertFalse(machine.setup.exists())
+            # Port is released after shutdown (SO_REUSEADDR matches Host.port_free across TIME_WAIT).
+            with socket.socket() as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", http_port))
+
+
 def interrupted(write):
     def save(setup, path, *args, **kwargs):
         if path.name == "private-setup.json":

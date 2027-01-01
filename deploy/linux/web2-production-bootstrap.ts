@@ -46,7 +46,12 @@ import type { CollectorConfigurationPin, CollectorManagedReading } from "./web2-
 import { acquireWeb2BootstrapControl } from "./web2-service-lease.ts";
 import { createManagedKeyClient, type Web2SigningPurpose } from "./managed-key-channel.ts";
 import { acceptImport, firstImport, installedPublishingTerms, publishingDelivery, type AttendedReceiver } from "./web2-attended-import.ts";
+import { createWeb2GrantClient } from "./web2-grant-client.ts";
+import { TEN_YEAR_OWNER_WINDOW_SECONDS, type ReviewedPublishingWindow } from "./web2-grant-contract.ts";
+import { createFirstGrantTransport } from "./web2-grant-transport.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs, createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs } from "./web2-managed-service-inputs.ts";
+import { readWeb2Community } from "../../packages/community/web2-directory-reader.ts";
+import { parseWeb2ProfileDocument } from "../../packages/community/web2-directory.ts";
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { discussionRequest } from "./full-native-config.ts";
@@ -98,6 +103,13 @@ interface Configuration {
   canonicalIngress: { port: number; caFile: string };
   ensMirrorAdmissionFile?: string;
   publisherMinimumWei?: string;
+  firstGrant?: {
+    stateDirectory: string;
+    serviceOrigin: string;
+    managedOrigin: string;
+    credentialSha256: Hex;
+    publishingWindow: ReviewedPublishingWindow;
+  };
   wizard: Pick<Web2SetupInputs, "notice" | "deployment" | "configuration" | "controller"> & { policy: unknown };
 }
 
@@ -318,6 +330,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     "media", "speech", "dns", "canonicalIngress", "wizard",
     ...(Object.hasOwn(cfg, "ensMirrorAdmissionFile") ? ["ensMirrorAdmissionFile"] : []),
     ...(Object.hasOwn(cfg, "publisherMinimumWei") ? ["publisherMinimumWei"] : []),
+    ...(Object.hasOwn(cfg, "firstGrant") ? ["firstGrant"] : []),
   ];
   exactKeys(cfg as unknown as Record<string, unknown>, allowedKeys);
   assert(cfg.schema === "pirate.production-web2-bootstrap/1");
@@ -326,6 +339,51 @@ export async function validateProductionWeb2BootstrapConfiguration(
       typeof cfg.publisherMinimumWei === "string" &&
         /^[1-9][0-9]{0,30}$/.test(cfg.publisherMinimumWei),
       "production_web2_publisher_minimum_wei_invalid",
+    );
+  }
+  if (cfg.firstGrant !== undefined) {
+    assert(
+      cfg.firstGrant !== null &&
+        typeof cfg.firstGrant === "object" &&
+        !Array.isArray(cfg.firstGrant),
+      "production_web2_first_grant_invalid",
+    );
+    exactKeys(cfg.firstGrant as unknown as Record<string, unknown>, [
+      "stateDirectory",
+      "serviceOrigin",
+      "managedOrigin",
+      "credentialSha256",
+      "publishingWindow",
+    ]);
+    assert(
+      typeof cfg.firstGrant.stateDirectory === "string" &&
+        cfg.firstGrant.stateDirectory.startsWith("/") &&
+        cfg.firstGrant.stateDirectory.length <= 1024 &&
+        !/[\x00-\x1f\x7f]/.test(cfg.firstGrant.stateDirectory) &&
+        typeof cfg.firstGrant.serviceOrigin === "string" &&
+        cfg.firstGrant.serviceOrigin.startsWith("https://") &&
+        new URL(cfg.firstGrant.serviceOrigin).origin === cfg.firstGrant.serviceOrigin &&
+        typeof cfg.firstGrant.managedOrigin === "string" &&
+        cfg.firstGrant.managedOrigin.startsWith("https://") &&
+        new URL(cfg.firstGrant.managedOrigin).origin === cfg.firstGrant.managedOrigin &&
+        typeof cfg.firstGrant.credentialSha256 === "string" &&
+        /^0x[0-9a-f]{64}$/.test(cfg.firstGrant.credentialSha256) &&
+        cfg.firstGrant.publishingWindow !== null &&
+        typeof cfg.firstGrant.publishingWindow === "object" &&
+        !Array.isArray(cfg.firstGrant.publishingWindow),
+      "production_web2_first_grant_invalid",
+    );
+    exactKeys(
+      cfg.firstGrant.publishingWindow as unknown as Record<string, unknown>,
+      ["validFrom", "expiresAt"],
+    );
+    assert(
+      Number.isSafeInteger(cfg.firstGrant.publishingWindow.validFrom) &&
+        Number.isSafeInteger(cfg.firstGrant.publishingWindow.expiresAt) &&
+        cfg.firstGrant.publishingWindow.expiresAt -
+          cfg.firstGrant.publishingWindow.validFrom ===
+          TEN_YEAR_OWNER_WINDOW_SECONDS,
+      "production_web2_first_grant_invalid",
     );
   }
   if (cfg.ensMirrorAdmissionFile !== undefined) {
@@ -383,6 +441,15 @@ export async function validateProductionWeb2BootstrapConfiguration(
   assert(cfg.keyAgent.socket.startsWith("/") && cfg.keyAgent.web2SigningDirectory.startsWith("/") &&
     cfg.managedInputsFile.startsWith("/") && cfg.keyAuthenticationFile.startsWith("/"));
   const { bootstrapBody, bindingPolicy } = verifiedBinding(cfg);
+  if (cfg.firstGrant !== undefined) {
+    assert(
+      bindingPolicy.generation === 1 &&
+        Boolean(bindingPolicy.publisherCustody) &&
+        bindingPolicy.graph.allowedOrigins.includes(cfg.firstGrant.serviceOrigin) &&
+        bindingPolicy.graph.allowedOrigins.includes(cfg.firstGrant.managedOrigin),
+      "production_web2_first_grant_invalid",
+    );
+  }
   if (bindingPolicy.ingress && hasManualEntrance(bindingPolicy.ingress)) {
     assert(cfg.canonicalIngress, "shared_ingress_binding_changed");
     // An admission path that leads nowhere exposes nothing. It switches the
@@ -861,6 +928,64 @@ export async function createProductionWeb2BootstrapInputs(
       return { ...managedLate, plan: original.plan,
         managedProfileHash: body.managedProfileHash, managedProfileGeneration: body.managedProfileGeneration };
     };
+    const firstGrantCfg = cfg.firstGrant;
+    const openFirstGrantClient = async (draft?: LinuxWeb2Draft) => {
+      insist(
+        firstGrantCfg && policyCustody && bindingPolicy.generation === 1,
+        "first_grant_transport_unavailable",
+        503,
+      );
+      const original = await consumedOriginal(draft);
+      insist(
+        original.plan?.generation === 1,
+        "web2_original_installation_changed",
+        409,
+      );
+      const planDigest = canonicalDigest(original.plan);
+      const transport = createFirstGrantTransport(channel);
+      return createWeb2GrantClient({
+        stateDirectory: firstGrantCfg.stateDirectory,
+        managedInputsFile: cfg.managedInputsFile,
+        pinnedOrigin: firstGrantCfg.managedOrigin,
+        credentialSha256: firstGrantCfg.credentialSha256,
+        reviewedWindow: firstGrantCfg.publishingWindow,
+        host: managedHost,
+        installation: {
+          draft: original.draft,
+          transactionHash: original.transactionHash,
+          planDigest,
+        },
+        lease,
+        publisherProof,
+        ownerVerification: {
+          client,
+          now,
+          maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
+          async currentConfiguration() {
+            const read = await readWeb2Community(
+              client,
+              parseWeb2ProfileDocument(original.draft.deployment.directoryProfile),
+              {
+                now: chain.now,
+                maxSafeBlockAgeSeconds: BigInt(policy.maxSafeBlockAgeSeconds),
+              },
+              chain.send,
+              chain.cache,
+              undefined,
+              "safe",
+            );
+            insist(
+              read.eligibility.status === "available",
+              "web2_publishing_authority_unavailable",
+              503,
+            );
+            return read.config;
+          },
+        },
+        transport,
+        now,
+      });
+    };
     const grants: ManagedOwnerGrantPort = legacy?.managedGrant ?? {
       async prepare(scope, draft) {
         // Only first-generation installation may import. Existing managed
@@ -881,11 +1006,28 @@ export async function createProductionWeb2BootstrapInputs(
             const actual = await publisherProof.selected();
             insist(actual.custodyBindingDigest === r.custody.custodyBindingDigest, "managed_custody_changed", 409);
             await acceptImport(staged, lease, channel.attestImport);
+          } else if (firstGrantCfg && !existsSync(cfg.managedInputsFile)) {
+            const grantClient = await openFirstGrantClient(draft);
+            await grantClient.fetchOffer();
+            const selection = await grantClient.preparedSelection();
+            insist(canonical(selection.scope) === canonical(scope), "managed_scope_changed", 409);
+            return selection;
           }
         }
         const { grant } = await requireExactOriginal(draft);
         return grant.prepare(scope);
       },
+      ...(firstGrantCfg && policyCustody && bindingPolicy.generation === 1
+        ? {
+            async deliver(signed, draft) {
+              if (existsSync(cfg.managedInputsFile)) return;
+              const grantClient = await openFirstGrantClient(draft);
+              await grantClient.recordConsent(signed);
+              await grantClient.deliverAndStage();
+              await grantClient.completeAttendedImport(channel.attestImport);
+            },
+          }
+        : {}),
       attach: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.attach(digest)),
       reconcile: (digest, draft) => requireExactOriginal(draft).then(({ grant }) => grant.reconcile(digest)),
     };
@@ -1316,7 +1458,21 @@ export async function createProductionWeb2BootstrapInputs(
           } : {}),
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
           custody: { assertHeld: () => lease.assertHeld() }, publisherProof, signingOrigin: cfg.signingOrigin, publishing,
-          publishingDelivery: hostPublishingDelivery(cfg.managedInputsFile, managedHost),
+          publishingDelivery: async () => {
+            const installed = await hostPublishingDelivery(cfg.managedInputsFile, managedHost)();
+            if (installed !== "waiting" || !firstGrantCfg || !policyCustody || bindingPolicy.generation !== 1) {
+              return installed;
+            }
+            try {
+              const original = await consumedOriginal();
+              if (original.plan?.generation !== 1) return "waiting";
+              const grantClient = await openFirstGrantClient(original.draft);
+              const offer = await grantClient.fetchOffer();
+              return offer.terms ?? "waiting";
+            } catch {
+              return "waiting";
+            }
+          },
           ...(bindingPolicy.preassignedCommunityKey
             ? { preassignedCommunityKey: bindingPolicy.preassignedCommunityKey }
             : {}),

@@ -76,7 +76,6 @@ export type { ReviewedPublishingWindow } from "./web2-grant-contract.ts";
 
 const execFileAsync = promisify(execFile);
 const DELIVERY_CLI_PATH = fileURLToPath(new URL("./web2-managed-delivery-cli.ts", import.meta.url));
-const DEFAULT_TIMEOUT_MS = FIRST_GRANT_TRANSPORT_TIMEOUT_MS + 5_000;
 
 export class GrantTransportUnknown extends CommunityError {
   constructor(code = "grant_transport_unknown") {
@@ -120,11 +119,21 @@ async function runDeliveryCli(
     "--config",
     paths.receiver,
   ];
+  const loaderArgs = process.execArgv.filter(
+    (arg, index, all) =>
+      arg === "--import" ||
+      all[index - 1] === "--import" ||
+      arg.startsWith("--import="),
+  );
   try {
-    const { stdout } = await execFileAsync(process.execPath, args, {
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024,
-    });
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [...loaderArgs, ...args],
+      {
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      },
+    );
     return JSON.parse(stdout) as unknown;
   } catch (error) {
     const stderr = (error as { stderr?: unknown })?.stderr;
@@ -144,7 +153,7 @@ async function runDeliveryCli(
 
 export async function createWeb2GrantClient(input: Web2GrantClientInputs) {
   const now = input.now ?? (() => Math.floor(Date.now() / 1000));
-  const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = input.timeoutMs ?? (FIRST_GRANT_TRANSPORT_TIMEOUT_MS + 5_000);
   insist(
     Number.isSafeInteger(timeoutMs) &&
       timeoutMs > 0 &&
@@ -558,12 +567,19 @@ export async function createWeb2GrantClient(input: Web2GrantClientInputs) {
     return view.terms ?? "waiting";
   }
 
+  async function preparedSelection(): Promise<ConfiguredGrantSelection> {
+    const offer = await loadSavedOffer(ctx, { requireActiveTime: now() });
+    insist(offer, "grant_offer_required", 409);
+    return structuredClone(offer.selection);
+  }
+
   return {
     fetchOffer,
     recordConsent,
     deliverAndStage,
     completeAttendedImport,
     verifyPreparedSelection,
+    preparedSelection,
     requireReadyForActivation,
     resume,
     publicView,
