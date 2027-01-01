@@ -183,7 +183,7 @@ const claimableCredits: RewardCredit[] = [
 const pendingVerificationIntent: VerificationIntent = {
   intent_id: "intent-story-verify-1",
   state: "pending",
-  expires_at: Date.UTC(2026, 11, 8, 12, 0, 0),
+  expires_at: Date.now() + 300_000,
   launch_url: "https://verify.example/palm?intent=intent-story-verify-1",
 };
 
