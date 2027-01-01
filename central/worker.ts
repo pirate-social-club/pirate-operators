@@ -1,3 +1,4 @@
+import { createPrivateKey, createPublicKey } from "node:crypto";
 import { keccak256, type Address, type Hex } from "viem";
 import {
   canonicalDigest,
@@ -262,12 +263,28 @@ function parseServiceTrust(input: unknown): TrustAnchor {
   return { keyId: text(trust.keyId, 128), spki: text(trust.spki, 4096) };
 }
 
-function parseServiceKey(input: unknown, expectedKeyId: string): Uint8Array {
+function parseServiceKey(input: unknown, trust: TrustAnchor): Uint8Array {
   const row = object(JSON.parse(text(input, 8192)));
   exact(row, ["keyId", "pkcs8"]);
-  insist(row.keyId === expectedKeyId, "grant_service_unavailable", 503);
+  insist(row.keyId === trust.keyId, "grant_service_unavailable", 503);
   const bytes = Buffer.from(text(row.pkcs8, 4096), "base64");
   insist(bytes.length > 0 && bytes.toString("base64") === row.pkcs8, "grant_service_unavailable", 503);
+  let derivedSpki: Buffer;
+  let trustedSpki: Buffer;
+  try {
+    const privateKey = createPrivateKey({ key: bytes, format: "der", type: "pkcs8" });
+    const publicKey = createPublicKey({ key: Buffer.from(trust.spki, "base64"), format: "der", type: "spki" });
+    insist(
+      privateKey.asymmetricKeyType === "ed25519" && publicKey.asymmetricKeyType === "ed25519",
+      "grant_service_unavailable",
+      503,
+    );
+    derivedSpki = createPublicKey(privateKey).export({ format: "der", type: "spki" }) as Buffer;
+    trustedSpki = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+  } catch {
+    insist(false, "grant_service_unavailable", 503);
+  }
+  insist(derivedSpki.equals(trustedSpki), "grant_service_unavailable", 503);
   return new Uint8Array(bytes);
 }
 
@@ -296,7 +313,7 @@ function buildGrants(
     503,
   );
   const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
-  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust.keyId);
+  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust);
   const grantConfig: GrantServiceConfig = JSON.parse(text(env.GRANT_SERVICE_CONFIG_JSON, 32 * 1024));
   const publishing = createPublishing({
     network: network.stage,
@@ -339,7 +356,7 @@ function buildGrants(
 function siteEvidencePrerequisites(env: Env) {
   const { network, runtime } = baseRuntime(env);
   const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
-  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust.keyId);
+  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust);
   const settingsCfg = parseHostSettingsConfig(env.HOST_SETTINGS_CONFIG_JSON);
   const verifierBinding = env.INSTALLATION_VERIFIER;
   insist(verifierBinding && typeof verifierBinding.fetch === "function", "site_evidence_unavailable", 503);
@@ -661,7 +678,7 @@ function buildSiteEvidenceSource(env: Env, clock?: () => number) {
 function buildHostSettingsSource(env: Env, clock?: () => number): SettingsSource {
   const { network, runtime, config } = baseRuntime(env);
   const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
-  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust.keyId);
+  const keyBytes = parseServiceKey(env.CENTRAL_SERVICE_SIGNING_KEY, serviceTrust);
   const settingsCfg = parseHostSettingsConfig(env.HOST_SETTINGS_CONFIG_JSON);
   const grantConfig: GrantServiceConfig = JSON.parse(text(env.GRANT_SERVICE_CONFIG_JSON, 32 * 1024));
   const acrHost = text(env.ACRCLOUD_HOST, 256);

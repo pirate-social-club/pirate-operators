@@ -3557,6 +3557,38 @@ test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidenc
         }),
       },
     ],
+    [
+      "malformed DER base64 in CENTRAL_SERVICE_SIGNING_KEY",
+      {
+        CENTRAL_SERVICE_SIGNING_KEY: JSON.stringify({
+          keyId: serviceIssuer.trust.keyId,
+          pkcs8: Buffer.from("not-valid-pkcs8-der").toString("base64"),
+        }),
+      },
+    ],
+    [
+      "different Ed25519 issuer under expected keyId in CENTRAL_SERVICE_SIGNING_KEY",
+      {
+        CENTRAL_SERVICE_SIGNING_KEY: JSON.stringify({
+          keyId: serviceIssuer.trust.keyId,
+          pkcs8: makeEd25519(serviceIssuer.trust.keyId).pkcs8.toString("base64"),
+        }),
+      },
+    ],
+    [
+      "non-Ed25519 PKCS8 key under expected keyId in CENTRAL_SERVICE_SIGNING_KEY",
+      {
+        CENTRAL_SERVICE_SIGNING_KEY: JSON.stringify({
+          keyId: serviceIssuer.trust.keyId,
+          pkcs8: (
+            generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({
+              type: "pkcs8",
+              format: "der",
+            }) as Buffer
+          ).toString("base64"),
+        }),
+      },
+    ],
     ["missing INSTALLATION_VERIFIER", { INSTALLATION_VERIFIER: undefined }],
     ["missing INSTALLATION_VERIFIER_CONFIG", { INSTALLATION_VERIFIER_CONFIG: undefined }],
     [
