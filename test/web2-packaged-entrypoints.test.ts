@@ -50,6 +50,7 @@ test("Web2 release entrypoints import without invoking the CLIs under the Wizard
     "deploy/linux/web2-provisioning-preflight.ts",
     "deploy/linux/web2-service-boot.ts",
     "deploy/linux/web2-service.ts",
+    "deploy/linux/web2-setup-activation-cli.ts",
     "deploy/linux/web2-upgrade-cli.ts",
     "deploy/linux/web2-upgrade-prepare-cli.ts",
   ]);

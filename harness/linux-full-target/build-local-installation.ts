@@ -37,7 +37,7 @@ export function installationEntryPoints(profile:CandidateBuildOptions["profile"]
  const files=profile==="web2-first-song/1"
   ?["web2-service","web2-upgrade-cli","web2-service-boot","web2-host-inspect-cli",
     "web2-upgrade-prepare-cli","web2-host-provision-cli",
-    "web2-host-issuer-cli","web2-host-successor-issuer","web2-host-agent-cli","web2-managed-delivery-cli",
+    "web2-host-issuer-cli","web2-host-successor-issuer","web2-host-agent-cli","web2-managed-delivery-cli","web2-setup-activation-cli",
     // web2-host-setup-cli.py runs these on a host that has only the shipment.
     "web2-host-compose-cli","web2-host-names-cli","web2-host-session-cli","web2-lifetime-preflight","web2-provisioning-preflight","docker-image-identity",
     // harness/community-copy.ts starts this one over SSH.

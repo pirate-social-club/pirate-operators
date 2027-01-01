@@ -14,7 +14,7 @@ const python = (folder:string, parts:string) => [
 
 export const runtimeAssets = [
  "package.json", "package-lock.json", "packages/community-names/v4-registry-artifact.json",
- ...python("web2-host-setup","approval attended base choices compose download first_run host local machine names private record release room site space start supervisor units updates writer"),
+ ...python("web2-host-setup","approval attended base choices compose download first_run host local machine names private readiness record release room site space start supervisor units updates writer"),
  ...python("web2-upgrade-host","account base clean download host machine names open owner prepare switch units updates"),
  ...["bee-proxy.mjs","viewer-pieces.mjs","install-writer.py","one_server.py","writer_binding.py"]
    .map(name=>"deploy/bee-writer/"+name),
