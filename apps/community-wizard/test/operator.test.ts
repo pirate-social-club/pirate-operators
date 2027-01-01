@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { operatorOptions } from "../server/operator.ts";
+import { operatorEnvironment, operatorOptions } from "../server/operator.ts";
 
 const accountId = "a".repeat(32);
 const projectId = "12345678-1234-1234-1234-123456789abc";
@@ -71,4 +71,39 @@ test("operator configuration requires explicit private state and a separate runn
   await writeFile(join(f.state, "runner.lock"), "1\n", { mode: 0o600 });
   await assert.rejects(() => operatorOptions(f.args, f.env), /locked/);
   assert.equal(await readFile(join(f.state, "runner.lock"), "utf8"), "1\n");
+});
+
+test("a child program gets the paths it needs and no ambient credential or setting", () => {
+  const kept = {
+    PATH: "/fixture/bin",
+    HOME: "/fixture/home",
+    TMPDIR: "/fixture/tmp",
+    XDG_CONFIG_HOME: "/fixture/config",
+    XDG_DATA_HOME: "/fixture/data",
+    XDG_RUNTIME_DIR: "/fixture/run",
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/fixture/bus",
+  };
+  const ambient = "fixture-ambient-value-must-not-be-forwarded";
+  const refused = Object.fromEntries(
+    [
+      "OPENAI_API_KEY",
+      "CLOUDFLARE_API_TOKEN",
+      "PIRATE_WIZARD_STATE_PASSWORD",
+      "INFISICAL_TOKEN",
+      "INFISICAL_CLIENT_SECRET",
+      "NODE_OPTIONS",
+      "FIXTURE_UNKNOWN_SETTING",
+    ].map((name) => [name, ambient]),
+  );
+  const clean = operatorEnvironment({ ...refused, ...kept, CI: ambient });
+  assert.deepEqual(clean, {
+    ...kept,
+    CI: "true",
+    NO_COLOR: "1",
+    BROWSER: "false",
+    DO_NOT_TRACK: "1",
+    CF_SEND_TELEMETRY: "false",
+    INFISICAL_DISABLE_TELEMETRY: "1",
+  });
+  assert.ok(!("HOME" in operatorEnvironment({ PATH: kept.PATH, HOME: "" })));
 });
