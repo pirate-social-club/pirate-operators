@@ -558,14 +558,14 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
             watcher.tick()
 
-        # Fund publisher for pre-confirmation reboot and cutover.
-        host.funding_rows[0]["balanceWei"] = "2000000000000000"
-        host.funding_rows[0]["funded"] = True
-
-        # 8. Pre-confirmation reboot: real Watcher.setup() restores installer + saved and restarts attended!
+        # 8. A consumed registration still needs funding even if confirmation is requested.
         host.attended_state = "inactive"
         host.activation_state = "confirmation_required"
         host.boot = "2" * 32
+        with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
+            watcher.tick()
+        self.assertEqual(host.effects, ["start-agent", "attend"])
+        host.funding_rows[0].update(balanceWei="2000000000000000", funded=True)
         self.assertEqual(watcher.tick(), "confirmation_required")
         self.assertEqual(host.attended_state, "active")
         self.assertEqual(host.effects, ["start-agent", "attend", "attend"])
@@ -1077,6 +1077,9 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
 
         orig_run = cli.Host.run
 
+        publisher = dict(name="publisher", address=exp["publisher"], minimumWei="100000000000000",
+                         balanceWei="0", funded=False, chainId=6343)
+
         def controlled_run(argv, *, user=False, allow=(0,), seconds=900, out=None, feed=None, heard=None):
             if user:
                 script_name = next((os.path.basename(a) for a in argv if a.endswith(".ts")), "")
@@ -1086,10 +1089,7 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
                         unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest(),
                     ))
                 if script_name == "web2-host-compose-cli.ts" and "funding" in argv:
-                    return 0, json.dumps([dict(
-                        name="publisher", address=exp["publisher"], minimumWei="100000000000000",
-                        balanceWei="500000000000000", funded=True, chainId=6343,
-                    )])
+                    return 0, json.dumps([publisher])
                 # Run REAL web2-setup-activation-cli.ts, web2-host-inspect-cli.ts, web2-managed-delivery-cli.ts!
                 return orig_run(stock, argv, user=True, allow=allow, seconds=seconds, out=out, feed=feed, heard=heard)
             if argv == ["/usr/bin/systemctl", "daemon-reload"]:
@@ -1134,10 +1134,7 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
                     unitSha256=hashlib.sha256(agent_unit_bytes).hexdigest(),
                 )), b""
             if command == "web2-host-compose-cli.ts" and "funding" in args:
-                return json.dumps([dict(
-                    name="publisher", address=exp["publisher"], minimumWei="100000000000000",
-                    balanceWei="500000000000000", funded=True, chainId=6343,
-                )]), b""
+                return json.dumps([publisher]), b""
             raise AssertionError(f"unexpected session exchange: {command} {args}")
 
         # Patch ONLY external OS boundaries; NEVER override verified, authority, activation, public, or setup_manager!
@@ -1258,11 +1255,21 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
         wiz_mark = state_dir / "wizard/web2-wizard-initialized.json"
         saved_wiz_orig, saved_wiz_mark = wiz_orig.read_bytes(), wiz_mark.read_bytes()
         wiz_orig.unlink()
+        # Reboot before registration. A partial journal must still block restart.
+        state_box.update(boot="3" * 32, attended="inactive")
+        clear_live_lease()
+        with self.assertRaisesRegex(cli.Stop, "command_failed") as refused:
+            watcher.tick()
+        self.assertEqual(refused.exception.report["reason"], "activation_wizard_journal_inconsistent")
+        self.assertEqual(state_box["attended"], "inactive")
+        self.assertEqual(state_box["web"], "inactive")
         wiz_mark.unlink()
         (control_dir / "activation-authority.json").write_text('{"pending":false}')
         (control_dir / "activation-proof.json").write_text('{"proof":{}}')
         try:
             self.assertEqual(watcher.tick(), "confirmation_required")
+            self.assertEqual(state_box["attended"], "active")
+            self.assertEqual(state_box["web"], "inactive")
         finally:
             (control_dir / "activation-authority.json").unlink(missing_ok=True)
             (control_dir / "activation-proof.json").unlink(missing_ok=True)
@@ -1280,6 +1287,13 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
         finally:
             applied_path.write_bytes(saved_applied)
             applied_path.chmod(0o600)
+
+        # Even confirmed registration cannot start the permanent unit at zero.
+        with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
+            watcher.tick()
+        self.assertEqual(state_box["attended"], "active")
+        self.assertEqual(state_box["web"], "inactive")
+        publisher.update(balanceWei="500000000000000", funded=True)
 
         # 3. Transient warmup recovery: /health returns 503 -> cutover stops attended, starts web, returns starting.
         self.assertEqual(watcher.tick(), "starting")

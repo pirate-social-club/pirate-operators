@@ -205,9 +205,14 @@ class Watcher:
                         if status == "activation_pending":
                             return status
                         require(status == "confirmation_required", "activation_unconfirmed")
-                        inspect(s, review, v)
+                        report, _ = inspect(s, review, v)
                         s.released()
-                        funded(s, review)
+                        # attend() checks the signed registration accounts again.
+                        # Keep the full funding gate outside bound pre-registration.
+                        wizard = report["journals"]["wizardOriginal"]
+                        if (s.installer != review["installer"] or wizard["registrationState"] == "consumed"
+                                or wizard["phase"] in ("registered", "funded", "running")):
+                            funded(s, review)
                         require(self.activation(s)[0] == status and self.verified(s) == review
                                 and view(s, self, review, before_attend=True) == v, "host_changed")
                         with redirect_stdout(io.StringIO()):
