@@ -163,7 +163,6 @@ test("each release tool loads the network defaults before any other module", asy
   for (const [path, specifier] of [
     ["harness/community-release.ts", "./node-network.ts"],
     ["harness/managed-service.ts", "./node-network.ts"],
-    ["harness/megaeth/owner-policy-activation.ts", "../node-network.ts"],
   ] as const) {
     const first = (await readFile(path, "utf8"))
       .split("\n")

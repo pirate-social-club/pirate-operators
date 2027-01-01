@@ -201,11 +201,10 @@ for them.
 | `harness/worker-modules.ts:97-98` | Download a Worker script |
 | `harness/community-diagnose.ts:45-46` | Read Worker settings |
 | `harness/curated-state.ts:54-55` | Query a D1 database |
-| `harness/study-operator-readonly-adapter.ts:57`, `:100`, `:194-195` | Read Worker settings, download the Worker script and read the script list |
 | `harness/managed-update.ts:188-193`, `:204-224` | Download the Worker script and query D1 before an update. It deploys nothing |
 | `harness/operator-signing-helper-cli.ts:156` | Check that a Worker name is free, before a deployment at `:211` |
 | `harness/managed-inventory.ts:5-8` and its callers | Run the `cf` command to list Workers, databases and queues or query D1 |
-| `harness/community-release.ts`, `creator-service.ts`, `managed-service.ts`, `study-operator-execution.ts` | Deploy earlier staging stacks through the provider package |
+| `harness/community-release.ts`, `creator-service.ts`, `managed-service.ts` | Deploy earlier staging stacks through the provider package |
 
 ## Capturing setup evidence
 
