@@ -10,7 +10,8 @@
  * 3. Real composeHost -> signWeb2HostProvisionAttempt -> runWeb2HostProvision ->
  *    persistent startWeb2HostAgent -> web2ApplicationReleaseBody + signWeb2Record("application-release")
  *    -> web2NativeOriginal -> real services/linux-community.ts readback/2 ->
- *    real central/worker.ts /prepare + /redeem -> real createWeb2GrantClient
+ *    real central/worker.ts /prepare + /redeem -> publisher top-up from zero
+ *    with lost reply, restart and safe reconciliation -> real createWeb2GrantClient
  *    against real /v1/publishing-grants/offer + /v1/publishing-grants/deliver ->
  *    authenticateInstalledWeb2ManagedServiceInputs. */
 import assert from "node:assert/strict";
@@ -35,6 +36,7 @@ import { acquireOperation, processIdentity } from "../deploy/linux/backend-state
 import { canonicalDigest, readPrivateJSON, signRecord, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
+import { readVerifiedFundingBalances } from "../deploy/linux/web2-direct-balance.ts";
 import { createWeb2GrantClient } from "../deploy/linux/web2-grant-client.ts";
 import { consentForSelection } from "../deploy/linux/web2-grant-contract.ts";
 import { createFirstGrantTransport } from "../deploy/linux/web2-grant-transport.ts";
@@ -358,12 +360,13 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   });
 
   const noticeText = "Combined shared testnet community setup notice.";
+  const publisherMinimumWei = "200000000000000";
   const f = await hostedFixture(
     {
       noticeSha256: hashText(noticeText),
       maxSafeBlockAgeSeconds: 600,
       controllerInitialWei: "0",
-      publisherInitialWei: "50000000000000",
+      publisherInitialWei: publisherMinimumWei,
       recipientCeiling: "500000000000000000",
       communityCeiling: "500000000000000000",
       globalCeiling: "1000000000000000000",
@@ -451,7 +454,6 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   const verifierId = "central-testnet-verifier";
   const sourceHead = "a".repeat(40);
   const shipmentSha256 = "b".repeat(64);
-  const publisherMinimumWei = "200000000000000";
 
   // Mutable simulated clock for Part A slow-setup simulation, switched to live wall clock for Part B
   let clockNow = Math.floor(Date.now() / 1000);
@@ -844,22 +846,21 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   const credentialSecret = (await readFile(join(keysDir, "roles", "service-auth.txt"), "utf8")).trim();
   const publisherKeyHex = ("0x" + (await readFile(join(keysDir, "roles", "publisher.bin"))).toString("hex")) as Hex;
   const publisherAddress = identities.addresses.publisher as Hex;
-  assert.equal(lower(privateKeyToAccount(publisherKeyHex).address), lower(publisherAddress));
+  const publisher = privateKeyToAccount(publisherKeyHex);
+  assert.equal(lower(publisher.address), lower(publisherAddress));
+  assert.equal(await f.local.getBalance({ address: publisherAddress }), 0n);
+  assert.equal(await f.local.getBalance({ address: controller.address }), 0n);
 
-  // Fund publisher with small initial balance (still below publisherMinimumWei to also keep funding checks realistic)
-  const pubFundTx = await f.wallet.sendTransaction({
-    account: f.accounts.admin,
-    to: identities.addresses.publisher as Hex,
-    value: 500_000_000_000_000n,
-  });
-  assert.equal((await f.local.waitForTransactionReceipt({ hash: pubFundTx })).status, "success");
-  await f.mine();
-  // Ensure wall clock has caught up to Anvil's latest block timestamp (same as central/shared-stack.test.ts)
-  const latestBlockTs = Number((await f.local.getBlock()).timestamp);
-  const catchupSec = latestBlockTs - Math.floor(Date.now() / 1000) + 1;
-  if (catchupSec > 0) {
-    await new Promise((resolve) => setTimeout(resolve, catchupSec * 1000));
-  }
+  // Production freshness checks reject blocks ahead of the wall clock.
+  const mineSynced = async (expected: readonly Hex[] = []) => {
+    await f.mine(expected);
+    const latestBlockTs = Number((await f.local.getBlock()).timestamp);
+    const catchupSec = latestBlockTs - Math.floor(Date.now() / 1000) + 1;
+    if (catchupSec > 0) {
+      await new Promise((resolve) => setTimeout(resolve, catchupSec * 1000));
+    }
+  };
+  await mineSynced();
   clockNow = Math.floor(Date.now() / 1000);
   await central.scheduled({} as ScheduledController, baseEnv);
 
@@ -1899,22 +1900,62 @@ print(fr.PAGE.decode("utf-8"), end="")`,
     baseEnv,
   );
   assert.equal(redeemRes.status, 200, JSON.stringify({ body: await redeemRes.clone().text(), bridgeTrace }));
-  await f.mine();
-  const statusRes = await central.fetch(
-    new Request(`${serviceOrigin}/status`, {
+  const auth = { enrollmentId: e.id, controllerSignature };
+  const topup = {
+    ...auth,
+    recipientProofs: [{ recipient: config.publisher, signature: await publisher.signTypedData(enrollmentTypedData(e)) }],
+  };
+  const postEnrollment = async (path: "/status" | "/initial-topup", body: typeof auth) =>
+    central.fetch(new Request(serviceOrigin + path, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ enrollmentId: e.id, controllerSignature }),
-    }),
-    baseEnv,
-  );
-  assert.equal(statusRes.status, 200, await statusRes.clone().text());
-  const statusBody = (await statusRes.json()) as {
-    operations: Array<{ kind: string; state: string; transactionHash?: Hex }>;
+      body: JSON.stringify(body),
+    }), baseEnv);
+  const operations = async (response: Response) => {
+    assert.equal(response.status, 200, await response.clone().text());
+    return (await response.json() as {
+      operations: Array<{ kind: string; state: string; transactionHash?: Hex; receipt?: { settlementPending?: boolean } }>;
+    }).operations;
   };
-  const regOp = statusBody.operations.find((op) => op.kind === "registration");
+
+  const early = await postEnrollment("/initial-topup", topup);
+  assert.equal(early.status, 409, await early.clone().text());
+  assert.equal((await early.json() as { error: string }).error, "safe_registration_required");
+  await mineSynced();
+  const registered = await operations(await postEnrollment("/status", auth));
+  const regOp = registered.find((op) => op.kind === "registration");
   assert.equal(regOp?.state, "consumed");
   assert.match(regOp?.transactionHash ?? "", /^0x[0-9a-f]{64}$/);
+  assert(regOp.receipt && !regOp.receipt.settlementPending);
+  const [empty] = await readVerifiedFundingBalances(composed.funding);
+  assert.equal(empty.minimumWei, publisherMinimumWei);
+  assert.equal(empty.balanceWei, "0");
+  assert.equal(empty.funded, false);
+
+  // Lose the RPC reply after Anvil accepts the transfer. Recover via a fresh worker.
+  const sends = f.state.sendCount;
+  f.state.dropSend = 1;
+  const dispatched = await operations(await postEnrollment("/initial-topup", topup));
+  const transfer = dispatched.find((op) => op.kind === "topup");
+  assert.equal(transfer?.state, "dispatched");
+  assert(transfer.transactionHash);
+  assert.equal(f.state.dropSend, 0);
+  central = createCentralWorker({ now: nowSec });
+  await mineSynced([transfer.transactionHash]);
+  const settled = await operations(await postEnrollment("/status", auth));
+  const replay = await operations(await postEnrollment("/initial-topup", topup));
+  for (const result of [settled, replay]) {
+    const transfers = result.filter((op) => op.kind === "topup");
+    assert.equal(transfers.length, 1);
+    assert.equal(transfers[0].state, "consumed");
+    assert.equal(transfers[0].transactionHash, transfer.transactionHash);
+  }
+  assert.equal(f.state.sendCount, sends + 1);
+  assert.equal(await f.local.getBalance({ address: controller.address }), 0n);
+  assert.equal(await f.local.getBalance({ address: publisherAddress }), BigInt(publisherMinimumWei));
+  const [funded] = await readVerifiedFundingBalances(composed.funding);
+  assert.equal(funded.balanceWei, publisherMinimumWei);
+  assert.equal(funded.funded, true);
 
   // 6. Provisioned grant config & delivery via REAL createWeb2GrantClient -> REAL host agent -> REAL central/worker.ts!
   const custodyBase = {
