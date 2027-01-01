@@ -616,12 +616,20 @@ async function adoptLegacyBroadcast(db: D1Database, broadcast: StoredLiveBroadca
   ).run();
   return history;
 }
-async function legacyLiveBroadcasts(bucket: R2Bucket, communityId: string) {
+const broadcastIdOf = (folder: string) => folder.split("/").at(-2)!;
+/** Broadcasts an earlier release left in storage alone. One that has its row,
+ * in whatever state, was adopted or never had a file here, so none is opened. */
+async function legacyLiveBroadcasts(bucket: R2Bucket, communityId: string, db: D1Database | null) {
   const rows: StoredLiveBroadcast[] = [];
   let cursor: string | undefined;
   do {
     const page: R2Objects = await bucket.list({ prefix: `live/${communityId}/broadcast/`, delimiter: "/", cursor });
+    const known = new Set(db && page.delimitedPrefixes.length ? (await db.prepare(
+      `SELECT broadcast_id FROM live_broadcasts WHERE community_id=? AND broadcast_id IN (SELECT value FROM json_each(?))`,
+    ).bind(communityId, JSON.stringify(page.delimitedPrefixes.map(broadcastIdOf))).all<{ broadcast_id: string }>())
+      .results.map((row) => row.broadcast_id) : []);
     for (const prefix of page.delimitedPrefixes) {
+      if (known.has(broadcastIdOf(prefix))) continue;
       const stored = legacyBroadcast(await readJson<StoredLiveBroadcast>(bucket, prefix + "broadcast.json"));
       if (stored?.communityId === communityId) rows.push(stored);
     }
@@ -953,7 +961,7 @@ export async function liveFeedPosts(
       represented.add(authority.broadcast.postId);
     }
   }
-  for (const legacy of await legacyLiveBroadcasts(bucket, communityId)) {
+  for (const legacy of await legacyLiveBroadcasts(bucket, communityId, history ? db : null)) {
     if (!represented.has(legacy.id) && !represented.has(legacy.postId)) {
       if (history && await db.prepare(`SELECT 1 FROM live_broadcasts b WHERE community_id=?
         AND (broadcast_id=? OR ((post_id=? OR slug=?) AND (${history.hidden}))) LIMIT 1`)
@@ -1753,7 +1761,7 @@ export async function communityLiveApi(
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
     };
-    for (const legacy of await legacyLiveBroadcasts(env.MEDIA, context.communityId))
+    for (const legacy of await legacyLiveBroadcasts(env.MEDIA, context.communityId, env.DB))
       await adoptLegacyBroadcast(env.DB, legacy);
     const upgradedExisting = await broadcastAuthorityBySetup(env.DB, context.communityId, id);
     if (upgradedExisting) return reply({ setup: current, broadcast: checkExisting(upgradedExisting.broadcast) });

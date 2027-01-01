@@ -1259,6 +1259,60 @@ test("GET /api/live/posts lists the broadcasts of /api/feed without reading the 
   }
 });
 
+test("a feed read opens the file of an earlier release once, and never looks for one beside a broadcast the database has", async () => {
+  const community = await communityRuntime();
+  try {
+    const { communityId } = baselineConfiguration, now = Date.now();
+    const broadcast = (title: string, state: "live" | "ended") => {
+      const postId = `0x${crypto.randomUUID().replaceAll("-", "").repeat(2)}`, slug = `${title}-${postId.slice(2)}`;
+      return {
+        schema: "pirate.community-live-broadcast/1", id: crypto.randomUUID(), setupId: crypto.randomUUID(),
+        communityId, accountId: "host-account", postId, slug, postPath: `/posts/${slug}/`, title, state,
+        startedAtMs: now - 60_000, ...(state === "ended" ? { endedAtMs: now - 30_000 } : {}),
+        replayUntilMs: now + 600_000, playlistPath: "live.m3u8", mediaTransport: "swarm",
+        createdAtMs: now - 60_000, updatedAtMs: now - 30_000,
+      };
+    };
+    const folder = (id: string) => `live/${communityId}/broadcast/${id}/`;
+    const save = (row: ReturnType<typeof broadcast>, admission: string) => community.db.prepare(
+      `INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,admission_state,broadcast_json,created_at_ms,updated_at_ms)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    ).bind(communityId, row.id, row.setupId, row.accountId, row.postId, row.slug, admission, JSON.stringify(row),
+      row.createdAtMs, row.updatedAtMs).run();
+    const running = broadcast("running", "live"), over = broadcast("over", "ended");
+    for (const row of [running, over]) {
+      await save(row, row.state);
+      await community.media.put(`${folder(row.id)}swarm-version/00000001/live.m3u8`, "#EXTM3U");
+    }
+    // Taken back, with its old file still there.
+    const taken = broadcast("taken", "ended");
+    await save(taken, "unpublished");
+    await community.media.put(`${folder(taken.id)}broadcast.json`, JSON.stringify(taken));
+    const old = broadcast("old", "ended");
+    await community.media.put(`${folder(old.id)}broadcast.json`, JSON.stringify(old));
+
+    const opened: string[] = [];
+    const bucket = new Proxy(community.media, {
+      get(target, key) {
+        const value = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        return (...input: unknown[]) => {
+          if (key === "get") opened.push(String(input[0]));
+          return value.apply(target, input);
+        };
+      },
+    });
+    const feed = async () => (await liveFeedPosts(community.db, bucket, communityId, now)).map((post) => post.title).sort();
+    assert.deepEqual(await feed(), ["old", "over", "running"]);
+    assert.deepEqual(opened, [`${folder(old.id)}broadcast.json`]);
+    // The first read kept it in the database.
+    assert.deepEqual(await feed(), ["old", "over", "running"]);
+    assert.equal(opened.length, 1);
+  } finally {
+    await community.dispose();
+  }
+});
+
 test("Swarm playlist confirmation admits the post without another owner request", async () => {
   const fixture = await startSwarmFixture();
   const harness = await swarmServiceHarness(fixture);
