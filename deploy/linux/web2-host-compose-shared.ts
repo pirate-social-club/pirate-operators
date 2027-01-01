@@ -33,6 +33,13 @@ export async function sharedSettings({ origin, trust, intent }: SettingsRequest,
     method: "POST", body: request, redirect: "error", credentials: "omit", cache: "no-store",
     headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(20_000),
   }).catch(() => { throw Error("shared_service_unavailable"); });
+  if (response.status === 403 && !response.redirected) {
+    // Central emits 29 bytes. Keep the limit below even a duplicate error field.
+    const denial = await jsonBody(response, 32).catch(() => null);
+    if (denial?.error === "site_not_approved" && Object.keys(denial).length === 1) {
+      throw Error("site_not_approved");
+    }
+  }
   assert(response.status === 200 && !response.redirected, "shared_settings_unavailable");
   const record = await jsonBody(response, 256 * 1024);
   exact(record, ["schema", "keyId", "body", "signature"]);

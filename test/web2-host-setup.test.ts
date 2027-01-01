@@ -1123,6 +1123,20 @@ test("shared setup authenticates the exact request and provider evidence before 
       /shared_settings_mismatch/,
     );
   }
+  // Only the central site denial may trigger a fresh proof. Never relay arbitrary error text.
+  const denial = { error: "site_not_approved" };
+  await assert.rejects(sharedSettings(input, async () => Response.json(denial, { status: 403 })),
+    { message: "site_not_approved" });
+  for (const response of [
+    Response.json(denial, { status: 503 }),
+    Response.json({ error: "site_evidence_expired" }, { status: 403 }),
+    Response.json({ ...denial, extra: true }, { status: 403 }),
+    new Response(JSON.stringify(denial), { status: 403 }),
+    new Response('{"error":', { status: 403, headers: { "content-type": "application/json" } }),
+    Object.defineProperty(Response.json(denial, { status: 403 }), "redirected", { value: true }),
+  ]) {
+    await assert.rejects(sharedSettings(input, async () => response), { message: "shared_settings_unavailable" });
+  }
   await assert.rejects(sharedSettings(input, async () => new Response(null, { status: 503 })), /shared_settings_unavailable/);
   await assert.rejects(sharedSettings(input, async () => Response.json(prior)), /shared_request_mismatch/);
   const discussion = { ...input, intent: { ...input.intent, discussion: true } };
