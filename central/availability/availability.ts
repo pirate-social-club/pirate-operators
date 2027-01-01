@@ -7,7 +7,11 @@ import { CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256, selectedNetwork } from "../ne
 // SHA-256 of the VPS v1 service-interface.json including its final newline.
 // Pin the supported protocol independently of release approvals and health.
 const supported = CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256;
-const maxAgeSeconds = 60;
+// Published snapshots remain valid for up to 90 seconds (or any earlier
+// validUntil / registrar cutoff) so an ordinary 60-second scheduled tick with
+// multi-second live probes never creates a 503 gap while a missed tick still
+// fails closed by second 90. Incoming observation freshness stays strict (< 60s).
+export const PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS = 90;
 
 export interface InstallAvailability {
   env: Pick<HostedCommunityEnv, "HOSTED_COMMUNITY_CONFIGURATION_SHA256" | "HOSTED_REGISTRAR_UNTIL"> &
@@ -35,7 +39,7 @@ function available({ env, policy, now, readEvidence }: InstallAvailability): num
   const oldest = integer(evidence.oldestObservation, 1, time);
   integer(evidence.validUntil, time + 1, Number(until));
   integer(evidence.availableSlots, 1, Number.MAX_SAFE_INTEGER);
-  const ok = time - oldest < maxAgeSeconds &&
+  const ok = time - oldest < PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS &&
     evidence.schema === "pirate.install-availability/1" &&
     evidence.serviceOrigin === policy.serviceOrigin && evidence.chainId === network.chainId &&
     evidence.configurationSha256 === configuration && evidence.serviceInterfaceSha256 === supported &&

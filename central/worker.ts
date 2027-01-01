@@ -35,6 +35,7 @@ import {
   type AvailabilityBindings,
   type AvailabilityObservations,
 } from "./availability-route/route.ts";
+import { PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS } from "./availability/availability.ts";
 import { createGrants, type DeploymentTemplate } from "./grants/grants.ts";
 import { hostSettings, type Intent, type SettingsSource } from "./host-settings/index.ts";
 import { observeSiteViaBinding } from "./installation-verifier/site-client.ts";
@@ -682,7 +683,7 @@ function buildHostSettingsSource(env: Env, clock?: () => number): SettingsSource
         integer(snap.validUntil, time + 1, until);
         integer(snap.availableSlots, 1, Number.MAX_SAFE_INTEGER);
         return (
-          time - oldest < 60 &&
+          time - oldest < PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS &&
           snap.schema === "pirate.install-availability/1" &&
           snap.serviceOrigin === runtime.policy.serviceOrigin &&
           snap.chainId === network.chainId &&
@@ -968,7 +969,7 @@ async function observeStackAvailability(
   const settingsCfg = parseHostSettingsConfig(env.HOST_SETTINGS_CONFIG_JSON);
   const grantConfig: GrantServiceConfig = JSON.parse(text(env.GRANT_SERVICE_CONFIG_JSON, 32 * 1024));
   const serviceInterfaceSha256 = settingsCfg.serviceInterfaceSha256 ?? CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256;
-  const validUntil = Math.min(cutoff, started + 90);
+  const validUntil = Math.min(cutoff, started + PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS);
   const fact = (condition: string, value: unknown) =>
     JSON.stringify({
       condition,

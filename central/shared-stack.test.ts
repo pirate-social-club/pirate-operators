@@ -25,9 +25,10 @@
  *      HTTPS collectors, cross-community isolation, and zero-community scheduled boot. */
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign, X509Certificate } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Miniflare } from "miniflare";
-import { sha256, type Hex } from "viem";
+import { encodeFunctionResult, keccak256, sha256, type Hex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import {
@@ -39,7 +40,7 @@ import {
 } from "./record-signing.ts";
 import { authenticateInstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { bytes32, canonical, hashJson, hashText, publicId } from "../packages/community/common.ts";
-import { enrollmentDocument, enrollmentTypedData, policyDocument } from "../packages/community/hosted-enrollment.ts";
+import { enrollmentDocument, enrollmentTypedData, parsePolicyDocument, policyDocument } from "../packages/community/hosted-enrollment.ts";
 import { allOperations, ensureBudgetNamespace, loadEnrollment } from "../packages/community/hosted-enrollment-store.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { createLyrics } from "../packages/community/lyric-manifest.ts";
@@ -48,6 +49,7 @@ import { ordinarySignInMessage } from "../packages/community/ordinary-sign-in.ts
 import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { installationPlanCommitmentTypedData } from "../packages/community/web2-installation-commitment.ts";
 import { installationReadbackMessage, installationReadbackTypedData } from "../packages/community/web2-installation-readback.ts";
 import { initializeWeb2NativeOriginal } from "../packages/community/web2-native-business-binding.ts";
@@ -2694,4 +2696,561 @@ test("unified shared testnet stack via default public handlers: live availabilit
     .first<{ max_communities: number; used_communities: number }>();
   assert.equal(poolRow?.max_communities, 2);
   assert.equal(poolRow?.used_communities, 2);
+});
+
+test("default routes stay open across 60-second scheduled ticks with 3-second probes and close at 90s missed tick, earlier cutoff, failed probe, or intervening withdrawal", async (t) => {
+  const dirFixture = await hostedFixture({}, { chainId: 6343 });
+  let dirBytecode: Hex;
+  try {
+    dirBytecode = (await dirFixture.local.getCode({ address: dirFixture.policy.deployment.directory }))!;
+  } finally {
+    await dirFixture.close();
+  }
+  const dirCodeHash = keccak256(dirBytecode);
+
+  const t0 = 1_800_000_000;
+  t.mock.timers.enable({ apis: ["Date"], now: t0 * 1000 });
+  const nowSec = () => Math.floor(Date.now() / 1000);
+  const advance = (seconds: number) => t.mock.timers.tick(seconds * 1000);
+
+  const journalDb = openSqliteD1(":memory:");
+  const communitiesDb = openSqliteD1(":memory:");
+  const availabilityDb = openSqliteD1(":memory:");
+  const publishingDb = openSqliteD1(":memory:");
+  const recognitionDb = openSqliteD1(":memory:");
+  t.after(() => {
+    journalDb.close();
+    communitiesDb.close();
+    availabilityDb.close();
+    publishingDb.close();
+    recognitionDb.close();
+  });
+
+  const dbs = {
+    journal: journalDb as unknown as D1Database,
+    communities: communitiesDb as unknown as D1Database,
+    availability: availabilityDb as unknown as D1Database,
+    publishing: publishingDb as unknown as D1Database,
+    recognition: recognitionDb as unknown as D1Database,
+  };
+  const schemaContext = await migrateSharedStack(dbs);
+  await journalDb.exec("CREATE TABLE _cf_METADATA ( key INTEGER PRIMARY KEY, value BLOB );");
+
+  const serviceIssuer = makeEd25519("clock-test-service");
+  const primaryIssuer = makeEd25519("clock-test-primary");
+  const registrarKeyHex = generatePrivateKey();
+  const registrarAccount = privateKeyToAccount(registrarKeyHex);
+  const moderationSignerKey = generatePrivateKey();
+  const moderationSigner = privateKeyToAccount(moderationSignerKey);
+  const recognitionSignerKey = generatePrivateKey();
+  const recognitionSigner = privateKeyToAccount(recognitionSignerKey);
+  const verifierRequestKey = randomBytes(32).toString("hex");
+  const verifierAnswerKey = randomBytes(32).toString("hex");
+
+  const serviceOrigin = "https://service.clock.example";
+  const publishingOrigin = "https://publishing.clock.example";
+  const recognitionOrigin = "https://recognition.clock.example";
+  const signingOrigin = "https://signing.clock.example";
+  const verifierEndpoint = "https://verifier.clock.example/v1/observe";
+  const verifierId = "clock-test-verifier";
+  const sourceHead = "a".repeat(40);
+  const shipmentSha256 = "b".repeat(64);
+  const rpcUrl = "https://rpc.clock.example/";
+  const gatewayUrl = "https://ipfs.clock.example/ipfs/";
+  const directoryAddress = "0x1111111111111111111111111111111111111111" as const;
+  const postsAddress = "0x2222222222222222222222222222222222222222" as const;
+  const postsCodeHash = keccak256("0x600260005260206000f3");
+  const noticeText = "Disposable pilot: no backup or production availability guarantee";
+
+  let onChainValidUntil = BigInt(networks.testnet.registrar.validUntil);
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    assert.equal(rawUrl, rpcUrl, `unexpected external fetch: ${rawUrl}`);
+    const bodyText = typeof init?.body === "string" ? init.body : await new Request(input, init).text();
+    const rpc = JSON.parse(bodyText) as { id: number; method: string; params?: unknown[] };
+    let result: unknown;
+    if (rpc.method === "eth_chainId") {
+      result = "0x18c7";
+    } else if (rpc.method === "eth_getCode") {
+      result = dirBytecode;
+    } else if (rpc.method === "eth_call") {
+      result = encodeFunctionResult({
+        abi: directoryV3Abi,
+        functionName: "registrarPermission",
+        result: {
+          account: registrarAccount.address,
+          revision: BigInt(networks.testnet.registrar.revision),
+          totalLimit: BigInt(networks.testnet.registrar.totalLimit),
+          totalRegistered: 25n,
+          validUntil: onChainValidUntil,
+        },
+      });
+    } else {
+      assert.fail(`unexpected RPC method: ${rpc.method}`);
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }), {
+      headers: { "content-type": "application/json" },
+    });
+  });
+
+  const recognitionBinding = {
+    schema: "pirate.managed-recognition-binding/1" as const,
+    namespace: hashText("clock-catalog"),
+    catalogOrigin: "https://api-v2.acrcloud.com",
+    bucketId: "1",
+    projectId: "clock-project",
+    identifyHost: "identify-eu-west-1.acrcloud.com",
+    accessKeySha256: hashJson({ accessKey: "clock-access-key" }),
+    associationEvidenceSha256: hashText("clock-association"),
+  };
+  const recognitionProfileBase = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: recognitionBinding.namespace,
+    origin: recognitionOrigin,
+    signer: lower(recognitionSigner.address),
+    providerBindingSha256: hashJson(recognitionBinding),
+  };
+  const recognitionProfile = { ...recognitionProfileBase, sha256: hashJson(recognitionProfileBase) };
+  const pubJournal = { epoch: hashText("clock-pub-epoch"), restoreAnchorSha256: hashText("clock-pub-anchor") };
+  const recJournal = { epoch: hashText("clock-rec-epoch"), restoreAnchorSha256: hashText("clock-rec-anchor") };
+  const signedRecognitionPolicy = serviceIssuer.sign({
+    schema: "pirate.shared-recognition-service-policy/1" as const,
+    profile: recognitionProfile,
+    binding: recognitionBinding,
+    journal: recJournal,
+    quotas: { service: 10, community: 2 },
+    dailySongs: 2,
+    publishingOrigin,
+    publishingJournal: pubJournal,
+    maxCommunities: 10,
+  });
+
+  const bootstrap = initialBootstrapSql({
+    publishingOrigin,
+    publishingJournal: pubJournal,
+    recognitionServicePolicy: signedRecognitionPolicy,
+    serviceTrust: serviceIssuer.trust,
+  });
+  await publishingDb.exec(bootstrap.publishingSql);
+  await recognitionDb.exec(bootstrap.recognitionSql);
+
+  const signingHtml = new TextEncoder().encode("<!doctype html><html><body>signing</body></html>");
+  const signingClosure: OperatorSigningClosure = {
+    schema: "pirate.operator-signing-closure/1",
+    origin: signingOrigin,
+    contentSecurityPolicy: OPERATOR_SIGNING_CONTENT_SECURITY_POLICY,
+    supportedPurposes: [...SUPPORTED_SIGNING_PURPOSES],
+    files: [{ path: "/operator-signing", sha256: sha256(signingHtml), contentType: "text/html" }],
+  };
+  const signingClosureSha256 = operatorSigningClosureSha256(signingClosure);
+  const signingEnv: SigningPageWorkerEnv = {
+    NETWORK: "testnet",
+    PUBLISHING_ORIGIN: publishingOrigin,
+    OPERATOR_SIGNING_PROFILE_JSON: JSON.stringify(signingClosure),
+    OPERATOR_SIGNING_CLOSURE_SHA256: signingClosureSha256,
+    ASSETS: {
+      fetch: async (input: string | Request) => {
+        const req = input instanceof Request ? input : new Request(input);
+        if (new URL(req.url).pathname === "/operator-signing") {
+          return new Response(signingHtml, { status: 200, headers: { "content-type": "text/html" } });
+        }
+        return new Response(null, { status: 404 });
+      },
+    } as unknown as Fetcher,
+  };
+  const pubEnv: SharedPublishingWorkerEnv = {
+    NETWORK: "testnet",
+    DB: dbs.publishing,
+    REGISTRAR_DB: dbs.journal,
+    COMMUNITIES: dbs.communities,
+    MEDIA: {} as R2Bucket,
+    JOBS: { async send() {} } as unknown as Queue<unknown>,
+    SERVICE_ORIGIN: publishingOrigin,
+    SERVICE_PROFILE_HASH: hashText("clock-pub-profile"),
+    SERVICE_BUDGET_PERIOD: "local",
+    SERVICE_REQUEST_CAP: "5",
+    ACRCLOUD_HOST: recognitionBinding.identifyHost,
+    ACRCLOUD_ACCESS_KEY: "clock-access-key",
+    ACRCLOUD_ACCESS_SECRET: "clock-access-secret",
+    SERVICE_CONFIGURATION_TRUST_JSON: canonical(serviceIssuer.trust),
+    PRIMARY_TRUST_JSON: canonical(primaryIssuer.trust),
+    PUBLISHING_JOURNAL_JSON: JSON.stringify(pubJournal),
+    MODERATION_SIGNER_PRIVATE_KEY: moderationSignerKey,
+    FILEBASE_IPFS_TOKEN: "clock-filebase-token",
+  };
+  const recAvailEnv: SharedRecognitionAvailabilityEnv = {
+    NETWORK: "testnet",
+    DB: dbs.recognition,
+    ADMISSION_DB: dbs.publishing,
+    JOBS: { async send() {} } as unknown as Queue<unknown>,
+    RECOGNITION_SERVICE_POLICY_JSON: JSON.stringify(signedRecognitionPolicy),
+    SERVICE_CONFIGURATION_TRUST_JSON: canonical(serviceIssuer.trust),
+    ACRCLOUD_HOST: recognitionBinding.identifyHost,
+    RECOGNITION_SIGNER_PRIVATE_KEY: recognitionSignerKey,
+    ACRCLOUD_ACCESS_KEY: "clock-access-key",
+    ACRCLOUD_ACCESS_SECRET: "clock-access-secret",
+    ACRCLOUD_CATALOG_TOKEN: "clock-catalog-token",
+  };
+
+  const examplePolicy = (JSON.parse(readFileSync("central/prepare-v1.json", "utf8")) as { policy: Record<string, unknown> }).policy;
+  const livePolicy = {
+    ...examplePolicy,
+    serviceOrigin,
+    registrar: lower(registrarAccount.address),
+    registrarRevision: String(networks.testnet.registrar.revision),
+    deployment: {
+      ...(examplePolicy.deployment as Record<string, unknown>),
+      chainId: 6343,
+      directory: directoryAddress,
+      directoryCodeHash: dirCodeHash,
+    },
+    noticeSha256: hashText(noticeText),
+    controllerInitialWei: "0",
+    publisherInitialWei: "50000000000000",
+    recipientCeiling: "500000000000000000",
+    communityCeiling: "500000000000000000",
+    globalCeiling: "1000000000000000000",
+    maxSafeBlockAgeSeconds: 300,
+  };
+  await ensureBudgetNamespace(dbs.journal, parsePolicyDocument(livePolicy));
+  const registrationConfig = {
+    schema: "pirate.hosted-community-runtime/1",
+    policy: livePolicy,
+    rpcUrl,
+    configurationGateway: gatewayUrl,
+    schemaContext,
+    primary: { ...primaryIssuer.trust, routes: [], shared: true },
+  };
+  const liveRegConfigJson = canonical(registrationConfig);
+  const deploymentTemplate = {
+    rpcUrl,
+    managedOrigin: publishingOrigin,
+    ipfsGateways: [gatewayUrl.slice(0, -"/ipfs/".length)],
+    postingPeriod: "local",
+    freshness: { maxSafeBlockAgeSeconds: String(livePolicy.maxSafeBlockAgeSeconds) },
+    posts: { address: postsAddress, runtimeCodeHash: postsCodeHash, deploymentBlock: "1" },
+  };
+  const grantConfigJson = JSON.stringify({
+    publishingOrigin,
+    journal: pubJournal,
+    managedProfileHash: hashText("clock-managed-profile"),
+    deployment: deploymentTemplate,
+    moderation: { budgetPeriod: "local", requestCap: 5 },
+    maxCommunities: 5,
+  });
+  const hostSettingsConfigJson = JSON.stringify({
+    schema: "pirate.central-host-settings-config/1",
+    sourceHead,
+    shipmentSha256,
+    serviceInterfaceSha256: CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256,
+    signingOrigin,
+    signingClosureSha256,
+    signingKeyId: serviceIssuer.trust.keyId,
+    notice: noticeText,
+    moderationSigner: lower(moderationSigner.address),
+    publisherMinimumWei: "200000000000000",
+    recognition: { profile: recognitionProfile, binding: recognitionBinding },
+  });
+
+  const siteDnsRecords = new Map<string, { addresses: string[]; txt: string }>();
+  const siteChallengeBodies = new Map<string, { http: string; https: string }>();
+  const verifierWorker = createInstallationVerifierWorker({
+    clock: nowSec,
+    web2: {
+      resolverId: "clock-test-dns",
+      async resolve({ hostname }) {
+        const cur = nowSec();
+        return { resolverId: "clock-test-dns", hostname, ipv4Addresses: [ipv4], observedAt: cur, expiresAt: cur + 60 };
+      },
+    },
+    siteDns: {
+      async resolveSiteDns({ hostname }) {
+        const rec = siteDnsRecords.get(hostname);
+        if (!rec) throw new Error("site_dns_missing");
+        const cur = nowSec();
+        return { addresses: rec.addresses, txt: rec.txt, observedAt: cur, expiresAt: cur + 180 };
+      },
+    },
+    siteChallenge: {
+      async readChallenge({ hostname, ipv4, port }) {
+        const rec = siteChallengeBodies.get(hostname);
+        if (!rec) throw new Error("site_challenge_missing");
+        return { status: 200, body: port === 80 ? rec.http : rec.https, peerIpv4: ipv4 };
+      },
+    },
+  });
+  const verifierConfigJson = canonical({ network: "testnet", verifierId, endpoint: verifierEndpoint });
+  const verifierKeysJson = JSON.stringify({ verifierId, requestKey: verifierRequestKey, answerKey: verifierAnswerKey });
+
+  const makeEnv = (overrides: Partial<Parameters<typeof centralDefaultWorker.fetch>[1]> = {}) => ({
+    NETWORK: "testnet",
+    DB: dbs.journal,
+    COMMUNITIES: dbs.communities,
+    INSTALL_AVAILABILITY: dbs.availability,
+    PUBLISHING_DB: dbs.publishing,
+    INSTALLATION_VERIFIER: {
+      fetch: (input: string | Request, init?: RequestInit) =>
+        verifierWorker.fetch(input instanceof Request ? input : new Request(input, init), {
+          NETWORK: "testnet",
+          SERVICE_ORIGIN: serviceOrigin,
+          INSTALLATION_VERIFIER_CONFIG: verifierConfigJson,
+          INSTALLATION_VERIFIER_KEYS: verifierKeysJson,
+        }),
+    },
+    SIGNING_SERVICE: {
+      fetch: (input: string | Request, init?: RequestInit) =>
+        signingDefaultWorker.fetch(input instanceof Request ? input : new Request(input, init), signingEnv),
+    },
+    PUBLISHING_SERVICE: {
+      fetch: (input: string | Request, init?: RequestInit) =>
+        publishingDefaultWorker.fetch(input instanceof Request ? input : new Request(input, init), pubEnv),
+    },
+    RECOGNITION_SERVICE: {
+      fetch: async () => recognitionAvailabilityResponse(recAvailEnv),
+    },
+    INSTALLATION_VERIFIER_CONFIG: verifierConfigJson,
+    INSTALLATION_VERIFIER_KEYS: verifierKeysJson,
+    HOSTED_COMMUNITY_PROFILE: "hosted-enrollment" as const,
+    HOSTED_COMMUNITY_CONFIGURATION_JSON: liveRegConfigJson,
+    HOSTED_COMMUNITY_CONFIGURATION_SHA256: hashText(liveRegConfigJson),
+    CONTRACT_REGISTRAR_VALID_UNTIL: String(networks.testnet.registrar.validUntil),
+    DAILY_SETTINGS_READS: "5",
+    REQUIRE_CREDENTIAL_BINDING: "true",
+    HOSTED_REGISTRAR_PRIVATE_KEY: registrarKeyHex,
+    HOSTED_REGISTRAR_UNTIL: String(networks.testnet.registrar.validUntil),
+    HOSTED_PRIMARY_KEYS: JSON.stringify({ privateKey: primaryIssuer.pkcs8.toString("base64") }),
+    SERVICE_CONFIGURATION_TRUST_JSON: canonical(serviceIssuer.trust),
+    CENTRAL_SERVICE_SIGNING_KEY: serviceIssuer.secretJson,
+    GRANT_SERVICE_CONFIG_JSON: grantConfigJson,
+    HOST_SETTINGS_CONFIG_JSON: hostSettingsConfigJson,
+    ACRCLOUD_HOST: recognitionBinding.identifyHost,
+    ACRCLOUD_ACCESS_KEY: "clock-access-key",
+    INSTALL_APPROVED_RELEASES: JSON.stringify([
+      { sourceHead, files: { "service-interface.json": CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256 } },
+    ]),
+    ...overrides,
+  });
+
+  const env = makeEnv();
+  const hostname = "minute-tick.example";
+  const origin = `https://${hostname}`;
+  const slug = hostname.split(".").join("-");
+  const ipv4 = "93.184.216.77";
+  const controller = privateKeyToAccount(generatePrivateKey());
+  const publisher = privateKeyToAccount(generatePrivateKey());
+  const operator = privateKeyToAccount(generatePrivateKey());
+  const liveFeed = privateKeyToAccount(generatePrivateKey());
+  const communityKey = hashText("clock-community-key");
+  const communityId = directoryInstanceId(6343, communityKey);
+  const hostIssuer = makeEd25519("clock-host-issuer");
+
+  const approveSiteNow = async () => {
+    const req: SiteRequest = {
+      schema: "pirate.web2-site-request/1",
+      chainId: 6343,
+      audience: serviceOrigin,
+      nonce: randomBytes(32).toString("hex"),
+      origin,
+      hostnameMode: "web2",
+      installationId: randomBytes(16).toString("hex"),
+      shipmentSha256,
+      uid: 1000,
+      service: `${serviceOrigin}/install/v1/${sourceHead}`,
+      draft: { hostname, serverIpv4: ipv4, features: [], comments: false },
+    };
+    const issuedAt = nowSec();
+    const sig = await controller.signMessage({
+      message: ordinarySignInMessage(origin, controller.address, req.nonce, issuedAt * 1000),
+    });
+    const lRes = await centralDefaultWorker.fetch(
+      new Request(`${serviceOrigin}/v1/site-evidence/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          schema: "pirate.web2-site-login/1",
+          request: req,
+          controller: lower(controller.address),
+          issuedAt,
+          expiresAt: issuedAt + 240,
+          signature: sig,
+        }),
+      }),
+      env,
+    );
+    assert.equal(lRes.status, 200, await lRes.clone().text());
+    const ch = (await lRes.json()) as { dns: { value: string }; http: { value: string }; https: { value: string } };
+    siteDnsRecords.set(hostname, { addresses: [ipv4], txt: ch.dns.value });
+    siteChallengeBodies.set(hostname, { http: ch.http.value, https: ch.https.value });
+    const eRes = await centralDefaultWorker.fetch(
+      new Request(`${serviceOrigin}/v1/site-evidence`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(req),
+      }),
+      env,
+    );
+    assert.equal(eRes.status, 200, await eRes.clone().text());
+  };
+
+  const getInstall = (activeEnv = env) =>
+    centralDefaultWorker.fetch(new Request(`${serviceOrigin}/install/v1/${sourceHead}`), activeEnv);
+  const postSettings = (activeEnv = env) =>
+    centralDefaultWorker.fetch(
+      new Request(`${serviceOrigin}/v1/host-settings`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          schema: "pirate.web2-host-settings-request/1",
+          network: "testnet",
+          chainId: 6343,
+          nonce: randomBytes(32).toString("hex"),
+          audience: serviceOrigin,
+          origin,
+          hostnameMode: "web2",
+          installationId: slug,
+          communityKey,
+          communityId,
+          controller: lower(controller.address),
+          addresses: {
+            publisher: lower(publisher.address),
+            operator: lower(operator.address),
+            "live-feed": lower(liveFeed.address),
+          },
+          issuerDigest: canonicalPublicKeyIdentity(hostIssuer.trust),
+          rewardsProgramId: hashText("clock-rewards"),
+          features: [],
+          discussion: false,
+          shipmentSha256,
+          serviceInterfaceSha256: CENTRAL_DEFAULT_SERVICE_INTERFACE_SHA256,
+        }),
+      }),
+      activeEnv,
+    );
+
+  // Helper that starts a scheduled() tick whose signing probe pauses until released.
+  const startSlowTick = (activeEnv = env) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const done = centralDefaultWorker.scheduled({} as ScheduledController, {
+      ...activeEnv,
+      SIGNING_SERVICE: {
+        fetch: async (input: string | Request, init?: RequestInit) => {
+          entered();
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          return activeEnv.SIGNING_SERVICE!.fetch(input, init);
+        },
+      },
+    });
+    return { ready, release: () => release(), done };
+  };
+
+  await approveSiteNow();
+  assert.equal((await getInstall()).status, 503);
+  assert.equal((await postSettings()).status, 503);
+
+  // 1) Tick 1 at t = 0 with 3-second probe (finishes at t = 3).
+  const tick1 = startSlowTick();
+  await tick1.ready;
+  advance(3);
+  tick1.release();
+  await tick1.done;
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+
+  // 2) Consecutive tick 2 starts at t = 60 (60s after tick 1 start) with a 3-second probe (t = 60..63).
+  // Both /install/v1/<head> and /v1/host-settings MUST stay 200 at t = 59, 60, 61, 62, 63!
+  advance(56); // t = 59
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+
+  advance(1); // t = 60
+  const tick2 = startSlowTick();
+  await tick2.ready;
+  for (const offset of [0, 1, 2]) {
+    if (offset > 0) advance(1); // t = 60, 61, 62
+    assert.equal((await getInstall()).status, 200, `install closed during healthy tick 2 at t=${nowSec() - t0}`);
+    assert.equal((await postSettings()).status, 200, `settings closed during healthy tick 2 at t=${nowSec() - t0}`);
+  }
+  advance(1); // t = 63
+  tick2.release();
+  await tick2.done;
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+
+  // 3) Consecutive tick 3 starts at t = 120 (60s after tick 2 start) with a 3-second probe (t = 120..123).
+  advance(57); // t = 120
+  await approveSiteNow(); // refresh short-lived site evidence (unchanged short TTL)
+  const tick3 = startSlowTick();
+  await tick3.ready;
+  for (const offset of [0, 1, 2]) {
+    if (offset > 0) advance(1); // t = 120, 121, 122
+    assert.equal((await getInstall()).status, 200, `install closed during healthy tick 3 at t=${nowSec() - t0}`);
+    assert.equal((await postSettings()).status, 200, `settings closed during healthy tick 3 at t=${nowSec() - t0}`);
+  }
+  advance(1); // t = 123
+  tick3.release();
+  await tick3.done;
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+
+  // 4) Missed tick at the 90-second boundary (tick 3 observedAt = t0 + 120, validUntil = t0 + 210):
+  // open at age 89s (t = 209), closed at age 90s (t = 210)!
+  advance(86); // t = 209 (age = 89s)
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+  advance(1); // t = 210 (age = 90s)
+  assert.equal((await getInstall()).status, 503);
+  assert.equal((await postSettings()).status, 503);
+
+  // 5) Earlier registrar cutoff remains authoritative even when observation age < 90s!
+  await approveSiteNow();
+  const shortCutoff = nowSec() + 30;
+  onChainValidUntil = BigInt(shortCutoff);
+  const shortEnv = makeEnv({ HOSTED_REGISTRAR_UNTIL: String(shortCutoff) });
+  await centralDefaultWorker.scheduled({} as ScheduledController, shortEnv);
+  advance(29); // age = 29s, 1s before cutoff
+  assert.equal((await getInstall(shortEnv)).status, 200);
+  assert.equal((await postSettings(shortEnv)).status, 200);
+  advance(1); // age = 30s (< 90s), at registrar cutoff!
+  assert.equal((await getInstall(shortEnv)).status, 503);
+  assert.equal((await postSettings(shortEnv)).status, 503);
+
+  // 6) Failed probe withdraws immediately!
+  onChainValidUntil = BigInt(networks.testnet.registrar.validUntil);
+  await centralDefaultWorker.scheduled({} as ScheduledController, env);
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
+  await centralDefaultWorker.scheduled({} as ScheduledController, {
+    ...env,
+    SIGNING_SERVICE: { fetch: async () => new Response(null, { status: 503 }) },
+  });
+  assert.equal((await getInstall()).status, 503);
+  assert.equal((await postSettings()).status, 503);
+
+  // 7) Intervening withdrawal during a slow 3-second healthy probe fences out the late commit!
+  await centralDefaultWorker.scheduled({} as ScheduledController, env);
+  assert.equal((await getInstall()).status, 200);
+  const slowHealthy = startSlowTick();
+  await slowHealthy.ready;
+  await centralDefaultWorker.scheduled({} as ScheduledController, {
+    ...env,
+    SIGNING_SERVICE: { fetch: async () => new Response(null, { status: 503 }) },
+  });
+  assert.equal((await getInstall()).status, 503);
+  assert.equal((await postSettings()).status, 503);
+  advance(3);
+  slowHealthy.release();
+  await slowHealthy.done;
+  assert.equal((await getInstall()).status, 503, "late healthy commit must not overwrite intervening withdrawal");
+  assert.equal((await postSettings()).status, 503, "settings must stay closed after fenced late healthy commit");
+
+  // Fresh healthy tick recovers cleanly.
+  await centralDefaultWorker.scheduled({} as ScheduledController, env);
+  assert.equal((await getInstall()).status, 200);
+  assert.equal((await postSettings()).status, 200);
 });

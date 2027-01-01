@@ -28,7 +28,7 @@ function fixture() {
   const approved = new Map([ [first, release(first)], [second, release(second)] ]);
   const input: InstallAvailability = {
     env: { NETWORK: "testnet", HOSTED_COMMUNITY_CONFIGURATION_SHA256: configuration,
-      HOSTED_REGISTRAR_UNTIL: String(now + 60) },
+      HOSTED_REGISTRAR_UNTIL: String(now + 120) },
     policy: { serviceOrigin: origin, deployment: { chainId: 6343 } },
     now: () => now, approved, readEvidence: snapshot,
   };
@@ -119,12 +119,13 @@ test("missing, inconsistent or expired observations and individual outages all c
   }
   for (const change of [
     { schema: "fixture" }, { serviceOrigin: "https://foreign.invalid" }, { chainId: 1 },
-    { oldestObservation: now - 60 }, { oldestObservation: now + 1 }, { oldestObservation: "recent" },
+    { oldestObservation: now - 90 }, { oldestObservation: now + 1 }, { oldestObservation: "recent" },
     { validUntil: now }, { validUntil: NaN }, { registration: "closed" },
     ...[0, -1, 0.1, "1", Infinity, Number.MAX_SAFE_INTEGER + 1].map(availableSlots => ({ availableSlots })),
     { signing: false }, { publishing: false }, { recognition: false }, { signing: "true" },
     { ready: false }, { balance: "private" },
   ]) await unavailable(get({ ...input, readEvidence: () => ({ ...valid, ...change }) }));
+  assert.equal(get({ ...input, readEvidence: () => ({ ...valid, oldestObservation: now - 89 }) }).status, 200);
   assert.equal(get(input).status, 200);
   input.readEvidence = () => { throw new Error("private failure"); };
   await unavailable(get(input));
@@ -142,11 +143,12 @@ test("installer accepts both supported releases and rejects closed service", {
 }, async () => {
   const { input } = fixture();
   const results: [string, string, number, string][] = [];
-  for (const head of [first, second, first, second]) {
-    if (results.length === 2) input.readEvidence = () => ({ ...snapshot(), availableSlots: 0 });
-    if (results.length === 3) input.readEvidence = () => ({ ...snapshot(), oldestObservation: now - 60 });
+  for (const head of [first, second, first, second, first]) {
+    if (results.length === 2) input.readEvidence = () => ({ ...snapshot(), oldestObservation: now - 89 });
+    if (results.length === 3) input.readEvidence = () => ({ ...snapshot(), availableSlots: 0 });
+    if (results.length === 4) input.readEvidence = () => ({ ...snapshot(), oldestObservation: now - 90 });
     const reply = get(input, head);
-    const expected = results.length < 2 ? 200 : 503;
+    const expected = results.length < 3 ? 200 : 503;
     assert.equal(reply.status, expected);
     results.push([origin + "/install/v1/" + head, head, expected, await reply.text()]);
   }

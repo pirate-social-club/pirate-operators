@@ -26,10 +26,18 @@ Measure the chain and deployed interface. Check open enrollment for new
 communities, usable signing, publishing and recognition independently.
 Calculate whole available slots after commitments and limits. Use the
 oldest contributing observation and the earliest deadline in Unix seconds,
-including the registrar cutoff. Observations expire after 60 seconds even
-if their deadline is later. Invalidate on any outage or deployment change.
-Do not refresh timestamps by rereading cached results. No probe, key access,
-reservation or quota charge belongs in the GET.
+including the registrar cutoff. Incoming observations accepted during
+collection (`central/availability-route/route.ts`) must be strictly newer
+than 60 seconds (`observedAt >= time - 59`). Published snapshots expire at
+`PUBLISHED_AVAILABILITY_MAX_AGE_SECONDS` (90 seconds, shared by both
+`/install/v1/<sourceHead>` and `/v1/host-settings`) or at any earlier
+`validUntil` or registrar cutoff, so an ordinary 60-second scheduled tick
+with a multi-second live probe does not close healthy routes at the minute
+boundary while a missed tick still fails closed by second 90. Site evidence,
+login, and transaction deadlines are not lengthened. Invalidate on any
+outage or deployment change. Do not refresh timestamps by rereading cached
+results. No probe, key access, reservation or quota charge belongs in the
+GET.
 
 Call before download and again before setup. Recheck actual admission and
 capacity at enrollment. A successful response promises no slot.
