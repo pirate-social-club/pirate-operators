@@ -4,7 +4,7 @@ import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
 import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
 import { ownedModuleGraph } from "./owned-module-graph.ts";
-import { chmod, lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
+import { lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, basename } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -239,10 +239,9 @@ export async function managedPackage(
   };
   return { profile, profileHash: hashJson(profile), bytes };
 }
-/** copyFile keeps the mode of the source, which depends on the umask of the checkout. */
+/** Not copyFile: it keeps the mode of the source, which depends on the umask of the checkout, and for root also its owner. */
 async function copyMigration(source: string, target: string) {
-  await copyFile(source, target);
-  await chmod(target, 0o600);
+  await writeFile(target, await readFile(source), { mode: 0o600 });
 }
 export async function writeManagedPackage(
   directory: string,
