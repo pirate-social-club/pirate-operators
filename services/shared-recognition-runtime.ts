@@ -219,6 +219,7 @@ export function sharedRecognitionRuntime(inputs:SharedRecognitionRuntimeInputs) 
     };
     return {
       authority,
+      publicationVerifiesPosting: base.publicationVerifiesPosting,
       verifyIntent,
       verifyPosting:(p,posting)=>ports.posting(p,posting),
       verifyPublication:(p,posting)=>ports.publication(p,posting),

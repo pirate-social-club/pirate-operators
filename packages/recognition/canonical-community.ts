@@ -68,6 +68,8 @@ export interface CanonicalAttempt {
 /** Explicit community operations. No SQL, bucket handles, paths or signing
  * callbacks cross this boundary. The private registry selects each community. */
 export interface CanonicalCommunity {
+  /** Publication independently verifies the live intent and exact prepared posting. */
+  readonly publicationVerifiesPosting?: true;
   currentConfiguration(): Promise<CommunityConfig>;
   /** Start an attempt-scoped view that reuses one opening configuration read
    * across intermediate host/signature checks and exposes verifyFreshAuthority()
