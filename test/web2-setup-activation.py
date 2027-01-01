@@ -442,6 +442,22 @@ class StockHostWatcherActivationTests(unittest.TestCase):
         setup.release = release_dir
         setup.state = state_dir
         setup.record_review(self.start)
+        setup.write(
+            setup.root / "private-setup.json",
+            json.dumps(dict(
+                installer_info,
+                service="https://service.example/install/v1/" + exp["releaseSourceHead"],
+                draft=dict(
+                    hostname=setup.c["hostname"],
+                    serverIpv4=setup.c["serverIpv4"],
+                    features=setup.c["features"],
+                    comments=setup.c["shared"]["discussion"],
+                ),
+                unit=self.attended_unit,
+                stage="pending",
+            )),
+            0o644,
+        )
 
         live_pid = os.getpid()
         state_box = dict(
@@ -659,6 +675,7 @@ class StockHostWatcherActivationTests(unittest.TestCase):
             "snapshot",
             lambda s: (refresh_proc(), self.orig_snapshot(s, proc_dir, groups_dir, lambda u: (1000, 1000)))[1],
         ))
+        self.enterContext(patch.object(sys.modules["web2_host_setup_first_run"], "ROOT_UID", os.getuid()))
         self.enterContext(patch.object(cli.Setup, "state_owner", lambda self_s: site))
         self.enterContext(patch.object(cli.Setup, "owned", lambda self_s, adopt=True: None))
         # Arm real Supervisor + SystemdWatcherManager + watcher.json under real site_lock!
