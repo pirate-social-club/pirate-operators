@@ -1744,10 +1744,13 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
   ).bind(Date.now() - 45_000, backlog.broadcast.id).run();
 
   // 1.8 s per segment file upload with 8 parallel lanes => ~40-48 segments per 11 s intake window => 3 rounds.
-  const uploadedCounts = new Map<string, number>();
+  // A round on a slow server can cut off the uploads it has open. Only those may go out again.
+  const started = new Set<string>(), sentAgain: string[] = [];
+  let confirmedPaths = new Set<string>();
   bee.beforeFile = async (name) => {
     if (name.startsWith("segment-")) {
-      uploadedCounts.set(name, (uploadedCounts.get(name) ?? 0) + 1);
+      started.add(name);
+      if (confirmedPaths.has(name)) sentAgain.push(name);
       await new Promise(resolve => setTimeout(resolve, 1_800));
     }
   };
@@ -1774,6 +1777,12 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
       "SELECT count(*) AS n FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='media' AND status='confirmed'",
     ).bind(backlog.broadcast.id).first<{ n: number }>();
     confirmedCounts.push(confirmed!.n);
+    const { results } = await db.prepare(
+      "SELECT path FROM live_swarm_publication_events WHERE broadcast_id=? AND kind='media' AND status='confirmed'",
+    ).bind(backlog.broadcast.id).all<{ path: string }>();
+    confirmedPaths = new Set(results.map(row => row.path));
+    const open = [...started].filter(name => !confirmedPaths.has(name));
+    assert.ok(open.length <= 8, `round ${i} left more than its eight uploads open: ${open}`);
 
     if (!owedClosedAtRound) {
       const owedState = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
@@ -1793,10 +1802,10 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
   assert.ok(confirmedCounts[0]! > 1 && confirmedCounts[0]! < 121, `round 1 should make partial progress: ${JSON.stringify(confirmedCounts)}`);
   assert.ok(owedClosedAtRound > 0 && owedClosedAtRound <= 2, `owed replay must not starve behind backlog (closed at round ${owedClosedAtRound})`);
   for (let i = 1; i < confirmedCounts.length; i++) {
-    assert.ok(confirmedCounts[i]! >= confirmedCounts[i - 1]!, `progress must not regress: ${JSON.stringify(confirmedCounts)}`);
+    assert.ok(confirmedCounts[i]! > confirmedCounts[i - 1]! || confirmedCounts[i - 1] === confirmedCounts.at(-1),
+      `every round must bring the backlog forward: ${JSON.stringify(confirmedCounts)}`);
   }
-  const duplicates = [...uploadedCounts.entries()].filter(([, count]) => count > 1);
-  assert.deepEqual(duplicates, [], "segments must not restart from the beginning every minute");
+  assert.deepEqual(sentAgain, [], "a stored segment must not go out again");
 
   const finalRow = await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
     .bind(backlog.broadcast.id).first<{ broadcast_json: string }>();
@@ -1822,6 +1831,109 @@ test("abandoned Live with an hour of backlog ends its replay over several rounds
   const boundarySlice = replayLines.slice(seg33Idx + 1, seg34Idx);
   assert.ok(boundarySlice.includes("#EXT-X-DISCONTINUITY"), "missing discontinuity across 32-group boundary");
   assert.ok(boundarySlice.includes('#EXT-X-MAP:URI="init-r1.m4s"'), "missing continuation init across 32-group boundary");
+  assert.deepEqual(unexpected, []);
+});
+
+test("uploads that a round had to cut off go out once more and leave each segment once in the replay", { timeout: 120_000 }, async (t) => {
+  const site = await siteBundle();
+  const setup1 = crypto.randomUUID(), setup2 = crypto.randomUUID();
+  const slots = [
+    makePaidSlot(site.communityId, setup1, h("5"), h("6"), 0),
+    makePaidSlot(site.communityId, setup2, h("7"), h("8"), 1),
+  ];
+  const chain = createPaidChain(slots);
+  const bee = new BeeMock();
+  for (const slot of slots) bee.addSlot(slot);
+  const { bindings, identity } = site.renderBindings("private", "9".repeat(64));
+  assert(identity);
+  const readerProof = hashJson(identity);
+  const authorProof = hashJson({ ...identity, role: "author" });
+  const unexpected: string[] = [];
+
+  const mf = new Miniflare({
+    cf: false, modules: true, script: site.script,
+    compatibilityDate: "2026-08-06", compatibilityFlags: ["nodejs_compat"],
+    bindings, d1Databases: ["DB"], r2Buckets: ["MEDIA"],
+    serviceBindings: {
+      COMMUNITY_LIVE_WRITER_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: readerProof } });
+        if (req.method === "GET") return bee.handle(req, { [header]: readerProof });
+        unexpected.push("reader " + req.method + " " + path);
+        return new LocalResponse(null, { status: 403 });
+      },
+      COMMUNITY_LIVE_AUTHOR_SERVICE: async (req: LocalRequest) => {
+        const path = new URL(req.url).pathname;
+        if (req.method === "HEAD" && path === probe) return new LocalResponse(null, { status: 204, headers: { [header]: authorProof } });
+        return bee.handle(req, { [header]: authorProof });
+      },
+      UPGRADE_HOLD: async () => new LocalResponse("not found", { status: 404 }),
+      COMMUNITY_PIN_SERVICE: async () => new LocalResponse(JSON.stringify({ bytes: LIVE_ROOM, uploads: LIVE_ROOM })),
+    },
+    outboundService: async (req: LocalRequest) => {
+      const target = new URL(req.url).origin;
+      if (site.endpoints.some(url => url === target) && req.method === "POST") {
+        const { id, method, params } = JSON.parse(await req.text());
+        return new LocalResponse(JSON.stringify({ jsonrpc: "2.0", id, result: chain(method, params) }));
+      }
+      if (req.method === "POST" && req.url === site.rpcUrl) {
+        const calls = JSON.parse(await req.text());
+        const reply = Array.isArray(calls) ? calls.map(site.readPosts) : site.readPosts(calls);
+        return new LocalResponse(JSON.stringify(reply), { headers: { "content-type": "application/json" } });
+      }
+      unexpected.push("outbound " + req.method + " " + req.url);
+      return new LocalResponse(null, { status: 403 });
+    },
+  });
+  t.after(() => mf.dispose());
+
+  const { db, media, host } = await seedHostAndOrders(mf, site.communityId, site.origin, site.original, slots);
+  const worker = await mf.getWorker();
+
+  const backlog = await startAndAdmit(mf, db, site.origin, host, setup1);
+  await seedPendingSegments(db, media, site.communityId, backlog.broadcast.id, 2, 25, 30, Date.now() - 3_600_000, true);
+  await db.prepare(
+    "UPDATE live_broadcasts SET broadcast_json=json_set(broadcast_json,'$.hostCapture.lastAtMs',?) WHERE broadcast_id=?",
+  ).bind(Date.now() - 45_000, backlog.broadcast.id).run();
+
+  // Eight uploads never get their answer, as when the round ends first. The
+  // storage has taken four of them all the same.
+  const counts = new Map<string, number>();
+  bee.beforeFile = async (name) => {
+    const segment = Number(/^segment-(\d+)\.m4s$/.exec(name)?.[1]);
+    if (!segment) return;
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+    if (segment < 10 || segment > 17 || counts.get(name)! > 1) return;
+    if (segment < 14) bee.objects.set(sha256(segBytes(segment)), segBytes(segment));
+    await new Promise<never>(() => {});
+  };
+  const rows = async () => (await db.prepare(
+    "SELECT path,status,attempts,reference FROM live_swarm_publication_events WHERE broadcast_id=? AND path LIKE 'segment-%' ORDER BY sequence",
+  ).bind(backlog.broadcast.id).all<{ path: string; status: string; attempts: number; reference: string | null }>()).results;
+  const cutOff = Array.from({ length: 8 }, (_, i) => `segment-${i + 10}.m4s`);
+  let tickAt = Date.now() + 60_000;
+  const round = async () => {
+    const res = await worker.scheduled({ scheduledTime: new Date(tickAt += 60_000) });
+    assert.equal(res.outcome, "ok");
+  };
+  await round();
+  assert.deepEqual((await rows()).filter(row => row.status !== "confirmed").map(row => row.path).slice(0, 8), cutOff);
+
+  const pending = async () => (JSON.parse((await db.prepare("SELECT broadcast_json FROM live_broadcasts WHERE broadcast_id=?")
+    .bind(backlog.broadcast.id).first<string>("broadcast_json"))!) as { replayPending?: boolean }).replayPending;
+  for (let i = 0; i < 5 && await pending(); i++) await round();
+  assert.equal(await pending(), undefined);
+  assert.deepEqual([...counts].filter(([, count]) => count > 1), cutOff.map(path => [path, 2]), "only what was cut off goes out again");
+  const settled = await rows();
+  assert.deepEqual(settled.map(row => row.path), Array.from({ length: 25 }, (_, i) => `segment-${i + 1}.m4s`));
+  for (const row of settled.slice(1)) {
+    assert.equal(row.status, "confirmed");
+    assert.equal(row.reference, sha256(segBytes(Number(/\d+/.exec(row.path)![0]))), row.path);
+  }
+  const replay = await (await mf.dispatchFetch(site.origin + `/api/public/live/${backlog.broadcast.postId}/live.m3u8`)).text();
+  assert(replay.includes("#EXT-X-ENDLIST"));
+  assert.deepEqual(replay.split(/\r?\n/).filter(line => /^segment-\d+\.m4s$/.test(line)),
+    Array.from({ length: 25 }, (_, i) => `segment-${i + 1}.m4s`), "each segment once and in order");
   assert.deepEqual(unexpected, []);
 });
 
