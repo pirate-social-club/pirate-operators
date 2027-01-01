@@ -56,7 +56,8 @@ PARTS = {
     "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
     "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
     "supervisor": "8bd0f55ce0adf01a1b44a792de68d641372eec4c630155ec744f0b30cca1d1d8",
-    "host": "8863c8fc0cd9c097358a7caa41be9e1879b31bb8d36fe9e6d3b5eac38b22bb00",
+    "readiness": "4377319dda4b2a7e84e44c24e2df6dc692da10489512d8e2bb8fc53bbc106330",
+    "host": "b44bd31adeb9f4fcf97525c9eb1319952d9068f4fbb1e081ee5bcfc7ee27d5e8",
     "first_run": "f806966288e81e8be59c95600f0cb18753ee4bfcdc6f942249c122a9dd4aa89f",
     "site": "d5aa7fcf173ce68665710a6331f44333a9ae90145eabc57d3533440dc2a99b70",
 }
