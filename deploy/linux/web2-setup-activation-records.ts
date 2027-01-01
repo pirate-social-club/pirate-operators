@@ -3,7 +3,7 @@
  * uses network transport. */
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
-import type { Hex } from "viem";
+import { verifyTypedData, type Hex } from "viem";
 import {
   canonical,
   CommunityError,
@@ -14,9 +14,12 @@ import {
 } from "../../packages/community/common.ts";
 import {
   assertDeployment,
+  enrollmentTypedData,
+  parseEnrollment,
   parsePlan,
   parsePolicyDocument,
   policyHash,
+  signature,
   wei,
   type HostedPolicy,
 } from "../../packages/community/hosted-enrollment.ts";
@@ -24,6 +27,7 @@ import { address, httpsOrigin } from "../../packages/community/manifest-core.ts"
 import { directoryInstanceId, sharedBytes32 } from "../../packages/community/shared-identity.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import {
+  hostedEnrollmentStatusFrom,
   linuxWeb2DraftFrom,
   type LinuxWeb2Draft,
 } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -426,7 +430,7 @@ export async function inspectWizardRegistration(
   wizardDirectory: string,
   expected: ExpectedSetupIdentity,
   hostedPolicy: HostedPolicy,
-): Promise<{ status: "unconfirmed" } | { status: "consumed"; registration: VerifiedWizardRegistration }> {
+): Promise<{ status: "unconfirmed" } | { status: "pending" } | { status: "consumed"; registration: VerifiedWizardRegistration }> {
   const origPath = join(wizardDirectory, "web2-wizard-original.json");
   const markerPath = join(wizardDirectory, "web2-wizard-initialized.json");
   const [hasOrig, hasMarker] = await Promise.all([fileExists(origPath), fileExists(markerPath)]);
@@ -447,9 +451,12 @@ export async function inspectWizardRegistration(
     "activation_wizard_journal_invalid",
     409,
   );
-  if (w.pending !== null && w.pending !== undefined) return { status: "unconfirmed" };
-  const ops = w.enrollment?.operations;
-  const regOp = Array.isArray(ops) ? ops.find((op) => op.kind === "registration") : undefined;
+  const ops = w.enrollment && hostedEnrollmentStatusFrom(w.enrollment).operations;
+  const regOp = ops?.find((op) => op.kind === "registration");
+  if (w.pending !== null) {
+    return { status: regOp?.state === "consumed" && (w.pending === "topup" || w.pending === "reconcile")
+      ? "pending" : "unconfirmed" };
+  }
   if (!regOp || regOp.state !== "consumed" || !["registered", "funded", "running"].includes(w.phase)) {
     return { status: "unconfirmed" };
   }
@@ -470,6 +477,10 @@ export async function inspectWizardRegistration(
     "activation_registration_invalid",
     409,
   );
+  if (Object.hasOwn(receipt, "settlementPending")) {
+    insist(receipt.settlementPending === true && ops?.length === 1, "activation_registration_invalid", 409);
+    return { status: "pending" };
+  }
   return {
     status: "consumed",
     registration: {
@@ -481,12 +492,66 @@ export async function inspectWizardRegistration(
   };
 }
 
-export function verifyPlanAgainstWizardAndPolicy(
+// Public hosted status carries no recipient on a transfer. A revert can be
+// recovered only for the sole publisher, with its proof for this enrollment.
+// A terminal receipt says nothing about the current balance.
+async function topupPending(reg: VerifiedWizardRegistration, policy: HostedPolicy): Promise<boolean> {
+  const w = reg.journal;
+  const mismatch = "activation_enrollment_mismatch";
+  const topups = w.enrollment!.operations.filter(op => op.kind === "topup");
+  const amounts = [policy.controllerInitialWei, policy.publisherInitialWei].map(wei).filter(x => x > 0n);
+  insist(topups.length <= amounts.length, mismatch, 409);
+  const seen = new Set([reg.transactionHash]);
+  let pending = false;
+  for (const op of topups) {
+    if (op.transactionHash !== null) {
+      insist(!seen.has(op.transactionHash), mismatch, 409);
+      seen.add(op.transactionHash);
+    }
+    if (op.state !== "consumed" && op.state !== "reverted") {
+      insist(op.receipt === null && (op.state === "planned") === (op.transactionHash === null), mismatch, 409);
+      pending = true;
+      continue;
+    }
+    const r = object(op.receipt);
+    exact(r, ["transactionHash", "blockNumber", "blockHash", "gasUsed", "effectiveGasPrice",
+      "extraFee", "principal", "cost", "chargedBoundWei"]);
+    const gas = wei(r.gasUsed), price = wei(r.effectiveGasPrice), extra = wei(r.extraFee);
+    const principal = wei(r.principal), cost = wei(r.cost), bound = wei(r.chargedBoundWei);
+    // The reservation includes the original principal even on a revert.
+    const feeBound = wei(policy.topupGas) * wei(policy.maxFeePerGas) + wei(policy.extraFeeCeiling);
+    const amount = bound - feeBound;
+    const index = amounts.indexOf(amount);
+    insist(
+      op.transactionHash && r.transactionHash === op.transactionHash &&
+        wei(r.blockNumber) > wei(reg.blockNumber) && sharedBytes32(r.blockHash) !== reg.blockHash &&
+        gas > 0n && gas <= wei(policy.topupGas) && price <= wei(policy.maxFeePerGas) &&
+        extra <= wei(policy.extraFeeCeiling) && cost === gas * price + extra + principal &&
+        index >= 0 && principal === (op.state === "consumed" ? amount : 0n),
+      mismatch, 409,
+    );
+    amounts.splice(index, 1);
+    if (op.state === "reverted") {
+      insist(policy.controllerInitialWei === "0" && Array.isArray(w.recipientProofs) &&
+        w.recipientProofs.length === 1, mismatch, 409);
+      const proof = w.recipientProofs[0]!;
+      exact(object(proof), ["recipient", "signature"]);
+      insist(proof.recipient === w.request!.publisher && await verifyTypedData({
+        ...enrollmentTypedData(parseEnrollment(w.prepared!.enrollment)),
+        address: proof.recipient,
+        signature: signature(proof.signature),
+      }), mismatch, 409);
+    }
+  }
+  return pending;
+}
+
+export async function verifyPlanAgainstWizardAndPolicy(
   plan: Web2InstallPlan,
   boot: VerifiedBootstrap,
   expected: ExpectedSetupIdentity,
   reg: VerifiedWizardRegistration,
-): { planDigest: string; registrationDigest: string; draft: LinuxWeb2Draft } {
+): Promise<{ planDigest: string; registrationDigest: string; draft: LinuxWeb2Draft; pending: boolean }> {
   const { policy, hostedPolicy, release, admission } = boot;
   insist(
     admission !== null &&
@@ -532,6 +597,8 @@ export function verifyPlanAgainstWizardAndPolicy(
 
   // Verify enrollment evidence on the signed plan against the consumed wizard registration.
   const enrollment = plan.enrollment;
+  const { operations, ...identity } = w.enrollment!;
+  const { operations: original, ...installedIdentity } = draft.enrollment;
   const block = wei(reg.blockNumber);
   const included = "includedBlock" in enrollment;
   const anchorFields = included ? ["includedBlock", "includedBlockHash"] : ["safeBlock", "safeBlockHash"];
@@ -544,12 +611,7 @@ export function verifyPlanAgainstWizardAndPolicy(
       enrollment.configurationSha256 === canonicalDigest(c) &&
       wei(enrollment.observedAt) > 0n &&
       block >= BigInt(draft.enrollment.profile.deploymentBlock) &&
-      w.enrollment!.operations.every(
-        (op) =>
-          op.state === "consumed" &&
-          op.transactionHash &&
-          object(op.receipt).transactionHash === op.transactionHash,
-      ),
+      same(identity, installedIdentity),
     "activation_enrollment_mismatch",
     409,
   );
@@ -570,7 +632,9 @@ export function verifyPlanAgainstWizardAndPolicy(
         enrollment.registrationBlockHash.toLowerCase() === reg.blockHash &&
         block <= checked &&
         (block !== checked || anchorHash.toLowerCase() === reg.blockHash) &&
-        same(w.enrollment, draft.enrollment),
+        // A later top-up may add to the status, never replace the signed registration.
+        same(original, original.some(op => op.kind === "topup")
+          ? operations : operations.filter(op => op.kind === "registration")),
       "activation_enrollment_mismatch",
       409,
     );
@@ -596,7 +660,8 @@ export function verifyPlanAgainstWizardAndPolicy(
         wei(enrollment.observedAt) < wei(enrollment.expiresAt) &&
         checked >= BigInt(draft.deployment.posts.deploymentBlock) &&
         checked < block &&
-        w.enrollment!.enrollmentId === draft.enrollment.enrollmentId &&
+        original.every(op => op.kind === "registration" &&
+          (op.transactionHash === null || op.transactionHash === reg.transactionHash)) &&
         w.enrollment!.communityId.toLowerCase() === c.communityId.toLowerCase(),
       "activation_enrollment_mismatch",
       409,
@@ -723,7 +788,7 @@ export function verifyPlanAgainstWizardAndPolicy(
     policyHash: w.policyHash,
   });
 
-  return { planDigest, registrationDigest, draft };
+  return { planDigest, registrationDigest, draft, pending: await topupPending(reg, hostedPolicy) };
 }
 
 export async function verifySigningFilesPrivate(wizardDirectory: string): Promise<boolean> {

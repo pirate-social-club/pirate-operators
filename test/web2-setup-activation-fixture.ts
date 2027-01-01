@@ -27,6 +27,7 @@ import {
 import type { Web2BootstrapRelease } from "../deploy/linux/installed-release.ts";
 import { createManagedKeyClient } from "../deploy/linux/managed-key-channel.ts";
 import { publicIngressFrom } from "../deploy/linux/public-ingress.ts";
+import { verifyDirectPaidStepBalance } from "../deploy/linux/web2-direct-balance.ts";
 import { createWeb2GrantClient } from "../deploy/linux/web2-grant-client.ts";
 import {
   consentForSelection,
@@ -54,6 +55,7 @@ import { buildRegistrationFromInput } from "../harness/managed-registration-cli.
 import { communityMigrations } from "../harness/package-migrations.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import {
+  enrollmentDocument,
   enrollmentTypedData,
   planDocument,
   policyDocument,
@@ -69,7 +71,7 @@ import {
   unsignedInstallationPlanCommitment,
 } from "../packages/community/web2-installation-commitment.ts";
 import { web2PublishingActivationBodyFor } from "../packages/community/web2-publishing-activation.ts";
-import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
+import { hostedEnrollmentStatusFrom, linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { recognitionProfile } from "../packages/recognition/intent.ts";
 import { managedGrantScope, selectionFor } from "../packages/release/managed-publishing-admission.ts";
 import { OWNER_GRANT_MAXIMA } from "../packages/release/owner-grant.ts";
@@ -244,6 +246,7 @@ export interface BuiltActivationFixture {
   chainInstallationId: string;
   communityConfig: Web2InstallPlan["draft"]["configuration"];
   containers: Array<{ key: string; id: string; startedAt: string }>;
+  exercisePublisherTopup(checkPending: () => Promise<void>): Promise<void>;
   writeRegistrationConsumed(): Promise<void>;
   writeInstalledPlanAndAdmission(): Promise<void>;
   runFirstGrantImport(): Promise<void>;
@@ -252,7 +255,9 @@ export interface BuiltActivationFixture {
   close(): Promise<void>;
 }
 
-async function createProvisionRuntimeDir(): Promise<string> {
+// Installed releases refuse any checkout or node_modules in their ancestors,
+// including when the system temp directory lives under a workspace.
+export async function createProvisionRuntimeDir(): Promise<string> {
   for (const parent of [process.env.PIRATE_TEST_RUN_PARENT, "/run/lock"]) {
     if (!parent?.startsWith("/run/") || /^\/run\/(?:user|private)(?:\/|$)/.test(parent)) continue;
     try {
@@ -268,6 +273,8 @@ async function createProvisionRuntimeDir(): Promise<string> {
 export async function createActivationFixture(options: {
   root: string;
   legacy?: boolean;
+  publisherTopup?: "consumed" | "reverted";
+  installBeforeRegistration?: boolean;
   emitSystemd?: boolean;
   keepRuntimeDir?: boolean;
   hostname?: string;
@@ -298,7 +305,7 @@ export async function createActivationFixture(options: {
       serviceOrigin,
       noticeSha256: hashText(notice),
       controllerInitialWei: "0",
-      publisherInitialWei: "0",
+      publisherInitialWei: options.publisherTopup ? "100000000000000" : "0",
     },
     { chainId: TESTNET.chainId },
   );
@@ -374,6 +381,7 @@ export async function createActivationFixture(options: {
     { body: { ...inv.body, config: inv.config, uri: cfgPin.uri } },
     ownerAccount,
   );
+  const before = options.installBeforeRegistration ? await f.local.getBlock() : null;
   const redeemRes = await f.post("/redeem", preparedEnr.registrationAuth);
   assert.equal(redeemRes.status, 200, JSON.stringify(redeemRes));
   await f.mine();
@@ -563,10 +571,14 @@ export async function createActivationFixture(options: {
     name: config.app.label,
     origin,
     deployment,
-    enrollment: statusRes.body,
+    enrollment: before ? { ...statusRes.body, operations: [] } : statusRes.body,
+    ...(before && { authorization: {
+      enrollment: enrollmentDocument(preparedEnr.e),
+      controllerSignature: preparedEnr.auth.controllerSignature,
+    } }),
     configuration: config,
   });
-  const regOpStatus = draft.enrollment.operations.find((op) => op.kind === "registration")!;
+  const regOpStatus = hostedEnrollmentStatusFrom(statusRes.body).operations.find((op) => op.kind === "registration")!;
   assert(regOpStatus && regOpStatus.receipt);
   const regReceipt = regOpStatus.receipt as { blockNumber: string; blockHash: Hex; transactionHash: Hex };
   const ingress = publicIngressFrom(bindingPolicy.ingress);
@@ -583,7 +595,18 @@ export async function createActivationFixture(options: {
     releaseSourceDigest: bootstrap.sourceDigest,
     targetDigest,
     hostFingerprint: bindingPolicy.hostFingerprint,
-    enrollment: {
+    enrollment: before ? {
+      schema: "pirate.linux-web2-installation-authorization/1",
+      enrollmentId: preparedEnr.e.id,
+      controller,
+      enrollmentSha256: canonicalDigest(draft.authorization!.enrollment),
+      expiresAt: String(preparedEnr.e.expiresAt),
+      includedBlock: String(before.number),
+      includedBlockHash: before.hash,
+      observedAt: String(nowSec),
+      configurationRevision: 1,
+      configurationSha256: canonicalDigest(config),
+    } : {
       schema: "pirate.linux-web2-enrollment-evidence/1",
       transactionHash,
       registrationBlock: regReceipt.blockNumber,
@@ -792,7 +815,7 @@ export async function createActivationFixture(options: {
               controller: config.controller,
               publisher: config.publisher,
               communityId: config.communityId,
-              registrationTransaction: transactionHash,
+              registrationTransaction: before ? null : transactionHash,
               verifiedListing: false,
               namesEnabled: false,
               learningEnabled: false,
@@ -810,6 +833,55 @@ export async function createActivationFixture(options: {
 
   async function writePrivateCanonical(path: string, value: unknown) {
     await writeFile(path, canonical(value) + "\n", { mode: 0o600 });
+  }
+
+  async function exercisePublisherTopup(checkPending: () => Promise<void>) {
+    assert(options.publisherTopup);
+    const minimumWei = BigInt(servicesDoc.funding.publisherMinimumWei);
+    const checkBalance = () => verifyDirectPaidStepBalance({
+      client: f.runtime.client,
+      expectedChainId: TESTNET.chainId,
+      directory: config.directory,
+      communityId: config.communityId,
+      controller, publisher, payer: publisher, role: "publisher",
+      minimumWei, maxSafeBlockAgeSeconds: hostPolicy.maxSafeBlockAgeSeconds,
+      nowSeconds: f.runtime.now,
+    });
+    await f.rpc("anvil_setBalance", [publisher, "0x0"]);
+    await f.mine();
+    const recipientProofs = [{
+      recipient: publisher,
+      signature: await publisherAccount.signTypedData(enrollmentTypedData(preparedEnr.e)),
+    }];
+    // Hold safe behind inclusion. For the failure case, install a reverting
+    // receiver after proof verification, just before the local transfer.
+    f.state.heldSafe = `0x${(await f.local.getBlock()).number.toString(16)}`;
+    if (options.publisherTopup === "reverted") {
+      f.state.beforeSend = async () => { await f.rpc("anvil_setCode", [publisher, "0x60006000fd"]); };
+    }
+    const sent = await f.post("/initial-topup", { ...preparedEnr.auth, recipientProofs });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    const saveStatus = async (body: typeof sent.body, state: string) => {
+      const enrollment = hostedEnrollmentStatusFrom(body);
+      assert.equal(enrollment.operations.find(op => op.kind === "topup")?.state, state);
+      await writePrivateCanonical(wizardOrigPath, { ...baseWizardJournal("running"), recipientProofs, enrollment });
+    };
+    await saveStatus(sent.body, "dispatched");
+    await checkPending();
+    f.state.heldSafe = undefined;
+    await f.mine();
+    const settled = await f.post("/status", preparedEnr.auth);
+    assert.equal(settled.status, 200, JSON.stringify(settled.body));
+    await saveStatus(settled.body, options.publisherTopup);
+    if (options.publisherTopup === "reverted") {
+      await assert.rejects(checkBalance(), /insufficient_publisher_balance/);
+      // Simulate manual funding on Anvil without changing the saved receipt.
+      await f.rpc("anvil_setCode", [publisher, "0x"]);
+      await f.rpc("anvil_setBalance", [publisher, "0x" + minimumWei.toString(16)]);
+      await f.mine();
+    }
+    assert.equal((await checkBalance()).effectiveWei, minimumWei);
+    assert.equal(f.state.sendCount, 2);
   }
 
   async function writeRegistrationConsumed() {
@@ -1019,6 +1091,7 @@ export async function createActivationFixture(options: {
     chainInstallationId: config.installationId,
     communityConfig: config,
     containers,
+    exercisePublisherTopup,
     writeRegistrationConsumed,
     writeInstalledPlanAndAdmission,
     runFirstGrantImport,

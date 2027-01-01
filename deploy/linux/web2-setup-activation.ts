@@ -168,6 +168,9 @@ async function loadCoreAuthority(configurationFile: string, expectedInput: Expec
     return { stage: "unconfirmed" as const, boot, expected, authority: pendingAuthority(null, null) };
   }
 
+  if (wiz.status === "pending") {
+    return { stage: "pending_install" as const, boot, expected, authority: pendingAuthority(null, null) };
+  }
   const reg = wiz.registration;
   const origPath = join(boot.policy.bindingDirectory, "web2-original.json");
   const hasOriginal = await fileExists(origPath);
@@ -191,7 +194,10 @@ async function loadCoreAuthority(configurationFile: string, expectedInput: Expec
     return { stage: "pending_install" as const, boot, expected, reg, authority: pendingAuthority(planDigest, null) };
   }
 
-  const { registrationDigest, draft } = verifyPlanAgainstWizardAndPolicy(plan, boot, expected, reg);
+  const { registrationDigest, draft, pending } = await verifyPlanAgainstWizardAndPolicy(plan, boot, expected, reg);
+  if (pending) {
+    return { stage: "pending_install" as const, boot, expected, reg, authority: pendingAuthority(planDigest, registrationDigest) };
+  }
 
   const hasManaged = await fileExists(boot.backend.managedInputsFile);
   if (!hasManaged) {

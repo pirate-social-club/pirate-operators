@@ -31,6 +31,7 @@ import { importedInputs } from "../harness/linux-full-target/build-local-install
 import { assertVpsInput } from "../harness/linux-full-target/vps-inputs.ts";
 import {
   createActivationFixture,
+  createProvisionRuntimeDir,
   makeEd25519Issuer,
   thawDirTree,
 } from "./web2-setup-activation-fixture.ts";
@@ -77,7 +78,7 @@ function cliArgs(
 }
 
 test("ordinary-domain songs-only lifecycle derives verified authority and activation across pending, restart, confirmation, tampered records, stale applied, absent receipt, and timing", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "setup-activation-e2e-"));
+  const root = await createProvisionRuntimeDir();
   const fixture = await createActivationFixture({ root });
   t.after(async () => {
     await fixture.close();
@@ -296,8 +297,99 @@ test("ordinary-domain songs-only lifecycle derives verified authority and activa
   assert.deepEqual(recovered, act);
 });
 
+for (const publisherTopup of ["reverted", "consumed"] as const) {
+  test(`publisher top-up stays pending until settled, then permits ${publisherTopup === "reverted" ? "manual recovery" : "funded activation"}`, async (t) => {
+    const root = await createProvisionRuntimeDir();
+    const fixture = await createActivationFixture({
+      root, publisherTopup, installBeforeRegistration: publisherTopup === "reverted",
+    });
+    t.after(async () => {
+      await fixture.close();
+      await thawDirTree(fixture.releaseRoot);
+      await rm(root, { recursive: true, force: true });
+    });
+    const { installationFile, expected } = fixture;
+    const authority = () => verifyWeb2SetupAuthority(installationFile, expected);
+    const activation = () => verifyWeb2SetupActivation(installationFile, expected);
+    await fixture.writeInstalledPlanAndAdmission();
+    const original = await authority();
+    await fixture.exercisePublisherTopup(async () => {
+      assert.deepEqual(await activation(), {
+        schema: "pirate.web2-setup-activation/1", status: "activation_pending", proof: null, paths: null,
+      });
+      assert.equal((await authority()).pending, true);
+    });
+    assert.deepEqual(await authority(), original);
+    assert.equal((await activation()).status, "activation_pending");
+    await fixture.runFirstGrantImport();
+    await fixture.writePublishingActivationRestarting();
+    await fixture.writePublishingActivationApplied();
+    const result = await activation();
+    assert.equal(result.status, "confirmed");
+    assert.equal(result.proof.authority.registrationDigest, original.registrationDigest);
+
+    const path = join(fixture.stateDir, "wizard", "web2-wizard-original.json");
+    const saved = await readFile(path, "utf8");
+    const journal = JSON.parse(saved);
+    const operations = journal.enrollment.operations;
+    const registration = operations.find((op: { kind: string }) => op.kind === "registration");
+    const topup = operations.find((op: { kind: string }) => op.kind === "topup");
+    const rewrite = async (changes: object) => {
+      await writeFile(path, canonical({ ...journal, ...changes }) + "\n");
+    };
+    const replaceOperations = (ops: unknown[]) => rewrite({ enrollment: { ...journal.enrollment, operations: ops } });
+    for (const pending of ["topup", "reconcile"]) {
+      await rewrite({ pending, phase: "unknown" });
+      assert.equal((await activation()).status, "activation_pending");
+    }
+    for (const state of ["planned", "signed", "dispatched"]) {
+      await replaceOperations([registration, {
+        ...topup, state, transactionHash: state === "planned" ? null : topup.transactionHash, receipt: null,
+      }]);
+      assert.equal((await activation()).status, "activation_pending");
+      assert.equal((await authority()).pending, true);
+    }
+    await replaceOperations([{ ...registration, receipt: { ...registration.receipt, settlementPending: true } }]);
+    assert.equal((await activation()).status, "activation_pending");
+    await replaceOperations([{ ...registration, state: "reverted" }, topup]);
+    assert.equal((await activation()).status, "confirmation_required");
+    assert.equal((await authority()).pending, true);
+    for (const receipt of [
+      null,
+      { transactionHash: topup.transactionHash },
+      { ...topup.receipt, transactionHash: registration.transactionHash },
+      { ...topup.receipt, blockHash: "0x" + "0".repeat(64) },
+      { ...topup.receipt, cost: "0" },
+      { ...topup.receipt, principal: "1" },
+      { ...topup.receipt, settlementPending: true },
+    ]) {
+      await replaceOperations([registration, { ...topup, receipt }]);
+      await assert.rejects(activation());
+    }
+    await replaceOperations([{ ...registration, receipt: { ...registration.receipt, transactionHash: topup.transactionHash } }, topup]);
+    await assert.rejects(activation(), /activation_registration_invalid/);
+    await replaceOperations([registration, { ...topup, transactionHash: registration.transactionHash,
+      receipt: { ...topup.receipt, transactionHash: registration.transactionHash } }]);
+    await assert.rejects(activation(), /activation_enrollment_mismatch/);
+    await replaceOperations([registration, topup, topup]);
+    await assert.rejects(activation());
+    await replaceOperations([registration, registration, topup]);
+    await assert.rejects(activation(), /ambiguous_registration/);
+    if (publisherTopup === "consumed") {
+      await replaceOperations([{ ...registration, receipt: { ...registration.receipt, blockHash: hashText("other") } }, topup]);
+    } else {
+      await rewrite({ recipientProofs: [{ recipient: expected.publisher, signature: journal.controllerSignature }] });
+    }
+    await assert.rejects(activation());
+    await rewrite({ enrollment: { ...journal.enrollment, installationId: hashText("other") } });
+    await assert.rejects(activation());
+    await writeFile(path, saved);
+    assert.deepEqual(await activation(), result);
+  });
+}
+
 test("legacy installation without firstGrant stays safely pending and refuses tampered signed activation", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "setup-activation-legacy-"));
+  const root = await createProvisionRuntimeDir();
   const fixture = await createActivationFixture({ root, legacy: true, hostname: "legacy.community.example" });
   t.after(async () => {
     await fixture.close();
@@ -333,7 +425,7 @@ test("legacy installation without firstGrant stays safely pending and refuses ta
 });
 
 test("unconfirmed Dance rev-2 activity stays activation_pending and refuses downgrade or orphaned applied receipt", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "setup-activation-dance-"));
+  const root = await createProvisionRuntimeDir();
   const fixture = await createActivationFixture({ root, hostname: "dance.community.example" });
   t.after(async () => {
     await fixture.close();
@@ -398,7 +490,7 @@ test("unconfirmed Dance rev-2 activity stays activation_pending and refuses down
 });
 
 test("Dance rev-2 distinguishes legitimate pending sidecar from malformed or tampered sidecars and settles cleanly", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "setup-activation-dance-settle-"));
+  const root = await createProvisionRuntimeDir();
   const fixture = await createActivationFixture({ root, hostname: "dance-settle.community.example" });
   t.after(async () => {
     await fixture.close();
