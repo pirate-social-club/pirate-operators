@@ -903,17 +903,19 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
   createEffect(
     () => ({
       screen: view()?.primaryRecheck?.challenge ? "wallet" : activeScreen(),
+      // Only Connect wallet and the approval of a moved server wait for this check.
+      needed: !continuation() || Boolean(view()?.primaryRecheck?.challenge),
       publisher: Boolean(view()?.serverPublisher),
       signingOrigin: view()?.signingOrigin ?? null,
     }),
-    ({ screen: currentScreen, publisher, signingOrigin }) => {
+    ({ screen: currentScreen, needed, publisher, signingOrigin }) => {
       if (currentScreen !== "wallet") {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
         setSigningPreflight("idle");
         return;
       }
-      if (!publisher && !view()?.primaryRecheck?.challenge) return;
+      if (!needed || (!publisher && !view()?.primaryRecheck?.challenge)) return;
       if (!signingOrigin) {
         signingPreflightAttempt++;
         setSigningPreflightOrigin(null);
@@ -2124,7 +2126,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
       const action = publishing.pending ? "publishing-reconcile" : "publishing-attach";
       return { page: "wait", kind: "activating", auto: [action, () => send(action)] };
     }
-    if (!publishing.live) return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
+    // Attached. Its window can end later: that stops posts, not this site or its Settings.
     if (!installRunning()) return installStage();
     const activation = v.activation;
     if (activation && !activation.live) {
@@ -2205,9 +2207,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 ? await awaitSentActivation(requestDigest)
                 : await finishSentActivation();
             } catch {
-              // Not known yet. The page waits and looks again before it offers this.
+              // Not known yet. The page waits and looks again before it offers this,
+              // and then still says why the wallet did not finish.
               setActivationLooked(false);
-              return api.state();
+              throw unfinished;
             }
             if (finished) return finished;
             throw unfinished;
@@ -3132,7 +3135,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                 </Match>
                 <Match when={activeTelegramScreen() === "connect"}>
                   <ConnectTelegramPage
-                    community={view()?.selection ?? undefined}
                     busy={telegramBusy()}
                     confirming={confirmsTelegramSave(telegramSave())}
                     error={telegramShownError(telegramSave())}

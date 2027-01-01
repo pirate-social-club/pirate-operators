@@ -189,12 +189,6 @@ test.describe("Telegram step", () => {
       await expect(button("Skip")).toBeVisible();
       await expect(button("Back")).toHaveCount(0);
       await expect(page.getByText("Create a bot with BotFather, then copy its token.")).toBeVisible();
-      const profile = page.getByRole("region", { name: "Community profile" });
-      await expect(profile).toContainText((await f.state()).selection!.name);
-      // A missing avatar stylesheet collapses the initials to a border.
-      const avatar = await profile.getByRole("img", { includeHidden: true }).boundingBox();
-      expect(avatar?.width).toBeGreaterThanOrEqual(40);
-      await expect(page.getByText(/Set the bot name and photo in BotFather/)).toBeVisible();
       await expect(page.getByLabel("Bot token")).toHaveAttribute("autocomplete", "off");
       await w.checkLayout("telegram-step", (name) => info.outputPath(name));
       const signed = [...w.signed];
@@ -582,12 +576,6 @@ test.describe("Telegram step", () => {
         f.telegram.webhooks.set(bot.id, "https://other.example/api/telegram/webhook");
         await page.goto(f.origin + (lang === "ar" ? "/?setup=linux-web2&lang=ar" : "/?setup=linux-web2"));
         await expect(heading("Connect Telegram")).toBeVisible();
-        await expect(
-          page.getByText(
-            lang === "ar" ? "يحتاج كل مجتمع إلى بوت خاص به." : "Each community needs its own bot.",
-            { exact: true },
-          ),
-        ).toBeVisible();
 
         await w.save(bot.token);
         await w.expectStillConnecting(

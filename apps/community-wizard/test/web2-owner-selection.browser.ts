@@ -787,6 +787,51 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
   }
 });
 
+test("Approval 4 still says that the window was blocked when the chain could not be read just then", async ({ page, context }) => {
+  test.setTimeout(180_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ publishing: true, signingOrigin: "https://signing.fixture.example", scriptedInstallation: true });
+  try {
+    const { heading, initiateWindow } = await driveToPublishApproval(page, context, f);
+    await initiateWindow("Approve");
+    await expect.poll(async () => (await f.state()).publishing?.live && (await f.state()).publishing?.attached, { timeout: 20_000 }).toBe(true);
+
+    // Approval 4 and the chain's answers are scripted, as in the test above.
+    const { selection } = await f.state();
+    const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
+    let unreadable = 0, looks = 0;
+    await page.route("**/api/web2/state", async (route) => {
+      const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
+      body.view.activation = { required: true, prepared: true, requestDigest: hashJson(batch), batch, transactionHash: null,
+        confirmedOnChain: false, pending: false, waitingForSafeBlock: false, live: false, expiresAtSeconds: null, restartElapsedMs: null };
+      await route.fulfill({ json: body });
+    });
+    await page.route("**/api/web2/activation-reconcile", (route) => {
+      looks++;
+      return unreadable-- > 0
+        ? route.fulfill({ status: 503, json: { code: "web2_safe_block_stale", error: "" } })
+        : route.fulfill({ status: 409, json: { code: "web2_activation_transaction_required", error: "" } });
+    });
+    await page.reload();
+    await expect(heading("Turn on Study, Karaoke and Dance")).toBeVisible({ timeout: 15_000 });
+    const approve = page.getByRole("button", { name: "Approve", exact: true });
+    await expect(approve).toBeEnabled();
+    const before = looks;
+    unreadable = 1;
+    await page.evaluate(() => { window.open = () => null; });
+    await approve.click();
+    // It looks again before it offers the approval, and has not forgotten why.
+    await expect.poll(() => looks, { timeout: 30_000 }).toBe(before + 2);
+    await expect(approve).toBeEnabled({ timeout: 15_000 });
+    await expect(page.getByText("Allow pop-ups for this page, then approve again.", { exact: true })).toBeVisible();
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
 test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, and a failure in one tab does not stop the wait", async ({ page, context }, info) => {
   test.setTimeout(180_000);
   const previous = process.cwd();

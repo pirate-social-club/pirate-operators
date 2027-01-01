@@ -11,7 +11,6 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 const back = () => {};
 const bot = "@harborlightsbot";
-const community = { name: "Harbor Lights", communityId: "harbor-lights" };
 const token = "TELEGRAMFIXTURE1";
 
 export const ConnectTelegram: Story = {
@@ -20,7 +19,7 @@ export const ConnectTelegram: Story = {
 };
 export const TelegramStep: Story = {
   name: "telegram-step",
-  render: () => <ConnectTelegramPage community={community} onSkip={back} value="" />,
+  render: () => <ConnectTelegramPage onSkip={back} value="" />,
 };
 export const TelegramBot: Story = {
   name: "telegram-bot",

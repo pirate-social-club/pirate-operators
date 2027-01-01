@@ -270,7 +270,10 @@ for (const { name, save, title, steps } of savedSetups) {
   });
 }
 
-test("an approved installation reconciles to registration with the provider offline", async ({ page }) => {
+// With its storage saved too, nothing before the wallet page is left to do. The
+// signing check of that page must still not run for a setup that is past it.
+for (const mediaStorage of [undefined, savedStorage])
+test(`an approved installation${mediaStorage ? " with saved storage" : ""} reconciles to registration with the provider offline`, async ({ page }) => {
   const { open, service } = await newHost();
   const first = await open(rpc());
   await first.send("prepare", selection);
@@ -284,7 +287,7 @@ test("an approved installation reconciles to registration with the provider offl
   const chain = rpc({ fault: "offline" });
   // As on a real host, publishing arrives in a later delivery.
   const publishingDelivery = async () => "waiting" as const;
-  const seen = await load(page, (await open(chain, pair, { publishingDelivery })).setup);
+  const seen = await load(page, (await open(chain, pair, { publishingDelivery, ...(mediaStorage && { mediaStorage }) })).setup);
   await shown(heading(page, "Waiting for publishing"));
   expect(seen).toEqual({ windows: 0, posts: ["installation-observe", "reconcile"] });
   expect(chain.requests()).toBe(0);

@@ -174,31 +174,3 @@ export function NameImagesPage(props: NameImagesPageProps) {
     </SetupShell>
   );
 }
-
-/** The community as another service shows it, such as its Telegram bot. */
-export function CommunityIdentityCard(props: {
-  label: string;
-  name: string;
-  communityId?: string;
-  avatarSrc?: string;
-  detail?: string;
-}) {
-  return (
-    <section aria-label={props.label} class="flex items-center gap-4 rounded-2xl border border-border px-5 py-4">
-      <span aria-hidden="true">
-        <CommunityAvatar
-          avatarSrc={props.avatarSrc}
-          communityId={props.communityId ?? "preview"}
-          displayName={props.name}
-          size="md"
-        />
-      </span>
-      <span class="min-w-0 flex-1">
-        <span class="block truncate text-base font-semibold leading-6">{props.name}</span>
-        <Show when={props.detail}>
-          <span class="block truncate text-sm leading-5 text-muted-foreground">{props.detail}</span>
-        </Show>
-      </span>
-    </section>
-  );
-}

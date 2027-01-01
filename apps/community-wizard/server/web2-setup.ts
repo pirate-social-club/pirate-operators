@@ -1121,6 +1121,10 @@ export async function createWeb2Setup(
       origin: journal.request.origin,
     };
   }
+  /** Publishing was turned on. The grant's window limits new approvals and
+   * posts, which check it themselves. Its end does not take an attached
+   * community out of its settings. */
+  const publishingOn = (view = publishing.snapshot()) => Boolean(view && (view.attached || view.live));
   let ensMirrorTurn = 0;
   /** The read asks the community's own site, which can take seconds just after a
    * start. Nothing can be done with the mirror before the community is live, so
@@ -1134,7 +1138,7 @@ export async function createWeb2Setup(
     const read = input.ensMirror.read(ensMirrorSelection()).then((view) => {
       if (turn === ensMirrorTurn) ensMirrorCache = view;
     });
-    if (input.publishing && !publishing.snapshot()?.live) read.catch(() => {});
+    if (input.publishing && !publishingOn()) read.catch(() => {});
     else await read;
   }
   let ensMirrorCache: Web2EnsMirrorView | null =
@@ -1426,19 +1430,19 @@ export async function createWeb2Setup(
         waitingSongs: input.waitingSongs,
       })
     : null;
-  /** Read with the state while publishing is live. */
+  /** Read with the state while publishing is on. */
   async function refreshPostingWallet() {
     const config = journal.plan?.config;
-    if (postingWallet && config && publishing.snapshot()?.live)
+    if (postingWallet && config && publishingOn())
       await postingWallet.refresh(config.publisher, config.communityId);
   }
   let room: PostRoom | undefined;
   async function refreshPostRoom() {
-    if (publishing.snapshot()?.live) room = await input.postRoom?.();
+    if (publishingOn()) room = await input.postRoom?.();
   }
   let backupCopy: BackupCopy | undefined;
   async function refreshBackupCopy() {
-    if (publishing.snapshot()?.live) backupCopy = await input.backupCopy?.();
+    if (publishingOn()) backupCopy = await input.backupCopy?.();
   }
   async function refreshTelegram() {
     if (input.telegram)
@@ -1477,9 +1481,9 @@ export async function createWeb2Setup(
       mediaStorage: storageCache,
       speechCredential: speechCache,
       telegram: telegramCache,
-      ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
-      ...(publishingView?.live && room ? { postRoom: room } : {}),
-      ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
+      ...(publishingOn(publishingView) && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
+      ...(publishingOn(publishingView) && room ? { postRoom: room } : {}),
+      ...(publishingOn(publishingView) && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
       ...(primaryChoice ? { primaryChoice, primaryReady } : {}),
       ...(paused() ? { primaryDraftStage: journal.primaryDraft?.choice ? "saved" as const : "edit" as const } : {}),
@@ -2264,7 +2268,7 @@ export async function createWeb2Setup(
         );
         const pub = publishing.snapshot();
         insist(
-          !input.publishing || (pub !== null && pub.attached && pub.live),
+          !input.publishing || pub?.attached,
           "web2_publishing_attachment_required",
           409,
         );
@@ -2628,7 +2632,7 @@ export async function createWeb2Setup(
         const liveOrigin =
           journal.request?.origin &&
           journal.observation?.state === "running" &&
-          (!input.publishing || Boolean(publishing.snapshot()?.live))
+          (!input.publishing || publishingOn())
             ? journal.request.origin
             : null;
         insist(liveOrigin, "web2_telegram_origin_required", 409);
@@ -2669,7 +2673,7 @@ export async function createWeb2Setup(
       insist(
         selection &&
           journal.observation?.state === "running" &&
-          (!input.publishing || Boolean(publishing.snapshot()?.live)),
+          (!input.publishing || publishingOn()),
         "web2_ens_mirror_live_community_required",
         409,
       );
