@@ -1,7 +1,63 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hashJson } from "../packages/community/common.ts";
+import { curatedDatabases, readOnlyRemoteDb } from "../harness/curated-state.ts";
 import { assertRetainedPublishedState } from "../harness/published-state.ts";
+
+test("the remote database reader sends one SELECT to an admitted database and nothing else", async (t) => {
+  const calls: { url: string; body: unknown }[] = [];
+  let answer: () => Response = () =>
+    Response.json({
+      success: true,
+      result: [{ success: true, results: [{ n: 2 }, { n: 1 }] }],
+    });
+  t.mock.method(globalThis, "fetch", async (url: unknown, init?: RequestInit) => {
+    assert.equal(init?.redirect, "manual");
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+    return answer();
+  });
+  const admitted = "08a4c22cf52e2ecae883e36f80a33f4a";
+  for (const [account, database] of [
+    ["b".repeat(32), curatedDatabases.managed],
+    [admitted, "00000000-0000-0000-0000-000000000000"],
+  ])
+    assert.throws(
+      () => readOnlyRemoteDb("fixture-token", account!, database!),
+      /curated_database_scope_changed/,
+    );
+  const db = readOnlyRemoteDb(
+    "fixture-token",
+    admitted,
+    curatedDatabases.managed,
+  );
+  for (const sql of [
+    "DELETE FROM fixture",
+    "PRAGMA table_list",
+    "SELECT 1; DELETE FROM fixture",
+  ])
+    assert.throws(() => db.prepare(sql), /curated_inspection_read_only/);
+  assert.equal(calls.length, 0);
+
+  const read = db.prepare("SELECT n FROM fixture WHERE n<?").bind(3);
+  assert.deepEqual((await read.all()).results, [{ n: 2 }, { n: 1 }]);
+  assert.deepEqual(await read.first(), { n: 2 });
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.ok(call.url.endsWith(`/d1/database/${curatedDatabases.managed}/query`));
+    assert.deepEqual(call.body, {
+      sql: "SELECT n FROM fixture WHERE n<?",
+      params: [3],
+    });
+  }
+  for (const broken of [
+    () => new Response("fixture", { status: 500 }),
+    () => Response.json({ success: false, result: [] }),
+    () => Response.json({ success: true, result: [{ success: false }] }),
+  ]) {
+    answer = broken;
+    await assert.rejects(read.all(), /curated_inspection_unavailable/);
+  }
+});
 
 test("learner account additions preserve the original published account and all other retained data", () => {
   const original = {
