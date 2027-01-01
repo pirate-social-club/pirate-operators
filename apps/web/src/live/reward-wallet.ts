@@ -5,6 +5,7 @@ import type {
 
 import { guardedRewardCall } from "../../../../packages/rewards/guard-call.ts";
 import { parseRewardTransactionResult } from "../../../../packages/rewards/transaction-result.ts";
+import { startMoss } from "./moss-frame-watch.ts";
 import { holdWallet, RewardWalletNotReadyError } from "../wallet/wallet-lock.ts";
 export { RewardWalletNotReadyError };
 export interface RewardWalletOutcome {
@@ -57,11 +58,11 @@ export async function connectRewardWallet(
   load: () => Promise<RewardMoss>,
 ) {
   const moss = await load();
-  await moss.initialise({
+  await startMoss(() => moss.initialise({
     network: "testnet",
     logging: "error",
     sponsorMode: "explicit",
-  });
+  }));
   // The wallet remembers one account per site and returns it unasked. Named, it
   // offers to switch from another one; the checks below decide.
   const account = await moss.connect({ address: expected as `0x${string}` });

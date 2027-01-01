@@ -6,6 +6,25 @@
 export const MOSS_ORIGIN = "https://account.megaeth.com";
 export const MOSS_FRAME_SELECTOR = 'iframe[src^="https://account.megaeth.com"]';
 
+/**
+ * Starts the kit with a frame that is told the page's address, which MOSS
+ * needs before it answers. The kit sets no referrer policy, so its frame would
+ * take the page's own, and a named page tells nobody. `start` makes the frame
+ * before it returns, so nothing else on the page is affected.
+ */
+export function startMoss<T>(start: () => T): T {
+  document.createElement = (...args: Parameters<Document["createElement"]>) => {
+    const element = Document.prototype.createElement.apply(document, args);
+    if (element instanceof HTMLIFrameElement) element.referrerPolicy = "strict-origin";
+    return element;
+  };
+  try {
+    return start();
+  } finally {
+    Reflect.deleteProperty(document, "createElement");
+  }
+}
+
 export function findMossFrame(root: ParentNode = document): HTMLIFrameElement | null {
   for (const frame of root.querySelectorAll<HTMLIFrameElement>(MOSS_FRAME_SELECTOR)) {
     try {
