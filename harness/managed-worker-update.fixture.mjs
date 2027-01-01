@@ -78,7 +78,8 @@ export function world({ next = NEW, old = OLD, target = {} } = {}) {
       if (hosts !== Boolean(body.exports)) throw Object.assign(Error("exports"), { status: 400 })
       const id = uuid(w.ids++), n = { id, number: w.number++, created_on: "y", source: "api", ...clone(body), bindings: body.bindings.map(b => clone(k.versions[b.version_id].bindings.find(o => o.name === b.name))),
         ...(hosts ? { exports_reconciliation: Object.fromEntries(["created", "updated", "deleted", "renamed", "transferred", "transfer_pending", "removable_entries", "info", "warnings"].map(x => [x, []])) } : {}) }
-      w.writes.push("upload " + ROLE[name]); w.hooks.upload?.(n, name); k.versions[id] = n; w.hooks.uploaded?.(name); return { id }
+      w.writes.push("upload " + ROLE[name]); w.hooks.upload?.(n, name); k.versions[id] = n; const said = clone(n.exports_reconciliation)
+      w.hooks.uploaded?.(name, n); return { id, ...(said === undefined ? {} : { exports_reconciliation: said }) }
     }
     const k = w.workers[x]
     if (y === "deployments") { if (method === "GET") return { deployments: k.deployments }

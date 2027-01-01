@@ -94,7 +94,10 @@ async function buildPackage(install: Install, digest: string, ports: Ports) {
   for (const name of readdirSync(home)) if (name.startsWith("building-")) rmSync(join(home, name), { recursive: true });
   ports.say("Building the Workers of this release for the site. This takes about half a minute.");
   const directory = join(home, "building-" + randomUUID()), input = directory + ".json";
-  writeFileSync(input, JSON.stringify({ directory, inputs: packageInputs(profile) }), { mode: 0o600, flag: "wx" });
+  // A recognition Worker with a Mailbox was selected by a policy of the host that has expired since. findInstall() has compared
+  // this digest with the receipt of the first deployment, and the build takes the selection from exactly that package.
+  const installed = profile.recognitionPolicy ? { installed: { packageDir: install.packageDir, profileHash: install.profileHash } } : {};
+  writeFileSync(input, JSON.stringify({ directory, inputs: packageInputs(profile), ...installed }), { mode: 0o600, flag: "wx" });
   await ports.build(input);
   renameSync(directory, folder);
   rmSync(input);
@@ -290,6 +293,8 @@ const NEXT: Record<string, string> = {
   workers_have_unknown_code: "Nothing was changed. The Workers run code that no package in this folder has. Ask for help before you change them.",
   release_changes_migrations: "Nothing was changed. This release changes a database of the Workers, and this command never does that. Ask for help.",
   release_changes_the_resource_program: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",
+  mailbox_unexpected: "The Mailbox of the recognition Worker, where its work waits, is not as the first installation made it. Do not repeat the command. Ask for help with this answer.",
+  upload_changes_the_mailbox: "Cloudflare reports that the new code would change the Mailbox of the recognition Worker, where its work waits. Do not repeat the command. Ask for help with this answer.",
   release_changes_the_mailbox: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",
   release_changes_configuration: "Nothing was changed. This release reads the settings of the Workers differently. Ask for help.",
   publishing_does_not_answer: "Both Workers have the code of this release, but the publishing Worker does not answer the site. It did not before this update either, or an earlier run has already seen it work. Look at the site’s Status page, and repeat the command when it is well.",
@@ -300,7 +305,7 @@ const NEXT: Record<string, string> = {
 export function explain(error: unknown) {
   if (!(error instanceof Stop)) return { error: "workers_update_unconfirmed", next: "Repeat the command. It finds out first what the last run did." };
   const { message: code, more } = error, missing = more.missing ?? more.cause?.missing;
-  const next = missing && code !== "token_lacks_rights" ? `The token lacks this right: ${missing.join("; ")}.` : NEXT[code];
+  const next = missing && code !== "token_lacks_rights" ? `The token lacks this right: ${missing.join("; ")}.` : NEXT[code] ?? (/mailbox/.test(more.cause?.code) ? NEXT[more.cause.code] : undefined);
   const back = code !== "update_failed" ? [] : [more.rolledBack ? "The old code serves again." : "One Worker may have new code and the other old code. They understand each other, so the site goes on."];
   return { error: code, ...more, next: [...back, next ?? "Repeat the command. If it stops here again, ask for help with this answer."].join(" ") };
 }
@@ -322,7 +327,8 @@ async function readToken(): Promise<string> {
   } finally { stdin.setRawMode(false); stderr.write("\n"); }
 }
 
-const build = (input: string) => new Promise<void>((done, fail) => {
+/** The real build, in a process of its own. */
+export const build = (input: string) => new Promise<void>((done, fail) => {
   const env = Object.fromEntries(["PATH", "HOME", "TMPDIR"].flatMap(key => process.env[key] ? [[key, process.env[key]]] : []));
   execFile(process.execPath, ["harness/managed-install-cli.ts", "--action", "package", "--config", input], { cwd: root, env, maxBuffer: 1 << 24 }, (error, _out, text) => {
     if (!error) return done();
