@@ -558,17 +558,42 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
             watcher.tick()
 
-        # 8. A consumed registration still needs funding even if confirmation is requested.
+        # 8. Pending activation cannot restart the Wizard. A confirmation
+        # request must also agree with the independently read authority.
         host.attended_state = "inactive"
-        host.activation_state = "confirmation_required"
         host.boot = "2" * 32
-        with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
+        host.activation_state = "activation_pending"
+        self.assertEqual(watcher.tick(), "activation_pending")
+        host.activation_state = "confirmation_required"
+        with self.assertRaisesRegex(cli.Stop, "activation_authority_changed"):
             watcher.tick()
         self.assertEqual(host.effects, ["start-agent", "attend"])
-        host.funding_rows[0].update(balanceWei="2000000000000000", funded=True)
+
+        # Registration settled before the first top-up. The status verifier
+        # routes this back to the Wizard with no publishing grant yet.
+        host.current_authority["pending"] = True
+        with self.assertRaisesRegex(cli.Stop, "activation_authority_changed"):
+            watcher.tick()  # The inspected grant still contradicts the request.
+        host.inspect_override = lambda report: report["ownerWindow"].update(
+            activationGrant=dict(present=False, status="absent"))
+        with patch.dict(host.current_authority, publisher=host.current_authority["controller"]):
+            with self.assertRaisesRegex(cli.Stop, "activation_authority_changed"):
+                watcher.tick()
+        with patch.dict(host.funding_rows[0], address=DRAWING):
+            with self.assertRaisesRegex(cli.Stop, "balance_unconfirmed"):
+                watcher.tick()
+        self.assertEqual(host.effects, ["start-agent", "attend"])
         self.assertEqual(watcher.tick(), "confirmation_required")
         self.assertEqual(host.attended_state, "active")
+        self.assertEqual(host.web_state, "inactive")
         self.assertEqual(host.effects, ["start-agent", "attend", "attend"])
+        host.funding_rows[0].update(balanceWei="2000000000000000", funded=True)
+        host.attended_state = "inactive"
+        host.boot = "4" * 32
+        self.assertEqual(watcher.tick(), "confirmation_required")
+        self.assertEqual(host.attended_state, "active")
+        host.current_authority["pending"] = False
+        host.inspect_override = None
 
         # 9. Interrupted stop blocks reconnect and unrequested web start.
         host.activation_state = "confirmed"
@@ -702,7 +727,6 @@ class HostWatcherJoin(BASE["PrivateSetup"]):
         genuine product-produced records, real Node CLIs, real local TLS/HTTPS +
         actual startPairedOperator proxy, recovery, and --setup-watcher CLI entry."""
         repo_root = LINUX.parents[1]
-        fixture_ts = repo_root / "test/web2-setup-activation-fixture.ts"
         tsx_loader = repo_root / "apps/community-wizard/node_modules/tsx/dist/loader.mjs"
 
         def thaw_tree(root_path):
@@ -798,16 +822,60 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
         fixture_root = self.home / "stock-fixture"
         fixture_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         clean_env = {k: v for k, v in os.environ.items() if k not in ("NODE_PATH", "NODE_OPTIONS")}
+        # Keep a signed pre-grant installation as well as the complete cutover fixture.
+        # The initial plan authorizes installation before the registrar has a receipt.
+        build_stages = r"""
+import { createActivationFixture } from "./test/web2-setup-activation-fixture.ts";
+import { canonicalDigest } from "./deploy/linux/installed-records.ts";
+import { cp, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+const f = await createActivationFixture(JSON.parse(process.argv[2]));
+try {
+  await f.writeInstalledPlanAndAdmission();
+  const path = join(f.stateDir, "wizard/web2-wizard-original.json");
+  const journal = JSON.parse(await readFile(path));
+  const { draft, enrollment } = f.plan;
+  const saved = draft.enrollment;
+  const rpc = new URL(draft.deployment.rpcUrl);
+  if (rpc.hostname !== "127.0.0.1") throw Error("fixture_loopback_required");
+  const block = BigInt(enrollment.registrationBlock) - 1n;
+  const { result } = await (await fetch(rpc, {
+    method: "POST", redirect: "error", headers: {"content-type": "application/json"},
+    body: JSON.stringify({jsonrpc:"2.0", id:1, method:"eth_getBlockByNumber", params:["0x"+block.toString(16), false]})
+  })).json();
+  draft.enrollment = {...saved, operations: []};
+  draft.authorization = {enrollment: journal.prepared.enrollment, controllerSignature: journal.controllerSignature};
+  f.plan.enrollment = {
+    schema: "pirate.linux-web2-installation-authorization/1", enrollmentId: saved.enrollmentId,
+    controller: journal.request.controller, enrollmentSha256: canonicalDigest(journal.prepared.enrollment),
+    expiresAt: String(journal.prepared.expiresAt), includedBlock: String(block), includedBlockHash: result.hash,
+    observedAt: String(BigInt(result.timestamp)), configurationRevision: 1,
+    configurationSha256: enrollment.configurationSha256,
+  };
+  await f.writeInstalledPlanAndAdmission();
+  journal.installDraft = draft;
+  journal.installPlan.summary.registrationTransaction = null;
+  journal.installPlan.planDigest = journal.observation.planDigest = canonicalDigest(f.plan);
+  await writeFile(path, JSON.stringify(journal) + "\n");
+  for (const dir of ["plans", "admission", "wizard", "first-grant"])
+    await cp(join(f.stateDir, dir), join(f.root, dir), {recursive:true});
+  draft.enrollment = saved;
+  delete draft.authorization;
+  f.plan.enrollment = enrollment;
+  await f.writeInstalledPlanAndAdmission();
+  await f.runFirstGrantImport();
+  await f.writePublishingActivationRestarting();
+  await f.writePublishingActivationApplied();
+  const {releaseRoot, runtimeDir, expected, serviceUser, stateDir, keysDir, emittedUnitPath, unitSha256,
+         communityConfig, profileHash, installationFile, managedInputsFile} = f;
+  process.stdout.write(JSON.stringify({releaseRoot, runtimeDir, expected, serviceUser, stateDir, keysDir,
+    emittedUnitPath, unitSha256, communityConfig, profileHash, installationFile, managedInputsFile, planId:f.plan.planId}));
+} finally { await f.close(); }
+"""
         built = subprocess.run(
-            [
-                node_bin, str(fixture_ts),
-                "--out", str(fixture_root),
-                "--stage", "confirmed",
-                "--hostname", hostname,
-                "--server-ipv4", stock_draft["serverIpv4"],
-                "--now", str(now_sec),
-                "--emit-systemd",
-            ],
+            [node_bin, "-e", build_stages, node_bin, json.dumps(dict(
+                root=str(fixture_root), hostname=hostname, serverIpv4=stock_draft["serverIpv4"],
+                nowSec=now_sec, emitSystemd=True, keepRuntimeDir=True))],
             cwd=str(repo_root), env=clean_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180,
         )
         self.assertEqual(built.returncode, 0, f"fixture builder failed: {built.stderr}\n{built.stdout}")
@@ -1253,6 +1321,12 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
         watcher = cli.setup_watcher(stock)
         wiz_orig = state_dir / "wizard/web2-wizard-original.json"
         wiz_mark = state_dir / "wizard/web2-wizard-initialized.json"
+        stages = ("plans", "admission", "wizard", "first-grant")
+        for stage in stages:
+            (state_dir / stage).rename(fixture_root / ("confirmed-" + stage))
+            (fixture_root / stage).rename(state_dir / stage)
+        managed = Path(info["managedInputsFile"])
+        managed.rename(fixture_root / "confirmed-inputs")
         saved_wiz_orig, saved_wiz_mark = wiz_orig.read_bytes(), wiz_mark.read_bytes()
         wiz_orig.unlink()
         # Reboot before registration. A partial journal must still block restart.
@@ -1277,6 +1351,38 @@ process.stdin.on("end", async () => { await paired.close(); process.exit(0); });
             wiz_orig.chmod(0o600)
             wiz_mark.write_bytes(saved_wiz_mark)
             wiz_mark.chmod(0o600)
+
+        # Installation can be running before redemption, during dispatch and
+        # after registration settles, while the publisher is still at zero.
+        journal = json.loads(saved_wiz_orig)
+        enrollment = journal["enrollment"]
+        registration, = enrollment["operations"]
+        self.assertEqual(registration["kind"], "registration")
+        self.assertEqual(journal["phase"], "running")
+        self.assertIsNone(journal["pending"])
+        # Verify the signed install and consumed receipt together before
+        # deriving the earlier journal snapshots and the lost top-up reply.
+        self.assertEqual(registration["state"], "consumed")
+        restored = watcher.setup()
+        with start.locked(restored, watcher):
+            authority = stock.authority(restored)
+        self.assertTrue(authority["pending"])
+        self.assertEqual(authority["planDigest"], journal["installPlan"]["planDigest"])
+        self.assertRegex(authority["registrationDigest"], r"^[0-9a-f]{64}$")
+        dispatched = dict(enrollment, operations=[dict(registration, state="dispatched", receipt=None)])
+        for boot, changes in (("4", dict(enrollment=None)), ("5", dict(enrollment=dispatched)),
+                              ("6", dict(pending="topup", phase="unknown"))):
+            state_box.update(boot=boot * 32, attended="inactive")
+            clear_live_lease()
+            wiz_orig.write_text(json.dumps(dict(journal, **changes)) + "\n")
+            self.assertEqual(watcher.tick(), "confirmation_required")
+            self.assertEqual(state_box["attended"], "active")
+            self.assertEqual(state_box["web"], "inactive")
+
+        for stage in stages:
+            (state_dir / stage).rename(fixture_root / stage)
+            (fixture_root / ("confirmed-" + stage)).rename(state_dir / stage)
+        (fixture_root / "confirmed-inputs").rename(managed)
 
         # 2. Pending applied receipt: hide web2-publishing-activation-applied.json -> activation_pending.
         applied_path = state_dir / "plans/web2-publishing-activation-applied.json"

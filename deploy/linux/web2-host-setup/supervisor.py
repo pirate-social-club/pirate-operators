@@ -207,13 +207,22 @@ class Watcher:
                         require(status == "confirmation_required", "activation_unconfirmed")
                         report, _ = inspect(s, review, v)
                         s.released()
-                        # attend() checks the signed registration accounts again.
-                        # Keep the full funding gate outside bound pre-registration.
-                        wizard = report["journals"]["wizardOriginal"]
-                        if (s.installer != review["installer"] or wizard["registrationState"] == "consumed"
-                                or wizard["phase"] in ("registered", "funded", "running")):
+                        # Running describes installation progress. The Wizard may
+                        # still need to redeem, reconcile or fund the publisher.
+                        authority = None
+                        if s.installer is None:
                             funded(s, review)
+                        else:
+                            require(s.installer == review["installer"], "installer_mismatch")
+                            authority = self.host.authority(s)
+                            require(authority["pending"] is True
+                                    and same(authority, review, ("communityId", "installationId", "controller", "publisher"))
+                                    and pinned(authority["custodyBindingDigest"])
+                                    and report["ownerWindow"]["activationGrant"]["present"] is False,
+                                    "activation_authority_changed")
+                            # attend() rechecks the signed shared setup and accounts.
                         require(self.activation(s)[0] == status and self.verified(s) == review
+                                and (authority is None or self.host.authority(s) == authority)
                                 and view(s, self, review, before_attend=True) == v, "host_changed")
                         with redirect_stdout(io.StringIO()):
                             s.attend()
