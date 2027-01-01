@@ -43,6 +43,10 @@ function select() {
   }
 
   const distance = new Map(changed.map((file) => [file, 0]));
+  if (changed.some(file => [
+    "packages/recognition/collector-channel.ts", "packages/recognition/canonical-protocol.ts",
+    "services/recognition-mailbox.ts", "services/shared-recognition-collector.ts", "services/community-recognition-collector.ts",
+  ].includes(file))) distance.set("test/recognition-mailbox-clock.test.ts", 0);
   for (const file of distance.keys())
     for (const importer of importers.get(file) ?? [])
       if (!distance.has(importer)) distance.set(importer, distance.get(file) + 1);

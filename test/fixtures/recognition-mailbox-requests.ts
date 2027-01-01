@@ -23,8 +23,10 @@ type Peer = "site" | "recognition" | "unknown" | "prior" | "stale" | "other";
 type Site = Awaited<ReturnType<typeof prepareSong>>;
 const receipt = "x-pirate-canonical-receipt";
 
+type Clocks = { worker: number; mailbox: number };
+
 export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000, enabled = true,
-  mailboxLeadMs = 0) {
+  mailboxLeadMs: number | Clocks = 0) {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const trust = { keyId: "fixture", spki: publicKey.export({ type: "spki", format: "der" }).toString("base64") };
   const control = crypto.randomUUID();
@@ -42,7 +44,13 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
     external: ["cloudflare:workers", "node:*"],
     // Give only the Durable Object a different clock, including at consumption.
-    plugins: mailboxLeadMs ? [{ name: "mailbox-clock", setup(build) {
+    plugins: typeof mailboxLeadMs === "object" ? [{ name: "fixed-clocks", setup(build) {
+      build.onLoad({ filter: /\/(recognition-mailbox|shared-recognition-collector|collector-channel|canonical-protocol)\.ts$/ }, async ({ path }) => {
+        const role = path.endsWith("/recognition-mailbox.ts") ? "mailbox" : "worker";
+        const clock = `import { env as clocks } from "cloudflare:workers"; const Date = { now: () => clocks.${role} };\n`;
+        return { loader: "ts", contents: clock + await readFile(path, "utf8") };
+      });
+    } }] : mailboxLeadMs ? [{ name: "mailbox-clock", setup(build) {
       build.onLoad({ filter: /\/recognition-mailbox\.ts$/ }, async ({ path }) => ({
         loader: "ts",
         contents: `const Date = { now: () => globalThis.Date.now() + ${mailboxLeadMs} };\n` + await readFile(path, "utf8"),
@@ -50,12 +58,13 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     } }] : [],
   });
   const root = await mkdtemp(join(process.cwd(), ".local/recognition-requests-"));
-  const start = (mode?: "disabled" | "tampered") => new Miniflare({
+  const start = (mode?: "disabled" | "tampered", clocks = mailboxLeadMs) => new Miniflare({
     modules: true, script: compiled.outputFiles[0].text,
     compatibilityDate: "2026-07-01", compatibilityFlags: ["nodejs_compat"],
     durableObjects: { RECOGNITION_MAILBOX: { className: "Mailbox", useSQLite: true } },
     durableObjectsPersist: root,
     bindings: {
+      ...(typeof clocks === "object" ? clocks : {}),
       SITES: JSON.stringify(!enabled || mode === "disabled" ? [] : mode === "tampered"
         ? sites.map(s => ({ ...s, body: { ...s.body, installationId: hashJson("retired") } })) : sites),
       SERVICE_CONFIGURATION_TRUST_JSON: JSON.stringify(trust), CONTROL: control,
@@ -201,9 +210,9 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     const cancel = (wire: CanonicalWireRequest) => post("/cancel/" + hashJson(wire));
     return { raw, send, proof, selection, post, ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
   }
-  return { ...site(f), site, async reopen(mode?: "disabled" | "tampered") {
+  return { ...site(f), site, async reopen(mode?: "disabled" | "tampered", clocks?: Clocks) {
     await runtime.dispose();
-    runtime = start(mode);
+    runtime = start(mode, clocks);
     await runtime.ready;
   } };
 }
