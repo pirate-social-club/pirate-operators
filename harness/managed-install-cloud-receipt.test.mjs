@@ -110,6 +110,17 @@ await t("a recognition Worker with a Mailbox passes before, after and without it
   const p = { ...loaded, packageDir: MAIL.old.dir, profileHash: MAIL.old.hash, profile: { ...loaded.profile, ...MAIL.old.p } }, mail = globalThis.installedStack.workers[1]; mail.mailboxNamespaceId = NAMESPACE
   try { const { w, use, versions } = await updated(MAIL); await refuses(() => inspect(w, undefined, { package: p })); const r = await inspect(w, use, { package: p }); assert.equal(r.recognitionWorker.versionId, versions.recognition); assert.deepEqual(r.recognitionWorker.mailbox, { scriptName: R, className: "Mailbox", storage: "sqlite", namespaceId: NAMESPACE })
     const b = w.versionOf(R).bindings.find(x => x.type === "durable_object_namespace"); b.namespace_id = "8".repeat(32); await refuses(() => inspect(w, use, { package: p }), "new_version_changes_more_than_the_script"); b.namespace_id = NAMESPACE
+    // The change can first be visible at receipt verification or only on the installer's final read.
+    for (const at of [1, 2]) {
+      let reads = 0
+      w.hooks.before = (_, path) => {
+        if (path.includes("/versions/" + versions.recognition) && ++reads === at) w.versionOf(R).exports_reconciliation.created = ["Mailbox"]
+      }
+      if (at === 1) await refuses(() => inspect(w, use, { package: p }), "upload_changes_the_mailbox")
+      else await refuses(() => inspect(w, use, { package: p }), undefined, "install_mailbox_version_changed")
+      w.versionOf(R).exports_reconciliation.created = []
+    }
+    w.hooks = {}
     await w.run("rollback"); assert.equal((await inspect(w, undefined, { package: p })).recognitionWorker.versionId, uuid(2)) } finally { delete mail.mailboxNamespaceId } })
 rmSync(root, { recursive: true, force: true })
 console.log(`${passed} passed, ${failed} failed`); process.exitCode = failed ? 1 : 0

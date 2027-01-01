@@ -56,8 +56,8 @@ const REPORT = ["created", "deleted", "info", "removable_entries", "renamed", "t
 export const cleanReconciliation = (report, classes) => report == null || typeof report === "object" && [report.warnings, report.info].every(x => Array.isArray(x) && !x.length) &&
   ["deleted", "renamed", "removable_entries", "transfer_pending", "transferred"].every(k => empty(report[k])) && ["created", "updated"].every(k => empty(report[k]) || same(report[k], classes)) &&
   Object.keys(report).every(k => REPORT.includes(k) || empty(report[k]))
-/** For our own upload, before it gets traffic: nothing changed, and not even an empty entry that this program does not know. */
-const changesNothing = report => cleanReconciliation(report, []) && Object.keys(report ?? {}).every(k => REPORT.includes(k))
+/** For every read of an update: nothing changed, and not even an empty entry that this program does not know. */
+export const changesNothing = report => cleanReconciliation(report, []) && Object.keys(report ?? {}).every(k => REPORT.includes(k))
 /** The binding, or null when this Worker has no Mailbox. Declaration and binding count only together, and only in the form that the package makes.
  * Cloudflare may also say what goes without saying: the state "created" and the Worker's own name. Both are left out, so that versions compare. */
 function mailboxOf(v, role, name) {
@@ -97,8 +97,11 @@ function readPrivate(file, code, allowed = PRIVATE) {
 
 export function readTarget(file) {
   const t = JSON.parse(readPrivate(file, "target_file_not_private"))
-  need(same(Object.keys(t).sort(), ["accountId", "installed", "prefix", "running", "schema", "target", "tokenId", "workerIds", "zoneIds"]) &&
-    t.schema === "pirate.managed-worker-update-target/1" && ID.test(t.accountId) && ID.test(t.tokenId) && PREFIX.test(t.prefix) &&
+  need(same(Object.keys(t).sort(), ["accountId", "installation", "installed", "prefix", "running", "schema", "target", "tokenId", "workerIds", "zoneIds"]) &&
+    t.schema === "pirate.managed-worker-update-target/2" && same(Object.keys(t.installation ?? {}).sort(), ["mailboxNamespaceId", "publish", "recognition"]) &&
+    ORDER.every(r => UUID.test(t.installation[r])) &&
+    (t.installation.mailboxNamespaceId === null || typeof t.installation.mailboxNamespaceId === "string" && t.installation.mailboxNamespaceId.length > 0) &&
+    ID.test(t.accountId) && ID.test(t.tokenId) && PREFIX.test(t.prefix) &&
     same(Object.keys(t.workerIds ?? {}).sort(), ["publish", "recognition"]) && Object.values(t.workerIds).every(x => ID.test(x)) && t.workerIds.publish !== t.workerIds.recognition &&
     Array.isArray(t.zoneIds) && t.zoneIds.every(x => ID.test(x)) && new Set(t.zoneIds).size === t.zoneIds.length &&
     ["installed", "running", "target"].every(k => typeof t[k] === "string" && t[k].startsWith("/")), "target_file_invalid")
@@ -215,7 +218,14 @@ export function cloudflare(t, token, fetcher = fetch) {
   }
 }
 
-export function reader(t, api) {
+/** Compare the same normalized binding that is retained in a plan, including during recovery. */
+export function checkInstalledMailbox(view, installation) {
+  const namespace = installation.mailboxNamespaceId
+  const expected = namespace === null ? undefined : digestOf({ name: MAILBOX_BINDING, type: "durable_object_namespace", class_name: "Mailbox", namespace_id: namespace })
+  need(view.bindings[MAILBOX_BINDING]?.sha256 === expected, "mailbox_unexpected", { role: "recognition" })
+}
+
+export function reader(t, api, installation = t.installation) {
   const a = "/accounts/" + t.accountId, get = path => api("GET", a + path), nameOf = role => t.prefix + ROLES[role].suffix
   async function head(role) {
     const list = (await get(`/workers/scripts/${nameOf(role)}/deployments`))?.deployments
@@ -227,6 +237,8 @@ export function reader(t, api) {
   }
   async function version(role, id) {
     const v = await get(`/workers/workers/${t.workerIds[role]}/versions/${id}?include=modules`), r = ROLES[role]
+    // Only the original installation may have created its Mailbox. A later read can omit the report.
+    if (id !== installation?.[role]) need(changesNothing(v?.exports_reconciliation), "upload_changes_the_mailbox", { role })
     need(v?.id === id && Number.isSafeInteger(v.number) && Array.isArray(v.bindings), "version_unreadable", { role })
     const m = one(v.modules, "modules_unexpected")
     need(m.name === r.module && v.main_module === m.name && typeof m.content_base64 === "string" && typeof m.content_type === "string", "modules_unexpected", { role })
@@ -361,7 +373,8 @@ const frozen = x => { if (x && typeof x === "object") { Object.values(x).forEach
  * when the receipt with the reviewed digest explains them and everything else is as it was. All other cases throw.
  * Routes are compared only in the zones that the plan names. Without zones none is read, and the receipt says so. */
 export async function acceptReceipt({ state, receipt, accountId, prefix, profileHash, workers }, send) {
-  const connect = t => reader(t, async (method, path, body) => { guard(t, method, path, body, false); return send(path, body) })
+  const originalIds = Object.fromEntries(ORDER.map(role => [role, workers[role].version]))
+  const connect = t => reader(t, async (method, path, body) => { guard(t, method, path, body, false); return send(path, body) }, originalIds)
   const workerIds = Object.fromEntries(ORDER.map(r => [r, workers[r].workerId])), first = connect({ accountId, prefix, workerIds, zoneIds: [] })
   let original = true
   for (const role of ORDER) original = (await first.head(role)).version === workers[role].version && original
@@ -409,7 +422,7 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
     return sha(content)
   }
   // Only reads are repeated: a new version or deployment can show up late.
-  const settle = async f => { for (let i = 1; ; i++) { try { return await f() } catch (e) { if (i === 5) throw e; await sleep(3000) } } }
+  const settle = async f => { for (let i = 1; ; i++) { try { return await f() } catch (e) { if (i === 5 || e.message === "upload_changes_the_mailbox") throw e; await sleep(3000) } } }
   // Newer versions than the serving one are refused, except those that this command uploaded and rolled back.
   const foreign = async (cf, role, number, own = []) => {
     const mine = [...retired(role, attempts), ...own], unknown = []
@@ -431,19 +444,22 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
   const life = mode === "update" ? 600 : 60
 
   const build = async (t, attempt) => {
+    need(t.installation, "original_version_unknown")
     seen("packages"); const packages = readPackages(t)
     seen("read-before"); const cf = reader(t, connect(t)); await cf.identity(life)
     const digests = p => ({ profileHash: p.profileHash, ...Object.fromEntries(ORDER.map(r => [r, p.roles[r].sha256])) })
     const before = await cf.all(packages)
+    checkInstalledMailbox(before.recognition.version, t.installation)
     for (const role of packages.steps) need(!(await foreign(cf, role, before[role].version.number)).length, "a_newer_version_exists", { role })
     let last; for (let i = 1; i <= attempts; i++) if (applied(i)) last = load("applied-" + i)
     const origin = {}
     for (const role of ORDER) {
       const v = before[role].version, was = last?.workers?.[role]
       // The installer knows only the version it created, so an update of an update must still name that one.
-      need(last ? was?.live.version === v.id : v.sha256 === packages.installed.roles[role].sha256, "original_version_unknown", { role })
+      origin[role] = { version: t.installation[role], sha256: packages.installed.roles[role].sha256 }
+      need(!last || same(was?.installed, origin[role]) && was.workerId === t.workerIds[role], "original_version_unknown", { role })
+      need(same(last ? was.live : origin[role], { version: v.id, sha256: v.sha256 }), "original_version_unknown", { role })
       if (last) compare(loadPlan(last.digest).before[role].fixed, before[role].fixed, "state_changed_since_the_last_update")
-      origin[role] = last ? was.installed : { version: v.id, sha256: v.sha256 }
     }
     const plan = { schema: PLAN, attempt, origin, target: t, steps: packages.steps, routesObserved: t.zoneIds.length > 0,
       installed: digests(packages.installed), running: digests(packages.running), next: digests(packages.target), before }
@@ -468,7 +484,8 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
   const deploy = async (cf, role, id, why) => { // true when Cloudflare confirmed, false when no readable answer came and the reads must decide
     try { await cf.api("POST", `${cf.a}/workers/scripts/${cf.nameOf(role)}/deployments`, deploymentBody(id, why, approve), true); return true } catch (e) { if (e.message !== "provider_unreachable_or_unreadable") throw e; return false }
   }
-  const connected = async () => { const api = connect(t), cf = Object.assign(reader(t, api), { api }); await cf.identity(life); return cf }
+  const originalIds = Object.fromEntries(ORDER.map(role => [role, plan.origin[role].version]))
+  const connected = async () => { const api = connect(t), cf = Object.assign(reader(t, api, originalIds), { api }); await cf.identity(life); return cf }
 
   async function restore(cf) {
     const ids = has("uploaded-" + n) ? load("uploaded-" + n).versions : {}, failed = [], restored = []
@@ -498,7 +515,12 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
     need(has("intent-" + n) && load("intent-" + n).digest === approve, "nothing_attempted_with_this_plan"); need(n === attempts, "a_later_attempt_exists")
   }
   if (mode === "verify") {
-    const cf = await connected(); seen("read-after"); const now = await cf.all()
+    const cf = await connected(); seen("read-after")
+    const now = await cf.all().catch(error => {
+      // An interrupted deployment must not gain a receipt when a later read omits the report.
+      if (error.message === "upload_changes_the_mailbox" && !has("applied-" + n) && !has("returning-" + n)) save("returning-" + n, done())
+      throw error
+    })
     need(has("rolled-back-" + n) || !has("rollback-drift-" + n), "rollback_left_drift_run_rollback_again")
     need(has("rolled-back-" + n) || !has("returning-" + n), "rollback_unfinished_run_rollback_again")
     if (has("rolled-back-" + n)) { checkBefore(now); return { ok: true, mode, writes: 0, digest: approve, serving: "old" } }
@@ -527,7 +549,7 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
       // The installation may create its Mailbox. An upload that creates or changes one would leave the waiting work behind.
       // The answer to the upload counts too: a real later read of a version that had created its Mailbox did not say so.
       need(changesNothing(uploaded.exports_reconciliation), "upload_changes_the_mailbox", { role })
-      await settle(async () => { const { raw, view } = await cf.version(role, id); need(changesNothing(raw.exports_reconciliation), "upload_changes_the_mailbox", { role }); checkVersion(role, view, id) })
+      await settle(async () => checkVersion(role, (await cf.version(role, id)).view, id))
       await settle(async () => { need((await cf.newer(role, view.number)).includes(id), "upload_not_listed", { role }); need(!(await foreign(cf, role, view.number, [id])).length, "another_version_was_uploaded", { role }) }); versions[role] = id
     }
     save("uploaded-" + n, done({ versions }))
@@ -543,6 +565,7 @@ export async function run({ mode, state, target, approve, tokenId }, connect, sl
     return { ok: true, mode, digest: approve, acknowledged, versions, receipt: id, rollbackTo: Object.fromEntries(plan.steps.map(r => [r, old(r).id])) }
   } catch (e) {
     const cause = { code: e instanceof Stop ? e.message : "unexpected_error", ...(e.more ?? {}) }
+    if (cause.code === "upload_changes_the_mailbox" && has("uploaded-" + n)) save("returning-" + n, done())
     let back; try { back = { rolledBack: true, ...await restore(cf) } } catch (x) { back = { rolledBack: x.message === "rolled_back_but_something_else_differs", rollbackCode: x instanceof Stop ? x.message : "unexpected_error", ...(x.more ?? {}) } }
     throw new Stop("update_failed", { cause, ...back })
   }

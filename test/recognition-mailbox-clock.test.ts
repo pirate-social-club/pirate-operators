@@ -44,11 +44,10 @@ test("the first open, collection and answer honor independent Mailbox and Worker
       assert.equal((await box.post(cancel)).status, 403);
       continue;
     }
-    // At +5 s the waiting poll is already due on the Mailbox clock.
-    // All other offsets must succeed on their first poll.
+    // At +5 s a poll can beat the open to the queue. Repeat only that
+    // empty poll, always with the installed collector’s wait header.
     const early = first.then(r => assert.fail("first /open returned " + r.status));
-    const poll = () => Promise.race([early, box.post("/collect", undefined,
-      lead === 5_000 ? {} : { prefer: "wait=5" })]);
+    const poll = () => Promise.race([early, box.post("/collect", undefined, { prefer: "wait=5" })]);
     let result = await poll();
     for (let i = 0; lead === 5_000 && result.status === 204 && i < 5; i++)
       result = await poll();

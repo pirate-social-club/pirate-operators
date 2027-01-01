@@ -83,12 +83,14 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
   // advances until the Worker has checked fresh authority.
   async waitForWork(nonce: string, until: number): Promise<boolean | null> {
     if (this.waits.size >= 8) return null;
-    while (Date.now() < until) {
+    for (;;) {
       this.expire();
       const { next } = this.sql.exec<{ next: number | null }>(
         "SELECT MIN(lease) AS next FROM questions WHERE wire IS NOT NULL AND sent = 0 AND deadline > lease",
       ).one();
+      // The Worker’s wait may already be over on this clock. Queued work is still ready.
       if (next !== null && next <= Date.now()) return true;
+      if (Date.now() >= until) return false;
       const wake = Promise.withResolvers<boolean>();
       this.waits.set(nonce, wake.resolve);
       const timer = setTimeout(() => wake.resolve(true), Math.max(0, Math.min(until, next ?? until) - Date.now()));
@@ -99,7 +101,6 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
         this.waits.delete(nonce);
       }
     }
-    return false;
   }
 
   stopWaiting(nonce: string) {

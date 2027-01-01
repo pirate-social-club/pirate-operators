@@ -34,7 +34,8 @@ export const NAMESPACE = "9".repeat(32), withMailbox = { extra: { recognitionPol
 export const reply = (status, x) => ({ status, redirected: false, arrayBuffer: async () => new TextEncoder().encode(typeof x === "string" ? x : JSON.stringify(x)).buffer })
 export function world({ next = NEW, old = OLD, target = {} } = {}) {
   const state = mkdtempSync(join(root, "s-")), file = join(state, "..", "target-" + state.slice(-6) + ".json")
-  writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/1", accountId: A, tokenId: TID, prefix: P, workerIds: WID, zoneIds: [ZONE], installed: old.dir, running: old.dir, target: next.dir, ...target }), { mode: 0o600 })
+  writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/2",
+    installation: { publish: uuid(1), recognition: uuid(2), mailboxNamespaceId: old.p.recognitionPolicy ? NAMESPACE : null }, accountId: A, tokenId: TID, prefix: P, workerIds: WID, zoneIds: [ZONE], installed: old.dir, running: old.dir, target: next.dir, ...target }), { mode: 0o600 })
   const w = { state, file, calls: [], writes: [], workers: {}, queues: [], dbs: {}, routes: [{ id: "r1", pattern: "x.example/*", script: P }, { id: "r2", pattern: "y.example/*", script: "other" }], ids: 100, number: 10, hooks: {}, token: {}, bucket: { name: P + "-media" }, managed: { enabled: false }, custom: { domains: [] } }
   for (const [name, role] of Object.entries(ROLE)) {
     const n = role === "publish" ? 1 : 2, v = uuid(n), qid = String(n + 4).repeat(32), db = uuid(n + 10)

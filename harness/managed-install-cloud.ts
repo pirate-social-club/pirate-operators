@@ -13,7 +13,7 @@ import { required, stack, preflightStack, type Stack } from "./managed-install-s
 import { every } from "./managed-install-host.ts";
 import type { InstallConfig, InstallPorts, SetupConfirmation } from "./managed-install.ts";
 import { recognitionMigrations, type LoadedManagedWeb2Package, type ManagedWeb2DeploymentReadback } from "./managed-web2-operations.ts";
-import { acceptReceipt, cleanReconciliation, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
+import { acceptReceipt, changesNothing, cleanReconciliation, type VerifiedWorkerUpdate } from "./managed-worker-update.mjs";
 
 interface Query { sql: string; params: string[] }
 export function database(send: (body: Query | { batch: Query[] }) => Promise<unknown>) {
@@ -201,6 +201,7 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
   const bundleSha256: `0x${string}` = updated ? `0x${updated.sha256}` : bundle.sha256;
   insist(data.id === versionId && module.name === data.main_module && "worker/" + module.name === bundle.path &&
     "0x" + hash(Buffer.from(module.content_base64, "base64")) === bundleSha256, "install_bundle_changed", 409);
+  if (versionId !== worker.versionId) insist(changesNothing(data.exports_reconciliation), "install_mailbox_version_changed", 409);
   const mailbox = verifyMailboxVersion(recognition && p.recognitionPolicy !== undefined, worker, data);
   const bindings = data.bindings;
   const binding = (key: string) => one<any>(bindings.filter((x: any) => x.name === key));

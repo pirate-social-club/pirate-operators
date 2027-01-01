@@ -3,7 +3,7 @@ import { canonical, hashJson, hashText, insist } from '../packages/community/com
 const reviewedApplications = {
   publishing: { digest: '0xd0cf9ac4e4088154f13d2216912f207cd8cd76d87ebab0184227bfcdd8e61e16', name: 'Lat' },
   recognition: { digest: '0x4a98368b5eecb53342f07e9e96f5f053ce85d6e452ac3d17f45bcdcdd6ead98c', name: 'phe' },
-  'selected-recognition': { digest: '0x91b5535e6986ed46728566cd20f0a8c64df7dc919b03d4274bbf88dc6100b314', name: 'S5e' },
+  'selected-recognition': { digest: '0x48265d65aced5b25d5dcb2b2cb2695c8ceabe3eb1e8a4e7e469e93ed627d7f71', name: 'S5e' },
 } as const;
 
 export function preparedDeliveryModule(original: string, kind: keyof typeof reviewedApplications, publishing: unknown, recognition: unknown) {

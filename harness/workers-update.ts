@@ -16,7 +16,7 @@ import { closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, open
   rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { cloudflare, everyPage, reader, readPackage, rightsCheck, run, sha, Stop, store, type Api, type Role, type Target }
+import { acceptReceipt, checkInstalledMailbox, cloudflare, everyPage, reader, readPackage, rightsCheck, run, sha, Stop, store, type Api, type Installation, type Role, type Target }
   from "./managed-worker-update.mjs";
 
 type Row = Record<string, any>;
@@ -47,7 +47,7 @@ const TOKEN_STEPS = (account: string) => [
 // ---- what the first installation left
 
 interface Install { accountId: string; cloudTokenId: string; bootstrapTokenId: string; packageDir: string; stateDir: string; profileHash: string;
-  home: string; prefix: string; databaseId: string; profile: Row }
+  home: string; prefix: string; databaseId: string; profile: Row; installation: Installation }
 
 function json(file: string): any {
   const info = lstatSync(file);
@@ -74,7 +74,16 @@ export function findInstall(given: string): Install {
   need(existsSync(profileFile), "installed_package_missing", { file: profileFile });
   const profile = json(profileFile), verified = json(join(row.stateDir, "deployment-verified.json"));
   need(readPackage(row.packageDir, profile.prefix).profileHash === row.profileHash && verified.profileHash === row.profileHash, "installed_package_changed", { file: profileFile });
-  return { ...row, home: join(dirname(file), "workers-update-" + profile.prefix), prefix: profile.prefix, databaseId: verified.publishingDatabase?.id, profile };
+  const { publishingWorker: pub, recognitionWorker: rec } = verified;
+  need(verified.schema === "pirate.managed-web2-deployment-verified/1" && [pub, rec].every((worker, i) =>
+    worker?.name === profile.prefix + (i ? "-recognition" : "") && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(worker.versionId) &&
+    worker.bundleSha256 === profile.bundles[i].sha256), "original_version_unknown");
+  const mailbox = rec.mailbox;
+  need(pub.mailbox === undefined && (profile.recognitionPolicy === undefined ? mailbox === undefined :
+    mailbox?.scriptName === rec.name && mailbox.className === "Mailbox" && mailbox.storage === "sqlite" &&
+    typeof mailbox.namespaceId === "string" && mailbox.namespaceId.trim().length > 0), "mailbox_unexpected");
+  const installation = { publish: pub.versionId, recognition: rec.versionId, mailboxNamespaceId: mailbox?.namespaceId ?? null };
+  return { ...row, installation, home: join(dirname(file), "workers-update-" + profile.prefix), prefix: profile.prefix, databaseId: verified.publishingDatabase?.id, profile };
 }
 
 /** What `--action package` was given when it made this package. */
@@ -180,13 +189,17 @@ async function answers(install: Install, ports: Ports) {
 export async function updateWorkers(o: { install: string; workers: string }, ports: Ports) {
   need(/^[0-9a-f]{64}$/.test(o.workers), "workers_digest_invalid");
   need(o.workers === codeDigest(), "tools_of_another_release");
-  const install = findInstall(o.install), { home, prefix, accountId } = install, state = join(home, "state");
+  const install = findInstall(o.install), { home, prefix, accountId, installation } = install, state = join(home, "state");
   for (const folder of [home, state]) if (!existsSync(folder)) mkdirSync(folder, { mode: 0o700 });
   // Two config files can lie in one folder. The name of `home` keeps their sites apart, and this refuses a folder that was copied or renamed.
   const saved = store(state);
+  const installedDigest = (role: Role): string => install.profile.bundles[Number(role === "recognition")].sha256.slice(2);
   for (let i = 1; i <= saved.attempts; i++) {
-    const of = saved.load("plan-" + saved.load("intent-" + i).digest).target;
-    need(of.prefix === prefix && of.accountId === accountId, "state_of_another_site", { folder: home });
+    const prior = saved.plan(saved.load("intent-" + i).digest), of = prior.target;
+    need(of.prefix === prefix && of.accountId === accountId && prior.installed.profileHash === install.profileHash, "state_of_another_site", { folder: home });
+    need(ROLES.every(role => prior.origin[role].version === installation[role] &&
+      prior.origin[role].sha256 === installedDigest(role)), "original_version_unknown");
+    checkInstalledMailbox(prior.before.recognition.version, installation);
   }
   const next = await buildPackage(install, o.workers, ports);
 
@@ -194,7 +207,7 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   const token = await ports.token();
   need(/^[A-Za-z0-9_-]{8,200}$/.test(token), "token_unreadable");
   const connect = (t: Target) => named(cloudflare(t, token, ports.fetch));
-  const first: Target = { accountId, prefix, tokenId: "", workerIds: {}, zoneIds: [] };
+  const first: Target = { accountId, prefix, installation, tokenId: "", workerIds: {}, zoneIds: [] };
   const tokenId = await checkToken(cloudflare(first, token, ports.fetch), install);
   const target = { ...first, tokenId, workerIds: await checkRights(cloudflare(first, token, ports.fetch), first, install) };
   const act = (mode: "plan" | "update" | "verify" | "rollback", more: { target?: string; approve?: string; tokenId?: string }) =>
@@ -234,23 +247,40 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   }
   if (n) await settle(n);
 
-  const cf = reader(target, connect(target));
-  const look = async () => Object.fromEntries(await Promise.all(ROLES.map(async role => {
-    const { version } = await cf.head(role);
-    return [role, { version, sha256: (await cf.version(role, version)).view.sha256 }];
-  }))) as Record<Role, { version: string; sha256: string }>;
+  const api = connect(target), cf = reader(target, api);
+  const installed = (role: Role) => ({ workerId: target.workerIds[role], version: installation[role],
+    sha256: installedDigest(role) });
+  const workers = { publish: installed("publish"), recognition: installed("recognition") };
+  const look = async () => {
+    const s = store(state);
+    let last = s.attempts;
+    while (last && !s.applied(last)) last--;
+    if (last) {
+      // Return only a receipt the installer can use for the versions actually serving.
+      const receipt = sha(s.bytes("applied-" + last));
+      const accepted = await acceptReceipt({ state, receipt, accountId, prefix, profileHash: install.profileHash, workers },
+        (path, body) => api(body === undefined ? "GET" : "POST", path, body));
+      need(accepted, "original_version_unknown");
+      return { publish: accepted.workers.publish.live, recognition: accepted.workers.recognition.live, receipt };
+    }
+    for (const role of ROLES) {
+      const { version, sha256 } = workers[role];
+      need((await cf.head(role)).version === version, "original_version_unknown");
+      const { view } = await cf.version(role, version);
+      if (role === "recognition") checkInstalledMailbox(view, installation);
+      need(view.sha256 === sha256 && (await cf.head(role)).version === version, "original_version_unknown");
+    }
+    return workers;
+  };
   const serves = (folder: string, live: Awaited<ReturnType<typeof look>>) => {
     const { roles } = readPackage(folder, prefix);
     return ROLES.every(role => roles[role].sha256 === live[role].sha256);
   };
   const result = (status: string, changed: Role[], live: Awaited<ReturnType<typeof look>>) => {
-    const s = store(state);
-    let last = s.attempts;
-    while (last && !s.applied(last)) last--;
     return { status, changed: changed.map(role => prefix + (role === "publish" ? "" : "-recognition")),
       versions: { publish: live.publish.version, recognition: live.recognition.version },
       // Later commands of the first installation need both, see docs/self-hosting/upgrade.md.
-      ...(last ? { state, receipt: sha(s.bytes("applied-" + last)) } : {}) };
+      ...("receipt" in live ? { state, receipt: live.receipt } : {}) };
   };
 
   const live = await look();
@@ -263,7 +293,7 @@ export async function updateWorkers(o: { install: string; workers: string }, por
   const running = known.find(folder => serves(folder, live));
   need(running, "workers_have_unknown_code", { folder: home });
   const file = join(home, "target.json");
-  writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/1", ...target, installed: install.packageDir, running, target: next }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ schema: "pirate.managed-worker-update-target/2", ...target, installed: install.packageDir, running, target: next }), { mode: 0o600 });
   ports.say("Comparing the Workers with this release.");
   const plan = await act("plan", { target: file }), attempt = store(state).attempts + 1;
   note(state, "health-" + attempt, { healthy: await healthy() });
@@ -290,6 +320,7 @@ const NEXT: Record<string, string> = {
   token_ends_too_soon: "Nothing was changed. Make a token that lasts until tomorrow.",
   token_lacks_rights: "Nothing was changed. Add the missing rights to the token at Cloudflare, or make a new one, and repeat.",
   worker_not_found: "Nothing was changed. The account has no Worker of this name. Check that it was not deleted or renamed.",
+  original_version_unknown: "The Workers do not match the installation or its last update. Do not repeat the command. Ask for help with this answer.",
   workers_have_unknown_code: "Nothing was changed. The Workers run code that no package in this folder has. Ask for help before you change them.",
   release_changes_migrations: "Nothing was changed. This release changes a database of the Workers, and this command never does that. Ask for help.",
   release_changes_the_resource_program: "Nothing was changed. This release changes more than the code of the Workers. Ask for help.",

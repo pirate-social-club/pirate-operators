@@ -7,7 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, stat
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { A, CANARY, ORIGIN, P, R, TID, TOKEN, pack, reply, root, uuid, world } from "../harness/managed-worker-update.fixture.mjs";
+import { A, CANARY, NAMESPACE, ORIGIN, P, R, TID, TOKEN, pack, reply, root, uuid, world } from "../harness/managed-worker-update.fixture.mjs";
 import { managedWeb2ServicesPackage, writeManagedWeb2ServicesPackage } from "../harness/managed-package.ts";
 import { build, codeDigest, explain, updateWorkers } from "../harness/workers-update.ts";
 import { isShippedSource } from "../harness/linux-full-target/build-local-installation.ts";
@@ -19,13 +19,21 @@ const OLD = pack("old", { extra: profile }), NEW = pack("new", { extra: profile 
 const HALF = pack("half", { extra: profile, code: { recognition: "// recognition old" } });
 const both = [`upload recognition`, `upload publish`, `deploy recognition`, `deploy publish`];
 
+function deployment(installed: typeof OLD) {
+  const { prefix, bundles, recognitionPolicy } = installed.p;
+  return { schema: "pirate.managed-web2-deployment-verified/1", profileHash: installed.hash, publishingDatabase: { id: uuid(11) },
+    publishingWorker: { name: prefix, versionId: uuid(1), bundleSha256: bundles[0].sha256 },
+    recognitionWorker: { name: prefix + "-recognition", versionId: uuid(2), bundleSha256: bundles[1].sha256,
+      ...(recognitionPolicy ? { mailbox: { scriptName: R, className: "Mailbox", storage: "sqlite", namespaceId: NAMESPACE } } : {}) } };
+}
+
 /** An installed site: the folder that the first installation left, and its Workers. */
-function site(next = NEW) {
-  const w = world({ old: OLD, next }), folder = mkdtempSync(join(root, "first-")), dir = join(folder, "attempt-1/journal/publishing-break");
+function site(next = NEW, installed = OLD) {
+  const w = world({ old: installed, next }), folder = mkdtempSync(join(root, "first-")), dir = join(folder, "attempt-1/journal/publishing-break");
   mkdirSync(join(dir, "state"), { recursive: true });
   const put = (path: string, value: unknown) => writeFileSync(join(dir, path), JSON.stringify(value), { mode: 0o600 });
-  put("config.json", { accountId: A, cloudTokenId: "e".repeat(32), bootstrapTokenId: "f".repeat(32), packageDir: OLD.dir, stateDir: join(dir, "state"), profileHash: OLD.hash });
-  put("state/deployment-verified.json", { profileHash: OLD.hash, publishingDatabase: { id: uuid(11) } });
+  put("config.json", { accountId: A, cloudTokenId: "e".repeat(32), bootstrapTokenId: "f".repeat(32), packageDir: installed.dir, stateDir: join(dir, "state"), profileHash: installed.hash });
+  put("state/deployment-verified.json", deployment(installed));
   // An attempt that ended before it created anything.
   mkdirSync(join(folder, "attempt-2/journal/publishing-break/state"), { recursive: true });
   w.state = join(dir, "workers-update-" + P, "state"); // The stand-in checks there that a plan is saved before each write.
@@ -35,7 +43,7 @@ function site(next = NEW) {
     assert(!JSON.stringify(options.headers).includes(TOKEN));
     const good = s.healthy();
     if (s.hang) return new Promise(() => {});
-    return good ? reply(200, { service: "pirate-managed-web2/1", profileHash: OLD.hash }) : reply(503, { error: CANARY });
+    return good ? reply(200, { service: "pirate-managed-web2/1", profileHash: installed.hash }) : reply(503, { error: CANARY });
   };
   const start = (workers = codeDigest()) => updateWorkers({ install: folder, workers }, { fetch: fetcher as unknown as typeof fetch, wait: async () => {},
     token: async () => TOKEN, say: line => { s.said.push(line); },
@@ -76,6 +84,76 @@ test("current Workers are left alone, also on a second run", async () => {
   const f = site(), first = await f.start(), again = await f.start();
   assert.deepEqual([again.status, again.changed, again.receipt, again.versions], ["current", [], first.receipt, first.versions]);
   assert.deepEqual([f.w.writes, f.s.built], [both, 1]);
+});
+
+const selected = { extra: { ...profile, recognitionPolicy: { kind: "hns-primary" } } };
+const original = pack("old", selected), release = pack("new", selected);
+const binding = (version: any) => version.bindings.find((b: any) => b.name === "RECOGNITION_MAILBOX");
+for (const stage of ["install", "current", "applied"] as const) {
+  test("same code cannot substitute a version or Mailbox at " + stage, async () => {
+    const f = site(stage === "current" ? original : release, original), { w } = f;
+    w.versionOf(R).exports_reconciliation = { created: ["Mailbox"], warnings: [], info: [] };
+    if (stage === "applied") assert.equal((await f.start()).status, "updated");
+    const before = [...w.writes];
+    const refusal = stage === "applied" ? "new_version_unexpected" : "original_version_unknown";
+    binding(w.versionOf(R)).namespace_id = "8".repeat(32);
+    await stops(f.start(), stage === "applied" ? "new_version_changes_more_than_the_script" : "mailbox_unexpected");
+    binding(w.versionOf(R)).namespace_id = NAMESPACE;
+    for (const name of [R, P]) {
+      const saved = w.serving(name), version = { ...structuredClone(w.versionOf(name)), id: uuid(w.ids++), number: w.number++ };
+      delete version.exports_reconciliation;
+      w.workers[name].versions[version.id] = version;
+      w.push(name, version.id);
+      await stops(f.start(), refusal);
+      if (name === R) {
+        binding(version).namespace_id = "8".repeat(32);
+        await stops(f.start(), refusal);
+      }
+      w.push(name, saved);
+      delete w.workers[name].versions[version.id];
+    }
+    assert.deepEqual(w.writes, before);
+    assert.equal((await f.start()).status, stage === "install" ? "updated" : "current");
+  });
+}
+
+test("a changed Mailbox report invalidates current even when the receipt still names the live version", async () => {
+  const f = site(release, original);
+  await f.start();
+  f.w.versionOf(R).exports_reconciliation.updated = ["Mailbox"];
+  await stops(f.start(), "upload_changes_the_mailbox");
+  assert.deepEqual(f.w.writes, both);
+});
+
+test("a missing original Mailbox or a changed original version stops recovery before any write", async () => {
+  const f = site(release, original), file = join(f.w.state, "../../state/deployment-verified.json");
+  const put = (value: unknown) => writeFileSync(file, JSON.stringify(value));
+  put({ ...deployment(original), recognitionWorker: { ...deployment(original).recognitionWorker, mailbox: undefined } });
+  await stops(f.start(), "mailbox_unexpected");
+  assert.deepEqual(f.w.calls, []);
+  const proof = deployment(original);
+  put(proof);
+  const cut = new Promise<void>(done => {
+    f.w.hooks.deployed = (name: string) => { if (name === P) { done(); throw new Error("power cut"); } };
+  });
+  await Promise.race([cut, f.start().then(() => assert.fail("not cut"))]);
+  f.w.hooks = {};
+  put({ ...proof, recognitionWorker: { ...proof.recognitionWorker, versionId: uuid(90) } });
+  await stops(f.start(), "original_version_unknown");
+  assert(!readdirSync(f.w.state).includes("applied-1.json"));
+  assert.deepEqual(f.w.writes, both);
+  put(proof);
+  assert.equal((await f.start()).status, "current");
+});
+
+test("current cannot return an applied receipt that names another original", async () => {
+  const f = site(release, original);
+  await f.start();
+  const path = join(f.w.state, "applied-1.json"), receipt = JSON.parse(readFileSync(path, "utf8"));
+  receipt.workers.recognition.installed.version = uuid(91);
+  writeFileSync(path, JSON.stringify(receipt));
+  await stops(f.start(), "receipt_names_other_workers");
+  assert.deepEqual(f.w.writes, both);
 });
 
 test("only the one old Worker is changed", async () => {
@@ -226,7 +304,7 @@ test("two sites with their config files in one folder do not touch each other's 
   mkdirSync(join(dir, "other-state"));
   const put = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
   put(file, { ...JSON.parse(readFileSync(join(dir, "config.json"), "utf8")), packageDir: other.dir, stateDir: join(dir, "other-state"), profileHash: other.hash });
-  put(join(dir, "other-state/deployment-verified.json"), { profileHash: other.hash, publishingDatabase: { id: uuid(11) } });
+  put(join(dir, "other-state/deployment-verified.json"), deployment(other));
   const home = join(f.w.state, ".."), files = () => readdirSync(home, { recursive: true, encoding: "utf8" }).sort().map(name => [name, statSync(join(home, name)).mtimeMs]);
   const before = files(), writes = [...f.w.writes];
   let tokens = 0;
@@ -333,7 +411,7 @@ async function mailboxSite(t: test.TestContext) {
   mkdirSync(state);
   const put = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
   put(join(folder, "config.json"), { accountId: A, cloudTokenId: "e".repeat(32), bootstrapTokenId: "f".repeat(32), packageDir: dir, stateDir: state, profileHash: old.hash });
-  put(join(state, "deployment-verified.json"), { profileHash: old.hash, publishingDatabase: { id: uuid(11) } });
+  put(join(state, "deployment-verified.json"), deployment(old));
   w.state = join(folder, "workers-update-" + P, "state");
   const start = () => updateWorkers({ install: folder, workers: codeDigest() }, { wait: async () => {}, token: async () => TOKEN, say: () => {}, build,
     fetch: (async (url: string, options: any) => String(url).startsWith(origin) ? reply(200, { service: "pirate-managed-web2/1", profileHash: old.hash }) : w.fetch(url, options)) as unknown as typeof fetch });

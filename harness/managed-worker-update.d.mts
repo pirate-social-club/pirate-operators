@@ -12,9 +12,13 @@ export function acceptReceipt(input: {
   workers: { publish: InstalledWorker; recognition: InstalledWorker };
 }, send: (path: string, body?: unknown) => Promise<any>): Promise<VerifiedWorkerUpdate | null>;
 export function isVerifiedUpdate(value: unknown): boolean;
+export function changesNothing(report: unknown): boolean;
 export function cleanReconciliation(report: unknown, classes: readonly string[]): boolean;
 export type Role = "publish" | "recognition";
-export interface Target { accountId: string; tokenId: string; prefix: string; workerIds: Partial<Record<Role, string>>; zoneIds: string[] }
+export interface Installation { publish: string; recognition: string; mailboxNamespaceId: string | null }
+interface VersionView { sha256: string; bindings: Record<string, { sha256: string | null }> }
+export function checkInstalledMailbox(view: VersionView, installation: Installation): void;
+export interface Target { installation: Installation; accountId: string; tokenId: string; prefix: string; workerIds: Partial<Record<Role, string>>; zoneIds: string[] }
 export type Api = (method: string, path: string, body?: unknown, armed?: boolean) => Promise<any>;
 /** `message` is a fixed code. `more` holds names of fields, roles and an HTTP status, never provider text or a token. */
 export class Stop extends Error { constructor(code: string, more?: Record<string, unknown>); more: Record<string, any> }
@@ -25,10 +29,10 @@ export function readPackage(directory: string, prefix: string): { profileHash: s
 export function cloudflare(target: Target, token: string, fetcher?: typeof fetch): Api;
 export function reader(target: Target, api: Api): {
   head(role: Role): Promise<{ version: string }>;
-  version(role: Role, id: string): Promise<{ view: { sha256: string } }>;
+  version(role: Role, id: string): Promise<{ view: VersionView }>;
 };
 export function store(state: string): {
-  attempts: number; has(name: string): boolean; load(name: string): any; bytes(name: string): Uint8Array;
+  plan(digest: string): any; attempts: number; has(name: string): boolean; load(name: string): any; bytes(name: string): Uint8Array;
   rolledBack(attempt: number): boolean; applied(attempt: number): boolean;
 };
 export function run(options: { mode: "plan" | "update" | "verify" | "rollback"; state: string; target?: string; approve?: string; tokenId?: string },

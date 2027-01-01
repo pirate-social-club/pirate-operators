@@ -173,6 +173,50 @@ for (const [name, change] of [["created", { created: ["Mailbox"] }], ["updated",
     x.hooks.upload = (v, n) => { if (n === R && w === 1) Object.assign(v.exports_reconciliation, change) }; x.hooks.uploaded = (n, v) => { if (n === R) { if (w === 1) delete v.exports_reconciliation; else Object.assign(v.exports_reconciliation, change) } }
     await refuses(() => x.run("update"), "update_failed", e => { assert(["upload_changes_the_mailbox", ...(w === 2 ? ["mailbox_unexpected"] : [])].includes(e.cause.code), e.cause.code); assert.equal(e.rolledBack, true) }); assert.deepEqual(x.writes, ["upload recognition"]); oldServes(x)
     assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(x.state, "rolled-back-1.json"))).uploaded), ["recognition"]); x.hooks = {}; await x.plan(); await x.run("update"); assert.equal((await x.run("verify")).serving, "new") })
+await t("Mailbox: planning cannot adopt a substitute between the first inspection and the plan", async () => {
+  const w = world(MAIL), version = clone(w.versionOf(R))
+  version.id = uuid(78)
+  version.number++
+  w.workers[R].versions[version.id] = version
+  w.push(R, version.id)
+  await refuses(() => w.plan(), "original_version_unknown")
+  w.push(R, uuid(2))
+  delete w.workers[R].versions[version.id]
+  bound(w.versionOf(R)).namespace_id = "8".repeat(32)
+  await refuses(() => w.plan(), "mailbox_unexpected")
+  untouched(w)
+})
+for (const afterDeploy of [false, true]) await t("Mailbox: a single creation report " + (afterDeploy ? "after deployment rolls back" : "before deployment stops the upload"), async () => {
+  const w = await planned(MAIL)
+  let version, reads = 0
+  w.hooks.uploaded = (name, v) => { if (name === R) version = v }
+  w.hooks.before = (method, path) => {
+    if (version && path.includes("/versions/" + version.id) && (!afterDeploy || w.serving(R) === version.id)) {
+      if (++reads === 1) version.exports_reconciliation.created = ["Mailbox"]
+      else delete version.exports_reconciliation
+    }
+  }
+  await refuses(() => w.run("update"), "update_failed", e => {
+    assert.equal(e.cause.code, "upload_changes_the_mailbox")
+    assert.equal(e.rolledBack, true)
+  })
+  assert.equal(reads, 1)
+  assert(!w.files().includes("applied-1.json"))
+  assert.deepEqual(w.writes, afterDeploy ? ["upload recognition", "upload publish", "deploy recognition", "deploy recognition"] : ["upload recognition"])
+  oldServes(w)
+})
+await t("Mailbox: recovery cannot certify a version that reports an update", async () => {
+  const w = await planned(MAIL)
+  await w.run("update")
+  rmSync(join(w.state, "applied-1.json"))
+  w.versionOf(R).exports_reconciliation.updated = ["Mailbox"]
+  await refuses(() => w.run("verify"), "upload_changes_the_mailbox")
+  delete w.versionOf(R).exports_reconciliation
+  await refuses(() => w.run("verify"), "rollback_unfinished_run_rollback_again")
+  assert(!w.files().includes("applied-1.json"))
+  await w.run("rollback")
+  oldServes(w)
+})
 await t("Mailbox: the report of a first installation may name what it made, and nothing under a name that is new here", () => { const first = { created: ["Mailbox"], updated: [], warnings: [], info: [] }
   for (const [more, clean] of [[{}, true], [{ recreated: [] }, true], [{ recreated: null }, true], [{ recreated: ["Mailbox"] }, false], [{ failed: true }, false]]) assert.equal(m.cleanReconciliation({ ...first, ...more }, ["Mailbox"]), clean, JSON.stringify(more)) })
 await t("Mailbox: neither answer has a report, and the update goes on", async () => { const w = await planned(MAIL); w.hooks.upload = v => { delete v.exports_reconciliation }; await w.run("update"); assert.equal((await w.run("verify")).serving, "new") })
