@@ -3403,9 +3403,11 @@ class Upgrade(unittest.TestCase):
         down; TLS/cert errors, non-200 HTTP, bad JSON, unhealthy /health, and timeouts
         count as unclear and refuse the Live exception without stopping anything."""
         # 1. Unused loopback port -> no_connection.
-        with socket.socket() as unused:
-            unused.bind(("127.0.0.1", 0))
-            closed_port = unused.getsockname()[1]
+        # Held to the end: nothing listens, so it refuses, and no other program on this machine can take the port.
+        unused = socket.socket()
+        self.addCleanup(unused.close)
+        unused.bind(("127.0.0.1", 0))
+        closed_port = unused.getsockname()[1]
         self.assertEqual(host.live_probe_at(f"https://127.0.0.1:{closed_port}", "127.0.0.1"), "no_connection")
 
         # 2. TCP server accepting and closing/sending non-TLS bytes -> unclear (TLS error).
@@ -3500,7 +3502,8 @@ class Upgrade(unittest.TestCase):
             # Trusted cert, healthy 200 -> up.
             self.assertEqual(run_https(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(ok_body)).encode() + b"\r\n\r\n" + ok_body), "up")
 
-        # 5. Host.live_probe with stopped unit + free port -> down.
+        # 5. Host.live_probe with stopped unit + free port -> down. port_free binds the port itself, so share it from here on.
+        unused.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         h = host.Host("site", "0" * 64)
         h.facts = {"origin": f"https://127.0.0.1:{closed_port}"}
         h.show = lambda unit, prop, seconds=None: "inactive" if prop == "ActiveState" else "loaded"
