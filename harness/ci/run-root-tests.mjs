@@ -11,6 +11,7 @@ import { pipeline } from "node:stream/promises";
 import { run } from "node:test";
 import { junit, spec } from "node:test/reporters";
 import { fileURLToPath } from "node:url";
+import { OWN_JOB_FILES } from "./own-job-files.mjs";
 import { SOLO_FILES } from "./solo-files.mjs";
 
 const MAX_SHARDS = 16;
@@ -60,7 +61,6 @@ async function main() {
     }
   }
 
-  // Two tests need Docker and have their own CI jobs, so root shards stay offline.
   // Include test/abi/*.test.ts explicitly so compiled ABI contract checks run in CI.
   const inventory = [
     ...globSync("test/*.test.ts"),
@@ -68,9 +68,7 @@ async function main() {
   ]
     .map((file) => file.replaceAll("\\", "/"))
     .sort()
-    .filter((file) =>
-      file !== "test/linux-image-runtime-ca.test.ts" &&
-      file !== "test/web2-upgrade-real-docker.test.ts");
+    .filter((file) => !OWN_JOB_FILES.has(file));
   if (
     inventory.length === 0 ||
     new Set(inventory).size !== inventory.length ||
@@ -110,7 +108,9 @@ async function main() {
   // file would land on the same shard.
   const known = Object.values(hints.seconds);
   const average = known.reduce((sum, seconds) => sum + seconds, 0) / (known.length || 1);
-  const cost = (/** @type {string} */ file) => hints.seconds[file] ?? average;
+  // A file that runs alone keeps every worker of its shard from other work.
+  const cost = (/** @type {string} */ file) =>
+    (hints.seconds[file] ?? SOLO_FILES.get(file) ?? average) * (SOLO_FILES.has(file) ? concurrency : 1);
 
   const ordered = [...inventory].sort(
     (a, b) =>

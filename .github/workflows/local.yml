@@ -33,6 +33,14 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.9.0
+      # offline-acceptance saves it. forge build still checks every source against it.
+      - name: Restore Solidity build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            out
+            cache
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
       - name: Bootstrap dependencies and Solidity compiler
         run: |
           npm ci --ignore-scripts
@@ -156,8 +164,8 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
 
   fresh-setup:
-    # The root shards run as root and skip this test: it needs an ordinary account.
-    name: Fresh setup as an ordinary user
+    # The root shards run as root. These tests need an ordinary account.
+    name: Fresh setup and tools as an ordinary user
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -181,6 +189,34 @@ jobs:
           # A skipped test also exits 0, so require the pass itself.
           grep -qx '# pass 1' "$RUNNER_TEMP/fresh-setup.tap"
           grep -qx '# skipped 0' "$RUNNER_TEMP/fresh-setup.tap"
+      # Each of these files ends with 1 when one of its cases fails.
+      - name: The shipped tools for updates of the hosted Workers
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          for file in harness/managed-*.test.mjs; do
+            echo "$file"
+            node "$file"
+          done
+      - name: The cases that root cannot run
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          # A login with systemd has this folder; the one of a runner need not.
+          memory="/run/user/$(id -u)"
+          [[ -d "$memory" ]] || sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" "$memory"
+          # A skipped test exits 0, and a filter without a match even counts as a pass.
+          # So require all passes of a whole file, and a single case by its name.
+          tap="$RUNNER_TEMP/ordinary.tap"
+          node --test --test-reporter=tap test/web2-release-receiver-errors.test.ts | tee "$tap"
+          grep -qx '# pass 7' "$tap"
+          grep -qx '# skipped 0' "$tap"
+          only() {
+            node --test --test-reporter=tap --test-name-pattern="^$2$" "$1" | tee "$tap"
+            grep -qx "ok 1 - $2" "$tap"
+          }
+          only test/private-live-peer.test.ts 'failed removal reports the error and leaves a serving owner that can retry close'
+          only test/managed-worker-build.test.ts 'a second command reads no unchanged dependency file again and still finds a changed one'
       - name: Updates of the server itself, with its own systemd and needrestart
         timeout-minutes: 10
         run: |
@@ -214,6 +250,14 @@ jobs:
         uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.9.0
+      # offline-acceptance saves it. forge build still checks every source against it.
+      - name: Restore Solidity build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            out
+            cache
+          key: forge-build-v1-foundry-v1.9.0-${{ runner.os }}-${{ hashFiles('foundry.toml', 'contracts/**', 'test/solidity/**') }}
       - name: Bootstrap dependencies and Solidity compiler
         run: |
           npm ci --ignore-scripts
@@ -245,7 +289,7 @@ jobs:
     needs: [root-tests, offline-acceptance, fresh-setup, real-docker-upgrade]
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every root shard, offline acceptance, the fresh setup and the real upgrade
+      - name: Require every root shard, offline acceptance, the ordinary account and the real upgrade
         env:
           ROOT_TESTS_RESULT: ${{ needs.root-tests.result }}
           ACCEPTANCE_RESULT: ${{ needs.offline-acceptance.result }}

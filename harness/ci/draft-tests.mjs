@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { parseTests, runTests } from "./lane-tests.mjs";
+import { NOT_OFFLINE_AS_ROOT } from "./own-job-files.mjs";
 
 const PLAN = ".local/draft-tests.json";
 // Summed seconds of the tests chosen for being near. Two run at a time, so this
@@ -50,12 +51,9 @@ function select() {
   const { seconds } = JSON.parse(
     readFileSync("harness/ci/root-test-durations.json", "utf8"),
   );
-  // The image probe has its own job, which also runs on drafts. The upgrade with a
-  // real Docker has one in local.yml.
+  // The image probe also runs on drafts, in its own job.
   const inventory = globSync(["test/*.test.ts", "test/abi/*.test.ts"])
-    .filter((file) =>
-      file !== "test/linux-image-runtime-ca.test.ts" &&
-      file !== "test/web2-upgrade-real-docker.test.ts")
+    .filter((file) => !NOT_OFFLINE_AS_ROOT.has(file))
     .filter((file) => statSync(file).isFile());
   // Name a long test, or the one that failed last, in the newest commit message:
   //   Draft-Tests: test/web2-upgrade-stuck.test.ts test/early-song-pins.test.ts
@@ -103,7 +101,6 @@ function select() {
     solidity: touches(/^(contracts\/|test\/solidity\/|foundry\.toml$)/),
     web: touches(/^apps\/web\//),
     wizard: touches(/^apps\/community-wizard\//),
-    creator: touches(/^apps\/creator-spike\//),
   };
   mkdirSync(".local", { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ changed, files, whole, expected, filtered, left, outputs }, null, 2) + "\n");

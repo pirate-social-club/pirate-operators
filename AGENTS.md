@@ -154,14 +154,15 @@ Advance main through a reviewed pull request, never a direct push. Before
 merging, require the complete current-base CI caller, all six suites and
 `release-ready` on the exact candidate.
 
-A draft pull request runs only draft.yml: every type check, plus the tests near
-the change. Its release-ready check stays red. Marking it ready for review runs
+A draft pull request runs only draft.yml: every type check of the product, plus
+the tests near the change. Its release-ready check stays red. Marking it ready for review runs
 the full suites, as does every later push to it and every push to main.
 Run named tests on a branch [with draft.yml](docs/draft-runs.md), not a new workflow.
 
 The caller, `.github/workflows/ci.yml`, owns pull request and main-push
-verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard, Creator
-and the `image-runtime-ca` job to succeed. Manual suite runs are diagnostics and
+verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard
+and the `image-runtime-ca` job to succeed. The creator spike is not part of it: it
+runs by hand, or when its own folder changes. Manual suite runs are diagnostics and
 do not replace the required gate. Keep concurrency in the caller so reused suites cannot cancel one another.
 
 Main uses the reviewed `.github/main-ruleset.json` policy: require a pull

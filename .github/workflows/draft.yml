@@ -55,12 +55,10 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/web
           npm ci --ignore-scripts --prefix apps/community-wizard
-          npm ci --prefix apps/creator-spike
       - run: npm run typecheck
       - run: npm run typecheck --prefix apps/web
       - run: node_modules/.bin/tsc --noEmit
         working-directory: apps/community-wizard
-      - run: npm run typecheck --prefix apps/creator-spike
       - name: Pinned digests of the managed Workers
         run: node --test test/managed-worker-bundle-pins.test.ts
       - name: Web unit and component tests
@@ -72,10 +70,6 @@ jobs:
       - name: Wizard unit tests and build
         if: steps.near.outputs.wizard == 'true'
         working-directory: apps/community-wizard
-        run: npm run check
-      - name: Creator build and tests
-        if: steps.near.outputs.creator == 'true'
-        working-directory: apps/creator-spike
         run: npm run check
   near-tests:
     name: ${{ inputs.lane && format('Types and named tests {0}', matrix.machine) || 'Root tests near the change' }}
@@ -119,7 +113,6 @@ jobs:
           npm ci --ignore-scripts & root=$!
           npm ci --ignore-scripts --prefix apps/web & web=$!
           npm ci --ignore-scripts --prefix apps/community-wizard & wizard=$!
-          if [[ "${{ matrix.machine }}" == 1/* ]]; then npm ci --prefix apps/creator-spike; fi
           wait $root; wait $web; wait $wizard
       - name: Type checks and pinned digests of the managed Workers
         id: lane-types
@@ -130,9 +123,8 @@ jobs:
           npm run typecheck & root=$!
           npm run typecheck --prefix apps/web & web=$!
           (cd apps/community-wizard && node_modules/.bin/tsc --noEmit) & wizard=$!
-          npm run typecheck --prefix apps/creator-spike & creator=$!
           failed=0
-          for check in $root $web $wizard $creator; do wait $check || failed=1; done
+          for check in $root $web $wizard; do wait $check || failed=1; done
           node --test test/managed-worker-bundle-pins.test.ts || failed=1
           exit $failed
       - uses: foundry-rs/foundry-toolchain@v1
