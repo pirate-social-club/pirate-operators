@@ -11,7 +11,7 @@ permissions:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# A draft runs only the draft job. Its six suites are skipped, and release-ready
+# A draft runs only the draft job. Its five suites are skipped, and release-ready
 # accepts nothing but success, so it stays red until a full run has passed.
 jobs:
   draft:
@@ -32,9 +32,6 @@ jobs:
   wizard:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     uses: ./.github/workflows/community-wizard.yml
-  creator:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/creator-spike.yml
   image-runtime-ca:
     name: image-runtime-ca
     runs-on: ubuntu-24.04
@@ -73,7 +70,7 @@ jobs:
   release-ready:
     name: release-ready
     if: always()
-    needs: [local, web, study, karaoke, wizard, creator, image-runtime-ca]
+    needs: [local, web, study, karaoke, wizard, image-runtime-ca]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -84,11 +81,10 @@ jobs:
           STUDY_RESULT: ${{ needs.study.result }}
           KARAOKE_RESULT: ${{ needs.karaoke.result }}
           WIZARD_RESULT: ${{ needs.wizard.result }}
-          CREATOR_RESULT: ${{ needs.creator.result }}
           IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
         run: |
           set -euo pipefail
           echo "Full suites run once the pull request is ready for review; skipped does not count as passed."
-          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
+          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$IMAGE_RESULT"; do
             test "$result" = success
           done

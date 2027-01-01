@@ -1,11 +1,20 @@
 name: Creator wallet spike
+# The spike is no part of the release, so release-ready does not wait for it. It runs
+# by hand, and when its own folder changes.
 on:
-  workflow_call:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths: ["apps/creator-spike/**", ".github/workflows/creator-spike.yml"]
+  push:
+    branches: [main]
+    paths: ["apps/creator-spike/**", ".github/workflows/creator-spike.yml"]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   check:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -21,5 +30,5 @@ jobs:
       - name: Install shared server dependencies
         run: npm ci --ignore-scripts
         working-directory: .
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run check

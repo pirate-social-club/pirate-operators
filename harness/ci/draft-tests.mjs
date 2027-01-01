@@ -103,7 +103,6 @@ function select() {
     solidity: touches(/^(contracts\/|test\/solidity\/|foundry\.toml$)/),
     web: touches(/^apps\/web\//),
     wizard: touches(/^apps\/community-wizard\//),
-    creator: touches(/^apps\/creator-spike\//),
   };
   mkdirSync(".local", { recursive: true });
   writeFileSync(PLAN, JSON.stringify({ changed, files, whole, expected, filtered, left, outputs }, null, 2) + "\n");

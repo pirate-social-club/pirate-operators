@@ -68,7 +68,7 @@ gh run view <run id> --log-failed
 | `apps/community-wizard/test/*.browser.ts` | Setup in the browser |
 | `apps/web/scripts/storybook/check-interactions.mjs`, `apps/community-wizard/test/setup-layout-stories.ts` | All stories of an app, without a filter |
 
-Every type check and `test/managed-worker-bundle-pins.test.ts` run each time. The run
+Every type check of the product and `test/managed-worker-bundle-pins.test.ts` run each time. The run
 refuses a file that is not tracked on the branch. It fails when a named file or filter
 runs no case. In Node tests a filter must match an outer case, not a step inside it.
 Everything small shares one machine, and browser files have a second one.
