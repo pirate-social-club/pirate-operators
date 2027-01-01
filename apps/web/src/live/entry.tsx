@@ -3143,7 +3143,7 @@ function CommunityPage(props: {
   // Ahead of its use the code is only fetched, and run once it is all here. A
   // browser may keep a failed import() until the page is loaded again, so a
   // download lost in the background must not be one.
-  const prefetchComposer = createPrefetchStep("composer", async () => ensureComposerLoaded());
+  const prefetchComposer = createPrefetchStep("composer", async () => undefined);
   const loadComposerAhead = () =>
     void prefetchComposer().then(ensureComposerLoaded, () => undefined);
   // It is large. Whoever opens it gets it at once. A member who may post gets
