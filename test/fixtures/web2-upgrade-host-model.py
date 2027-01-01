@@ -277,6 +277,7 @@ class Server:
     def status(self):
         state = self.moving or ("in_progress" if self.journal not in (None, "completed") else "completed" if self.boot == 2 else "idle")
         return {"state": state, "activeGeneration": self.boot, "journalPhase": self.journal,
+                "completedOutcome": {"generation": 2} if self.boot == 2 else None,
                 "forwardOnlyBoundaryCrossed": self.boot == 2 or self.journal == "starting"}
 
     def tool(self, action, *flags):
@@ -296,14 +297,14 @@ class Server:
             return False
         if action in ("rollback", "restore-backup"):
             moving = "rolling_back" if action == "rollback" else "restoring"
-            if self.boot == 2 or self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
+            if self.moving not in (None, moving) or (self.journal == "starting") != (action == "restore-backup"):
                 return False
             self.effect(action + " begins", lambda: setattr(self, "moving", moving))
             assert action == "rollback" or "--successor-never-opened" in flags, "a job of the new version keeps the site down"
             if self.lost_container and "--allow-absent-pre-swap-successor" not in flags:
                 return False
             def finish():
-                self.moving = self.journal = None
+                self.boot, self.moving, self.journal = 1, None, None
             self.effect(action + " ends", finish)
             return True
         assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
@@ -324,10 +325,10 @@ class Server:
             if phase == self.fail_at:
                 self.fail_at = phase if self.always else None
                 return False
-        def complete():
-            self.boot, self.journal = 2, "completed"
         if self.boot == 1:
-            self.effect("phase completed", complete)
+            # The receipt and the boot files come first, and the journal still says `starting`.
+            self.effect("receipt written", lambda: setattr(self, "boot", 2))
+            self.effect("phase completed", lambda: setattr(self, "journal", "completed"))
         if self.journal and self.fail_at == "completed":
             self.fail_at = "completed" if self.always else None
             return False
@@ -480,7 +481,7 @@ class Upgrade(unittest.TestCase):
         """The site still needs its agent. Once that starts, one repeat is enough."""
         whole = Server()
         command(whole)
-        first = whole.trace.index("phase completed") + 1
+        first = whole.trace.index("receipt written") + 1
         for number in range(first, whole.trace.index("save forward") + 2):
             with self.subTest(cut=whole.trace[number - 1]):
                 s = Server(cut=number, after=True)
@@ -490,6 +491,7 @@ class Upgrade(unittest.TestCase):
                 s.broken.add("agent-2")
                 s.restart()
                 self.assertEqual((command(s), s.stage(), s.journal, s.armed), (5, "forward", None, True))
+                self.assertNotIn("restore-backup begins", s.trace)
                 s.broken.clear()
                 self.assertEqual(command(s), 0)
                 self.ends(s, 2)
@@ -2002,6 +2004,7 @@ class Upgrade(unittest.TestCase):
                             else "completed" if cluster.boot == target else "idle"
                         )
                         return {"state": state, "activeGeneration": cluster.boot, "journalPhase": cluster.journal,
+                                "completedOutcome": {"generation": target} if cluster.boot == target else None,
                                 "forwardOnlyBoundaryCrossed": cluster.boot == target or cluster.journal == "starting"}
                     def tool(self, action, *tflags):
                         if action == "release-control" and cluster.lock != "tool":

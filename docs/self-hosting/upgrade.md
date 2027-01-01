@@ -246,7 +246,7 @@ Ctrl-C ends the command until the switch begins. It then says `interrupted`, or 
 | 4 | The old version is back. A repeat asks the owner again |
 | 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command. With `"status":"done"` a repeat does not help, see [below](#if-the-site-does-not-answer-after-the-upgrade) |
 
-If the new key agent does not start in two tries, the old version comes back, also after a power cut.
+If the new key agent does not start in two tries, the old version comes back, also after a power cut. Once the upgrade has written its receipt, it is finished first instead, and the old version comes back only if that fails too.
 
 If the server was off until the signed time of the installation had passed, neither version starts, because the old one's time never ends later. The site stays down, and the command ends with 5 at the stage `back`. First check the clock with `timedatectl`: if it is wrong, correct it and repeat the command. If it is right, a repeat does not help, and no command on the server renews that time. Change and delete nothing, and ask the people who gave you the release for help.
 

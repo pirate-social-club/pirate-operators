@@ -412,8 +412,9 @@ class Switch:
             if state["state"] == "idle" and self.h.approval_expired():
                 say(status="last_moment_to_begin_passed")
                 return "back"  # Nothing has been upgraded, so the old site can return.
-            # The tool removes the journal of a complete upgrade before it needs an agent.
-            if state["state"] == "completed" and self.h.tool("upgrade", *wait):
+            # Once its receipt is written the tool finishes an upgrade before it needs an
+            # agent, also while the journal still says `starting`.
+            if state.get("completedOutcome") and self.h.tool("upgrade", *wait):
                 return "forward"
             try:
                 self.replace(self.agent, "new")
