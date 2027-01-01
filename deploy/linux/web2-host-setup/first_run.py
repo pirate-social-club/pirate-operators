@@ -195,6 +195,14 @@ def check_unit(unit, sockets):
             and sockets == listeners(), UNSAFE)
 
 
+def watcher_stamp(path):
+    # The SSH user can stat this file, but only root can verify its contents.
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == ROOT_UID
+            and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 1024**2, UNSAFE)
+    return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size]
+
+
 def evidence(host, state):
     sockets = listeners()
     try:
@@ -211,12 +219,23 @@ def evidence(host, state):
         info = path.lstat()
         require(path.resolve() == path and stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID
                 and not info.st_mode & 0o022, UNSAFE)
-    require(list(host.setup.iterdir()) == [folder], UNSAFE)
+    watcher = host.setup / "watcher.json"
     proof = read(folder / "private-setup.json", ROOT_UID)
     unit, stage = proof.pop("unit"), proof.pop("stage")
+    watched = "watcher" in proof
+    require(set(host.setup.iterdir()) == ({folder, watcher} if watched else {folder}), UNSAFE)
+    if watched:
+        require(unit == ATTENDED and proof.pop("watcher") == watcher_stamp(watcher), UNSAFE)
+    session = proof.pop("session") if stage == "wizard" else None
     require(proof == state and type(proof["uid"]) is int and validate_saved(proof["draft"])
             and unit in (ATTENDED, f"pirate-web2-{site}.service") and stage in ("pending", "wizard"), UNSAFE)
-    if sockets:
+    if stage == "wizard":
+        # Root checked the descriptors in the attended cgroup. The installer
+        # can recheck the same live sockets without reading another uid's fds.
+        front = [(address, inode) for port, inode, address, _ in tcp() if port == 8789]
+        require(watched and len(front) == 1 and front[0][0].startswith("0100007F:") and front[0][1] > 0
+                and session == dict(boot=host.boot_id(), front=front[0][1], public=[list(row) for row in sockets]), UNSAFE)
+    elif sockets:
         check_unit(unit, sockets)
     return [dict(port=p, inode=i) for p, i in sockets], stage
 
@@ -679,6 +698,8 @@ def launch(args, host):
             print(json.dumps(dict(state="resume", installationId=state["installationId"], uid=os.getuid(),
                                   shipmentSha256=pin, listeners=sockets) if state else dict(state="new")))
             return 0
+        # Once the watcher owns reconnect, only its channel may issue a link.
+        require(not os.path.lexists(host.setup / "watcher.json"), UNSAFE)
         if mode:
             require(state and mode[1] == state["installationId"], UNSAFE)
         else:

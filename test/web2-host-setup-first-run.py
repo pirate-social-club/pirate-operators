@@ -39,11 +39,21 @@ def facts(path, *args, **kwargs):
             port = int(line.split()[1].split(':')[1], 16)
             if port == first.PORT:
                 result.append(line)
+            if (home / 'wizard-port').exists() and port == int(read(home / 'wizard-port')):
+                result.append(line.replace(':%04X' % port, ':2255', 1))
             if wanted and port == wanted:
                 result.append(line.replace(':%04X' % port, ':0050', 1))
         return '\\n'.join(result)
     return read(path, *args, **kwargs)
 Path.read_text = facts
+# Even with fixture ownership mapped to this uid, the SSH reader cannot
+# open the watcher's record, steps or attended session output.
+def forbid_private(event, args):
+    if event == 'open' and isinstance(args[0], str):
+        path = Path(args[0])
+        if path.name in ('watcher.json', 'steps.json') or path.parent.name == 'attended':
+            raise PermissionError
+sys.addaudithook(forbid_private)
 cli = runpy.run_path(sys.argv[1])
 from web2_host_setup_host import Host
 import web2_host_setup_first_run as first

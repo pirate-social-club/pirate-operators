@@ -211,6 +211,111 @@ class Joined(BASE["PrivateSetup"]):
         with self.assertRaisesRegex(cli.Stop, "registration_not_ready"):
             setup.attend()
         self.assertNotIn("attended", setup.done)
+        self.check_wizard(setup, bind)
+
+    def check_wizard(self, setup, bind):
+        import web2_host_setup_machine as machine
+        from web2_host_setup_start import digest
+        from web2_host_setup_supervisor import exclusive
+
+        # Simulate the already registered, pinned host and its service manager.
+        # The browser is a separate process and can only stat the registration.
+        host, owner = setup.h, setup.installer
+        host.system = self.home / "system"
+        host.system.mkdir()
+        setup.saved = {"private": "never-publish"}
+        review = dict(installer=owner, installationId=setup.id, origin="https://" + DRAFT["hostname"],
+                      releaseSourceHead="a"*40, signedReviewSha256=digest(setup.saved))
+        record = dict(schema="pirate.setup-watcher/1", choices=setup.fixed, review=review,
+                      saved=setup.saved, journal="a"*64)
+        watcher = host.setup / "watcher.json"
+        setup.write(setup.root / "review.json", json.dumps(review))
+        manager = host.setup_manager
+        view = setup.root / "private-setup.json"
+        output = setup.root / "attended/session-current"
+        output.parent.mkdir(mode=0o700)
+        setup.write(output, "")
+        setup.save("attended", {"output": str(output)})
+        setup.attended = lambda: "live"
+        code = "Z"*43
+        front = self.home / "wizard-port"
+        inode = os.fstat(self.public.fileno()).st_ino
+        snapshot = dict(attended="active", web="inactive", job=False, unit=first.ATTENDED,
+                        sockets=[(8789, "127.0.0.1", inode, [51])])
+
+        def reload(stage):
+            reply = self.request("/session", {}, Authorization="Bearer " + self.token)
+            self.assertEqual(reply["stage"], stage)
+            self.assertTrue(reply["readOnly"])
+            self.assertNotIn("token", reply)
+            for secret in (code, "never-publish", str(output)):
+                self.assertNotIn(secret, json.dumps(reply) + view.read_text())
+
+        def denied():
+            self.request("/session", {}, 403, Authorization="Bearer " + self.token)
+
+        # Registration can lose its reply. Reload before the manager has
+        # even installed the unit, while the supervisor owns both locks.
+        with setup.site_lock(), exclusive(host.setup):
+            setup.write(watcher, json.dumps(record))
+            reload("pending")
+            self.invoke("--resume", owner["installationId"], fail=True)
+        setup.write(manager.unit_path(), manager.render_unit(digest(record)), 0o644)
+        with setup.site_lock(), patch.object(machine, "snapshot", return_value=snapshot), \
+                patch("web2_host_setup_attended.START_SECONDS", 0):
+            with self.assertRaisesRegex(cli.Stop, "attended_wizard_starting"):
+                setup.attend()
+            reload("pending")
+            self.assertEqual(self.invoke(status=True)["installationId"], owner["installationId"])
+            self.invoke("--resume", owner["installationId"], fail=True)
+            extra = host.setup / "extra"
+            extra.touch()
+            denied()
+            extra.unlink()
+            self.request("/session", {}, 403, Authorization="Bearer wrong")
+            output.write_text("Private pairing code: " + code + "\n")
+            snapshot["attended"] = "deactivating"
+            with self.assertRaises(cli.Stop):
+                setup.attend()
+            reload("pending")
+            snapshot["attended"] = "active"
+            front.write_text(str(self.public.getsockname()[1]))
+            setup.attend()
+        reload("wizard")
+        reload("wizard")
+        self.assertEqual(bind(resume=True).fixed, setup.fixed)
+        self.assertEqual(watcher.stat().st_mode & 0o777, 0o600)
+        self.save(DRAFT, 403)
+        # A stale projection cannot outlive its front listener or boot.
+        front.unlink()
+        denied()
+        front.write_text(str(self.public.getsockname()[1]))
+        with patch.object(host, "boot_id", return_value="f"*32), setup.site_lock(), \
+                patch.object(machine, "snapshot", return_value=snapshot):
+            setup.attend()
+        denied()
+        with setup.site_lock(), patch.object(machine, "snapshot", return_value=snapshot):
+            setup.attend()
+        reload("wizard")
+        with setup.site_lock(), patch.object(setup, "attended", side_effect=["live", "failed"]):
+            with self.assertRaisesRegex(cli.Stop, "attended_service_stopped"):
+                setup.attend()
+        reload("pending")
+        other = self.home / "other"
+        watcher.rename(other)
+        watcher.symlink_to(other)
+        denied()
+        watcher.unlink()
+        watcher.hardlink_to(other)
+        denied()
+        watcher.unlink()
+        for change in (dict(shipment="0"*64), dict(installer=dict(owner, uid=owner["uid"] + 1))):
+            foreign = dict(record, choices=dict(setup.fixed, **change))
+            first.write(watcher, foreign)
+            setup.write(manager.unit_path(), manager.render_unit(digest(foreign)), 0o644)
+            denied()
+            with self.assertRaises(cli.Stop):
+                bind(resume=True)
 
 
 class Permanent(unittest.TestCase):

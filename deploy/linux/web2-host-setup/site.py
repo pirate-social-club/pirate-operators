@@ -30,7 +30,8 @@ from web2_host_setup_choices import MAX_HOSTNAME_LENGTH, closed, parse_choices, 
 import web2_host_setup_first_run as first
 from web2_host_setup_release import CADDY
 from web2_host_setup_space import staged_file
-from web2_host_setup_start import installer
+from web2_host_setup_start import digest as record_digest, installer
+from web2_host_setup_supervisor import holds_lock, registration
 
 INVALID = "site_evidence_invalid"
 CONFLICT = "pending_operation_conflict"
@@ -1036,6 +1037,56 @@ def refresh_site_evidence(setup, service):
     return account
 
 
+def watcher_view(setup, *, joining=False):
+    """Under the site lock, bind the public projection to the private registration."""
+    host, root = setup.h, setup.root
+    path = host.setup / "watcher.json"
+    stamp = first.watcher_stamp(path)
+    record = closed(registration(path), ("schema", "choices", "review", "saved", "journal"))
+    review = host.verified(setup)
+    pin = host.setup_manager.registered()
+    require(holds_lock(root / "lock") and set(host.setup.iterdir()) == {root, path}
+            and record["schema"] == "pirate.setup-watcher/1" and record["choices"] == setup.fixed
+            and record["review"] == review and review["installationId"] == setup.id
+            and review["origin"] == "https://" + setup.c["hostname"]
+            and installer(review["installer"]) == setup.installer
+            and review["signedReviewSha256"] == record_digest(record["saved"])
+            and (pin == record_digest(record) or joining and pin is None)
+            and first.watcher_stamp(path) == stamp, CONFLICT)
+    view = first.read(root / "private-setup.json", first.ROOT_UID)
+    if "watcher" in view:
+        require(view.pop("watcher") == stamp, CONFLICT)
+        if view["stage"] == "wizard":
+            view.pop("session")
+            view["stage"] = "pending"
+    draft = dict(hostname=setup.c["hostname"], serverIpv4=setup.c["serverIpv4"],
+                 features=setup.c["features"], comments=setup.c["shared"]["discussion"])
+    require(view == dict(setup.installer, service=view["service"], draft=draft, unit=ATTENDED, stage="pending")
+            and view["service"].endswith("/install/v1/" + review["releaseSourceHead"]), CONFLICT)
+    return view, stamp
+
+
+def publish_status(setup, ready, *, registering=False):
+    """Both the initial host driver and the reboot watcher hold the site lock."""
+    path = setup.root / "private-setup.json"
+    if registering:
+        require(holds_lock(setup.h.setup) and not ready, "setup_lock_required")
+    view, stamp = watcher_view(setup, joining=registering)
+    view["watcher"] = stamp
+    if ready:
+        import web2_host_setup_machine as machine
+        current = machine.snapshot(setup)
+        sockets = current["sockets"]
+        front = [(address, inode) for port, address, inode, _ in sockets if port == 8789]
+        require(current["attended"] == "active" and current["web"] == "inactive" and not current["job"]
+                and current["unit"] == ATTENDED and len(front) == 1 and front[0][0] == "127.0.0.1",
+                "attended_service_stopped")
+        view.update(stage="wizard", session=dict(boot=setup.h.boot_id(), front=front[0][1],
+                    public=sorted([port, inode] for port, _, inode, _ in sockets if port in (80, 443))))
+    setup.write(path, json.dumps(view), 0o644)
+    setup.sync_steps()
+
+
 def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, confirmation=None, resume=False):
     """Propose, bind or reconstruct. Return a Setup for the trusted driver.
     No signing, service startup, privilege change or network implementation."""
@@ -1109,7 +1160,11 @@ def bind(Setup, service, host, home, uid, identity, directory, pin, url, *, conf
                 view = root / "private-setup.json"
                 pending = dict(state, unit=ATTENDED, stage="pending")
                 if os.path.lexists(view):
-                    require(first.read(view, first.ROOT_UID) == pending, CONFLICT)
+                    if os.path.lexists(host.setup / "watcher.json"):
+                        existing, _ = watcher_view(setup, joining=True)
+                    else:
+                        existing = first.read(view, first.ROOT_UID)
+                    require(existing == pending, CONFLICT)
                 else:
                     require("attended" not in setup.done and "permanentStart" not in setup.done, CONFLICT)
                     setup.write(view, json.dumps(pending), 0o644)
