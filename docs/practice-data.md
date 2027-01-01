@@ -14,6 +14,7 @@ Deleted practice data cannot be brought back, so a step runs only when the site 
 | `history` | The member's download: lyrics, heard words, line scores | 30 days after the take ended |
 | `audioRelay` | The heard words again, and how far the audio got | 30 days after the take ended |
 | `feedback`, `feedbackWatermark` | Line scores shown while singing | 30 days after the take ended |
+| `karaokeSingerProven` | That the site's records held the singer's proof when the ticket was last loaded, for the daily speech allowance. Written only for a proven singer | 30 days after the take ended. Never for a ticket that was not sung |
 | `result` | The signed score. Public results and drawings read it | Never |
 | `ticket`, `attempt`, `attemptStart` | Who sang what and when, signed. A drawing checks them again, and refuses to close when one is missing | Never |
 | `manifest` | The song's lyrics and times, one for each version of a song and not for each singer | Never |
