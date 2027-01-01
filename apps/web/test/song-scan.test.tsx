@@ -127,6 +127,49 @@ test("a phone back without a scan can open the app again, with the same scan", a
   expect(page.result).not.toHaveBeenCalled();
 });
 
+test("a phone back from the app can open it again only once the scan is known to wait", async () => {
+  const page = await scan();
+  action("Open Very.org app")!.click();
+  await show("hidden");
+  // Answered while the member is in the app. That says nothing about later.
+  await vi.advanceTimersByTimeAsync(5_000);
+  page.answers(async () => { throw new TypeError("Failed to fetch"); });
+  await show("visible");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(dialog()!.textContent).toContain("Waiting for Very.org");
+  expect(action("Open again")).toBeUndefined();
+  page.answers(pending);
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(action("Open again")).toBeDefined();
+  page.answers(refusal("verification_changed", 409));
+  await show("hidden");
+  await show("visible");
+  await vi.waitFor(() => expect(page.result).toHaveBeenCalledOnce());
+  expect(page.result.mock.calls[0]![0]).toBeInstanceOf(ScanEnded);
+  expect(page.launches).toHaveLength(1);
+});
+
+test.each(["waiting", "ended"] as const)("a phone back from the store asks before it opens a scan that is %s", async (now) => {
+  const page = await scan();
+  action("Open Very.org app")!.click();
+  await vi.advanceTimersByTimeAsync(2_500);
+  const store = action("Download app")!;
+  store.addEventListener("click", event => event.preventDefault());
+  store.click();
+  await show("hidden");
+  page.answers(async () => { throw new TypeError("Failed to fetch"); });
+  await vi.advanceTimersByTimeAsync(5_000);
+  await show("visible");
+  action("Open again")!.click();
+  await vi.advanceTimersByTimeAsync(500);
+  expect(page.launches).toHaveLength(1);
+  expect(action("Cancel")).toBeDefined();
+  page.answers(now === "waiting" ? pending : refusal("verification_changed", 409));
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(page.launches).toHaveLength(now === "waiting" ? 2 : 1);
+  expect(page.result).toHaveBeenCalledTimes(now === "waiting" ? 0 : 1);
+});
+
 test.each([["verification_refused", 403, true], ["verification_changed", 409, false]] as const)(
   "%s ends the scan and says which end it was", async (error, status, refused) => {
     const page = await scan();
