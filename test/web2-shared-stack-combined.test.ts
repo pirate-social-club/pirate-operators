@@ -805,7 +805,8 @@ test("combined host + central proof: Python slow-setup refresh & logout, host ke
   const credInfo = await createServiceCredential(join(keysDir, "roles", "service-auth.txt"));
   const credentialSecret = (await readFile(join(keysDir, "roles", "service-auth.txt"), "utf8")).trim();
   const publisherKeyHex = ("0x" + (await readFile(join(keysDir, "roles", "publisher.bin"))).toString("hex")) as Hex;
-  assert.equal(lower(privateKeyToAccount(publisherKeyHex).address), lower(identities.addresses.publisher));
+  const publisherAddress = identities.addresses.publisher as Hex;
+  assert.equal(lower(privateKeyToAccount(publisherKeyHex).address), lower(publisherAddress));
 
   // Fund publisher with small initial balance (still below publisherMinimumWei to also keep funding checks realistic)
   const pubFundTx = await f.wallet.sendTransaction({
@@ -1378,7 +1379,7 @@ print(fr.PAGE.decode("utf-8"), end="")`,
   const { config, body: prepBody } = await f.permissionless({
     origin,
     controller: controller.address,
-    publisher: identities.addresses.publisher,
+    publisher: publisherAddress,
   });
   prepBody.profile.communityKey = identities.communityKey as Hex;
   prepBody.profile.communityId = identities.communityId as Hex;
@@ -1581,8 +1582,8 @@ print(fr.PAGE.decode("utf-8"), end="")`,
         generation: 1,
         planId: installPlanBody.planId,
         durableScope,
-        releaseArtifactDigest: bootstrap.artifactDigest,
-        releaseSourceDigest: bootstrap.sourceDigest,
+        releaseArtifactDigest: bootstrap.artifactDigest as Hex,
+        releaseSourceDigest: bootstrap.sourceDigest as Hex,
         targetDigest: installPlanBody.targetDigest,
         hostFingerprint,
       }),
@@ -1619,7 +1620,7 @@ print(fr.PAGE.decode("utf-8"), end="")`,
     keyReference: "publisher" as const,
     generation: 1 as const,
     installationId: hostInstallationId,
-    publisher: lower(identities.addresses.publisher) as `0x${string}`,
+    publisher: lower(publisherAddress),
   };
   const selectedCustody = {
     address: custodyBase.publisher,
