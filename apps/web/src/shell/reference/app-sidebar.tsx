@@ -1,8 +1,8 @@
 // Independently owned source copy. src/features/shell/app-sidebar/app-sidebar.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Updated to match Paper Parts/Shell/AppSidebar (D9Q-0) and Screens/Songs/YourSongs (ADM-0).
 /** @jsxImportSource @solidjs/web */
-import { For, Show } from "solid-js";
-import { Dynamic, type JSX } from "@solidjs/web";
+import { For, Show, dynamicComponent } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
 import { CommunityNavigation } from "./community-navigation.tsx";
 import type {
@@ -81,13 +81,13 @@ function SidebarLink(props: {
   active?: boolean;
   onNavigate?: (id: string) => void;
 }) {
+  const Icon = dynamicComponent(
+    () => sidebarIcons[props.item.iconKind ?? "profile"],
+  );
   const content = () => (
     <>
       <span aria-hidden="true" class="shrink-0">
-        <Dynamic
-          component={sidebarIcons[props.item.iconKind ?? "profile"]}
-          class="size-5"
-        />
+        <Icon class="size-5" />
       </span>
       <Type as="span" variant="body" class="min-w-0 truncate">
         {props.item.label}
@@ -110,7 +110,7 @@ function SidebarLink(props: {
       when={!props.item.soon}
       fallback={
         <ComingSoonRow
-          icon={<Dynamic component={sidebarIcons[props.item.iconKind ?? "profile"]} class="size-5" />}
+          icon={<Icon class="size-5" />}
           label={props.item.label}
         />
       }

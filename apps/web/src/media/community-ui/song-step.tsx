@@ -43,8 +43,7 @@ export function SongStep(props: {
   onCoverPreparing?: (preparing: boolean) => void;
   onSongReading?: (reading: boolean) => void;
 }) {
-  const controller = props.controller;
-  const song = () => controller.song.state;
+  const song = () => props.controller.song.state;
   const [dragging, setDragging] = createSignal(false);
   const [readingFile, setReadingFile] = createSignal(false);
   const [fileError, setFileError] = createSignal<string | null>(null);
@@ -89,7 +88,7 @@ export function SongStep(props: {
     try {
       const tags = await readSongFile(file);
       if (selection !== fileSelection || audioLocked()) return;
-      controller.song.update((current) => ({
+      props.controller.song.update((current) => ({
         ...current,
         primaryAudioUpload: file,
         primaryAudioLabel: file.name,
@@ -121,7 +120,7 @@ export function SongStep(props: {
       return;
     }
     setFileError(null);
-    controller.song.update((current) =>
+    props.controller.song.update((current) =>
       slot === "instrumental"
         ? { ...current, instrumentalAudioUpload: file, instrumentalAudioLabel: file.name }
         : { ...current, vocalAudioUpload: file, vocalAudioLabel: file.name },
@@ -129,7 +128,7 @@ export function SongStep(props: {
   };
   const removeStem = (slot: "instrumental" | "vocals") => {
     if (stemLocked(slot)) return;
-    controller.song.update((current) =>
+    props.controller.song.update((current) =>
       slot === "instrumental"
         ? { ...current, instrumentalAudioUpload: null, instrumentalAudioLabel: undefined }
         : { ...current, vocalAudioUpload: null, vocalAudioLabel: undefined },
@@ -148,7 +147,7 @@ export function SongStep(props: {
     // Also ends a read still running, or its file would come back.
     fileSelection++;
     markReading(false);
-    controller.song.update((state) => ({
+    props.controller.song.update((state) => ({
       ...state,
       primaryAudioUpload: null,
       primaryAudioLabel: undefined,
@@ -161,12 +160,12 @@ export function SongStep(props: {
   const coverField = () => (
     <Show when={acceptsCover(props.release?.policy() ?? "")}>
       <CoverField
-        large={!controller.isMobile()}
+        large={!props.controller.isMobile()}
         file={song().coverUpload ?? null}
         locked={coverLocked()}
         onPreparing={(preparing) => props.onCoverPreparing?.(preparing)}
         onChange={(file) =>
-          controller.song.update((current) => ({
+          props.controller.song.update((current) => ({
             ...current,
             coverUpload: file,
             coverLabel: file?.name,
@@ -178,13 +177,13 @@ export function SongStep(props: {
   );
   const setTitle = (value: string) => {
     const title = value.replace(/[\r\n]+/g, " ");
-    controller.song.update((current) => ({ ...current, title }));
+    props.controller.song.update((current) => ({ ...current, title }));
   };
   const titleField = () => (
     <section class="min-w-0 flex-1">
       <FieldLabel htmlFor="song-track-title" label="Title" required />
       <Show
-        when={controller.isMobile()}
+        when={props.controller.isMobile()}
         fallback={
           <Input
             id="song-track-title"
@@ -218,7 +217,7 @@ export function SongStep(props: {
           maxlength={200}
           onInput={(event) => {
             const artist = event.currentTarget.value;
-            controller.song.update((current) => ({ ...current, artist }));
+            props.controller.song.update((current) => ({ ...current, artist }));
           }}
           value={song().artist ?? ""}
         />
@@ -290,9 +289,9 @@ export function SongStep(props: {
           disabled={audioLocked()}
           maxlength={PUBLIC_SONG_LYRICS_MAX_CHARACTERS}
           onInput={(event) =>
-            controller.fields.onLyricsValueChange?.(event.currentTarget.value)
+            props.controller.fields.onLyricsValueChange?.(event.currentTarget.value)
           }
-          value={controller.fields.lyricsValue}
+          value={props.controller.fields.lyricsValue}
         />
       </section>
     </>
@@ -302,7 +301,7 @@ export function SongStep(props: {
     <div
       class={cn(
         "relative",
-        controller.isMobile() && "pb-4 pt-1",
+        props.controller.isMobile() && "pb-4 pt-1",
         dragging() && "overflow-hidden",
       )}
       onDragEnter={(event) => {
@@ -330,7 +329,7 @@ export function SongStep(props: {
       </Show>
 
       <Show
-        when={controller.isMobile()}
+        when={props.controller.isMobile()}
         fallback={
           <div class="flex items-start gap-6 lg:gap-8">
             {coverField()}

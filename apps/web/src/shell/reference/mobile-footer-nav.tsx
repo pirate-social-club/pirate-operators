@@ -1,8 +1,7 @@
 // Independently owned packages/solid-ui/src/patterns/navigation/mobile-footer-nav/mobile-footer-nav.tsx @ c7cb87835a1858a1955c820b03d566365e6d42db
 // Updated for Paper's five tabs (For You, Your songs, Wallet, Notifications, Profile) and handle/person profile icon policy.
 import type { JSX } from "@solidjs/web";
-import { Dynamic } from "@solidjs/web";
-import { For, Show } from "solid-js";
+import { For, Show, dynamicComponent } from "solid-js";
 
 import {
   Avatar,
@@ -187,35 +186,34 @@ export function MobileFooterNav(props: MobileFooterNavProps) {
         class={cn("grid h-[var(--header-height)] items-center px-3", gridColsClass())}
       >
         <For each={[...leadingItems(), ...trailingItems()]}>
-          {(item) => (
-            <button
-              aria-current={active() === item.id ? "page" : undefined}
-              aria-label={item.ariaLabel}
-              class={cn(
-                "relative flex h-full w-full cursor-pointer items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                active() === item.id
-                  ? "text-foreground"
-                  : "text-muted-foreground hover:text-foreground",
-              )}
-              onClick={() => handleTap(item.onClick)}
-              type="button"
-            >
-              <span class="relative inline-flex items-center justify-center">
-                <Dynamic
-                  component={item.icon}
-                  class="size-6"
-                  filled={active() === item.id}
-                />
-                <Show when={item.unread}>
-                  <span
-                    aria-hidden="true"
-                    class="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-primary"
-                  />
-                </Show>
-              </span>
-              <span class="sr-only">{item.label}</span>
-            </button>
-          )}
+          {(item) => {
+            const Icon = dynamicComponent(() => item.icon);
+            return (
+              <button
+                aria-current={active() === item.id ? "page" : undefined}
+                aria-label={item.ariaLabel}
+                class={cn(
+                  "relative flex h-full w-full cursor-pointer items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  active() === item.id
+                    ? "text-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                onClick={() => handleTap(item.onClick)}
+                type="button"
+              >
+                <span class="relative inline-flex items-center justify-center">
+                  <Icon class="size-6" filled={active() === item.id} />
+                  <Show when={item.unread}>
+                    <span
+                      aria-hidden="true"
+                      class="absolute -top-0.5 -right-0.5 size-2 rounded-full bg-primary"
+                    />
+                  </Show>
+                </span>
+                <span class="sr-only">{item.label}</span>
+              </button>
+            );
+          }}
         </For>
         <div class="flex h-full min-w-0 items-center">
           <button

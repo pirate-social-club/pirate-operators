@@ -3,7 +3,7 @@
 import "../abort-signal-any.ts";
 import { Button } from "../design-system.ts";
 import { render } from "@solidjs/web";
-import { createSignal, Show, type Accessor } from "solid-js";
+import { Match, Show, Switch, createSignal, type Accessor } from "solid-js";
 import { CommunityContent, NotFoundContent, PostContent, RemovedContent, type ContentLabels } from "../document/content.tsx";
 import { catalogFor, message, type MessageKey } from "../locale.ts";
 import { paths, PROTOCOL_VERSION, type CommunityConfig } from "../model.ts";
@@ -82,45 +82,57 @@ function PostActions(props: { readonly config: CommunityConfig; readonly mode: M
 
 function RouteView(props: { readonly view: Accessor<View> }) {
   const view = () => props.view();
+  const communityView = () => {
+    const current = view();
+    return current.kind === "community" ? current : undefined;
+  };
+  const postView = () => {
+    const current = view();
+    return current.kind === "post" ? current : undefined;
+  };
+  const aboutView = () => {
+    const current = view();
+    return current.kind === "about" ? current : undefined;
+  };
   return (
-    <>
-      {(() => {
-        const current = view();
-        switch (current.kind) {
-          case "loading":
-            return <p class="sr-only" aria-live="polite">…</p>;
-          case "community":
-            return <CommunityContent community={current.community} labels={labels} />;
-          case "post":
-            return (
-              <>
-                <Show when={current.updated}>
-                  <p class="mx-auto mt-4 max-w-2xl px-4 text-sm text-muted-foreground" data-notice="updated">{t("updated")}</p>
-                </Show>
-                <PostContent post={current.post} labels={labels} />
-              </>
-            );
-          case "about":
-            return (
-              <section class="mx-auto w-full max-w-2xl px-4 py-8" data-content="about">
-                <h1 class="text-2xl font-semibold">{t("aboutTitle")}</h1>
-                <p class="mt-2 text-muted-foreground" lang={current.community?.lang} dir={current.community?.dir}>{current.community?.description ?? ""}</p>
-              </section>
-            );
-          case "removed":
-            return <RemovedContent message={t("removed")} homeLabel={t("backHome")} />;
-          case "unavailable":
-            return (
-              <section class="mx-auto w-full max-w-2xl px-4 py-8" data-content="unavailable">
-                <p>{t("unavailable")}</p>
-                <a class="mt-4 inline-block underline-offset-4 hover:underline" href={paths.page.community}>{t("backHome")}</a>
-              </section>
-            );
-          case "not-found":
-            return <NotFoundContent message={t("notFound")} homeLabel={t("backHome")} />;
-        }
-      })()}
-    </>
+    <Switch>
+      <Match when={view().kind === "loading"}>
+        <p class="sr-only" aria-live="polite">…</p>
+      </Match>
+      <Match when={communityView()}>
+        {(current) => <CommunityContent community={current().community} labels={labels} />}
+      </Match>
+      <Match when={postView()}>
+        {(current) => (
+          <>
+            <Show when={current().updated}>
+              <p class="mx-auto mt-4 max-w-2xl px-4 text-sm text-muted-foreground" data-notice="updated">{t("updated")}</p>
+            </Show>
+            <PostContent post={current().post} labels={labels} />
+          </>
+        )}
+      </Match>
+      <Match when={aboutView()}>
+        {(current) => (
+          <section class="mx-auto w-full max-w-2xl px-4 py-8" data-content="about">
+            <h1 class="text-2xl font-semibold">{t("aboutTitle")}</h1>
+            <p class="mt-2 text-muted-foreground" lang={current().community?.lang} dir={current().community?.dir}>{current().community?.description ?? ""}</p>
+          </section>
+        )}
+      </Match>
+      <Match when={view().kind === "removed"}>
+        <RemovedContent message={t("removed")} homeLabel={t("backHome")} />
+      </Match>
+      <Match when={view().kind === "unavailable"}>
+        <section class="mx-auto w-full max-w-2xl px-4 py-8" data-content="unavailable">
+          <p>{t("unavailable")}</p>
+          <a class="mt-4 inline-block underline-offset-4 hover:underline" href={paths.page.community}>{t("backHome")}</a>
+        </section>
+      </Match>
+      <Match when={view().kind === "not-found"}>
+        <NotFoundContent message={t("notFound")} homeLabel={t("backHome")} />
+      </Match>
+    </Switch>
   );
 }
 
