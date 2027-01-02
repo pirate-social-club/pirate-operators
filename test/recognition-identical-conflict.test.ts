@@ -184,6 +184,9 @@ test(`code 1001 live-recording collision stays fenced on ${mode}`, { timeout: 24
   } else if (mode === "mismatched_bytes") {
     await s.f.db.prepare("UPDATE shared_recognition_recordings SET audio_bytes=audio_bytes+1 WHERE recording_id=?")
       .bind((await recording(s)).recording_id).run();
+    s.clock.offset += minutes(11);
+    const seen = await inspectRecognition(s.f.db, s.f.profile.namespace, s.now());
+    assert.ok(seen.status === "blocked" && seen.reason === "evidence_invalid", JSON.stringify(seen));
   }
   const before = await s.saved();
   const targetStore = mode === "wrong_namespace" ? new ReservationStore(s.f.db, `0x${"9".repeat(64)}`) : store;

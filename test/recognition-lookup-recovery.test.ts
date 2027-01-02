@@ -320,6 +320,26 @@ test("an answer about the current catalog, or a song already entering it, is not
   } finally { await s.f.dispose(); }
 });
 
+test("a current no-match stays automatic beside a ready recording of the same length with different audio", { timeout: 120_000 }, async () => {
+  const s = await stallFixture({ windowSeconds: 86_400 });
+  try {
+    const first = await s.song(0, "distinct");
+    assert.equal((await drive(s.f, first.jobId)).phase, "published");
+    const song = await answeredThenDied(s, { status: { code: 1001 } });
+    assert.equal(song.intent.audioBytes, first.intent.audioBytes);
+    assert.notEqual(song.intent.audioSha256, first.intent.audioSha256);
+    const before = await s.saved(), sent = { ...s.sent };
+    s.clock.offset += minutes(120);
+    const seen = await recovery(s);
+    assert.ok(seen.status === "automatic" && seen.reason === "identification_answered", JSON.stringify(seen));
+    await assert.rejects(resolveRecognition(s.f.db, s.f.profile.namespace, seen, s.now()), { code: "recognition_recovery_not_resolvable" });
+    assert.deepEqual(await s.saved(), before);
+    await s.f.runShared(song.id);
+    assert.equal((await s.reservation(song.id)).state, "enrollment_pending");
+    assert.deepEqual(s.sent, sent);
+  } finally { await s.f.dispose(); }
+});
+
 test("a song whose outdated answer the service can no longer repeat may be refused, and nothing was ever stored for it", { timeout: 60_000 }, async () => {
   const s = await stallFixture();
   try {
