@@ -1,4 +1,5 @@
-@import "../src/live/style.css";
+@import "../src/live/style-base.css";
+@source "../src/telegram/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/forms/copy-field/";
 @source "../node_modules/@pirate/web-solid-ui/src/patterns/layout/layout-shell/";
