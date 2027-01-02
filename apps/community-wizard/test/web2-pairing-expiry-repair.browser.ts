@@ -333,9 +333,12 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const freshCode2 = await requestFreshCodeFromTty(ttyInput, ttyOutput);
       issuedCodes.push(freshCode2);
       await openPairingLink().click();
-      // This is also the page after a restart of the service. It must say what happened.
-      await expect(page.getByText("your setup is saved")).toBeVisible();
-      await expect(page.getByText("Ask the administrator of this server for it.")).toBeVisible();
+      await expect(
+        page.getByText(
+          "If you used this page before, your setup is saved. If your session ended, you need a new code. Open a fresh private link from the server.",
+          { exact: true },
+        ),
+      ).toBeVisible();
       await expect(page.getByLabel("Code")).toBeVisible();
       await page.getByLabel("Code").fill(freshCode2);
       await button("Connect").click();
