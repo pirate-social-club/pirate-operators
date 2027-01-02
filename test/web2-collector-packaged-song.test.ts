@@ -12,8 +12,13 @@ async function packaged(t: TestContext, updated: boolean, mailboxLeadMs = 0) {
   const workerd = await releaseWorkerd();
   process.env.TMPDIR = runFolder;
   const runtime = packagedStorage();
-  t.after(() => runtime.dispose());
-  return collectorSongService(t, { runtime, updated, mailboxLeadMs, application: packagedApplication(workerd, runtime) });
+  let service: Awaited<ReturnType<typeof collectorSongService>> | undefined;
+  t.after(async () => {
+    await service?.close().catch(() => {});
+    await runtime.dispose();
+  });
+  service = await collectorSongService(t, { runtime, updated, mailboxLeadMs, application: packagedApplication(workerd, runtime) });
+  return service;
 }
 
 for (const [updated, site] of [[false, ""], [true, ", on a site after a finished update"]] as const) {

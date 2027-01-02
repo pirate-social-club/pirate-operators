@@ -22,8 +22,8 @@ export function collectorVerifier(send: PrivateSend, recipient: Stage, id: strin
     async function ask(action: "admit" | "enter") {
       check();
       const path = "/" + id + "/" + boot + "/" + stage + "/" + action + "/" + crypto.randomUUID();
-      const limit = AbortSignal.any([lost, AbortSignal.timeout(6500)]);
-      const end = Date.now() + 6500;
+      const limit = AbortSignal.any([lost, AbortSignal.timeout(10_000)]);
+      const end = Date.now() + 10_000;
       async function read() {
         const response = await send(new Request("http://private" + path, {
           method: "POST", redirect: "manual", signal: limit,

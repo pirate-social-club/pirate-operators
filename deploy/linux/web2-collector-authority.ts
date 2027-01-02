@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, closeSync, constants, linkSync, lstatSync, mkdtempSync, openSync, realpathSync, rmdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import type { Socket } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { siteStart, type SiteVerifier } from "../../services/linux-collector-start.ts";
 import { privateDirectory, privateFile, type OperationLease } from "./backend-state.ts";
@@ -136,10 +137,14 @@ function exchange(lease: OperationLease, boot: string, opening: string, verify: 
 
   function ask(path: string) {
     const parts = /^\/([a-f0-9-]{36})\/([a-f0-9]{64})\/(startup|application)\/(admit|enter)\/[a-f0-9-]{36}$/.exec(path);
-    assert(parts && parts[1] === id && parts[2] === boot && !signal.aborted && pending.size < 16);
+    assert(parts && parts[1] === id && parts[2] === boot);
     const stage = parts[3] === "startup" ? "startup" : "application";
     const admit = parts[4] === "admit";
     assert(phase === stage + "/" + parts[4]);
+    if (signal.aborted || pending.size >= 64) {
+      stopped.abort();
+      assert(false);
+    }
     // Claim before any await. Only application operations may overlap.
     if (phase !== "application/enter") phase = "checking";
     const deadline = Date.now() + 5_000;
@@ -173,6 +178,7 @@ function exchange(lease: OperationLease, boot: string, opening: string, verify: 
   }
   return {
     id, signal, ask, check() { check(application ?? startup!); },
+    fail: () => stopped.abort(),
     dropped: () => stopped.abort(collectorCallDropped),
     async retire() {
       stopped.abort();
@@ -186,25 +192,41 @@ function exchange(lease: OperationLease, boot: string, opening: string, verify: 
 export async function listenCollectorAuthority(lease: OperationLease, target: Target, readbackKeyFile: string) {
   const { inputs, path } = await location(lease, target, readbackKeyFile);
   let current: ReturnType<typeof exchange> | undefined, closing: Promise<void> | undefined;
+  const reaped = new WeakSet<Socket>();
   const server = createServer({ maxHeaderSize: 2048 }, async (req, res) => {
     const active = current;
+    let owned = false;
     try {
       assert(active && !closing && req.method === "POST" && req.url && !req.headers["transfer-encoding"] &&
         !req.headers["content-encoding"] && (req.headers["content-length"] ?? "0") === "0");
-      socket.check();
+      try { socket.check(); }
+      catch (error) { active.fail(); throw error; }
       const answer = active.ask(req.url);
-      res.once("close", () => { if (!res.writableFinished) active.dropped(); });
-      const body = await answer;
+      owned = true;
+      res.once("close", () => { if (!res.writableFinished && !reaped.has(req.socket)) active.dropped(); });
+      const body = await new Promise<string>((resolve, reject) => {
+        const abort = () => reject(active.signal.reason ?? Error("aborted"));
+        if (active.signal.aborted) return abort();
+        active.signal.addEventListener("abort", abort, { once: true });
+        void answer.then(resolve, reject).finally(() => active.signal.removeEventListener("abort", abort));
+      });
       assert(active === current && !closing && !res.destroyed);
       socket.check();
       active.check();
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(body);
-    } catch { res.writeHead(403).end(); }
+    } catch {
+      if (owned) active?.fail();
+      if (!res.destroyed) res.writeHead(403).end();
+    }
   });
-  server.maxConnections = 20;
+  server.maxConnections = 68;
   server.maxRequestsPerSocket = 1;
   server.on("connection", client => {
-    const timer = setTimeout(() => client.destroy(), 6_000);
+    const timer = setTimeout(() => {
+      reaped.add(client);
+      current?.fail();
+      client.destroy();
+    }, 12_000);
     client.once("close", () => clearTimeout(timer));
   });
   const socket = await publishSocket(server, inputs, path, lease);

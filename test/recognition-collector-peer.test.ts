@@ -318,3 +318,45 @@ test("saved entry checks absolute time and local authority even before a timer f
     assert.equal(effects, 0);
   }
 });
+
+test("a site beforeEnter failure reports its true reason instead of collector_ended, and drains quietly if already stopping", async () => {
+  for (const mode of ["swallowed", "aborts_lost", "secondary_abort", "already_stopping"] as const) {
+    const peer = linuxCollectorPeer(true), c = channel(peer), entered = gate(), release = gate();
+    const lost = new AbortController();
+    c.send(start);
+    const reply = await c.open(async () => ({
+      ...grant(async ({ signal, enter }) => {
+        try {
+          await enter(async () => {});
+        } catch (error) {
+          if (mode === "secondary_abort") throw new DOMException("Aborted", "AbortError");
+          if (!signal.aborted) throw error;
+        }
+      }, lost.signal),
+      expectedStart: start,
+      async beforeEnter() {
+        entered.resolve();
+        if (mode === "already_stopping") await release.promise;
+        if (mode === "aborts_lost") lost.abort();
+        throw Error(mode === "aborts_lost" ? "collector_authority_required" : "collector_held");
+      },
+    }));
+    const reader = reply.body!.getReader(), read = async () => new TextDecoder().decode((await reader.read()).value);
+    await entered.promise;
+    if (mode === "already_stopping") {
+      c.send(stop);
+      c.input.close();
+      await turn();
+      release.resolve();
+      assert.equal(await read(), receipt, mode);
+    } else {
+      const expected = mode === "aborts_lost" ? "collector_authority_required" : "collector_held";
+      assert.equal(await read(), collectorEnded(expected), mode);
+      c.send(stop);
+      c.input.close();
+      assert.equal(await read(), receipt, mode);
+    }
+    assert.equal((await reader.read()).done, true, mode);
+    await c.drained();
+  }
+});

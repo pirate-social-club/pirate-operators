@@ -1,5 +1,5 @@
 import type { PrivateKeyAccount } from "viem/accounts";
-import { canonical, CommunityError, exact, hashJson, hashText, insist, integer, jsonBody, object, text } from "../packages/community/common.ts";
+import { canonical, CommunityError, exact, hashJson, insist, integer, jsonBody, object, text } from "../packages/community/common.ts";
 import { authorizeRecognitionRequest, recognitionAuthority, type RecognitionAuthority, type RecognitionAction } from "../packages/recognition/authorization.ts";
 import { acceptedIntent, recognitionProfile, reservationId, type AcceptedIntent, type PostingBinding, type RecognitionProfile } from "../packages/recognition/intent.ts";
 import { RECOGNITION_QUOTA_MAXIMUM } from "../packages/recognition/effect-budget.ts";
@@ -489,7 +489,8 @@ export function sharedReservationService(ports:SharedReservationPorts) {
       // The song at the gate comes first: every other one waits for it. Then
       // songs that end, a few repeats that are due, and all others. Each list
       // starts at another place every minute, so none is passed over for good.
-      const at=now(),start=hashText(`recognition-wake:${Math.floor(at/60_000)}`),primary=ports.db.withSession('first-primary');
+      const at=now(),minute=BigInt(Math.max(0,Math.floor(at/60_000)));
+      const start=`0x${((minute*0x9e3779b97f4a7c15n)&0xffffffffffffffffn).toString(16).padStart(16,'0')}${'0'.repeat(48)}`,primary=ports.db.withSession('first-primary');
       const lookups=await primary.prepare(`SELECT r.reservation_id AS id,r.community_id AS community,c.state,c.started_at,
           COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_array_length(c.receipt_json,'$.attempts') END,0) AS repeats,
           COALESCE(CASE WHEN json_valid(c.receipt_json) THEN json_extract(c.receipt_json,'$.attempts[0].startedAt') END,c.started_at) AS since

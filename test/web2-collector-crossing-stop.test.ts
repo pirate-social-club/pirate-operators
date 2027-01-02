@@ -6,12 +6,13 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { listenCollectorAuthority } from "../deploy/linux/web2-collector-authority.ts";
-import { web2CollectorLifetime } from "../deploy/linux/web2-collector-lifetime.ts";
+import { collectorCallDropped, web2CollectorLifetime } from "../deploy/linux/web2-collector-lifetime.ts";
 import { acquireWeb2ServiceControl } from "../deploy/linux/web2-service-lease.ts";
 import { collectorVerifier } from "../services/linux-collector-authority.ts";
 import { siteStart, startupCollector, type SitePins, type SiteVerifier } from "../services/linux-collector-binding.ts";
@@ -36,12 +37,14 @@ async function site(t: TestContext) {
     allowedWritableRoots: [join(root, "data")], containers: [{ key: "application", ingress: true, user: process.getuid!() + ":" + process.getgid!(),
       mounts: [{ source: inputs, target: inputs, readOnly: true }] }] }, join(inputs, "readback.key"));
   /** `lost` is the service's own decision. `asking` holds the application's next call there. */
-  const lost = new AbortController(), expiresAt = Date.now() + 60_000, state = { asking: undefined as (() => Promise<void>) | undefined };
+  const lost = new AbortController(), expiresAt = Date.now() + 60_000;
+  const state = { asking: undefined as (() => Promise<void>) | undefined, check: undefined as (() => void) | undefined };
   const verify: SiteVerifier = async (_stage, bootId) => ({ bootId, pins, expectedLoaded: JSON.stringify({ bootId, digest }), expiresAt,
-    lost: lost.signal, check() { lost.signal.throwIfAborted(); }, async beforeEnter() { await state.asking?.(); } });
+    lost: lost.signal, check() { lost.signal.throwIfAborted(); state.check?.(); }, async beforeEnter() { await state.asking?.(); } });
   const callback = host.publish(boot, siteStart(boot, pins), verify), said = gate(), stopArrives = gate();
+  const authoritySocket = join(inputs, "collector.sock");
   const send = (input: Request) => new Promise<Response>((resolve, reject) => {
-    request({ socketPath: join(inputs, "collector.sock"), path: new URL(input.url).pathname, method: input.method, agent: false, signal: input.signal },
+    request({ socketPath: authoritySocket, path: new URL(input.url).pathname, method: input.method, agent: false, signal: input.signal },
       res => resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, { status: res.statusCode,
         headers: { "content-type": res.headers["content-type"] ?? "" } }))).on("error", reject).end();
   });
@@ -81,7 +84,7 @@ async function site(t: TestContext) {
   const lifetime = web2CollectorLifetime({ bootId: boot, socketPath, generation: 1, exchangeId: callback.id,
     signal: AbortSignal.any([lost.signal, callback.signal]),
     async admit() { return { applied: true, bootId: boot, generation: 1, lost: lost.signal, expiresAt, pins }; } });
-  return { state, lost, callback, serve, said, stopArrives, run: () => lifetime.run() };
+  return { state, lost, callback, authoritySocket, serve, said, stopArrives, run: () => lifetime.run() };
 }
 
 for (const [name, end] of Object.entries<Run>({
@@ -127,4 +130,58 @@ test("a refusal keeps its reason although the stop for its dropped call arrives 
   });
   assert.equal(await run(), "ended:poll_refused_403");
   assert(stopped);
+});
+
+test("host-side authority 403 on post-check or pending cap drains cleanly without collector_ended", { timeout: 20_000 }, async t => {
+  for (const cause of ["post_check", "pending_cap"] as const) {
+    const { state, callback, serve, stopArrives, run } = await site(t), entered = gate(), release = gate();
+    stopArrives.resolve();
+    await serve(async ({ signal, enter }) => {
+      await enter(async () => {});
+      entered.resolve();
+      if (cause === "post_check") {
+        let checks = 0;
+        state.asking = async () => { state.check = () => { if (++checks === 2) throw Error("host_refused"); }; };
+        await enter(async () => {}).catch(() => {});
+      } else {
+        let inFlight = 0;
+        const full = gate();
+        state.asking = async () => {
+          if (++inFlight === 64) full.resolve();
+          await release.promise;
+        };
+        const burst = Array.from({ length: 64 }, () => enter(async () => {}).catch(() => {}));
+        await full.promise;
+        const overflow = enter(async () => {}).catch(() => {});
+        await overflow;
+        release.resolve();
+        await Promise.all(burst);
+      }
+      await aborted(signal);
+    });
+    const running = run();
+    await entered.promise;
+    assert.equal(await running, "drained", cause);
+    assert.equal(callback.signal.aborted, true, cause);
+    assert.notEqual(callback.signal.reason, collectorCallDropped, cause);
+  }
+});
+
+test("server-side authority socket teardown drains cleanly without collector_ended", { timeout: 25_000 }, async t => {
+  const { callback, authoritySocket, serve, stopArrives, run } = await site(t), entered = gate();
+  stopArrives.resolve();
+  await serve(async ({ signal, enter }) => {
+    await enter(async () => {});
+    entered.resolve();
+    await aborted(signal);
+  });
+  const running = run();
+  await entered.promise;
+  const idle = connect(authoritySocket);
+  t.after(() => idle.destroy());
+  await once(idle, "connect");
+  idle.write("POST / HTTP/1.1\r\n");
+  assert.equal(await running, "drained");
+  assert.equal(callback.signal.aborted, true);
+  assert.notEqual(callback.signal.reason, collectorCallDropped);
 });

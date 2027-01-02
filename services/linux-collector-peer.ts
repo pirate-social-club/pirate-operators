@@ -100,16 +100,22 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
 
   const revoke = () => lease.abort();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  let failure: unknown;
   function expire() {
     const remaining = expiresAt - Date.now();
-    if (remaining <= 0) revoke();
+    if (remaining <= 0) { expired = true; revoke(); }
     else timer = setTimeout(expire, Math.min(remaining, 2_147_483_647));
   }
   function check() {
     if (lost.aborted || Date.now() >= expiresAt) revoke();
     signal.throwIfAborted();
     try { grant.check(); }
-    catch (error) { revoke(); throw error; }
+    catch (error) {
+      if (!expired && Date.now() < expiresAt && failure === undefined) failure = error;
+      revoke();
+      throw error;
+    }
     if (lost.aborted || Date.now() >= expiresAt) revoke();
     signal.throwIfAborted();
   }
@@ -118,7 +124,11 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     check();
     const work = grant.beforeEnter ? (async () => {
       try { await grant.beforeEnter!(); }
-      catch (error) { revoke(); throw error; }
+      catch (error) {
+        if (!expired && Date.now() < expiresAt && failure === undefined) failure = error;
+        revoke();
+        throw error;
+      }
       check();
       return call();
     })() : call();
@@ -132,9 +142,11 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     expire();
     check();
     await grant.run({ signal, check, enter });
+    if (opening !== undefined && failure !== undefined) throw failure;
     if (!signal.aborted) throw Error("collector_ended");
   } catch (error) {
-    if (signal.aborted || error instanceof CollectorUnproven) throw error;
+    if (error instanceof CollectorUnproven) throw error;
+    if (signal.aborted) throw failure ?? error;
     throw new CollectorEndedItself(endReason(error));
   } finally {
     revoke();

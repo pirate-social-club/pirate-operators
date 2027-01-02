@@ -314,6 +314,47 @@ test("many waiting songs of one community leave most of a minute to the others",
   } finally { await s.f.dispose(); }
 });
 
+test("consecutive minutes across 29981300..29981302 wake waiting songs from distinct regions of the hash ring", { timeout: 120_000 }, async () => {
+  const s = await stallFixture();
+  try {
+    const model = await s.song(0), store = new ReservationStore(s.f.db, s.f.profile.namespace);
+    const base = minutes(29981300) + 10_000;
+    s.clock.offset = base - Date.now();
+    const answer = canonical({ status: 503, contentType: "text/html", requestId: null, body: "busy", bodySha256: hashText("busy") });
+    const waiting: string[] = [], buckets = new Set<number>();
+    for (let i = 0; buckets.size < 32; i++) {
+      const p = acceptedIntent({ ...model.intent, submissionId: `ring-${i}`, jobId: `publication:ring-${i}` });
+      const { reservation_id: id } = await store.accept(p), operation = originalOperationId(id);
+      waiting.push(id);
+      buckets.add(Number(BigInt(id.slice(0, 4))) >> 3);
+      await s.f.db.batch([
+        s.f.db.prepare("INSERT INTO shared_recognition_original_calls(operation_id,reservation_id,request_sha256,catalog_revision,state,receipt_json,started_at) VALUES(?,?,?,0,'received',?,?)")
+          .bind(operation, id, hashJson({ intent: hashJson(p), operation }), answer, base - minutes(2)),
+        s.f.db.prepare("UPDATE shared_recognition_reservations SET state='identification_unknown' WHERE reservation_id=?").bind(id),
+      ]);
+    }
+    const ringPos = (id: string) => Number(BigInt(id.slice(0, 10))) / 0x1_0000_0000;
+    const circularDist = (a: number, b: number) => { const d = Math.abs(a - b); return Math.min(d, 1 - d); };
+    const firstPositions: number[] = [], seen = new Set<string>();
+    for (let m = 0; m < 3; m++) {
+      s.clock.offset = base + minutes(m) - Date.now();
+      s.f.wakes.length = 0;
+      await s.f.recoverShared();
+      const repeats = s.f.wakes.flatMap(w => w.kind === "reservation" && waiting.includes(w.reservationId) ? [w.reservationId] : []);
+      assert.equal(repeats.length, 2);
+      firstPositions.push(ringPos(repeats[0]!));
+      for (const id of repeats) seen.add(id);
+    }
+    assert.equal(seen.size, 6, "each minute across 29981300..29981302 wakes distinct waiting songs");
+    for (let i = 0; i < firstPositions.length; i++) {
+      for (let j = i + 1; j < firstPositions.length; j++) {
+        assert.ok(circularDist(firstPositions[i]!, firstPositions[j]!) > 0.15,
+          `minutes ${29981300 + i} and ${29981300 + j} clustered on the hash ring: ${firstPositions}`);
+      }
+    }
+  } finally { await s.f.dispose(); }
+});
+
 test("waiting songs raise one alert after ten minutes and then each hour, whatever passes the gate", { timeout: 120_000 }, async () => {
   const s = await stallFixture({ second: true });
   try {
