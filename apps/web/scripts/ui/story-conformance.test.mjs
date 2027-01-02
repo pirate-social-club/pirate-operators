@@ -80,6 +80,40 @@ test("missing or unknown tier tags are violations", () => {
   assert.match(findings[1], /unknown tier tag/);
 });
 
+test("planned may be combined with exactly one tier tag, never alone or with unknown/duplicate tags", () => {
+  assert.deepEqual(
+    scanSources(
+      {
+        "screen.stories.tsx": `const meta = { title: "Studying/Screens/Route", tags: ["screen", "planned"] } satisfies Meta; export default meta;`,
+        "flow.stories.tsx": `const meta = { title: "Studying/Flows/Lesson", tags: ["planned", "flow"] } satisfies Meta; export default meta;\n${play}`,
+        "part.stories.tsx": `const meta = { title: "Studying/Parts/Surface", tags: ["part", "planned"] } satisfies Meta; export default meta;`,
+      },
+      sidebar(),
+    ),
+    [],
+  );
+  const meta = parseMeta(`const meta = { title: "Studying/Screens/Route", tags: ["screen", "planned"] } satisfies Meta; export default meta;`);
+  assert.equal(meta.tag, "screen");
+  assert.equal(meta.planned, true);
+
+  const findings = scanSources(
+    {
+      "planned-only.stories.tsx": `const meta = { title: "Studying/Screens/Route", tags: ["planned"] } satisfies Meta; export default meta;`,
+      "two-tiers.stories.tsx": `const meta = { title: "Studying/Screens/Route", tags: ["screen", "flow"] } satisfies Meta; export default meta;`,
+      "extra-unknown.stories.tsx": `const meta = { title: "Studying/Screens/Route", tags: ["screen", "widget"] } satisfies Meta; export default meta;`,
+      "duplicate.stories.tsx": `const meta = { title: "Studying/Screens/Route", tags: ["screen", "planned", "planned"] } satisfies Meta; export default meta;`,
+      "non-string.stories.tsx": `const t = "planned"; const meta = { title: "Studying/Screens/Route", tags: ["screen", t] } satisfies Meta; export default meta;`,
+    },
+    sidebar(),
+  );
+  assert.equal(findings.length, 5);
+  assert.match(findings[0], /missing a tier tag/);
+  assert.match(findings[1], /exactly one tier tag/);
+  assert.match(findings[2], /unknown tag "widget"/);
+  assert.match(findings[3], /duplicate tag "planned"/);
+  assert.match(findings[4], /string literals only/);
+});
+
 // The title half of the check. Ways it could mislead, written down before the
 // code:
 // 1. it reads the first `title: "..."` in the file, which can be a fixture's

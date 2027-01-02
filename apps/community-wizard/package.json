@@ -17,6 +17,7 @@
     "smoke:runtime": "tsx test/runtime-smoke.ts",
     "storybook": "storybook dev -p 6177 --disable-telemetry",
     "build-storybook": "storybook build --disable-telemetry -o dist/storybook",
+    "check:ui:stories": "node ../web/scripts/ui/story-conformance.mjs --root src --preview .storybook/preview.tsx",
     "test:stories": "npm run build-storybook && node test/setup-layout-stories.ts dist/storybook"
   },
   "dependencies": {

@@ -9,7 +9,7 @@ import { createDiscussion, PlannedSong, type PostComment } from "../../test/song
 import { harborArt, UnconfirmedSong, type PendingCheck } from "../../test/trivia-unconfirmed.tsx";
 
 const meta = {
-  title: "Community/Flows/Check trivia", tags: ["flow"], parameters: { layout: "fullscreen" },
+  title: "Community/Flows/Check trivia", tags: ["flow", "planned"], parameters: { layout: "fullscreen" },
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;

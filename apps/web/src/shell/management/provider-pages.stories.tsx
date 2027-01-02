@@ -4,7 +4,7 @@ import { Management } from "./provider-management-fixture.tsx";
 import { previewProviders } from "./provider-preview.ts";
 
 const meta = {
-  title: "Community/Flows/Independent connections", tags: ["flow"], parameters: { layout: "fullscreen" },
+  title: "Community/Flows/Independent connections", tags: ["flow", "planned"], parameters: { layout: "fullscreen" },
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;

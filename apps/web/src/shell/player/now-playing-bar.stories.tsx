@@ -28,7 +28,7 @@ import { createTrackSession, playbackMessage, type PersistentPlaybackTrack } fro
 
 const meta = {
   title: "Shell/Flows/NowPlayingBar (planned)",
-  tags: ["flow"],
+  tags: ["flow", "planned"],
   parameters: {
     layout: "fullscreen",
     docs: { description: { component:

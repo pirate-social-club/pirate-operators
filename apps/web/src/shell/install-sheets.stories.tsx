@@ -6,7 +6,7 @@ const phone = { viewport: { value: "mobile1", isRotated: false } };
 
 const meta = {
   title: "Shell/Parts/AddToHomeScreen (planned)",
-  tags: ["part"],
+  tags: ["part", "planned"],
   component: AddToHomeScreenSheet,
   args: { onClose: fn() },
   parameters: {

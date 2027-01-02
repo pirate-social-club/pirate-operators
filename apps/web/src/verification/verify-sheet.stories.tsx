@@ -6,7 +6,7 @@ const phone = { viewport: { value: "mobile1", isRotated: false } };
 
 const meta = {
   title: "Shell/Parts/VerifySheet (planned)",
-  tags: ["part"],
+  tags: ["part", "planned"],
   component: VerifySheet,
   args: {
     qrSrc: "/storybook/sample-scan.svg",

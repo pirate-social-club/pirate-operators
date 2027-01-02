@@ -243,7 +243,7 @@ export function OriginalVideoCaptureSurface(
                 >
                   <span
                     class={cn(
-                      "bg-[oklch(58%_0.210_25)] transition-[border-radius,width,height] duration-200 motion-reduce:transition-none",
+                      "bg-destructive transition-[border-radius,width,height] duration-200 motion-reduce:transition-none",
                       recording()
                         ? "size-6 rounded-[6px]"
                         : "size-[58px] rounded-full",
