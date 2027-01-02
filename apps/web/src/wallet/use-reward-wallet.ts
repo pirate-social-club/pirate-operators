@@ -398,6 +398,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   async function readWallet(
     current: () => boolean,
     keepNotice: boolean,
+    claimId?: string,
   ): Promise<RewardCredit[] | undefined> {
     const serial = ++refreshSerial;
     const belongs = () => active() && current() && serial === refreshSerial;
@@ -406,43 +407,35 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     const request = new AbortController();
     readRequest = request;
     const lifetime = { signal: request.signal, current: belongs };
-    let wallet: RewardWalletView;
-    try {
-      wallet = await privateRequest(() => data.wallet(lifetime), belongs);
-    } catch (error) {
+    function failed(error: unknown): undefined {
       if (superseded() && !rewardAuthorityLost(error)) return;
-      if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) refreshFailed();
-        else setLoadState("failed");
+      if (belongs()) {
+        if (rewardAuthorityLost(error)) loseAuthority();
+        else {
+          if (claimId && noAnswer(error)) request.abort();
+          if (view()) refreshFailed();
+          else setLoadState("failed");
+        }
       }
       throw error;
     }
-    if (!belongs()) return;
-    const owner = rewardWalletOwner(wallet);
-    const previousOwner = view() ? rewardWalletOwner(view()!) : null;
+    let wallet: RewardWalletView, owner: string;
+    try {
+      const read = data.wallet(lifetime, !!claimId);
+      wallet = await (claimId ? answered(read) : read);
+      if (!belongs()) return;
+      owner = rewardWalletOwner(wallet);
+    } catch (error) {
+      return failed(error);
+    }
+    const previous = view();
+    const previousOwner = previous ? rewardWalletOwner(previous) : null;
     if (previousOwner !== null && previousOwner !== owner) {
       loseAuthority();
       if (props.onAccountChanged) props.onAccountChanged();
       else location.replace("/wallet");
       return;
     }
-    let rows: RewardCredit[];
-    try {
-      rows = await privateRequest(
-        () => data.credits(owner, lifetime),
-        belongs,
-      );
-    } catch (error) {
-      if (superseded() && !rewardAuthorityLost(error)) return;
-      if (belongs() && !rewardAuthorityLost(error)) {
-        if (view()) refreshFailed();
-        else setLoadState("failed");
-      }
-      throw error;
-    }
-    if (!belongs()) return;
-    rewardSummary(wallet, rows);
-    const previous = view();
     if (
       previous &&
       rewardWalletIdentity(previous) !== rewardWalletIdentity(wallet)
@@ -465,6 +458,33 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (props.onAccountChanged) props.onAccountChanged();
       else location.replace("/wallet");
       return;
+    }
+    let rows: RewardCredit[];
+    let complete = true;
+    try {
+      if (claimId && data.claimRead) {
+        ({ items: rows, complete } = await data.claimRead(owner, lifetime, claimId, credits(), answered));
+      } else {
+        const read = data.credits(owner, lifetime);
+        rows = await (claimId ? answered(read) : read);
+      }
+      if (!belongs()) return;
+      rewardSummary(wallet, rows);
+      const found = claimId ? rows.find((row) => row.credit_id === claimId) : undefined;
+      if (found && !["unclaimed", "accepted", "expired", "subject_conflict"].includes(found.claim.status))
+        throw Error("Couldn’t load the rewards.");
+      if (!complete) {
+        // Only the prize was checked. Keep the last full snapshot and its age.
+        if (found && previous) {
+          const next = credits().map((row) => row.credit_id === claimId ? found : row);
+          rewardSummary(previous, next);
+          setCredits(next);
+        }
+        refreshFailed();
+        return rows;
+      }
+    } catch (error) {
+      return failed(error);
     }
     // The server could not read this balance. The last one it read stays.
     const kept = wallet.balanceAtomic === null ? (previous?.balanceAtomic ?? null) : null;
@@ -910,12 +930,12 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
         await handleTerminalClaimUnavailable(serial, { showNotice: false });
         throw error;
       }
-      if (!currentVerification(serial) || rewardAuthorityLost(error) || isOtherWallet(error)) throw error;
+      if (!currentVerification(serial) || !view() || rewardAuthorityLost(error) || isOtherWallet(error)) throw error;
       // The claim may have arrived although its answer did not, so the prize
       // is read again before anything is said about it.
       let rows: RewardCredit[] | undefined;
       try {
-        rows = await refreshWallet(() => currentVerification(serial));
+        rows = await readWallet(() => currentVerification(serial), false, id);
       } catch {
         throw error;
       }
