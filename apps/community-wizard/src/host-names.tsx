@@ -66,6 +66,7 @@ export function ChooseNamesPage(props: {
     <SetupShell>
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           if (!props.busy) props.onSave?.();

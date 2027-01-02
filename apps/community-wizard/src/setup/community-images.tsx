@@ -163,6 +163,7 @@ export function NameImagesPage(props: NameImagesPageProps) {
     <SetupShell step="name">
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           if (!props.busy && !props.disabled) props.onContinue?.();

@@ -123,6 +123,7 @@ export function AddCommunityAddressPage(props: {
     <SetupShell step="addresses">
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           save();

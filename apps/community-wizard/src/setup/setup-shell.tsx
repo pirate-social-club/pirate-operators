@@ -409,6 +409,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
   return (
     <form
       class="contents"
+      novalidate
       onSubmit={(event) => {
         event.preventDefault();
         if (!props.busy) props.onAction?.();

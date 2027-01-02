@@ -35,6 +35,7 @@ export function CodePage(props: FieldPageProps & { error?: keyof typeof CODE_ERR
     <SetupShell>
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           if (!props.busy) props.onContinue?.();
@@ -60,6 +61,7 @@ export function NamePage(props: FieldPageProps & { error?: "empty" }) {
     <SetupShell step="name">
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           if (!props.busy) props.onContinue?.();
@@ -209,6 +211,7 @@ export function AddDomainPage(
     <SetupShell step="addresses">
       <form
         class="contents"
+        novalidate
         onSubmit={(event) => {
           event.preventDefault();
           if (!props.busy) props.onContinue?.();
