@@ -154,38 +154,107 @@ test.each<[string, Answer[], number[], ReturnType<typeof page>]>([
   expect(server.asked).toEqual(asked);
 });
 
-test.each([true, false])("the batch skips a second prize only if partial recovery saw it accepted (accepted: %s)", async (accepted) => {
-  const server = community(["lost-but-arrived", "accepted"]);
+type QueuedPrize = "accepted" | "open" | "expired" | "missing" | "unknown" | "changed" | "foreign" | "denied" | "late";
+
+async function pagedBatch(order: "same" | "forward" | "resume", queued: QueuedPrize) {
+  const reverse = order === "resume";
+  const server = community(reverse ? ["accepted", "lost-but-arrived"] : ["lost-but-arrived", "accepted"]);
   const first = (await server.data.credits())[0]!;
+  // Put 99 expired prizes after the pair or between them in credit ID order.
+  const prefix = order === "same" ? "credit_past" : first.credit_id;
   const past = Array.from({ length: 99 }, (_, i) => ({
     ...first,
-    credit_id: `credit_past_${String(i).padStart(2, "0")}`,
+    credit_id: `${prefix}_${String(i).padStart(2, "0")}`,
     offer_id: `offer_past_${i}`,
     song_title: "Past prize",
     claim: { ...first.claim, status: "expired" },
   }));
+  const reads: number[] = [];
+  let late: AbortSignal | undefined;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input), location.origin);
     if (init?.method === "POST") {
       // Another tab may have claimed the second prize while the first reply was lost.
-      if (accepted && !server.asked.length) server.settle("accepted");
+      if (queued === "accepted" && !server.asked.length) server.settle("accepted");
       return Response.json(await server.data.claim(url.pathname.split("/").at(-2)!));
     }
     if (url.pathname === "/api/rewards/wallet") return Response.json(await server.data.wallet());
     expect(url.pathname).toBe("/api/rewards/credits");
-    const rows = [...await server.data.credits(), ...past];
+    const [a, b] = await server.data.credits();
+    const rows = order === "same" ? [a!, b!, ...past] : [a!, ...past, b!];
     const start = url.searchParams.has("cursor") ? 100 : 0;
+    if (server.asked.length === 1) {
+      const headers = new Headers(init?.headers);
+      expect(headers.get("x-csrf-token")).toBe("csrf-several");
+      expect(headers.get("x-pirate-reward-owner")).toBe(accountId);
+      reads.push(start);
+      if (start === 100 && !reverse) {
+        if (queued === "denied") return new Response(null, { status: 403 });
+        if (queued === "missing") rows.pop();
+        if (queued === "expired" || queued === "unknown") rows[100]!.claim.status = queued;
+        if (queued === "changed") rows[100]!.offer_id = "offer_other";
+        if (queued === "foreign") rows[100]!.account_id = "22222222-2222-4222-8222-222222222222";
+        if (queued === "late") {
+          late = init!.signal!;
+          await new Promise((resolve) => setTimeout(resolve, 25_000));
+        }
+      }
+    }
     return Response.json({
       object: "reward_credit_list", accountId, items: rows.slice(start, start + 100),
       next_cursor: start ? null : rows[99]!.credit_id,
     });
   });
-  const host = await open(rewardsData("csrf-several"));
-  expect(page(host).card).toBe("$3.00");
-  await claimAll(host);
-  await vi.waitFor(() => expect(page(host).card).toBeNull());
-  expect(server.asked).toEqual(accepted ? [0] : [0, 1]);
-  expect(page(host).rows.slice(0, 2)).toEqual([paid(0), paid(1)]);
+  const data = rewardsData("csrf-several");
+  let host: HTMLElement;
+  if (reverse) {
+    history.replaceState(null, "", "/wallet?claim=credit_0001");
+    host = document.body.appendChild(document.createElement("div"));
+    dispose = render(() => <LiveRewardWallet csrf="csrf-several" onExit={() => {}} data={data} />, host);
+  } else {
+    host = await open(data);
+    expect(page(host).card).toBe("$3.00");
+    await claimAll(host);
+  }
+  return { host, asked: server.asked, reads, late: () => late };
+}
+
+for (const order of ["same", "forward", "resume"] as const) {
+  test.each(["accepted", "open"] as const)(`a ${order} batch skips the next prize only when seen accepted (%s)`, async (queued) => {
+    const { host, asked, reads } = await pagedBatch(order, queued);
+    const [first, second]: [number, number] = order === "resume" ? [1, 0] : [0, 1];
+    await vi.waitFor(() => expect(page(host).rows).toContain(paid(second)));
+    expect(asked).toEqual(queued === "accepted" ? [first] : [first, second]);
+    expect(reads).toEqual(order === "same" ? [0] : order === "resume" ? [100, 0] : [0, 100]);
+    expect(page(host).card).toBeNull();
+    if (order === "same") expect(page(host).rows.slice(0, 2)).toEqual([paid(0), paid(1)]);
+    else expect(page(host).rows).toContain(paid(first));
+  });
+}
+
+test.each(["expired", "missing", "unknown", "changed", "foreign", "denied"] as const)(
+  "the batch cannot post a queued prize when its fresh evidence is %s", async (queued) => {
+    const { host, asked } = await pagedBatch("forward", queued);
+    const lostAccess = queued === "foreign" || queued === "denied";
+    await vi.waitFor(() => expect(page(host).says).toContain(
+      lostAccess ? "Couldn’t load your wallet" : queued === "expired" ? gone : unsure,
+    ));
+    expect(asked).toEqual([0]);
+  },
+);
+
+test("the first answer is shown while a queued read waits, and its late reply cannot cause a POST", async () => {
+  vi.useFakeTimers();
+  const run = await pagedBatch("forward", "late");
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(page(run.host).rows).toContain(paid(0));
+  expect(page(run.host).card).toBe("$2.00");
+  expect(run.asked).toEqual([0]);
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(run.late()?.aborted).toBe(true);
+  expect(page(run.host).says).toBe(unsure);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(run.asked).toEqual([0]);
 });
 
 test("after one scan every prize is claimed, and a reload claims nothing again", async () => {

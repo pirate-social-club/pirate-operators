@@ -204,6 +204,8 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
   const setLocalizedNotice = (key: WalletStatusKey) => {
     setNotice(t(key), true);
   };
+  // A partial read leaves some queued prizes with only their old status.
+  let uncheckedClaims = new Set<string>();
   let refreshSerial = 0,
     refreshFailures = 0,
     verificationSerial = 0,
@@ -281,6 +283,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (stopped || authorityLost()) return;
     // Mask accessors first, before clearing the cached private projections.
     setAuthorityLost(true);
+    uncheckedClaims.clear();
     ++refreshSerial;
     invalidateVerification();
     ++busySerial;
@@ -473,19 +476,30 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       const found = claimId ? rows.find((row) => row.credit_id === claimId) : undefined;
       if (found && !["unclaimed", "accepted", "expired", "subject_conflict"].includes(found.claim.status))
         throw Error("Couldn’t load the rewards.");
+      if (claimId && uncheckedClaims.has(claimId)) {
+        const queued = credits().find((row) => row.credit_id === claimId);
+        if (!found || !queued || !samePrize(queued, found))
+          throw Error("This changed. Refresh to check again.");
+      }
       if (!complete) {
         // A batch must skip other prizes this read saw accepted. Keep the
         // rest of the last full snapshot and its age.
         if (previous) {
           const observed = new Map(rows.map((row) => [row.credit_id, row]));
+          const unchecked = new Set<string>();
           const next = credits().map((row) => {
             const fresh = observed.get(row.credit_id);
-            if (!fresh) return row;
-            if (row.credit_id === claimId) return fresh;
-            return row.claim.status === "unclaimed" && fresh.claim.status === "accepted"
-              ? fresh : row;
+            if (fresh && row.credit_id === claimId) return fresh;
+            if (row.claim.status !== "unclaimed") return row;
+            if (fresh && samePrize(row, fresh)) {
+              if (fresh.claim.status === "accepted") return fresh;
+              if (fresh.claim.status === "unclaimed") return row;
+            }
+            unchecked.add(row.credit_id);
+            return row;
           });
           rewardSummary(previous, next);
+          uncheckedClaims = unchecked;
           setCredits(next);
         }
         refreshFailed();
@@ -497,6 +511,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     // The server could not read this balance. The last one it read stays.
     const kept = wallet.balanceAtomic === null ? (previous?.balanceAtomic ?? null) : null;
     setView(kept === null ? wallet : { ...wallet, balanceAtomic: kept });
+    uncheckedClaims.clear();
     setCredits(rows);
     setCreditsReadAt(Date.now());
     setLoadState("ready");
@@ -921,9 +936,28 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     if (outcome.outcome === "subject_conflict" || outcome.outcome === "expired")
       setLocalizedNotice("rewardUnavailable");
   }
+  // Owner and currency are checked by rewardSummary. An open prize must
+  // still be the offer and balance the member confirmed.
+  function samePrize(queued: RewardCredit, fresh: RewardCredit) {
+    return queued.offer_id === fresh.offer_id &&
+      queued.amount_atomic === fresh.amount_atomic &&
+      queued.token_decimals === fresh.token_decimals &&
+      (fresh.claim.status !== "unclaimed" || queued.paid_atomic === fresh.paid_atomic);
+  }
   /** Claims one prize. Its state is read again before anything is said about it. */
   async function claimAndRead(id: string) {
     const serial = verificationSerial;
+    if (uncheckedClaims.has(id)) {
+      // Check only when the batch reaches this prize. A failed check must
+      // stop here, before the path that handles an unanswered POST.
+      const read = readWallet(() => currentVerification(serial), true, id);
+      const generation = refreshSerial;
+      const fresh = (await read)?.find((row) => row.credit_id === id);
+      if (!fresh || !currentVerification(serial) || generation !== refreshSerial)
+        throw Error("This changed. Refresh to check again.");
+      if (fresh.claim.status !== "unclaimed")
+        return { outcome: fresh.claim.status, credit: fresh };
+    }
     let result: { outcome: ClaimOutcome; credit: RewardCredit };
     try {
       result = await privateRequest(
