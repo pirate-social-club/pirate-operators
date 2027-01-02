@@ -1,6 +1,7 @@
 // Tier-tag conformance for app stories: the sidebar groups feature-first,
 // so the tier discipline lives in story metadata, enforced here.
-// - tags must be exactly one of: screen, flow, part
+// - tags must carry exactly one tier tag (screen, flow, part) and may add the
+//   optional "planned" tag for unmounted post-v1 stories
 // - a flow-tagged story file must contain at least one play function
 // - a screen- or flow-tagged meta must not disable the three page-level axe
 //   rules: a route-level view, or a journey through one, owns the page
@@ -23,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 export const TIERS = ["screen", "flow", "part"];
+export const OPTIONAL_TAGS = ["planned"];
 const TIER_OF_SEGMENT = { Screens: "screen", Flows: "flow", Parts: "part" };
 const PAGE_RULES = ["landmark-one-main", "page-has-heading-one", "region"];
 
@@ -171,22 +173,58 @@ export function parseMeta(source) {
   const ast = parse(source);
   const meta = metaObject(ast);
   let title;
-  let tag;
+  let tags = null;
+  let hasNonStringTag = false;
   if (meta === undefined) {
     title = /title: "([^"]+)"/.exec(source)?.[1] ?? null;
-    tag = /tags: \["([a-z]+)"\]/.exec(source)?.[1] ?? null;
+    const rawTags = /tags:\s*\[([^\]]*)\]/.exec(source)?.[1];
+    if (rawTags !== undefined) {
+      const items = rawTags
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+      tags = [];
+      for (const item of items) {
+        const match = /^["']([a-z-]+)["']$/.exec(item);
+        if (match) tags.push(match[1]);
+        else hasNonStringTag = true;
+      }
+    }
   } else {
-    const tags = meta && property(meta, "tags");
+    const tagsNode = meta && property(meta, "tags");
     title = (meta && stringValue(property(meta, "title"))) || null;
-    tag =
-      tags && ts.isArrayLiteralExpression(tags) && tags.elements.length === 1
-        ? stringValue(tags.elements[0])
-        : null;
+    if (tagsNode && ts.isArrayLiteralExpression(tagsNode)) {
+      tags = [];
+      for (const element of tagsNode.elements) {
+        const value = stringValue(unwrap(element));
+        if (value === null) hasNonStringTag = true;
+        else tags.push(value);
+      }
+    }
   }
+  const tierTags = tags ? tags.filter((item) => TIERS.includes(item)) : [];
+  const unknownTags = tags
+    ? tags.filter((item) => !TIERS.includes(item) && !OPTIONAL_TAGS.includes(item))
+    : [];
+  const duplicateTags = tags
+    ? [...new Set(tags.filter((item, index) => tags.indexOf(item) !== index))]
+    : [];
+  const tag =
+    !hasNonStringTag && tierTags.length === 1 && !unknownTags.length && !duplicateTags.length
+      ? tierTags[0]
+      : !hasNonStringTag && tags?.length === 1 && !OPTIONAL_TAGS.includes(tags[0])
+        ? tags[0]
+        : null;
   const evidence = parseEvidence(ast);
   return {
     title,
     tag,
+    tags,
+    planned: Boolean(tags?.includes("planned")),
+    tierTags,
+    unknownTags,
+    duplicateTags,
+    hasNonStringTag,
     hasPlay: evidence.hasPlay,
     disablesPageRules: evidence.disabledPageRules.size > 0,
     disabledPageRules: [...evidence.disabledPageRules],
@@ -252,12 +290,28 @@ export function scanSources(files, sidebar = null) {
       findings.push(`${name}: the default export carries no string title, so the check cannot place it`);
       continue;
     }
-    if (!meta.tag) {
-      findings.push(`${name}: missing a tier tag (screen, flow or part)`);
+    if (meta.hasNonStringTag) {
+      findings.push(`${name}: tags must contain string literals only`);
       continue;
     }
-    if (!TIERS.includes(meta.tag)) {
-      findings.push(`${name}: unknown tier tag "${meta.tag}"`);
+    if (meta.duplicateTags.length) {
+      findings.push(`${name}: duplicate tag "${meta.duplicateTags[0]}"`);
+      continue;
+    }
+    if (meta.unknownTags.length) {
+      if (meta.tierTags.length === 0 && meta.tags?.length === 1) {
+        findings.push(`${name}: unknown tier tag "${meta.unknownTags[0]}"`);
+      } else {
+        findings.push(`${name}: unknown tag "${meta.unknownTags[0]}"`);
+      }
+      continue;
+    }
+    if (meta.tierTags.length > 1) {
+      findings.push(`${name}: must carry exactly one tier tag (found ${meta.tierTags.join(", ")})`);
+      continue;
+    }
+    if (!meta.tag) {
+      findings.push(`${name}: missing a tier tag (screen, flow or part)`);
       continue;
     }
     if (meta.tag === "flow" && !meta.hasPlay) {

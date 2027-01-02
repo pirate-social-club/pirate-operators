@@ -87,7 +87,7 @@ function Preview(props: PreviewProps) {
 
 const meta = {
   title: "Shell/Screens/Notifications (planned)",
-  tags: ["screen"],
+  tags: ["screen", "planned"],
   component: Preview,
   args: { status: "ready", todos: [], results: [] },
   parameters: {

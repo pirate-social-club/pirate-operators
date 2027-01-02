@@ -148,7 +148,7 @@ export function MediaMoreSheet(props: {
     <Sheet open={mounted() && props.open} onOpenChange={props.onOpenChange}>
       <SheetContent
         side="bottom"
-        class="gap-0 border-x-0 border-b-0 border-t border-border bg-background px-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-3 shadow-[0_24px_80px_rgb(0_0_0_/_0.18)] md:hidden"
+        class="gap-0 border-x-0 border-b-0 border-t border-border bg-background px-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-3 shadow-xl md:hidden"
         onCloseAutoFocus={(event) => {
           const target = props.returnFocus?.();
           if (target) {

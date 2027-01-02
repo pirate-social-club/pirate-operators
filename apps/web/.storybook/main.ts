@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { StorybookConfig } from "storybook-solidjs-vite";
@@ -8,6 +9,32 @@ const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..").replaceAl
   "\\",
   "/",
 );
+const STORY_FILE_PATTERN = /\.stories\.(?:js|jsx|mjs|ts|tsx)$/;
+const PLANNED_TAG_PATTERN = /\btags\s*:\s*\[[^\]]*["']planned["']/;
+
+function listLaunchAppStories(rootDir: string, relative = ""): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(resolve(rootDir, relative), {
+    withFileTypes: true,
+  })) {
+    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      results.push(...listLaunchAppStories(rootDir, rel));
+    } else if (STORY_FILE_PATTERN.test(entry.name)) {
+      const source = readFileSync(resolve(rootDir, rel), "utf8");
+      if (!PLANNED_TAG_PATTERN.test(source)) {
+        results.push(`../src/${rel}`);
+      }
+    }
+  }
+  return results;
+}
+
+const appStories =
+  process.env.STORYBOOK_LAUNCH_ONLY === "1"
+    ? listLaunchAppStories(resolve(appRoot, "src"))
+    : ["../src/**/*.stories.@(js|jsx|mjs|ts|tsx)"];
 const escapeRegExp = (value: string) =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -83,7 +110,7 @@ function scopeSolidComponentMetaPlugin(
 // versions match the vendored package's own devDependencies.
 const config: StorybookConfig = {
   stories: [
-    "../src/**/*.stories.@(js|jsx|mjs|ts|tsx)",
+    ...appStories,
     "../node_modules/@pirate/web-solid-ui/src/**/*.stories.@(js|jsx|mjs|ts|tsx)",
     "../node_modules/@pirate/web-solid-ui/src/**/*.mdx",
   ],

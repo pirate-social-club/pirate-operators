@@ -6,7 +6,7 @@ import { TelegramGuestTrialRoute } from "./guest-trial-route.tsx";
 
 const meta = {
   title: "Telegram/Flows/Guest trial",
-  tags: ["flow"],
+  tags: ["flow", "planned"],
   parameters: {
     layout: "fullscreen",
     docs: {

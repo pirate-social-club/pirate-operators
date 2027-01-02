@@ -30,7 +30,7 @@ const ready = {
 const meta = {
   title: "Shell/Screens/Leaderboard",
   component: LeaderboardPage,
-  tags: ["screen"],
+  tags: ["screen", "planned"],
   parameters: { layout: "fullscreen" },
   args: { title: community.name, board: ready, onBack: fn(), onRetry: fn(), onSignIn: fn() },
   decorators: [

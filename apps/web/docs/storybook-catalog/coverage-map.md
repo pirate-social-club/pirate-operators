@@ -1,25 +1,25 @@
 # Web Storybook coverage
 
-The web catalog contains 549 stories. The app owns 310 and the shared kit supplies 239. The wizard has its own Storybook in `apps/community-wizard` (`npm run storybook`).
+The web catalog contains 927 stories: 688 app stories across 53 story files and 239 shared kit stories across 61 files. Of the 688 app stories, 586 across 44 files cover the launch surface and 102 across 9 files carry the `planned` tag for unmounted post-v1 features. Run `npm run storybook` for the full catalog (filterable by the `planned` tag in the sidebar) or `npm run storybook:launch` (`STORYBOOK_LAUNCH_ONLY=1`) to omit planned story files. The wizard has its own Storybook in `apps/community-wizard` (`npm run storybook`, 172 stories across 15 files).
 
 ## App stories
 
-Counts come from the built Storybook index. The first three columns count tier tags. The last column counts individual story entries with a play function, including screens and parts. A flow file can also contain static snapshots.
+Counts come from the story source AST (`scripts/ui/story-conformance.mjs` and `scripts/storybook/check-paper-boards.mjs`). The first three columns count tier tags (`screen`, `flow`, `part`), and the last column counts stories in files also tagged `planned`. A flow file can also contain static snapshots.
 
-| Area | Screens | Flows | Parts | With play |
-| --- | ---: | ---: | ---: | ---: |
-| Studying | 14 | 0 | 14 | 20 |
-| Karaoke | 11 | 13 | 7 | 20 |
-| Wallet | 21 | 6 | 0 | 24 |
-| Shell | 31 | 19 | 15 | 36 |
-| Community | 31 | 19 | 23 | 28 |
-| Dance | 0 | 37 | 0 | 15 |
-| Telegram | 0 | 19 | 0 | 19 |
-| Live | 4 | 12 | 0 | 16 |
-| Shared app components | 0 | 0 | 14 | 3 |
-| Total | 112 | 125 | 73 | 181 |
+| Area | Files | Screens | Flows | Parts | Planned |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Studying | 2 | 15 | 0 | 15 | 0 |
+| Karaoke | 3 | 13 | 14 | 7 | 0 |
+| Wallet | 4 | 36 | 18 | 26 | 0 |
+| Shell | 13 | 51 | 22 | 34 | 37 |
+| Community | 15 | 72 | 104 | 26 | 46 |
+| Dance | 5 | 0 | 57 | 0 | 0 |
+| Telegram | 1 | 0 | 19 | 0 | 19 |
+| Live | 5 | 40 | 66 | 7 | 0 |
+| Shared app components | 5 | 0 | 0 | 46 | 0 |
+| Total | 53 | 227 | 300 | 161 | 102 |
 
-Shell includes settings, owner videos, profiles, song lists, handle selection and playback controls. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs and the new post entry point. The kit adds 190 stories with play functions under Components and Patterns.
+Shell includes settings, owner videos, profiles, song lists, handle selection, playback controls, and the planned `NowPlayingBar`, `AddToHomeScreen`, `VerifySheet`, `Notifications`, and `Leaderboard` stories. Community covers home, feed, song detail, public pages, sign-in, song publishing, pending songs, the new post entry point, and the planned `Management`, `Independent connections`, and `Check trivia` stories. The shared kit adds 239 stories under Foundations, Components, and Patterns.
 
 ## Finding a design in Storybook
 
@@ -35,7 +35,7 @@ Paper groups sheets by tier. App stories group examples by feature, then tier. A
 | `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry, an unavailable post and manual retry recovery |
 | Community setup | Open the wizard catalog. Setup screens live under `Wizard/Screens/Setup`. |
 
-The resize and recovery cases under `Dance/Flows/Regressions` reproduce past bugs. The planned marker in Paper covers Stage, JoinStage, Boost, the names store and Management. Management examples live on a separate branch.
+The resize and recovery cases under `Dance/Flows/Regressions` reproduce past bugs. The planned marker in Paper covers Stage, JoinStage, Boost, the names store, and Management. Management examples live under `Community/Flows/Management` and carry the `planned` tag.
 
 ## Post cards and engagement
 

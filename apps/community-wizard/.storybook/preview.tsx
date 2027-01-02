@@ -35,10 +35,81 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
   return Story();
 });
 
+type DirectionMode = "auto" | "ltr" | "rtl";
+type WizardLocale = "en" | "ar";
+
+const withWizardDocument = createDecorator((Story, context) => {
+  const directionMode =
+    (context.globals.direction as DirectionMode | undefined) ?? "auto";
+  const locale = (context.globals.locale as WizardLocale | undefined) ?? "en";
+  const direction =
+    directionMode === "auto" ? (locale === "ar" ? "rtl" : "ltr") : directionMode;
+  const root = document.documentElement;
+  root.dir = direction;
+  root.lang = locale;
+  return Story();
+});
+
 const preview: Preview = {
-  decorators: [withDocumentA11yScope],
+  decorators: [withDocumentA11yScope, withWizardDocument],
+  globalTypes: {
+    direction: {
+      name: "Direction",
+      description: "Global text direction",
+      defaultValue: "auto",
+      toolbar: {
+        icon: "transfer",
+        items: [
+          { value: "auto", title: "Auto" },
+          { value: "ltr", title: "LTR" },
+          { value: "rtl", title: "RTL" },
+        ],
+      },
+    },
+    locale: {
+      name: "Locale",
+      description: "Document language and direction smoke check",
+      defaultValue: "en",
+      toolbar: {
+        icon: "globe",
+        items: [
+          { value: "en", title: "English" },
+          { value: "ar", title: "Arabic" },
+        ],
+      },
+    },
+  },
+  initialGlobals: {
+    direction: "auto",
+    locale: "en",
+  },
   parameters: {
-    options: { storySort: { order: ["Wizard", ["Screens", ["Setup", "Setup problems", "Setup code"], "Flows", "Parts"]] } },
+    options: {
+      storySort: {
+        order: [
+          "Wizard",
+          [
+            "Screens",
+            [
+              "Setup",
+              "Setup code",
+              "Server progress",
+              "ENS name",
+              "Handshake name",
+              "Handshake server approval",
+              "Telegram",
+              "Speech",
+              "Settings",
+              "Setup problems",
+            ],
+            "Flows",
+            ["Community setup", "Independent connections"],
+            "Parts",
+            ["Setup", "Names in host setup", "Upgrade approval"],
+          ],
+        ],
+      },
+    },
     layout: "fullscreen",
     a11y: { test: "error" },
   },

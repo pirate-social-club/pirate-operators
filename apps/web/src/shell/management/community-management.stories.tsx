@@ -164,7 +164,7 @@ function ManagementFixture(props: FixtureProps) {
 
 const meta = {
   title: "Community/Flows/Management",
-  tags: ["flow"],
+  tags: ["flow", "planned"],
   component: ManagementFixture,
   args: { section: "rewards", onPay: fn(), onExit: fn() },
   parameters: {
