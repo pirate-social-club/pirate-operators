@@ -472,19 +472,13 @@ export async function configuredDynamicRecognitionRuntime(
 
   // Read verified community registrations directly from ADMISSION_DB.
   const limit = policy.maxCommunities ?? 1000;
-  const rows = await env.ADMISSION_DB.withSession("first-primary")
-    .prepare(
-      purpose === "effect"
-        ? "SELECT admission_reference, record_json, state FROM managed_publishing_registrations WHERE state='active' ORDER BY admission_reference LIMIT ?"
-        : "SELECT admission_reference, record_json, state FROM managed_publishing_registrations WHERE state IN ('active','superseded','revoked') ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'superseded' THEN 1 ELSE 2 END, admission_reference LIMIT ?",
-    )
-    .bind(limit + 1)
-    .all<{ admission_reference: string; record_json: string; state: string }>();
-  insist(rows.success && rows.results.length <= limit, "recognition_configuration_unavailable", 503);
-
-  const registrations: { signed: SignedRecord<ManagedPublishingRegistration>; r: ManagedPublishingRegistration; state: string }[] = [];
-  const seenCommunities = new Set<string>();
-  for (const row of rows.results) {
+  const priority = { active: 0, superseded: 1, revoked: 2 };
+  type Row = { admission_reference: string; record_json: string; state: keyof typeof priority };
+  type Registration = { signed: SignedRecord<ManagedPublishingRegistration>; r: ManagedPublishingRegistration; state: Row["state"] };
+  const selected = new Map<string, Registration>();
+  const compare = (a: Registration, b: Registration) => priority[a.state] - priority[b.state] ||
+    (a.r.admissionReference < b.r.admissionReference ? -1 : a.r.admissionReference > b.r.admissionReference ? 1 : 0);
+  function consider(row: Row) {
     const signed: SignedRecord<ManagedPublishingRegistration> = JSON.parse(row.record_json);
     const r = authenticatedManagedRegistration(signed, trust);
     insist(
@@ -492,15 +486,45 @@ export async function configuredDynamicRecognitionRuntime(
       "recognition_admission_changed",
       503,
     );
-    if (seenCommunities.has(r.scope.communityId)) {
-      // In read mode keep the highest-priority (active before superseded/revoked) record per community;
-      // in effect mode duplicate active registrations for one community are a conflict.
+    const previous = selected.get(r.scope.communityId);
+    const candidate = { signed, r, state: row.state };
+    if (previous) {
       insist(purpose === "read", "recognition_community_configuration_changed", 503);
-      continue;
+      if (compare(previous, candidate) <= 0) return;
+    } else {
+      insist(selected.size < limit, "recognition_configuration_unavailable", 503);
     }
-    seenCommunities.add(r.scope.communityId);
-    registrations.push({ signed, r, state: row.state });
+    selected.set(r.scope.communityId, candidate);
   }
+
+  const session = env.ADMISSION_DB.withSession("first-primary");
+  if (purpose === "effect") {
+    const rows = await session.prepare(
+      "SELECT admission_reference, record_json, state FROM managed_publishing_registrations WHERE state='active' ORDER BY admission_reference LIMIT ?",
+    ).bind(limit + 1).all<Row>();
+    insist(rows.success && rows.results.length <= limit, "recognition_configuration_unavailable", 503);
+    for (const row of rows.results) consider(row);
+  } else {
+    // Walk backwards so new appends cannot extend this read. Only a page and
+    // one verified winner per community are retained. Every duplicate must
+    // authenticate before its community ID can be used for selection.
+    const pageSize = 64;
+    let before: number | undefined;
+    for (;;) {
+      const query = session.prepare(`SELECT rowid, admission_reference, record_json, state
+        FROM managed_publishing_registrations WHERE state IN ('active','superseded','revoked')
+        ${before === undefined ? "" : "AND rowid < ?"} ORDER BY rowid DESC LIMIT ?`);
+      const rows = await (before === undefined ? query.bind(pageSize) : query.bind(before, pageSize))
+        .all<Row & { rowid: number }>();
+      insist(rows.success, "recognition_configuration_unavailable", 503);
+      for (const row of rows.results) consider(row);
+      if (rows.results.length < pageSize) break;
+      const last = rows.results[pageSize - 1].rowid;
+      insist(Number.isSafeInteger(last) && (before === undefined || last < before), "recognition_configuration_unavailable", 503);
+      before = last;
+    }
+  }
+  const registrations = [...selected.values()].sort(compare);
 
   // Validate signer key against the first community RPC if any exist, or non-local default otherwise.
   const firstRpc = registrations[0]?.r.deployment.rpcUrl ?? "https://carrot.megaeth.com/rpc";

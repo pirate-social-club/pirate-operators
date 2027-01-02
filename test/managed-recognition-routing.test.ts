@@ -10,6 +10,8 @@ import { collectorPost, collectorUrl, receiptHeader, type CollectorSelection } f
 import { acceptedIntent, originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { verifyReservation } from "../packages/recognition/reservation-receipt.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
+import { RecognitionStore } from "../packages/recognition/store.ts";
+import { verifyCatalogStatus } from "../packages/recognition/status-receipt.ts";
 import type { RecognitionWake } from "../packages/recognition/wake.ts";
 import { providerFetch } from "../packages/moderation/provider-http.ts";
 import { ManagedPublishingJournal, provisionManagedPublishingInputs, revokeManagedPublishingAdmission } from "../packages/release/managed-publishing-admission.ts";
@@ -45,16 +47,21 @@ async function snapshot(site: Site, submissionId = "same") {
   return { config, context, intent, ownerAuthorization: { authorization, signature }, title: "Offline", lyrics: "offline" };
 }
 
-test("one managed mailbox service routes independent Web2 and Handshake reservations", { timeout: 35_000 }, async t => {
-  const { worker, boxes, DB, ADMISSION_DB, RECOGNITION_MAILBOX } = await offlineWorker(t);
-  const { configuredRecognitionRuntime, provisionSharedRecognitionInputs, trustedRecognitionConfiguration } =
-    await import("../services/shared-recognition-configuration.ts");
+function recognitionIdentity() {
   const key = generatePrivateKey();
   const binding = { schema: "pirate.managed-recognition-binding/1" as const, namespace: h("2"),
     catalogOrigin: "https://api-v2.acrcloud.com", bucketId: "1", projectId: "offline",
     identifyHost: "identify-eu-west-1.acrcloud.com", accessKeySha256: hashJson({ accessKey: "offline" }),
     associationEvidenceSha256: h("8") };
   const identity = { signer: privateKeyToAccount(key).address.toLowerCase(), providerBindingSha256: hashJson(binding) };
+  return { key, binding, identity };
+}
+
+test("one managed mailbox service routes independent Web2 and Handshake reservations", { timeout: 35_000 }, async t => {
+  const { worker, boxes, DB, ADMISSION_DB, RECOGNITION_MAILBOX } = await offlineWorker(t);
+  const { configuredRecognitionRuntime, provisionSharedRecognitionInputs, trustedRecognitionConfiguration } =
+    await import("../services/shared-recognition-configuration.ts");
+  const { key, binding, identity } = recognitionIdentity();
   const web = await routingSite("a", "https://community.example", identity);
   const hns = await routingSite("b", "https://site.hnstest", identity);
   const { sign, trust } = web.service;
@@ -235,4 +242,118 @@ test("one managed mailbox service routes independent Web2 and Handshake reservat
   assert.equal((await poll(one, web)).status, 403);
   t.diagnostic(JSON.stringify({ mailboxCount: boxes.size, first: accepted.reservationId,
     recovered: recovered.reservationId, redelivery: concurrent, simulatedLookups: provider.mock.callCount() }));
+});
+
+test("dynamic recognition counts verified communities across registration history", async t => {
+  const { DB, ADMISSION_DB } = await offlineWorker(t);
+  const { configuredDynamicRecognitionRuntime, provisionSharedRecognitionPolicy } =
+    await import("../services/shared-recognition-configuration.ts");
+  const { recognitionWorker } = await import("../services/shared-recognition-worker.ts");
+  const { key, binding, identity } = recognitionIdentity();
+  const first = await routingSite("a", "https://first.example", identity);
+  const second = await routingSite("b", "https://second.example", identity);
+  const { sign, trust } = first.service, profile = first.config.policies.recognition!;
+  const publishing = { ...first.publishing, registrations: [sign(first.registration), sign(second.registration)] };
+  await provisionManagedPublishingInputs(ADMISSION_DB, publishing, trust);
+  const journal = new ManagedPublishingJournal(ADMISSION_DB, publishing);
+  for (const { body } of publishing.registrations) {
+    const { selectionDigest } = await journal.prepare(body);
+    await journal.beginAttach(body, selectionDigest);
+    await journal.finishAttach(body, selectionDigest, Math.floor(Date.now() / 1000));
+  }
+  const policy = sign({ schema: "pirate.shared-recognition-service-policy/1" as const, profile, binding,
+    journal: { epoch: h("4"), restoreAnchorSha256: h("5") }, quotas: { service: 3, community: 1 },
+    publishingOrigin: publishing.origin, publishingJournal: publishing.journal, maxCommunities: 2 });
+  await provisionSharedRecognitionPolicy(DB, policy, trust);
+
+  const song = await snapshot(first), { intent } = song;
+  const reservations = new ReservationStore(DB, profile.namespace);
+  await reservations.accept(intent);
+  await reservations.cancel(intent, h("6"));
+  const catalog = new RecognitionStore(DB, profile.namespace);
+  const publication = { namespace: profile.namespace, communityId: second.config.communityId,
+    postId: h("3"), publicationRevision: 1, configurationRevision: 1, creatorKey: intent.creatorKey,
+    audioSha256: h("7"), audioBytes: 100, audioObjectKey: "offline", audioRevision: 1,
+    termsRevision: 1, termsSha256: h("5"), allowsDerivatives: false, publicationEvidenceSha256: h("9") };
+  const { association } = await catalog.enroll(publication, await catalog.catalogRevision());
+  await catalog.withdraw(publication, h("8"));
+
+  const wakes: RecognitionWake[] = [];
+  const worker = recognitionWorker([], (env, purpose) => configuredDynamicRecognitionRuntime(env, purpose, {
+    httpsTransport: () => () => async request => {
+      const wire = await request.json() as CanonicalWireRequest;
+      await authorizeCanonicalRequest(wire, first.config);
+      assert.equal(wire.payload.action, "read");
+      return canonicalResponse(wire, first.config, first.publisher, song);
+    },
+  }));
+  const env = { DB, ADMISSION_DB, JOBS: { async send(wake: RecognitionWake) { wakes.push(wake); } },
+    RECOGNITION_SERVICE_POLICY_JSON: canonical(policy), SERVICE_CONFIGURATION_TRUST_JSON: canonical(trust),
+    RECOGNITION_SIGNER_PRIVATE_KEY: key, ACRCLOUD_HOST: binding.identifyHost,
+    ACRCLOUD_ACCESS_KEY: "offline", ACRCLOUD_ACCESS_SECRET: "offline", ACRCLOUD_CATALOG_TOKEN: "offline-only",
+  } as unknown as Parameters<typeof worker.fetch>[1];
+  async function request(site: Site, action: "intent_status" | "catalog_status" | "intent_reserve") {
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const wire = await signRecognitionRequest(site.publisher, { namespace: bytes32(profile.namespace),
+      profileSha256: bytes32(profile.sha256), action, communityId: site.config.communityId,
+      communityOrigin: site.config.app.origin, serviceOrigin: profile.origin, configurationRevision: 1,
+      nonce: publicId(), issuedAt, expiresAt: issuedAt + 120,
+    }, action === "catalog_status" ? { associationId: association.association_id } : { jobId: intent.jobId });
+    const path = action === "catalog_status" ? "/v1/catalog/publications/status" :
+      action === "intent_status" ? "/v1/reservations/status" : "/v1/reservations";
+    const response = await worker.fetch(new Request(profile.origin + path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire),
+    }) as Parameters<typeof worker.fetch>[0], env);
+    return { status: response.status, requestSha256: hashJson(wire), ...await response.json() as { receipt?: unknown; error?: string } };
+  }
+  async function statuses() {
+    const reservation = await request(first, "intent_status"), listing = await request(second, "catalog_status");
+    assert.deepEqual([reservation.status, listing.status], [202, 200]);
+    await verifyReservation(reservation.receipt, profile, { purpose: "accepted_intent", state: "cancelled",
+      communityId: first.config.communityId, requestSha256: reservation.requestSha256,
+      reservationId: reservationId(intent), intentSha256: hashJson(intent) }, Math.floor(Date.now() / 1000));
+    const receipt = await verifyCatalogStatus(listing.receipt, { publication, communityOrigin: second.config.app.origin,
+      connection: { ...profile, profileSha256: profile.sha256 }, requestSha256: listing.requestSha256 });
+    assert.equal(receipt.payload.state, "withdrawn");
+  }
+  const add = (r: Site["registration"], state: string) => ADMISSION_DB.prepare(
+    "INSERT INTO managed_publishing_registrations(admission_reference,original_id,record_json,state) VALUES(?,?,?,?)",
+  ).bind(r.admissionReference, r.scope.enrollmentId, canonical(sign(r)), state).run();
+  const change = (ref: string, state: string) => ADMISSION_DB.prepare(
+    "UPDATE managed_publishing_registrations SET state=? WHERE admission_reference=?",
+  ).bind(state, ref).run();
+
+  await statuses();
+  // Only the two original rows are attached. Lower-priority rows must never win.
+  await add({ ...first.registration, admissionReference: "0-earlier" }, "superseded");
+  await statuses();
+  await change("0-earlier", "revoked");
+  await statuses();
+  const third = await routingSite("c", "https://third.example", identity);
+  await add(third.registration, "disabled");
+  for (let i = 0; i < 65; i++) await add({ ...first.registration, admissionReference: "later-" + i }, "superseded");
+  await change(first.registration.admissionReference, "superseded");
+  await change(second.registration.admissionReference, "revoked");
+  await statuses();
+  for (const site of [first, second]) assert.equal((await request(site, "intent_reserve")).status, 403);
+  assert.deepEqual(wakes, []);
+
+  // Distinct originals for the same community may not both authorize effects.
+  await change(first.registration.admissionReference, "active");
+  await add({ ...first.registration, admissionReference: "other-active",
+    scope: { ...first.registration.scope, enrollmentId: publicId() } }, "active");
+  await assert.rejects(configuredDynamicRecognitionRuntime(env, "effect"), /recognition_community_configuration_changed/);
+  await statuses();
+
+  await change(third.registration.admissionReference, "revoked");
+  await assert.rejects(configuredDynamicRecognitionRuntime(env, "read"), /recognition_configuration_unavailable/);
+  await change(third.registration.admissionReference, "disabled");
+  // Even a losing duplicate on a later page must match its row and issuer.
+  const replace = (record: unknown) => ADMISSION_DB.prepare(
+    "UPDATE managed_publishing_registrations SET record_json=? WHERE admission_reference='0-earlier'",
+  ).bind(canonical(record)).run();
+  await replace(sign(first.registration));
+  await assert.rejects(configuredDynamicRecognitionRuntime(env, "read"), /recognition_admission_changed/);
+  await replace(second.service.sign({ ...first.registration, admissionReference: "0-earlier" }));
+  await assert.rejects(configuredDynamicRecognitionRuntime(env, "read"), /record_signature_invalid/);
 });
