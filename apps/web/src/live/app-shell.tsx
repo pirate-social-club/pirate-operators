@@ -97,7 +97,7 @@ export function CommunityAppShell(props: {
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
   createEffect(
-    () => menuOpen() && !menuLoaded(),
+    () => menuOpen() && !menuLoaded() && !menuError(),
     (shouldLoad) => {
       if (!shouldLoad) return;
       let alive = true;
