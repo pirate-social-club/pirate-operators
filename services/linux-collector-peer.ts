@@ -90,7 +90,7 @@ function channel(request: Request, stop: () => void, site: boolean) {
   };
 }
 
-async function supervise(admit: CollectorAdmission, bootId: string, lease: AbortController, opening?: string) {
+async function supervise(admit: CollectorAdmission, bootId: string, lease: AbortController, stopping: () => boolean, opening?: string) {
   const { signal } = lease;
   const grant = await admit(bootId, signal);
   if (signal.aborted) return;
@@ -102,6 +102,14 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expired = false;
   let failure: unknown;
+  let failureBeforeStop = false;
+  const record = (error: unknown) => {
+    if (!expired && Date.now() < expiresAt && failure === undefined) {
+      failure = error;
+      failureBeforeStop = !stopping();
+    }
+    revoke();
+  };
   function expire() {
     const remaining = expiresAt - Date.now();
     if (remaining <= 0) { expired = true; revoke(); }
@@ -111,11 +119,7 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     if (lost.aborted || Date.now() >= expiresAt) revoke();
     signal.throwIfAborted();
     try { grant.check(); }
-    catch (error) {
-      if (!expired && Date.now() < expiresAt && failure === undefined) failure = error;
-      revoke();
-      throw error;
-    }
+    catch (error) { record(error); throw error; }
     if (lost.aborted || Date.now() >= expiresAt) revoke();
     signal.throwIfAborted();
   }
@@ -124,11 +128,7 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     check();
     const work = grant.beforeEnter ? (async () => {
       try { await grant.beforeEnter!(); }
-      catch (error) {
-        if (!expired && Date.now() < expiresAt && failure === undefined) failure = error;
-        revoke();
-        throw error;
-      }
+      catch (error) { record(error); throw error; }
       check();
       return call();
     })() : call();
@@ -142,11 +142,16 @@ async function supervise(admit: CollectorAdmission, bootId: string, lease: Abort
     expire();
     check();
     await grant.run({ signal, check, enter });
-    if (opening !== undefined && failure !== undefined) throw failure;
+    if (opening !== undefined && failure !== undefined) {
+      throw failureBeforeStop ? new CollectorEndedItself(endReason(failure)) : failure;
+    }
     if (!signal.aborted) throw Error("collector_ended");
   } catch (error) {
-    if (error instanceof CollectorUnproven) throw error;
-    if (signal.aborted) throw failure ?? error;
+    if (error instanceof CollectorUnproven || error instanceof CollectorEndedItself) throw error;
+    if (signal.aborted) {
+      if (failure !== undefined) throw failureBeforeStop ? new CollectorEndedItself(endReason(failure)) : failure;
+      throw error;
+    }
     throw new CollectorEndedItself(endReason(error));
   } finally {
     revoke();
@@ -206,7 +211,7 @@ export function linuxCollectorPeer(site = false) {
         });
         ready.resolve(new Response(body, { headers: { "content-type": mime, "x-pirate-boot": bootId } }));
         if (!lease.signal.aborted) {
-          const work = supervise(admission, bootId, lease, site ? opening : undefined);
+          const work = supervise(admission, bootId, lease, () => wire.stopping, site ? opening : undefined);
           if (site) {
             // An ordinary refusal ends the work. What counts is that supervise
             // returns only once every entered call has settled.

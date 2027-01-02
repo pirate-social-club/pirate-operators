@@ -193,6 +193,7 @@ export async function listenCollectorAuthority(lease: OperationLease, target: Ta
   const { inputs, path } = await location(lease, target, readbackKeyFile);
   let current: ReturnType<typeof exchange> | undefined, closing: Promise<void> | undefined;
   const reaped = new WeakSet<Socket>();
+  const ownedSockets = new WeakMap<Socket, ReturnType<typeof exchange>>();
   const server = createServer({ maxHeaderSize: 2048 }, async (req, res) => {
     const active = current;
     let owned = false;
@@ -203,7 +204,12 @@ export async function listenCollectorAuthority(lease: OperationLease, target: Ta
       catch (error) { active.fail(); throw error; }
       const answer = active.ask(req.url);
       owned = true;
-      res.once("close", () => { if (!res.writableFinished && !reaped.has(req.socket)) active.dropped(); });
+      ownedSockets.set(req.socket, active);
+      res.once("finish", () => ownedSockets.delete(req.socket));
+      res.once("close", () => {
+        ownedSockets.delete(req.socket);
+        if (!res.writableFinished && !reaped.has(req.socket)) active.dropped();
+      });
       const body = await new Promise<string>((resolve, reject) => {
         const abort = () => reject(active.signal.reason ?? Error("aborted"));
         if (active.signal.aborted) return abort();
@@ -224,7 +230,7 @@ export async function listenCollectorAuthority(lease: OperationLease, target: Ta
   server.on("connection", client => {
     const timer = setTimeout(() => {
       reaped.add(client);
-      current?.fail();
+      ownedSockets.get(client)?.fail();
       client.destroy();
     }, 12_000);
     client.once("close", () => clearTimeout(timer));

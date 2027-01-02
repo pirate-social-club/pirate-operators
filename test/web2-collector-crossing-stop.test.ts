@@ -3,6 +3,7 @@
 // it. A refusal keeps its reason although the calls that it drops cause a stop.
 // Real listener, both peers and the real lifetime. Each order is forced.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -38,7 +39,11 @@ async function site(t: TestContext) {
       mounts: [{ source: inputs, target: inputs, readOnly: true }] }] }, join(inputs, "readback.key"));
   /** `lost` is the service's own decision. `asking` holds the application's next call there. */
   const lost = new AbortController(), expiresAt = Date.now() + 60_000;
-  const state = { asking: undefined as (() => Promise<void>) | undefined, check: undefined as (() => void) | undefined };
+  const state = {
+    asking: undefined as (() => Promise<void>) | undefined,
+    check: undefined as (() => void) | undefined,
+    localBeforeEnter: undefined as (() => Promise<void>) | undefined,
+  };
   const verify: SiteVerifier = async (_stage, bootId) => ({ bootId, pins, expectedLoaded: JSON.stringify({ bootId, digest }), expiresAt,
     lost: lost.signal, check() { lost.signal.throwIfAborted(); state.check?.(); }, async beforeEnter() { await state.asking?.(); } });
   const callback = host.publish(boot, siteStart(boot, pins), verify), said = gate(), stopArrives = gate();
@@ -64,7 +69,10 @@ async function site(t: TestContext) {
       void startup(outer, boot, ready, inner => application(new Request("http://private/collector", { ...init, body: inner.body } as RequestInit),
         boot, ready, async (bootId, signal) => {
           const grant = await collectorVerifier(send, "application", callback.id)("application", bootId, signal);
-          return { ...grant, expectedStart: siteStart(bootId, grant.pins), run };
+          return { ...grant, expectedStart: siteStart(bootId, grant.pins), async beforeEnter() {
+            await state.localBeforeEnter?.();
+            await grant.beforeEnter();
+          }, run };
         }, wait), undefined, wait, send).then(async reply => {
         res.writeHead(reply.status, Object.fromEntries(reply.headers));
         res.flushHeaders();
@@ -132,10 +140,40 @@ test("a refusal keeps its reason although the stop for its dropped call arrives 
   assert(stopped);
 });
 
+test("a failing local entry keeps its reason although the stop for a dropped sibling arrives first", { timeout: 20_000 }, async t => {
+  const { state, callback, serve, stopArrives, run } = await site(t), asking = gate(), settled = gate();
+  stopArrives.resolve();
+  t.signal.addEventListener("abort", () => settled.resolve(), { once: true });
+  let stopped = false;
+  await serve(async ({ signal, enter }) => {
+    await enter(async () => {});
+    const open = gate();
+    // One call stays open until the stop has arrived. Only then may the peer speak.
+    void enter(async () => { open.resolve(); await settled.promise; }).catch(() => {});
+    await open.promise;
+    state.asking = async () => { asking.resolve(); await aborted(callback.signal); };
+    void enter(async () => {}).catch(() => {});
+    await asking.promise;
+    signal.addEventListener("abort", () => { void aborted(callback.signal).then(() => {
+      stopped = true;
+      setTimeout(settled.resolve, 200);
+    }); }, { once: true });
+    state.localBeforeEnter = async () => { throw Error("collector_held"); };
+    await enter(async () => {}).catch(() => {});
+    await aborted(signal);
+  });
+  assert.equal(await run(), "ended:collector_held");
+  assert(stopped);
+});
+
 test("host-side authority 403 on post-check or pending cap drains cleanly without collector_ended", { timeout: 20_000 }, async t => {
   for (const cause of ["post_check", "pending_cap"] as const) {
     const { state, callback, serve, stopArrives, run } = await site(t), entered = gate(), release = gate();
+    const unlock = () => release.resolve();
+    callback.signal.addEventListener("abort", unlock, { once: true });
+    t.signal.addEventListener("abort", unlock, { once: true });
     stopArrives.resolve();
+    let enteredVerify = 0, filledBeforeOverflow = false, overflowStarted = 0, overflowEnded = 0;
     await serve(async ({ signal, enter }) => {
       await enter(async () => {});
       entered.resolve();
@@ -147,13 +185,18 @@ test("host-side authority 403 on post-check or pending cap drains cleanly withou
         let inFlight = 0;
         const full = gate();
         state.asking = async () => {
+          enteredVerify++;
           if (++inFlight === 64) full.resolve();
           await release.promise;
         };
         const burst = Array.from({ length: 64 }, () => enter(async () => {}).catch(() => {}));
-        await full.promise;
-        const overflow = enter(async () => {}).catch(() => {});
-        await overflow;
+        await Promise.race([full.promise, aborted(callback.signal)]);
+        if (!callback.signal.aborted && inFlight === 64) {
+          filledBeforeOverflow = true;
+          overflowStarted = Date.now();
+          await enter(async () => {}).catch(() => {});
+          overflowEnded = Date.now();
+        }
         release.resolve();
         await Promise.all(burst);
       }
@@ -164,15 +207,29 @@ test("host-side authority 403 on post-check or pending cap drains cleanly withou
     assert.equal(await running, "drained", cause);
     assert.equal(callback.signal.aborted, true, cause);
     assert.notEqual(callback.signal.reason, collectorCallDropped, cause);
+    if (cause === "pending_cap") {
+      assert.equal(filledBeforeOverflow, true, "exchange stopped before all 64 burst requests entered");
+      assert.equal(enteredVerify, 64, "request 65 must not enter verification");
+      assert(overflowEnded - overflowStarted < 2_000, "overflow took too long: " + (overflowEnded - overflowStarted));
+    }
   }
 });
 
-test("server-side authority socket teardown drains cleanly without collector_ended", { timeout: 25_000 }, async t => {
-  const { callback, authoritySocket, serve, stopArrives, run } = await site(t), entered = gate();
+test("reaping an unclaimed authority socket leaves a healthy exchange alive", { timeout: 25_000 }, async t => {
+  const { lost, callback, authoritySocket, serve, stopArrives, run } = await site(t);
+  const entered = gate(), checkAgain = gate(), afterReap = gate();
   stopArrives.resolve();
+  const unlock = () => checkAgain.resolve();
+  callback.signal.addEventListener("abort", unlock, { once: true });
+  t.signal.addEventListener("abort", unlock, { once: true });
   await serve(async ({ signal, enter }) => {
     await enter(async () => {});
     entered.resolve();
+    await checkAgain.promise;
+    if (!signal.aborted) {
+      await enter(async () => {});
+      afterReap.resolve();
+    }
     await aborted(signal);
   });
   const running = run();
@@ -181,7 +238,39 @@ test("server-side authority socket teardown drains cleanly without collector_end
   t.after(() => idle.destroy());
   await once(idle, "connect");
   idle.write("POST / HTTP/1.1\r\n");
+  await once(idle, "close");
+  assert.equal(callback.signal.aborted, false, "unclaimed socket reap must not abort active exchange");
+  checkAgain.resolve();
+  await afterReap.promise;
+  lost.abort();
   assert.equal(await running, "drained");
+});
+
+test("reaping a socket with a pending owned authority request drains cleanly without collector_ended", { timeout: 25_000 }, async t => {
+  const { state, callback, authoritySocket, serve, stopArrives, run } = await site(t);
+  const entered = gate(), asking = gate(), release = gate();
+  const unlock = () => release.resolve();
+  callback.signal.addEventListener("abort", unlock, { once: true });
+  t.signal.addEventListener("abort", unlock, { once: true });
+  stopArrives.resolve();
+  await serve(async ({ signal, enter }) => {
+    await enter(async () => {});
+    entered.resolve();
+    await aborted(signal);
+  });
+  const running = run();
+  await entered.promise;
+  const delayed = connect(authoritySocket);
+  t.after(() => delayed.destroy());
+  await once(delayed, "connect");
+  await new Promise(resolve => setTimeout(resolve, 10_500));
+  assert.equal(callback.signal.aborted, false);
+  state.asking = async () => { asking.resolve(); await release.promise; };
+  const askedAt = Date.now();
+  delayed.write(`POST /${callback.id}/${boot}/application/enter/${randomUUID()} HTTP/1.1\r\nHost: private\r\nContent-Length: 0\r\n\r\n`);
+  await asking.promise;
+  assert.equal(await running, "drained");
+  assert(Date.now() - askedAt < 4_000, "expected connection reaper before 5s ask timeout");
   assert.equal(callback.signal.aborted, true);
   assert.notEqual(callback.signal.reason, collectorCallDropped);
 });
