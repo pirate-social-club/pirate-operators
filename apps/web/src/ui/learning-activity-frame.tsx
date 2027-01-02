@@ -1,4 +1,4 @@
-import { Dynamic, type JSX } from "@solidjs/web";
+import { dynamic, type JSX } from "@solidjs/web";
 import { Show } from "solid-js";
 import { cn } from "../design-system.ts";
 
@@ -20,9 +20,9 @@ export interface LearningActivityFrameProps {
 
 /** One Learning-owned viewport frame for Study and Karaoke activity states. */
 export function LearningActivityFrame(props: LearningActivityFrameProps) {
+  const Frame = dynamic(() => props.as ?? "div");
   return (
-    <Dynamic
-      component={props.as ?? "div"}
+    <Frame
       aria-busy={props.ariaBusy ? "true" : undefined}
       aria-label={props.ariaLabel}
       aria-atomic={props.ariaAtomic ? "true" : undefined}
@@ -61,6 +61,6 @@ export function LearningActivityFrame(props: LearningActivityFrameProps) {
           {props.footer}
         </div>
       </Show>
-    </Dynamic>
+    </Frame>
   );
 }

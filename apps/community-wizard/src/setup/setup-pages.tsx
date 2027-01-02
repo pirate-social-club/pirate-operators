@@ -1,7 +1,7 @@
 // Community setup form pages. Each page takes plain props and names its
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { Button, IconCaretRight, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import { HandshakeLogo } from "./setup-marks.tsx";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
@@ -394,20 +394,17 @@ export function StoragePage(
     onOldStorageGone?: () => void;
   },
 ) {
-  const [confirmingGone, setConfirmingGone] = createSignal(false);
-  let restoreTriggerFocus = false;
-  createEffect(
-    () => !props.busy && (props.error !== "other-bucket" || !props.onOldStorageGone),
-    (clear) => {
-      if (clear) {
-        restoreTriggerFocus = false;
-        setConfirmingGone(false);
-      }
-    },
+  const canConfirm = createMemo(
+    () => props.busy || (props.error === "other-bucket" && Boolean(props.onOldStorageGone)),
   );
+  const confirmToken = createMemo(() => (canConfirm() ? Symbol() : undefined));
+  const [confirmedToken, setConfirmedToken] = createSignal<symbol | undefined>();
+  const confirmingGone = () =>
+    confirmToken() !== undefined && confirmedToken() === confirmToken();
+  let restoreTriggerFocus = false;
   const cancelConfirm = () => {
     restoreTriggerFocus = true;
-    setConfirmingGone(false);
+    setConfirmedToken(undefined);
   };
   const ar = () => isArabic();
   const inField = () => ["empty", "not-saved", "rejected", "plan-full", "bucket-refused", "other-bucket"].includes(props.error ?? "");
@@ -451,14 +448,14 @@ export function StoragePage(
               onBack={props.onBack}
               onInput={(value) => {
                 restoreTriggerFocus = false;
-                setConfirmingGone(false);
+                setConfirmedToken(undefined);
                 props.onInput?.(value);
               }}
               secondaryAction={
                 props.error === "other-bucket" && props.onOldStorageGone
                   ? {
                       label: "Old storage is gone, use this one",
-                      onClick: () => setConfirmingGone(true),
+                      onClick: () => setConfirmedToken(confirmToken()),
                       ref: (el) => {
                         if (!restoreTriggerFocus) return;
                         restoreTriggerFocus = false;

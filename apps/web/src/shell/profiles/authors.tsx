@@ -23,25 +23,28 @@ export function ProfileAuthorProvider(props: {
       | undefined,
   ) => JSX.Element;
 }) {
-  const [profiles, setProfiles] = createSignal<PublicProfile[] | undefined>();
   // Names already read stay while more authors are asked for.
-  const key = () => `${props.communityId}:${props.authorityKey}`;
-  const [loadedKey, setLoadedKey] = createSignal("");
-  let reading: { key: string; abort: AbortController; asked: Set<string>; found: PublicProfile[] } | undefined;
+  const key = createMemo(() => `${props.communityId}:${props.authorityKey}`);
+  const keyEpoch = createMemo(() => {
+    key();
+    return Symbol();
+  });
+  const [loaded, setLoaded] = createSignal<{
+    epoch: symbol;
+    profiles: PublicProfile[];
+  }>();
+  let reading: { epoch: symbol; abort: AbortController; asked: Set<string>; found: PublicProfile[] } | undefined;
   createEffect(
     () =>
       [
         props.client,
-        props.communityId,
-        props.authorityKey,
+        keyEpoch(),
         [...new Set(props.authorIds)].join(","),
       ] as const,
-    ([client, , , ids]) => {
-      const capturedKey = key();
-      if (reading?.key !== capturedKey) {
+    ([client, capturedEpoch, ids]) => {
+      if (reading?.epoch !== capturedEpoch) {
         reading?.abort.abort();
-        reading = { key: capturedKey, abort: new AbortController(), asked: new Set(), found: [] };
-        setProfiles(undefined);
+        reading = { epoch: capturedEpoch, abort: new AbortController(), asked: new Set(), found: [] };
       }
       if (isServer || !client || !ids) return;
       // Each author is asked for once, however many songs follow.
@@ -60,8 +63,7 @@ export function ProfileAuthorProvider(props: {
           }
           if (mine !== reading) return;
         }
-        setLoadedKey(capturedKey);
-        setProfiles([...mine.found]);
+        setLoaded({ epoch: capturedEpoch, profiles: [...mine.found] });
       })();
     },
   );
@@ -72,18 +74,19 @@ export function ProfileAuthorProvider(props: {
   // The render prop is invoked once with a stable accessor. Resolving
   // authors must never replace the mounted shell; consumers read the
   // projection reactively inside their own memos instead.
-  const projection = createMemo(() =>
-    profiles() && loadedKey() === key()
+  const projection = createMemo(() => {
+    const current = loaded();
+    return current && current.epoch === keyEpoch()
       ? {
           communityId: props.communityId,
-          rows: profiles()!.map((profile) => ({
+          rows: current.profiles.map((profile) => ({
             authorId: profile.authorId,
             displayName: profile.displayName ?? undefined,
             avatarRef: profile.avatarRef ?? undefined,
             profileHref: publicProfileHref(profile.authorId),
           })),
         }
-      : undefined,
-  );
+      : undefined;
+  });
   return <>{props.children(projection)}</>;
 }

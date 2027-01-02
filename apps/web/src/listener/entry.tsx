@@ -9,6 +9,7 @@ import {
   createSignal,
   lazy,
   onCleanup,
+  onSettled,
 } from "solid-js";
 import type { PublicSongView } from "../api-contract.ts";
 import {
@@ -68,7 +69,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     | { readonly kind: "loading" }
     | { readonly kind: "error" }
     | { readonly kind: "ready"; readonly snapshot: ListenerSnapshot }
-  >({ kind: "loading" }, { ownedWrite: true });
+  >({ kind: "loading" });
   /** What was read behind the first list, and the authors that came with it. */
   const [older, setOlder] = createSignal<{
     readonly rows: ListenerRows;
@@ -85,7 +86,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     readonly song?: PublicSongView;
   }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
-  const [coverFailed, setCoverFailed] = createSignal(false, { ownedWrite: true });
+  const [coverFailed, setCoverFailed] = createSignal(false);
 
   let inflight: AbortController | undefined;
   let linkRead: AbortController | undefined;
@@ -265,7 +266,9 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
 
   // Let the first song request its player. An empty feed needs no player
   // download, even when the tab outlives the published release.
-  if (!notFoundPage) load();
+  onSettled(() => {
+    if (!notFoundPage) load();
+  });
 
   // Reuse the community song frame and controls without the interactive shell's menus.
   const ListenerSong = (props: { song: PublicSongView; detail?: boolean }) => {

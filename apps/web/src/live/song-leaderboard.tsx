@@ -85,7 +85,6 @@ export function createSongLeaderboard(
     Date.now() < next.expires && !next.grant.signal?.aborted && (next.grant.current?.() ?? true);
   const [reply, setReply] = createSignal<{ request: Request; board: Leaderboard }>();
   createEffect(request, next => {
-    setReply(undefined);
     if (!next) return;
     const stop = new AbortController();
     next.grant.signal?.addEventListener("abort", retry);

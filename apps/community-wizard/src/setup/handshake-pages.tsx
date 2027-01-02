@@ -263,8 +263,6 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
   let continueBtn: HTMLElement | undefined;
   let checkBtn: HTMLElement | undefined;
   let checkTriggered = false;
-  let prevMatched = allMatched();
-  let prevChecking = Boolean(props.checking);
 
   const handleCheck = () => {
     checkTriggered = true;
@@ -273,11 +271,10 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
 
   createEffect(
     () => ({ matched: allMatched(), checking: Boolean(props.checking) }),
-    ({ matched, checking }) => {
-      const becameMatched = !prevMatched && matched;
-      const finishedCheck = prevChecking && !checking;
-      prevMatched = matched;
-      prevChecking = checking;
+    ({ matched, checking }, previous) => {
+      if (!previous) return;
+      const becameMatched = !previous.matched && matched;
+      const finishedCheck = previous.checking && !checking;
       if (becameMatched) {
         checkTriggered = false;
         const focusMatched = () => {

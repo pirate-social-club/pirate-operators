@@ -1,5 +1,5 @@
 import { askBeforeLeaving } from "./live-hold.ts";
-import { Show, createEffect, createSignal, lazy } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, lazy } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   AppHeader,
@@ -75,22 +75,31 @@ export function CommunityAppShell(props: {
   composing?: boolean;
   children: JSX.Element;
 }) {
-  const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
-  const [menuLoaded, setMenuLoaded] = createSignal(false, { ownedWrite: true });
-  const [menuError, setMenuError] = createSignal(false, { ownedWrite: true });
+  const desktop = createMediaQuery("(min-width: 768px)");
+  const menuScopeKey = createMemo(
+    () =>
+      `${props.view}|${props.walletPage}|${props.publicProfileAuthor ?? ""}|${props.routeKey ?? ""}|${props.practiceOpen ? "1" : "0"}|${desktop() ? "1" : "0"}`,
+  );
+  const menuEpoch = createMemo(() => {
+    menuScopeKey();
+    return Symbol();
+  });
+  const [openedEpoch, setOpenedEpoch] = createSignal<symbol | undefined>();
+  const menuOpen = () => !props.practiceOpen && openedEpoch() === menuEpoch();
+  const setMenuOpen = (open: boolean) =>
+    setOpenedEpoch(open ? menuEpoch() : undefined);
+  const [menuLoaded, setMenuLoaded] = createSignal(false);
+  const [menuErrorEpoch, setMenuErrorEpoch] = createSignal<symbol | undefined>();
+  const menuError = () => menuOpen() && menuErrorEpoch() === openedEpoch();
   const menuBusy = createDelayedLoading(
     () => menuOpen() && !menuLoaded() && !menuError(),
   );
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
   createEffect(
-    () => menuOpen(),
-    (open) => {
-      if (!open) {
-        setMenuError(false);
-        return;
-      }
-      if (menuLoaded()) return;
+    () => menuOpen() && !menuLoaded(),
+    (shouldLoad) => {
+      if (!shouldLoad) return;
       let alive = true;
       void loadMobileNavDrawer().then(
         () => {
@@ -122,12 +131,6 @@ export function CommunityAppShell(props: {
     pendingNavigation = undefined;
     if (href) requestAnimationFrame(() => navigate(href));
   };
-  createEffect(
-    () => props.practiceOpen,
-    (open) => {
-      if (open) setMenuOpen(false);
-    },
-  );
   const policy = () =>
     communityChrome(
       props.view,
@@ -152,17 +155,6 @@ export function CommunityAppShell(props: {
     !props.walletPage && (props.view === "home" || props.view === "publish")
       ? ("home" as const)
       : policy().mobileActiveItem;
-  const desktop = createMediaQuery("(min-width: 768px)");
-  createEffect(
-    () =>
-      `${props.view}|${props.walletPage}|${props.publicProfileAuthor ?? ""}|${props.routeKey ?? ""}`,
-    (_, previous) => {
-      if (previous !== undefined) setMenuOpen(false);
-    },
-  );
-  createEffect(desktop, (wide, previous) => {
-    if (wide && previous === false) setMenuOpen(false);
-  });
   const memberHandle = () =>
     props.signedIn
       ? (safeAccountHandle(props.accountHandle) ??
@@ -216,7 +208,7 @@ export function CommunityAppShell(props: {
       aria-haspopup="dialog"
       aria-busy={menuBusy() ? "true" : undefined}
       onClick={() => {
-        setMenuError(false);
+        setMenuErrorEpoch(undefined);
         setMenuOpen(true);
       }}
       variant="ghost"
@@ -343,13 +335,13 @@ export function CommunityAppShell(props: {
               onError={() =>
                 queueMicrotask(() => {
                   setMenuLoaded(false);
-                  setMenuError(true);
+                  setMenuErrorEpoch(openedEpoch());
                 })
               }
               onExit={() => {
                 setMenuOpen(false);
                 setMenuLoaded(false);
-                setMenuError(false);
+                setMenuErrorEpoch(undefined);
                 restoreFocus(menuTrigger);
               }}
               class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"

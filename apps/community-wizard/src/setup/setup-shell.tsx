@@ -3,7 +3,7 @@
 // sheet "Proposed · Simple setup". Components take plain props and own no
 // server state, so Storybook and the installed Wizard render the same markup.
 import type { JSX } from "@solidjs/web";
-import { createContext, createEffect, createSignal, For, Show, useContext, type ParentProps } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, For, Show, useContext, type ParentProps } from "solid-js";
 import {
   Button,
   IconArrowLeft,
@@ -600,33 +600,38 @@ export function SetupField(props: SetupFieldProps) {
 export type CopyStatus = "idle" | "pending" | "copied" | "failed";
 
 export function createClipboardCopy(value: () => string, onFailed?: () => void) {
-  const [status, setStatus] = createSignal<CopyStatus>("idle");
+  const valueEpoch = createMemo(() => {
+    value();
+    return Symbol();
+  });
+  const [attempt, setAttempt] = createSignal<{ epoch: symbol; status: CopyStatus }>();
+  const status = (): CopyStatus => {
+    const current = attempt();
+    return current && current.epoch === valueEpoch() ? current.status : "idle";
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
-  createEffect(
-    value,
-    () => {
-      setStatus("idle");
-      return () => {
-        // A pending clipboard write can finish after replacement or unmount.
-        generation++;
-        clearTimeout(timer);
-      };
-    },
-  );
+  createEffect(valueEpoch, () => () => {
+    // A pending clipboard write can finish after replacement or unmount.
+    generation++;
+    clearTimeout(timer);
+  });
   const copy = async () => {
     if (status() === "pending") return;
+    const epoch = valueEpoch();
     const current = generation;
     clearTimeout(timer);
-    setStatus("pending");
+    setAttempt({ epoch, status: "pending" });
     try {
       await navigator.clipboard.writeText(value());
-      if (current !== generation) return;
-      setStatus("copied");
-      timer = setTimeout(() => setStatus("idle"), 2000);
+      if (current !== generation || epoch !== valueEpoch()) return;
+      setAttempt({ epoch, status: "copied" });
+      timer = setTimeout(() => {
+        if (current === generation && epoch === valueEpoch()) setAttempt(undefined);
+      }, 2000);
     } catch {
-      if (current !== generation) return;
-      setStatus("failed");
+      if (current !== generation || epoch !== valueEpoch()) return;
+      setAttempt({ epoch, status: "failed" });
       onFailed?.();
     }
   };
