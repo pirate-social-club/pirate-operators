@@ -2,8 +2,8 @@ import { canonical, hashJson, hashText, insist } from '../packages/community/com
 
 const reviewedApplications = {
   publishing: { digest: '0x193cdf18af2151d238e9a5c3a26cfb47f78de9a023d27ae15312aa6bad88db56', name: 'Qat' },
-  recognition: { digest: '0xa5672a3243e008d09b39235427a0caae84022998672aeacc93b14f3057ce05ca', name: 'w5e' },
-  'selected-recognition': { digest: '0xeff66287c4afbafc10a7e35e2fe636fd85759ce67ab86131380cec01defbff65', name: 'O5e' },
+  recognition: { digest: '0x6c927a27220ab1e354e68d2bcbb5a2f7f46a401adf8215c9684a3043a4bdf9bf', name: 'w5e' },
+  'selected-recognition': { digest: '0x882ce427bfbda496e0283681422fbdecf9fe43f8ef0dc2ff637463de2e1febd3', name: 'O5e' },
 } as const;
 
 export function preparedDeliveryModule(original: string, kind: keyof typeof reviewedApplications, publishing: unknown, recognition: unknown) {
