@@ -862,6 +862,47 @@ function buildSiteEvidenceSource(env: Env, clock?: () => number) {
   };
 }
 
+async function* siteEvidenceCandidates(db: D1Database, intent: Intent, current: number) {
+  const pageSize = 32;
+  let cursor: [number, number, number] | undefined;
+  for (;;) {
+    // Follow the complete descending order so approvals issued in the same second cannot be skipped.
+    const page = await db
+      .prepare(
+        `SELECT r.issued_at, r.expires_at, r.rowid AS id, r.record_json, l.expires_at AS login_expires_at
+         FROM site_evidence_records r
+         JOIN site_evidence_logins l ON l.request_sha256 = r.request_sha256
+           AND l.origin = r.origin AND l.controller = r.controller
+         WHERE r.origin=? AND r.controller=? AND r.hostname_mode=? AND r.shipment_sha256=? AND r.expires_at>?
+           AND l.revoked=0 AND l.expires_at>?
+           ${cursor ? "AND (r.issued_at, r.expires_at, r.rowid) < (?, ?, ?)" : ""}
+         ORDER BY r.issued_at DESC, r.expires_at DESC, r.rowid DESC
+         LIMIT ?`,
+      )
+      .bind(
+        intent.origin,
+        intent.controller,
+        intent.hostnameMode,
+        intent.shipmentSha256,
+        current,
+        current,
+        ...(cursor ?? []),
+        pageSize,
+      )
+      .all<{
+        issued_at: number;
+        expires_at: number;
+        id: number;
+        record_json: string;
+        login_expires_at: number;
+      }>();
+    yield* page.results;
+    if (page.results.length < pageSize) return;
+    const last = page.results[pageSize - 1];
+    cursor = [last.issued_at, last.expires_at, last.id];
+  }
+}
+
 function buildHostSettingsSource(env: Env, clock?: () => number): SettingsSource {
   const { network, runtime, config } = baseRuntime(env);
   const serviceTrust = parseServiceTrust(env.SERVICE_CONFIGURATION_TRUST_JSON);
@@ -924,37 +965,11 @@ function buildHostSettingsSource(env: Env, clock?: () => number): SettingsSource
       trust: serviceTrust,
       async read(intentSha256: string, intent: Intent) {
         const current = now();
-        const candidates = await env.COMMUNITIES.prepare(
-          `SELECT r.record_json, l.revoked, l.expires_at AS login_expires_at,
-                  l.origin AS login_origin, l.controller AS login_controller
-           FROM site_evidence_records r
-           LEFT JOIN site_evidence_logins l ON l.request_sha256 = r.request_sha256
-           WHERE r.origin=? AND r.controller=? AND r.hostname_mode=? AND r.shipment_sha256=? AND r.expires_at>?
-           ORDER BY r.issued_at DESC, r.expires_at DESC, r.rowid DESC
-           LIMIT 32`,
-        )
-          .bind(intent.origin, intent.controller, intent.hostnameMode, intent.shipmentSha256, current)
-          .all<{
-            record_json: string;
-            revoked: number | null;
-            login_expires_at: number | null;
-            login_origin: string | null;
-            login_controller: string | null;
-          }>();
         const inFeatures = [...intent.features].sort();
         let evidence: SiteEvidence | undefined;
         let loginExpiresAt = 0;
-        for (const row of candidates.results) {
-          // Do not let signed-out or expired logins authorize settings for a new installation.
-          if (
-            row.revoked !== 0 ||
-            row.login_origin !== intent.origin ||
-            row.login_controller !== intent.controller ||
-            typeof row.login_expires_at !== "number" ||
-            row.login_expires_at <= current
-          ) {
-            continue;
-          }
+        for await (const row of siteEvidenceCandidates(env.COMMUNITIES, intent, current)) {
+          if (typeof row.login_expires_at !== "number") continue;
           let candidate: SiteEvidence;
           try {
             candidate = verifyRecord(JSON.parse(row.record_json), serviceTrust) as SiteEvidence;

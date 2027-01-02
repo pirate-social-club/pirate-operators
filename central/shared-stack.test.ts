@@ -3067,7 +3067,7 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
   const communityId = directoryInstanceId(6343, communityKey);
   const hostIssuer = makeEd25519("clock-host-issuer");
 
-  const approveSiteNow = async () => {
+  const approveSiteNow = async (comments = false, features: string[] = []) => {
     const req: SiteRequest = {
       schema: "pirate.web2-site-request/1",
       chainId: 6343,
@@ -3079,7 +3079,7 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
       shipmentSha256,
       uid: 1000,
       service: `${serviceOrigin}/install/v1/${sourceHead}`,
-      draft: { hostname, serverIpv4: ipv4, features: [], comments: false },
+      draft: { hostname, serverIpv4: ipv4, features, comments },
     };
     const issuedAt = nowSec();
     const sig = await controller.signMessage({
@@ -3113,6 +3113,7 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
       env,
     );
     assert.equal(eRes.status, 200, await eRes.clone().text());
+    return canonicalDigest(req);
   };
 
   const getInstall = (activeEnv = env) =>
@@ -3276,6 +3277,52 @@ test("default routes stay open across 60-second scheduled ticks with 3-second pr
   await centralDefaultWorker.scheduled({} as ScheduledController, env);
   assert.equal((await getInstall()).status, 200);
   assert.equal((await postSettings()).status, 200);
+
+  await t.test("host settings find older site approvals across tied attempts and honor final logout", async () => {
+    const logout = async (requestSha256: string) => {
+      const issuedAt = nowSec();
+      const signature = await controller.signMessage({
+        message: ordinarySignInMessage(origin, controller.address, requestSha256, issuedAt * 1000),
+      });
+      const res = await centralDefaultWorker.fetch(
+        new Request(`${serviceOrigin}/v1/site-evidence/logout`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            schema: "pirate.web2-site-logout/1",
+            requestSha256,
+            controller: lower(controller.address),
+            issuedAt,
+            signature,
+          }),
+        }),
+        env,
+      );
+      assert.equal(res.status, 200, await res.clone().text());
+    };
+    const expectDenied = async () => {
+      const res = await postSettings();
+      assert.equal(res.status, 403);
+      assert.deepEqual(await res.json(), { error: "site_not_approved" });
+    };
+
+    // The latest prior evidence expires before its login. Tie the next 33 approvals to the same second.
+    advance(180);
+    await centralDefaultWorker.scheduled({} as ScheduledController, env);
+    await expectDenied();
+    const match = await approveSiteNow();
+    for (let i = 0; i < 31; i++) await approveSiteNow(true);
+    assert.equal((await postSettings()).status, 200, "match at position 32");
+    await approveSiteNow(false, ["live"]);
+    assert.equal((await postSettings()).status, 200, "match at position 33");
+    advance(1);
+    for (let i = 0; i < 32; i++) await logout(await approveSiteNow());
+    assert.equal((await postSettings()).status, 200, "newer signed-out approvals cannot hide the match");
+    await logout(match);
+    await expectDenied();
+    await approveSiteNow();
+    assert.equal((await postSettings()).status, 200, "fresh approval after logout");
+  });
 });
 
 test("disarmed default Worker keeps /v1/site-evidence/login and /v1/site-evidence/logout closed before RPC or D1 writes", { timeout: 10_000 }, async (t) => {
