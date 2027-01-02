@@ -59,7 +59,7 @@ export function LiveTitle(props: {
     }>
       <div class={`grid content-start gap-4 ${props.phone ? "min-h-0 flex-1 overflow-y-auto pt-4" : ""}`}>
         <div class="grid gap-2">
-          <label class="text-base font-medium" for={id}>{words.title} <span aria-hidden="true" class="text-destructive">*</span></label>
+          <label class="text-base font-medium" for={id}>{words.title} <span aria-hidden="true" class="text-destructive-text">*</span></label>
           <TitleInput id={id} disabled={props.busy} label={words.label} placeholder={words.placeholder}
             onTitle={props.onTitle} title={props.title} />
         </div>

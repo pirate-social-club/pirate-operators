@@ -175,7 +175,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
           </IconButton>
           <Show when={headerMenuActions()}>
             {(actions) => (
-              <div class="ml-auto flex shrink-0 items-center">
+              <div class="ms-auto flex shrink-0 items-center">
                 <ContentOverflowMenu
                   inline
                   label="Post options"
@@ -285,7 +285,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                               </span>
                             )}
                           </Show>
-                          <div class="ml-auto flex shrink-0 items-center">
+                          <div class="ms-auto flex shrink-0 items-center">
                             <ContentOverflowMenu
                               inline
                               label="Post options"
@@ -438,7 +438,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                 <For each={earnActivities()} keyed={(activity) => activity.kind}>
                   {(activity) => (
                     // The link covers the row. A pill with terms sits above it.
-                    <div class="relative flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 sm:gap-3">
+                    <div class="relative flex w-full items-center gap-2.5 rounded-lg py-3 text-start transition-colors hover:bg-muted/40 sm:gap-3">
                       <span class="grid size-12 shrink-0 place-items-center rounded-lg bg-card text-foreground">
                         <EarnActivityIcon kind={activity().kind} />
                       </span>

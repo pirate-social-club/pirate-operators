@@ -1,7 +1,7 @@
 import "../../web/src/abort-signal-any.ts";
 import {WizardEntry} from "./wizard-entry.tsx";
 import { render } from "@solidjs/web";
-import { createSignal, For, Show, onSettled } from "solid-js";
+import { createSignal, Errored, For, Show, onSettled } from "solid-js";
 import type { Settings, SecretName } from "../server/model.ts";
 import type { Snapshot } from "./types.ts";
 import { LearningSetup } from "./learning-setup.tsx";
@@ -617,4 +617,25 @@ function App() {
     </>
   );
 }
-render(() => <WizardEntry cloudflare={()=><App />} />, document.getElementById("root")!);
+render(
+  () => (
+    <Errored
+      fallback={(_error, reset) => (
+        <div class="web2-setup flex min-h-dvh flex-col items-center justify-center gap-4 bg-background px-5 text-center text-foreground">
+          <h1 class="text-2xl font-semibold leading-8">Couldn’t load setup</h1>
+          <p class="text-base leading-6 text-muted-foreground">Try again or reload this page.</p>
+          <button
+            class="inline-flex h-11 cursor-pointer items-center justify-center rounded-[var(--radius-lg)] bg-primary px-6 text-base font-semibold text-primary-foreground hover:bg-primary-hover"
+            onClick={reset}
+            type="button"
+          >
+            Try again
+          </button>
+        </div>
+      )}
+    >
+      <WizardEntry cloudflare={() => <App />} />
+    </Errored>
+  ),
+  document.getElementById("root")!,
+);

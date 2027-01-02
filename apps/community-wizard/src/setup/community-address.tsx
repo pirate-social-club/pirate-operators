@@ -121,34 +121,42 @@ export function AddCommunityAddressPage(props: {
   }
   return (
     <SetupShell step="addresses">
-      <SetupHeading
-        title={ens() ? "Add an ENS name" : "Add a Handshake TLD"}
-        onBack={props.back}
-      />
-      <SetupField
-        label={ens() ? "ENS name" : "Handshake TLD"}
-        placeholder={ens() ? "sound.eth" : "sound"}
-        error={
-          invalid()
-            ? ens()
-              ? "Enter an ENS name like sound.eth."
-              : "Enter just the TLD, like sound."
-            : undefined
-        }
-        value={value()}
-        onInput={(input) => {
-          setValue(ens() ? input : input.replace(/^\./, ""));
-          setInvalid(false);
+      <form
+        class="contents"
+        onSubmit={(event) => {
+          event.preventDefault();
+          save();
         }}
-      />
-      <Show when={!ens() && candidate("hns", value())}>
-        {(address) => (
-          <p class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
-            To open club.{address().name}, configure Handshake records separately.
-          </p>
-        )}
-      </Show>
-      <SetupAction label="Continue" onClick={save} />
+      >
+        <SetupHeading
+          title={ens() ? "Add an ENS name" : "Add a Handshake TLD"}
+          onBack={props.back}
+        />
+        <SetupField
+          label={ens() ? "ENS name" : "Handshake TLD"}
+          placeholder={ens() ? "sound.eth" : "sound"}
+          error={
+            invalid()
+              ? ens()
+                ? "Enter an ENS name like sound.eth."
+                : "Enter just the TLD, like sound."
+              : undefined
+          }
+          value={value()}
+          onInput={(input) => {
+            setValue(ens() ? input : input.replace(/^\./, ""));
+            setInvalid(false);
+          }}
+        />
+        <Show when={!ens() && candidate("hns", value())}>
+          {(address) => (
+            <p class="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+              To open club.{address().name}, configure Handshake records separately.
+            </p>
+          )}
+        </Show>
+        <SetupAction label="Continue" type="submit" />
+      </form>
     </SetupShell>
   );
 }

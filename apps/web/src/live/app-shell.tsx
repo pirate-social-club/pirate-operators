@@ -19,6 +19,7 @@ import {
 } from "../shell/reference/app-sidebar.tsx";
 import type { NavigationCommunity } from "../shell/reference/navigation-model.ts";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
+import { fallbackUserName } from "../shell/fallback-name.ts";
 import { MobileFooterNav } from "../shell/reference/mobile-footer-nav.tsx";
 import { communityChrome } from "../shell/chrome-adapter.ts";
 import {
@@ -166,7 +167,8 @@ export function CommunityAppShell(props: {
   const memberHandle = () =>
     props.signedIn
       ? (safeAccountHandle(props.accountHandle) ??
-        safeAccountHandle(props.accountSeed))
+        safeAccountHandle(props.accountSeed) ??
+        (props.accountSeed ? fallbackUserName(props.accountSeed) : undefined))
       : undefined;
   const knownCommunities = (): readonly NavigationCommunity[] =>
     props.communities?.length

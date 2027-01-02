@@ -64,43 +64,51 @@ export function ChooseNamesPage(props: {
   const wrong = (kind: "hns" | "ens") => (props.failure?.kind === kind ? props.failure.text : undefined);
   return (
     <SetupShell>
-      <SetupHeading line={props.view.upgrade ? "Optional. The upgrade adds them." : "Optional. After setup, a name can only be added with a new release."} title="Add names" />
-      <Show when={props.view.offer.includes("hns")}>
-        <div class="flex flex-col gap-2">
-          <SetupField
-            disabled={props.busy}
-            error={wrong("hns")}
-            label="Handshake name"
-            onInput={props.onHns}
-            optional
-            placeholder="club.example-name"
-            value={props.hns}
-          />
-          <p class="text-sm leading-5 text-muted-foreground [overflow-wrap:anywhere]">Sends visitors to {props.view.hostname}.</p>
-        </div>
-      </Show>
-      <Show when={props.view.offer.includes("ens")}>
-        <div class="flex flex-col gap-2">
-          <SetupField
-            disabled={props.busy}
-            error={wrong("ens")}
-            label="ENS name"
-            onInput={props.onEns}
-            optional
-            placeholder="example.eth"
-            value={props.ens}
-          />
-          <p class="text-sm leading-5 text-muted-foreground">Opens a page for listening.</p>
-        </div>
-      </Show>
-      <Show when={props.failure && !props.failure.kind}>
-        <SetupAlert>{props.failure!.text}</SetupAlert>
-      </Show>
-      <SetupAction
-        label={props.hns.trim() || props.ens.trim() ? "Save" : "Continue without names"}
-        loading={props.busy}
-        onClick={props.onSave}
-      />
+      <form
+        class="contents"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!props.busy) props.onSave?.();
+        }}
+      >
+        <SetupHeading line={props.view.upgrade ? "Optional. The upgrade adds them." : "Optional. After setup, a name can only be added with a new release."} title="Add names" />
+        <Show when={props.view.offer.includes("hns")}>
+          <div class="flex flex-col gap-2">
+            <SetupField
+              disabled={props.busy}
+              error={wrong("hns")}
+              label="Handshake name"
+              onInput={props.onHns}
+              optional
+              placeholder="club.example-name"
+              value={props.hns}
+            />
+            <p class="text-sm leading-5 text-muted-foreground [overflow-wrap:anywhere]">Sends visitors to {props.view.hostname}.</p>
+          </div>
+        </Show>
+        <Show when={props.view.offer.includes("ens")}>
+          <div class="flex flex-col gap-2">
+            <SetupField
+              disabled={props.busy}
+              error={wrong("ens")}
+              label="ENS name"
+              onInput={props.onEns}
+              optional
+              placeholder="example.eth"
+              value={props.ens}
+            />
+            <p class="text-sm leading-5 text-muted-foreground">Opens a page for listening.</p>
+          </div>
+        </Show>
+        <Show when={props.failure && !props.failure.kind}>
+          <SetupAlert>{props.failure!.text}</SetupAlert>
+        </Show>
+        <SetupAction
+          label={props.hns.trim() || props.ens.trim() ? "Save" : "Continue without names"}
+          loading={props.busy}
+          type="submit"
+        />
+      </form>
     </SetupShell>
   );
 }

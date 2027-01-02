@@ -100,7 +100,7 @@ export function CommunityPostCard(props: {
             </Type>
           )}
         </Show>
-        <div class="relative z-10 ml-auto flex shrink-0 items-center">
+        <div class="relative z-10 ms-auto flex shrink-0 items-center">
           <ContentOverflowMenu
             inline
             label="Post options"

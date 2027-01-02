@@ -306,7 +306,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
             </Show>
           </Show>
           <a
-            class="relative z-10 ml-auto shrink-0 text-xs text-muted-foreground hover:underline"
+            class="relative z-10 ms-auto shrink-0 text-xs text-muted-foreground hover:underline"
             href={canonicalSongProofHref(canonicalOrigin, manifest().postId)}
             rel="external"
           >

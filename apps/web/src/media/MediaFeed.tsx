@@ -273,7 +273,7 @@ function FeedVideo(props: {
             }}
           />
           {/* Both corners clear the phone's 4rem tabs. */}
-          <div class="pointer-events-none absolute bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] left-0 right-0 z-40 flex flex-col items-start gap-1 py-6 pl-6 pr-20 md:bottom-4 md:left-6 md:right-6 md:p-0">
+          <div class="pointer-events-none absolute bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] inset-x-0 z-40 flex flex-col items-start gap-1 py-6 ps-6 pe-20 md:bottom-4 md:inset-x-6 md:p-0">
             <Show when={props.author}>
               {(author) => (
                 <Show
@@ -286,7 +286,7 @@ function FeedVideo(props: {
                 >
                   <button
                     type="button"
-                    class="pointer-events-auto max-w-full cursor-pointer truncate text-left text-lg font-semibold leading-7 text-white hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    class="pointer-events-auto max-w-full cursor-pointer truncate text-start text-lg font-semibold leading-7 text-white hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     data-feed-author
                     onClick={() => author().open?.()}
                   >
@@ -297,7 +297,7 @@ function FeedVideo(props: {
             </Show>
             <button
               type="button"
-              class="pointer-events-auto block max-w-full cursor-pointer truncate text-left text-base leading-5 text-white/70 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              class="pointer-events-auto block max-w-full cursor-pointer truncate text-start text-base leading-5 text-white/70 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-feed-song={props.item.songKey}
               onClick={() => props.onSong()}
             >
@@ -924,7 +924,7 @@ export function MediaFeed(props: {
         <div data-refresh-notice={stale() ? "" : undefined} class="pointer-events-none absolute inset-x-0 top-[calc(env(safe-area-inset-top,0px)+4rem)] z-50 flex justify-center">
           <div class="pointer-events-auto flex items-center gap-3 rounded-full bg-card p-2">
             <Show when={reading() === "failed"}>
-              <p class="pl-2 text-sm text-foreground" role="status">
+              <p class="ps-2 text-sm text-foreground" role="status">
                 {stale() ? "Couldn’t refresh" : "Couldn’t load more."}
               </p>
             </Show>

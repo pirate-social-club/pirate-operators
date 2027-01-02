@@ -24,17 +24,17 @@ const MESSAGES: Record<string, string> = {
   web2_upgrade_approval_signature_invalid: "That signature is not from the account that owns this community. Nothing was approved.",
   web2_upgrade_approval_note_invalid: "The release note does not match the approved release. Nothing was approved.",
   web2_upgrade_approval_chain_late: "The network has not confirmed a recent state yet. Wait a few minutes, then approve again.",
-  web2_wallet_account_changed: "Choose the account that owns this community in MOSS, then approve again.",
-  web2_wallet_address_missing: "No MOSS account is connected. Sign in to MOSS, then approve again.",
-  web2_wallet_network_changed: "MOSS used the wrong network. Nothing was approved. Try again.",
-  web2_wallet_connection_cancelled: "No account was chosen in MOSS. Nothing was approved.",
-  web2_wallet_popup_blocked_retry: "Your browser blocked the MOSS window. Allow it, then approve again.",
+  web2_wallet_account_changed: "Choose the account that owns this community, then approve again.",
+  web2_wallet_address_missing: "No wallet account is connected. Sign in to your wallet, then approve again.",
+  web2_wallet_network_changed: "Your wallet used the wrong network. Nothing was approved. Try again.",
+  web2_wallet_connection_cancelled: "No account was chosen. Nothing was approved.",
+  web2_wallet_popup_blocked_retry: "Your browser blocked the new window. Allow it, then approve again.",
 };
 
-/** The MOSS window: open and awaited, or closed without a signature. */
+/** The wallet window: open and awaited, or closed without a signature. */
 const MOSS_LINES = {
-  waiting: "Finish in the MOSS window.",
-  closed: "The MOSS window closed. Try again.",
+  waiting: "Finish in the new window.",
+  closed: "The new window closed. Try again.",
   late: "Signed. Waiting for the network. This can take some minutes. Keep this page open.",
 } as const;
 
@@ -102,7 +102,7 @@ export function UpgradeApprovalPage(props: {
   // Which account to choose is in the view, not in the table of messages.
   const said = (shown: Failure) =>
     shown.code === "web2_wallet_account_changed"
-      ? `Choose the account ending in ${props.view.signing.controller.slice(-4)} in MOSS, then approve again.`
+      ? `Choose the account ending in ${props.view.signing.controller.slice(-4)}, then approve again.`
       : shown.text;
   const title = () =>
     props.view.state === "approved"
@@ -199,7 +199,7 @@ export function UpgradeApprovalPage(props: {
           )}
         </Show>
         <Show when={props.view.state === "review"}>
-          <SetupAction label="Approve with MOSS" loading={props.busy} onClick={props.onApprove} />
+          <SetupAction label="Approve" loading={props.busy} onClick={props.onApprove} />
         </Show>
       </div>
     </SetupShell>

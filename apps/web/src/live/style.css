@@ -6,32 +6,43 @@
 @source "./";
 @source not "./*.stories.tsx";
 @source "../shell/";
-@source "../telegram/";
+@source not "../shell/**/*.stories.tsx";
+@source not "../shell/**/*.test.*";
 @source "../media/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/";
+@source not "../media/**/*.stories.tsx";
+@source not "../media/**/*.test.*";
 @source "../wallet/";
+@source not "../wallet/**/*.stories.tsx";
+@source not "../wallet/**/*.test.*";
+@source "../study/";
+@source not "../study/**/*.stories.tsx";
+@source not "../study/**/*.test.*";
+@source "../ui/";
+@source not "../ui/**/*.stories.tsx";
+@source not "../ui/**/*.test.*";
+@source "../dance/";
+@source not "../dance/**/*.stories.tsx";
+@source not "../dance/**/*.test.*";
+@source "../karaoke/";
+@source not "../karaoke/**/*.stories.tsx";
+@source not "../karaoke/**/*.test.*";
+@source "../../node_modules/@pirate/web-solid-ui/src/components/";
+@source not "../../node_modules/@pirate/web-solid-ui/src/components/**/*.stories.tsx";
+@source not "../../node_modules/@pirate/web-solid-ui/src/components/**/*.test.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/navigation/";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/navigation/**/*.stories.tsx";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/navigation/**/*.test.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/**/*.stories.tsx";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar/**/*.test.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vote-pill/vote-pill.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/comment-pill/comment-pill.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/avatar/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/sheet/";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/**/*.stories.tsx";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/**/*.test.tsx";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/toast/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/forms/input/";
-@source "../study/";
-@source "../ui/";
-@source "../dance/";
-@source "../karaoke/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/dialog";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/dialog-presentation.tsx";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/overlays/dropdown-menu";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/actions/icon-button";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/type";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/data-display/card";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/actions/button";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/feedback/spinner";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/**/*.stories.tsx";
+@source not "../../node_modules/@pirate/web-solid-ui/src/patterns/overlays/modal/**/*.test.tsx";
 
 :root {
   color-scheme: dark;
@@ -49,11 +60,8 @@ body {
   margin: 0;
   min-height: 100dvh;
 }
-button {
+button:not(:disabled) {
   cursor: pointer;
-}
-button:disabled {
-  cursor: wait;
 }
 /* Keep both vote targets intact. Only the score can grow or break across lines. */
 .song-vote-pill {
@@ -120,7 +128,3 @@ body:has(.live-study-overlay) {
   position: relative;
   min-height: 100dvh;
 }
-
-/* Newly used existing c7 media controls: source scanning, no new dependency. */
-@source "../../node_modules/@pirate/web-solid-ui/src/components/media/media-control-button/";
-@source "../../node_modules/@pirate/web-solid-ui/src/components/media/scrubber/";

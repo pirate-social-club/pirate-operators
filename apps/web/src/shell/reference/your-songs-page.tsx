@@ -168,7 +168,7 @@ function SongCollection(props: {
             <li>
               <button
                 type="button"
-                class="flex w-full items-center gap-3 rounded-lg bg-card p-3 text-left transition-colors hover:bg-card/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                class="flex w-full items-center gap-3 rounded-lg bg-card p-3 text-start transition-colors hover:bg-card/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 onClick={(event) => props.onSelect(song, event.currentTarget)}
               >
                 <div class="grid size-12 shrink-0 place-items-center overflow-hidden rounded-md bg-secondary">
@@ -576,7 +576,7 @@ export function YourSongsPage(props: YourSongsPageProps) {
                         {(activity) => (
                           <button
                             type="button"
-                            class="flex w-full items-center gap-2.5 rounded-lg py-3 text-left transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-3"
+                            class="flex w-full items-center gap-2.5 rounded-lg py-3 text-start transition-colors hover:bg-muted/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-3"
                             onClick={() => {
                               setSelectedId(undefined);
                               props.navigate(activity.href);

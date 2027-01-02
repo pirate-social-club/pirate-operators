@@ -103,9 +103,9 @@ async function standIns(context: BrowserContext, replyLost = false) {
 test("the upgrade page says at its button what became of the MOSS window", async ({ page, context }) => {
   const stand = await standIns(context);
   await page.goto(origin + "/?setup=web2-upgrade");
-  const button = page.getByRole("button", { name: "Approve with MOSS" });
-  const waiting = page.getByText("Finish in the MOSS window.", { exact: true });
-  const closed = page.getByText("The MOSS window closed. Try again.", { exact: true });
+  const button = page.getByRole("button", { name: "Approve" });
+  const waiting = page.getByText("Finish in the new window.", { exact: true });
+  const closed = page.getByText("The new window closed. Try again.", { exact: true });
   const alert = page.getByRole("alert");
   await button.evaluate((node) => node.scrollIntoView({ block: "end" }));
   const top = () => button.evaluate((node) => node.getBoundingClientRect().top + window.scrollY);
@@ -135,7 +135,7 @@ test("the upgrade page says at its button what became of the MOSS window", async
   // Another account: the refusal names the one to choose, once, at the button.
   stand.signing = onAnotherAccount;
   await button.click();
-  await expect(alert).toHaveText("Choose the account ending in 4a9f in MOSS, then approve again.");
+  await expect(alert).toHaveText("Choose the account ending in 4a9f, then approve again.");
   await expect(alert).toHaveCount(1);
   await expect(alert).toBeInViewport();
   await expect(waiting).toHaveCount(0);
@@ -152,7 +152,7 @@ test("the upgrade page says at its button what became of the MOSS window", async
     window.open = () => null;
   });
   await button.click();
-  await expect(alert).toHaveText("Your browser blocked the MOSS window. Allow it, then approve again.");
+  await expect(alert).toHaveText("Your browser blocked the new window. Allow it, then approve again.");
   await expect(alert).toHaveCount(1);
   await expect(alert).toBeInViewport();
   expect(stand.approvals).toEqual([]);
@@ -167,7 +167,7 @@ test("while the network is late, the page sends the same signature again by itse
   stand.lateReplies = 2;
   await page.clock.install();
   await page.goto(origin + "/?setup=web2-upgrade");
-  const button = page.getByRole("button", { name: "Approve with MOSS" });
+  const button = page.getByRole("button", { name: "Approve" });
   await button.click();
   for (const count of [1, 2]) {
     await expect.poll(() => stand.late.length).toBe(count);
@@ -188,7 +188,7 @@ for (const reply of ["arrives", "is lost"])
     const stand = await standIns(context, reply === "is lost");
     stand.signing = signs;
     await page.goto(origin + "/?setup=web2-upgrade");
-    const button = page.getByRole("button", { name: "Approve with MOSS" });
+    const button = page.getByRole("button", { name: "Approve" });
     await button.click();
     const title = page.getByRole("heading", { level: 1, name: "Upgrade approved", exact: true });
     await expect(title).toBeAttached();

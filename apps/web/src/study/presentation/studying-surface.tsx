@@ -138,7 +138,7 @@ function StudyResultBox(props: { correct: boolean; heard?: string }) {
         when={props.heard}
         fallback={
           <div class="flex items-center gap-3">
-            <Show when={props.correct} fallback={<IconX aria-hidden="true" class="size-6 shrink-0 text-destructive" />}>
+            <Show when={props.correct} fallback={<IconX aria-hidden="true" class="size-6 shrink-0 text-destructive-text" />}>
               <IconCheck aria-hidden="true" class="size-6 shrink-0 text-success" />
             </Show>
             <Type
@@ -212,7 +212,7 @@ function MultipleChoiceState(props: {
             return (
               <button
                 class={cn(
-                  "flex min-h-16 items-center justify-between gap-4 rounded-[var(--radius-xl)] border border-border-soft bg-card px-4 py-3 text-left transition-[border-color,background-color]",
+                  "flex min-h-16 items-center justify-between gap-4 rounded-[var(--radius-xl)] border border-border-soft bg-card px-4 py-3 text-start transition-[border-color,background-color]",
                   !props.state.result && !props.state.submitting && "cursor-pointer hover:border-border",
                   (props.state.result || props.state.submitting) && "cursor-default",
                   selected() && !props.state.result && "border-primary bg-primary/14",
@@ -243,7 +243,7 @@ function MultipleChoiceState(props: {
                         </Show>
                       )}
                     >
-                      <IconX class="size-6 shrink-0 text-destructive" />
+                      <IconX class="size-6 shrink-0 text-destructive-text" />
                     </Show>
                   )}
                 >
