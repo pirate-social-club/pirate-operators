@@ -12,6 +12,9 @@ import test from "node:test";
 import { AUTHORITATIVE_ANSWER, decode, encode, type Answer } from "@dnsquery/dns-packet";
 import { build } from "esbuild";
 import { Miniflare, Response as MiniflareResponse, type Request as MiniflareRequest } from "miniflare";
+import { initializeWeb2Schema, type Web2SchemaPlan } from "../deploy/linux/web2-initialization.ts";
+import { communityMigrations } from "../harness/package-migrations.ts";
+import type { CommunityFeed } from "../packages/community/application-api.ts";
 import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import type { Journal } from "../apps/community-wizard/server/web2-journal.ts";
 import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
@@ -52,6 +55,38 @@ import { managedServicesFixture } from "./fixtures/managed-first-song-services.t
 import { pairedNamedOrigin } from "./fixtures/paired-named-origin.ts";
 import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 import { elevenLabsAccepts } from "./fixtures/elevenlabs.ts";
+
+// Use the fresh Web2 base and overlays. The numbered migrations alone omit
+// the catalog read by the Linux Worker's first public feed request.
+async function initializePairedApplication(db: D1Database, nativeOriginal: string, artifactDigest: Hex) {
+  const directory = "apps/community-wizard/infra/migrations";
+  const names = communityMigrations(await readdir(directory), {
+    rewards: true, ownerPublishing: true, v4: true, rewardClosure: true, media: true, dance: true, studyGraderV5: true,
+  });
+  const split = async (root: string, files: string[], ...profile: string[]): Promise<Web2SchemaPlan["overlays"]> => {
+    const { stdout } = await promisify(execFile)("/usr/bin/python3",
+      ["-B", "deploy/linux/split-migrations.py", root, JSON.stringify(files), ...profile]);
+    return JSON.parse(stdout);
+  };
+  const migrations = await split(directory, names);
+  await db.batch(migrations.flatMap(row => row.statements.map(sql => db.prepare(sql))));
+  const overlays = await split(process.cwd(), [
+    "packages/community/catalog-phase-rebuild.sql",
+    "packages/community/catalog-obligation.sql",
+    "packages/community/native-business.sql",
+  ], "web2-first-song/1");
+  await initializeWeb2Schema(db, { schema: "pirate.linux-web2-schema/1", overlays }, artifactDigest.slice(2));
+  await initializeWeb2NativeOriginal(db, nativeOriginal);
+}
+
+async function assertEmptyFeed(worker: Miniflare, origin: string, communityId: Hex) {
+  const response = await worker.dispatchFetch(origin + "/api/feed");
+  assert.equal(response.status, 200, await response.clone().text());
+  const feed = await response.json() as CommunityFeed;
+  assert.equal(feed.schema, "pirate.community-feed/1");
+  assert.equal(feed.communityId, communityId);
+  assert.deepEqual(feed.posts, []);
+}
 
 for (const mode of ["DNS", "ENS", "HNS"] as const)
 test("production paired setup " + mode + " recovers the registrar's original after a lost prepare reply", async (t) => {
@@ -1006,15 +1041,7 @@ test("production paired wizard drives consumed registration through managed atta
     try {
       if (initialize) {
         const db = await worker.getD1Database("DB");
-        await db.batch([
-          db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT NOT NULL, original_json TEXT NOT NULL)"),
-          db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
-        ]);
-        for (const name of ["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql"]) {
-          const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
-          await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
-        }
-        await initializeWeb2NativeOriginal(db, nativeOriginal);
+        await initializePairedApplication(db, nativeOriginal, artifactDigest);
         const now = Date.now();
         await db.batch([
           db.prepare("INSERT INTO community_accounts VALUES(?,?,?)").bind("owner", hashText("fixture owner author"), now),
@@ -1026,6 +1053,7 @@ test("production paired wizard drives consumed registration through managed atta
       const response = await worker.dispatchFetch(origin + "/api/capabilities");
       assert.equal(response.status, 200, await response.clone().text());
       assert.equal((await response.json() as { publication: boolean }).publication, ready);
+      if (ready) await assertEmptyFeed(worker, origin, configuration.communityId);
       // Invalid declaration allows the real owner route to show whether it
       // passed the managed-service gate without reserving a submission.
       const reserve = await worker.dispatchFetch(origin + "/api/uploads", {
@@ -1635,18 +1663,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
     });
     if (initialize) {
       const db = await worker.getD1Database("DB");
-      await db.batch([
-        db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT NOT NULL, original_json TEXT NOT NULL)"),
-        db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
-      ]);
-      const migrationFiles = (await readdir("apps/community-wizard/infra/migrations"))
-        .filter((name) => name.endsWith(".sql"))
-        .sort();
-      for (const name of migrationFiles) {
-        const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
-        await db.exec(migration.replace(/--[^\n]*/g, "").replace(/\r?\n/g, " "));
-      }
-      await initializeWeb2NativeOriginal(db, nativeOriginal);
+      await initializePairedApplication(db, nativeOriginal, artifactDigest);
     }
   };
   await startHostAndWorker(true);
@@ -1704,6 +1721,7 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
   assert.equal((await deliverStartUpdate(2, "wrong-secret-token")).status, 401);
   assert.equal((await deliverStartUpdate(3, hook1.secretToken)).status, 200);
   await waitForBotReply("9121969577", bot1Token, "sendMessage", 1);
+  await assertEmptyFeed(worker!, origin, configuration.communityId);
 
   // Replace Bot 1 with Bot 2 through the production Wizard -> old secret immediately rejected,
   // Bot 1 webhook deleted, Bot 2 secret delivers and replies with Bot 2 token (no Worker restart).
