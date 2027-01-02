@@ -825,22 +825,25 @@ test("production paired wizard drives consumed registration through managed atta
       "--seal-digest", sealDigest], { env: { PATH: "/usr/bin:/bin", TMPDIR: tmpdir() }, timeout: 30_000 })).stdout);
   await assert.rejects(deliver(), /install_destination_conflict/);
   await unlink(installed.installedInputsFile);
-  // The page learns whether the delivery is ready and then its terms. A packet
-  // that cannot be authenticated stays waiting, and no state read admits one.
-  const deliveryShown = async () => {
-    const { publishingDelivery, publishingTerms } = await f.state();
-    if (publishingDelivery === "ready") assert.deepEqual(publishingTerms, derived.grant);
-    else assert.equal(publishingTerms, undefined);
-    return publishingDelivery;
+  // Missing delivery may arrive later. A conflicting route or malformed request
+  // must explain the refusal without showing terms or admitting the packet.
+  const assertDelivery = async (expected: "waiting" | "refused" | "ready", refusal?: string) => {
+    const { publishingDelivery, publishingDeliveryRefusal, publishingTerms } = await f.state();
+    assert.equal(publishingDelivery, expected);
+    assert.equal(publishingDeliveryRefusal, refusal);
+    assert.deepEqual(publishingTerms, expected === "ready" ? derived.grant : undefined);
   };
-  assert.equal(await deliveryShown(), "waiting");
+  await assertDelivery("waiting");
   const request = installed.installedInputsFile + ".attended-request";
   // The actual ordinary Wizard must not show terms for a selected route.
   await writeFile(installed.installedInputsFile, canonical(matched), { flag: "wx", mode: 0o600 });
-  assert.equal(await deliveryShown(), "waiting");
+  await assertDelivery("refused", "collector_selection_unexpected");
+  await assert.rejects(grants.prepare(derived.scope), /collector_selection_unexpected/);
   await unlink(installed.installedInputsFile);
+  await assertDelivery("waiting");
   await writeFile(request, "{}\n", { flag: "wx", mode: 0o600 });
-  assert.equal(await deliveryShown(), "waiting");
+  await assertDelivery("refused", "invalid_fields");
+  await assert.rejects(grants.prepare(derived.scope), /invalid_fields/);
   await unlink(request);
   await assert.rejects(deliver("stage-attended", hashText("unreviewed")), /install_receiver_changed/);
   await assert.rejects(grants.prepare(derived.scope), /managed_inputs_unavailable/);
@@ -849,7 +852,7 @@ test("production paired wizard drives consumed registration through managed atta
   const staged = await deliver();
   assert.equal(staged.sealDigest, sealDigest);
   assert.equal(staged.admitted, false);
-  assert.equal(await deliveryShown(), "ready");
+  await assertDelivery("ready");
   await assert.rejects(deliver("read-attended"), /install_receipt_unavailable/);
   await assert.rejects(checkRole(), /install_handover_required/);
   await assert.rejects(lstat(installed.installedInputsFile), { code: "ENOENT" });
