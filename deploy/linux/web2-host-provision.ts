@@ -16,6 +16,7 @@ import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.
 import { address } from "../../packages/community/manifest-core.ts";
 import { directoryInstanceId, sharedBytes32 } from "../../packages/community/shared-identity.ts";
 import {
+  TEN_YEAR_OWNER_WINDOW_SECONDS,
   type ReviewedPublishingWindow,
 } from "./web2-grant-contract.ts";
 import {
@@ -64,7 +65,7 @@ export type Web2ProvisionSignatureKind = "bootstrap" | "binding-policy";
 /** Default owner validity window for host runtime binding policy and host
  * admission: 10 years in seconds, converted explicitly to milliseconds where
  * policy and admission timestamps use Unix epoch milliseconds. */
-export const TEN_YEAR_OWNER_WINDOW_SECONDS = 10 * 365 * 86_400;
+export { TEN_YEAR_OWNER_WINDOW_SECONDS };
 export const TEN_YEAR_OWNER_WINDOW_MS = TEN_YEAR_OWNER_WINDOW_SECONDS * 1_000;
 const MIN_EPOCH_MS = 1_000_000_000_000;
 const HEX64 = /^[a-f0-9]{64}$/;

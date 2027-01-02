@@ -24,7 +24,6 @@ import {
 } from "../../packages/release/owner-grant.ts";
 import type { SignedRecord, TrustAnchor } from "./installed-records.ts";
 import type { AttendedReceiver } from "./web2-attended-import.ts";
-import { TEN_YEAR_OWNER_WINDOW_SECONDS } from "./web2-host-provision.ts";
 import {
   authenticateInstalledWeb2ManagedServiceInputs,
   type InstalledWeb2ManagedServiceInputs,
@@ -34,7 +33,7 @@ import type { ConfiguredGrantSelection } from "./web2-operator-inputs.ts";
 import { configuredGrantSelection } from "./web2-publishing-attachment.ts";
 import type { CollectorSelection } from "../../packages/recognition/collector-channel.ts";
 
-export { TEN_YEAR_OWNER_WINDOW_SECONDS };
+export const TEN_YEAR_OWNER_WINDOW_SECONDS = 10 * 365 * 86_400;
 
 export interface ReviewedPublishingWindow {
   validFrom: number;
