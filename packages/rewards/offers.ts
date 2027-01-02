@@ -29,13 +29,62 @@ import {
   rewardTime,
 } from "./validation.ts";
 
-/** Raw results read for one offer; repeats collapse per account below. */
+/** Results per source and candidates passed to close after Web2 sources merge. */
 export const MAX_QUALIFIER_RESULTS = 20000;
 /** Accounts entered per offer; settlement writes one credit each in one batch. */
 export const MAX_REWARD_ENTRIES = 500;
 
 /** Pinned at attachment; at most this many sources per offer. */
 export const MAX_OFFER_RESULT_SOURCES = 8;
+
+// Validate even results displaced by an earlier result from another source.
+// Only closing filters out wallets that cannot receive a prize.
+export function mergeRewardQualifiers(
+  offer: Pick<RewardOfferInput, "opensAt" | "cutoffAt">,
+  sources: readonly QualificationEntry[][],
+  profile?: { payoutWallet: string },
+): QualificationEntry[] {
+  const earliest = new Map<string, QualificationEntry | undefined>();
+  for (const source of sources) {
+    insist(source.length <= MAX_QUALIFIER_RESULTS, "reward_entry_limit", 409);
+    for (const entry of source) {
+      rewardId(entry.accountId);
+      bytes32(entry.evidenceHash);
+      rewardTime(entry.completedAt);
+      const wallet = rewardAddress(entry.wallet);
+      insist(
+        entry.completedAt >= offer.opensAt &&
+          entry.completedAt < offer.cutoffAt,
+        "reward_evidence_outside_window",
+        409,
+      );
+      // Count every account, even if this wallet cannot take a share.
+      if (!earliest.has(entry.accountId)) {
+        insist(earliest.size < MAX_QUALIFIER_RESULTS, "reward_entry_limit", 409);
+        earliest.set(entry.accountId, undefined);
+      }
+      if (profile && !canReceivePrize(profile, wallet)) continue;
+      const prior = earliest.get(entry.accountId);
+      insist(
+        !prior || prior.wallet === wallet,
+        "reward_qualifier_wallet_changed",
+        409,
+      );
+      if (
+        !prior ||
+        entry.completedAt < prior.completedAt ||
+        (entry.completedAt === prior.completedAt &&
+          entry.evidenceHash < prior.evidenceHash)
+      )
+        earliest.set(entry.accountId, { ...entry, wallet });
+    }
+  }
+  return [...earliest.values()]
+    .filter((entry) => entry !== undefined)
+    .sort((a, b) =>
+      a.completedAt - b.completedAt || a.accountId.localeCompare(b.accountId),
+    );
+}
 
 export function offerView(row: OfferRow): RewardOffer {
   const evidence = object(JSON.parse(row.purchase_evidence)),
@@ -445,45 +494,14 @@ export class RewardOffers {
         "reward_offer_input_changed",
         503,
       );
-      // Repeated results collapse to each account's earliest one before any
-      // limit applies, so one account cannot crowd others out.
-      const earliest = new Map<string, QualificationEntry>();
-      for (const entry of candidates) {
-        rewardId(entry.accountId);
-        bytes32(entry.evidenceHash);
-        rewardTime(entry.completedAt);
-        const wallet = rewardAddress(entry.wallet);
-        insist(
-          entry.completedAt >= row.opens_at &&
-            entry.completedAt < row.cutoff_at,
-          "reward_evidence_outside_window",
-          409,
-        );
-        // A share for this wallet could never be paid, so it takes none.
-        if (!canReceivePrize(this.store.profile, wallet)) continue;
-        const prior = earliest.get(entry.accountId);
-        insist(
-          !prior || prior.wallet === wallet,
-          "reward_qualifier_wallet_changed",
-          409,
-        );
-        if (
-          !prior ||
-          entry.completedAt < prior.completedAt ||
-          (entry.completedAt === prior.completedAt &&
-            entry.evidenceHash < prior.evidenceHash)
-        )
-          earliest.set(entry.accountId, { ...entry, wallet });
-      }
       // Anyone with an account may earn; no operator approval exists. Past
       // the entry limit the earliest qualifying accounts enter, so an offer
       // can always close. Each entry's wallet must be that account's MOSS sign-in.
-      const sorted = [...earliest.values()]
-        .sort(
-          (a, b) =>
-            a.completedAt - b.completedAt ||
-            a.accountId.localeCompare(b.accountId),
-        )
+      const sorted = mergeRewardQualifiers(
+        { opensAt: row.opens_at, cutoffAt: row.cutoff_at },
+        [candidates],
+        this.store.profile,
+      )
         .slice(0, MAX_REWARD_ENTRIES)
         .sort((a, b) => a.accountId.localeCompare(b.accountId));
       const currentBindings = sorted.filter(

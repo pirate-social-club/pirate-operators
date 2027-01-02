@@ -35,7 +35,11 @@ import {
   megapotWinnings,
 } from "../packages/rewards/megapot.ts";
 import { groupTerms } from "../packages/rewards/quicknet.ts";
-import { MAX_QUALIFIER_RESULTS, offerInput } from "../packages/rewards/offers.ts";
+import {
+  MAX_QUALIFIER_RESULTS,
+  mergeRewardQualifiers,
+  offerInput,
+} from "../packages/rewards/offers.ts";
 import { rewardAddress, rewardAmount } from "../packages/rewards/validation.ts";
 import { longestResultWindow } from "../packages/rewards/window.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -511,33 +515,6 @@ export function quicknetKaraokeClosure(
     },
     verify,
   };
-}
-
-function deduplicateQualifiers(
-  entries: readonly QualificationEntry[],
-): QualificationEntry[] {
-  const earliest = new Map<string, QualificationEntry>();
-  for (const entry of entries) {
-    const wallet = rewardAddress(entry.wallet);
-    const prior = earliest.get(entry.accountId);
-    insist(
-      !prior || prior.wallet === wallet,
-      "reward_qualifier_wallet_changed",
-      409,
-    );
-    if (
-      !prior ||
-      entry.completedAt < prior.completedAt ||
-      (entry.completedAt === prior.completedAt &&
-        entry.evidenceHash < prior.evidenceHash)
-    ) {
-      earliest.set(entry.accountId, { ...entry, wallet });
-    }
-  }
-  return [...earliest.values()].sort(
-    (a, b) =>
-      a.completedAt - b.completedAt || a.accountId.localeCompare(b.accountId),
-  );
 }
 
 /**
@@ -1108,7 +1085,7 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
     const matched = candidates.filter(
       (candidate) => boundAccounts.get(candidate.wallet) === candidate.accountId,
     );
-    return deduplicateQualifiers(matched);
+    return mergeRewardQualifiers(offer, [matched]);
   }
 
   const readBlock = async (number: bigint): Promise<Cutoff> => {
@@ -1201,20 +1178,14 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
         ? await qualifyStudy(offer)
         : [];
     insist(
-      danceEntries.length + karaokeEntries.length + studyEntries.length <=
-        MAX_QUALIFIER_RESULTS,
-      "reward_entry_limit",
-      409,
-    );
-    insist(
       (await readBlock(head.number)).hash === head.hash,
       "reward_results_head_changed",
       503,
     );
     return {
       head,
-      entries: [...karaokeEntries, ...studyEntries, ...danceEntries],
-      captured: new Set(danceEntries.map(hashJson)),
+      sources: [karaokeEntries, studyEntries, danceEntries],
+      danceEntries,
     };
   };
 
@@ -1242,17 +1213,16 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
           offer,
           hashJson(offerInput(offer)),
         );
-        return deduplicateQualifiers(result.entries);
+        return mergeRewardQualifiers(offer, result.sources);
       }
-      const entries: QualificationEntry[] = [];
+      const sources: QualificationEntry[][] = [];
       if (karaokeSourceHash !== null && pins.includes(karaokeSourceHash)) {
-        entries.push(...(await qualifyKaraoke(offer)));
+        sources.push(await qualifyKaraoke(offer));
       }
       if (studySourceHash !== null && pins.includes(studySourceHash)) {
-        entries.push(...(await qualifyStudy(offer)));
+        sources.push(await qualifyStudy(offer));
       }
-      insist(entries.length <= MAX_QUALIFIER_RESULTS, "reward_entry_limit", 409);
-      return deduplicateQualifiers(entries);
+      return mergeRewardQualifiers(offer, sources);
     },
     ...(dance !== undefined && danceSourceHash !== null
       ? {
@@ -1291,10 +1261,12 @@ function web2SongRewardQualifierBase(input: Web2SongRewardSourcesBaseInput) {
                 "reward_closure_unavailable",
                 503,
               );
-              const { head, entries, captured } = await collectWithDance(
+              const { head, sources, danceEntries } = await collectWithDance(
                 offer,
                 inputHash,
               );
+              const entries = mergeRewardQualifiers(offer, sources, profile);
+              const captured = new Set(danceEntries.map(hashJson));
               return { entries, captured, evidence: await snapshot(offer, head) };
             },
             async verify(
