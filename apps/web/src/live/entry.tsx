@@ -3885,7 +3885,6 @@ function CommunityPage(props: {
         !unlistedPostId() && !pageAsksToSignIn()}
       couldNotLoad={gate().kind === "failed"}
       accountHandle={accountHandle()}
-      accountSeed={session()?.authorId}
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
