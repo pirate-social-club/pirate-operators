@@ -24,6 +24,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  Errored,
   flush,
   getOwner,
   lazy,
@@ -4553,5 +4554,18 @@ const root = document.getElementById("app")!;
 const songs = songSimulations.get(root);
 songSimulations.delete(root);
 export const disposeApplication = render(() => (
-  <App songVerification={songs?.songVerification} songLeaderboardSource={songs?.songLeaderboardSource} />
+  <Errored
+    fallback={(_error, reset) => (
+      <main class="flex min-h-dvh items-center justify-center bg-background px-5 text-foreground">
+        <ErrorState
+          page="whole"
+          tone="failed"
+          title="Couldn’t load this page"
+          primaryAction={{ label: "Try again", onClick: reset }}
+        />
+      </main>
+    )}
+  >
+    <App songVerification={songs?.songVerification} songLeaderboardSource={songs?.songLeaderboardSource} />
+  </Errored>
 ), root);

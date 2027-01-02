@@ -407,7 +407,14 @@ export interface SetupKeyFormProps {
 /** One pasted key or token from another service: storage, speech, Telegram. */
 export function SetupKeyForm(props: SetupKeyFormProps) {
   return (
-    <>
+    <form
+      class="contents"
+      novalidate
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!props.busy) props.onAction?.();
+      }}
+    >
       <SetupHeading line={props.error ? undefined : props.line} onBack={props.onBack} title={props.title} />
       <SetupField
         error={props.error}
@@ -420,7 +427,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
       <Show when={props.code}>{(code) => <SetupErrorCode code={code()} />}</Show>
       <Show
         when={props.secondaryAction}
-        fallback={<SetupAction label={props.action} loading={props.busy} onClick={props.onAction} />}
+        fallback={<SetupAction label={props.action} loading={props.busy} type="submit" />}
       >
         {(secondary) => (
           <div class="flex flex-wrap justify-end gap-3 pt-2">
@@ -435,13 +442,13 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
             >
               {secondary().label}
             </Button>
-            <Button class="px-7" loading={props.busy} onClick={props.onAction} size="lg" type="button">
+            <Button class="px-7" loading={props.busy} size="lg" type="submit">
               {props.action}
             </Button>
           </div>
         )}
       </Show>
-    </>
+    </form>
   );
 }
 

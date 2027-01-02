@@ -39,7 +39,7 @@ test("the owner can leave after registration, and the page notices when publishi
     const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
     const text = (value: string) => page.getByText(value, { exact: true });
     const approve = page.getByRole("button", { name: "Approve", exact: true });
-    const ordinaryTitle = "Set up your community · Pirate";
+    const ordinaryTitle = "Set up your community";
     const show = (visibility: "hidden" | "visible") =>
       page.evaluate((value) => {
         Object.defineProperty(document, "visibilityState", { configurable: true, value });

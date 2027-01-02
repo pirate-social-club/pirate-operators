@@ -33,16 +33,25 @@ const CODE_ERRORS = {
 export function CodePage(props: FieldPageProps & { error?: keyof typeof CODE_ERRORS }) {
   return (
     <SetupShell>
-      <SetupHeading line={props.error ? undefined : "It’s shown on your server."} title="Enter your setup code" />
-      <SetupField
-        autocomplete="one-time-code"
-        error={props.error && CODE_ERRORS[props.error]}
-        inputmode="numeric"
-        label="Code"
-        onInput={props.onInput}
-        value={props.value}
-      />
-      <SetupAction label="Continue" loading={props.busy} onClick={props.onContinue} />
+      <form
+        class="contents"
+        novalidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!props.busy) props.onContinue?.();
+        }}
+      >
+        <SetupHeading line={props.error ? undefined : "It’s shown on your server."} title="Enter your setup code" />
+        <SetupField
+          autocomplete="one-time-code"
+          error={props.error && CODE_ERRORS[props.error]}
+          inputmode="numeric"
+          label="Code"
+          onInput={props.onInput}
+          value={props.value}
+        />
+        <SetupAction label="Continue" loading={props.busy} type="submit" />
+      </form>
     </SetupShell>
   );
 }
@@ -50,14 +59,23 @@ export function CodePage(props: FieldPageProps & { error?: keyof typeof CODE_ERR
 export function NamePage(props: FieldPageProps & { error?: "empty" }) {
   return (
     <SetupShell step="name">
-      <SetupHeading title="Name your community" />
-      <SetupField
-        error={props.error && "Enter a name."}
-        label="Community name"
-        onInput={props.onInput}
-        value={props.value}
-      />
-      <SetupAction label="Continue" loading={props.busy} onClick={props.onContinue} />
+      <form
+        class="contents"
+        novalidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!props.busy) props.onContinue?.();
+        }}
+      >
+        <SetupHeading title="Name your community" />
+        <SetupField
+          error={props.error && "Enter a name."}
+          label="Community name"
+          onInput={props.onInput}
+          value={props.value}
+        />
+        <SetupAction label="Continue" loading={props.busy} type="submit" />
+      </form>
     </SetupShell>
   );
 }
@@ -191,19 +209,28 @@ export function AddDomainPage(
 ) {
   return (
     <SetupShell step="addresses">
-      <SetupHeading onBack={props.onBack} title="Add a domain" />
-      <SetupField
-        error={
-          props.error === "other-server"
-            ? `This server is set up for ${props.serverHostname}. Enter that domain.`
-            : props.error && "Enter a domain like songs.example.com."
-        }
-        inputmode="url"
-        label="Domain"
-        onInput={props.onInput}
-        value={props.value}
-      />
-      <SetupAction label="Continue" loading={props.busy} onClick={props.onContinue} />
+      <form
+        class="contents"
+        novalidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!props.busy) props.onContinue?.();
+        }}
+      >
+        <SetupHeading onBack={props.onBack} title="Add a domain" />
+        <SetupField
+          error={
+            props.error === "other-server"
+              ? `This server is set up for ${props.serverHostname}. Enter that domain.`
+              : props.error && "Enter a domain like songs.example.com."
+          }
+          inputmode="url"
+          label="Domain"
+          onInput={props.onInput}
+          value={props.value}
+        />
+        <SetupAction label="Continue" loading={props.busy} type="submit" />
+      </form>
     </SetupShell>
   );
 }

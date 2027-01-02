@@ -16,7 +16,7 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
   const by = () => [props.host, props.community].filter(Boolean).join(", ") || undefined;
   // The phone's 4rem tabs cover the lower edge.
   const info = () => (
-    <div class="absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] flex flex-col gap-1 py-6 pl-6 pr-20 text-left text-white md:bottom-0">
+    <div class="absolute inset-x-0 bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] flex flex-col gap-1 py-6 ps-6 pe-20 text-start text-white md:bottom-0">
       <Show when={props.live.state === "live"}>
         <LiveBadge />
       </Show>

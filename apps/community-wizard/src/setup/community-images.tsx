@@ -161,16 +161,25 @@ export interface NameImagesPageProps {
 export function NameImagesPage(props: NameImagesPageProps) {
   return (
     <SetupShell step="name">
-      <SetupHeading title="Name your community" />
-      <SetupField
-        disabled={props.busy}
-        error={props.error === "long" ? "Use up to 63 characters." : props.error && "Enter a name."}
-        label="Community name"
-        onInput={props.onInput}
-        value={props.value}
-      />
-      <CommunityImagesField {...props.images} name={props.value} />
-      <SetupAction label="Continue" disabled={props.disabled} loading={props.busy} onClick={props.onContinue} />
+      <form
+        class="contents"
+        novalidate
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!props.busy && !props.disabled) props.onContinue?.();
+        }}
+      >
+        <SetupHeading title="Name your community" />
+        <SetupField
+          disabled={props.busy}
+          error={props.error === "long" ? "Use up to 63 characters." : props.error && "Enter a name."}
+          label="Community name"
+          onInput={props.onInput}
+          value={props.value}
+        />
+        <CommunityImagesField {...props.images} name={props.value} />
+        <SetupAction label="Continue" disabled={props.disabled} loading={props.busy} type="submit" />
+      </form>
     </SetupShell>
   );
 }
