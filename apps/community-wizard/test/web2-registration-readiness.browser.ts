@@ -139,7 +139,8 @@ test("the page waits for a closed registrar and continues without the owner", as
     // The network can confirm after the page times out. Check the existing
     // transaction before another send, even if the owner presses Try again.
     await expect(page.getByText("Waiting for the network to confirm", { exact: true })).toBeVisible();
-    await context.clock.fastForward(901_000);
+    await context.clock.setSystemTime((await page.evaluate(() => Date.now())) + 901_000);
+    await tick();
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("Registration is still pending. Try again checks the network before resuming the same registration.")).toBeVisible();
     await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
