@@ -320,7 +320,7 @@ export function StatusPage(props: StatusPageProps) {
                           <div class="grid min-h-[42px] grid-cols-[4rem_minmax(0,1fr)_auto] items-center gap-x-3 py-1">
                             <span class="text-sm leading-5 text-muted-foreground">Faucet</span>
                             <a
-                              class="text-primary underline wrap-anywhere"
+                              class="text-primary-text underline wrap-anywhere"
                               href={url()}
                               rel="noopener noreferrer"
                               target="_blank"
