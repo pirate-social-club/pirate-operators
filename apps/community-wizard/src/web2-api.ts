@@ -35,6 +35,7 @@ export type Web2Action =
   | "primary-recheck"
   | "reconcile"
   | "topup"
+  | "publisher-balance-check"
   | "publishing-prepare"
   | "publishing-authorize"
   | "publishing-attach"
@@ -84,6 +85,7 @@ const actions: readonly string[] = [
   "primary-recheck",
   "reconcile",
   "topup",
+  "publisher-balance-check",
   "publishing-prepare",
   "publishing-authorize",
   "publishing-attach",

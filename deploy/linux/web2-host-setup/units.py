@@ -53,8 +53,12 @@ class UnitSteps(Record):
             lines += ["AmbientCapabilities=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"]
         self.write(self.directory(self.h.system / (self.units["web"] + ".d"), private=False) / "site.conf", "\n".join(lines) + "\n", 0o644)
         self.h.root(["/usr/bin/systemctl", "daemon-reload"])
-        # Enable without starting. The attended session is the first start.
-        self.h.root(["/usr/bin/systemctl", "enable", self.units["agent"], self.units["web"]])
+        # A reboot during shared setup cannot authorize permanent startup.
+        # The web unit stays disabled; only the pinned watcher starts it after checks.
+        enable = [self.units["agent"]]
+        if "shared" not in self.c:
+            enable.append(self.units["web"])
+        self.h.root(["/usr/bin/systemctl", "enable", *enable])
         self.agent("verify-unit")
         return True
 
@@ -65,6 +69,22 @@ class UnitSteps(Record):
 
     def active(self, unit):
         return self.h.root(["/usr/bin/systemctl", "is-active", unit], allow=(0, 3, 4))[1].strip() == "active"
+
+    def registration_balances(self):
+        """Display the reviewed accounts without granting funding or activation."""
+        done = self.done
+        require(done.get("signed") is True and done.get("ready") is True and done.get("units") is True
+                and done.get("consent") and done["review"] == done["prepare"]["commitment"]
+                and done["choices"]["installer"] == self.installer and done["choices"]["shared"] == self.c["shared"]
+                and done["recognition"]["servicesSha256"] == self.saved["review"]["servicesSha256"]
+                and done["recognition"]["checkedSha256"] == self.saved["files"]["provision.json"],
+                "registration_not_ready")
+        accounts = self.saved["review"]["funding"]
+        rows = self.balances()
+        require(accounts and accounts[0]["name"] == "publisher" and len(rows) == len(accounts)
+                and all(row["chainId"] == 6343 and all(row[key] == value for key, value in account.items())
+                        for row, account in zip(rows, accounts)), "balance_unconfirmed")
+        return rows
 
     def funded(self):
         # Read again on every run. The operator sends any funds elsewhere.

@@ -7,8 +7,8 @@ import { isArabic, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** What is wrong, if anything is. */
 export function backupCopyProblem({ overdue, unreadable }: BackupCopy): string | undefined {
-  if (unreadable) return "Couldn’t check the last backup. Ask your server operator.";
-  return overdue ? "No backup for two days. Ask your server operator." : undefined;
+  if (unreadable) return "Couldn’t check the last backup. Check the backup log on this server.";
+  return overdue ? "No backup for two days. Check the backup log on this server." : undefined;
 }
 
 export function BackupCopyPage(props: { copy: BackupCopy; onBack?: () => void }) {

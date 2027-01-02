@@ -88,14 +88,14 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
   });
   // An unknown coded refusal never falls back to generic "This step didn't finish."
   // without naming its code, in either English or Arabic.
-  const generic = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
+  const generic = "This step didn’t finish. Try again. If this message returns, check the setup log on this server.";
   assert.deepEqual(
     stoppedStatusPresentation({ code: "web2_future_unknown_code", detail: generic }),
     {
       title: "Setup stopped",
       line: "Your progress is saved.",
       code: "web2_future_unknown_code",
-      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+      detail: "Setup stopped. Check the server log for web2_future_unknown_code",
     },
   );
   assert.deepEqual(
@@ -104,7 +104,7 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
       title: "Setup stopped",
       line: "Your progress is saved.",
       code: "web2_future_unknown_code",
-      detail: "توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: web2_future_unknown_code",
+      detail: "توقّف الإعداد. ابحث في سجلّ الخادم عن web2_future_unknown_code",
     },
   );
   assert.deepEqual(
@@ -113,7 +113,7 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
       title: "Setup stopped",
       line: "Your progress is saved.",
       code: "web2_future_unknown_code",
-      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+      detail: "Setup stopped. Check the server log for web2_future_unknown_code",
     },
   );
   // Owner-actionable refusals keep their own Arabic words.
@@ -142,7 +142,7 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     "بانتظار تأكيد الشبكة.",
   );
   const keysInUseEn =
-    "The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.";
+    "The old server is still running and still sends transactions with the community’s keys. Don’t try again until that server has been destroyed. Then wait five minutes.";
   assert.equal(
     stoppedStatusPresentation({
       code: "community_return_keys_in_use",
@@ -156,39 +156,39 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
       detail: keysInUseEn,
       lang: "ar",
     }).detail,
-    "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+    "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل تدمير الخادم القديم، ثم انتظر خمس دقائق.",
   );
   assert.equal(
     stoppedStatusPresentation({
       code: "community_return_other_release",
-      detail: "This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+      detail: "This server runs another version than the lost server. Nothing changed. Stop and check the setup log on this server.",
       lang: "ar",
     }).detail,
-    "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+    "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.",
   );
   assert.equal(
     stoppedStatusPresentation({
       code: "community_return_other_release",
-      detail: `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and ask the administrator.`,
+      detail: `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and check the setup log on this server.`,
       lang: "ar",
     }).detail,
-    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)} وليس إصدار الخادم المفقود ${"4".repeat(40)}. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)} وليس إصدار الخادم المفقود ${"4".repeat(40)}. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.`,
   );
   assert.equal(
     stoppedStatusPresentation({
       code: "community_return_other_release",
-      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`,
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and check the setup log on this server.`,
       lang: "ar",
     }).detail,
-    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة مفقودة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة مفقودة. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.`,
   );
   assert.equal(
     stoppedStatusPresentation({
       code: "community_return_other_release",
-      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`,
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and check the setup log on this server.`,
       lang: "ar",
     }).detail,
-    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة تالفة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة تالفة. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.`,
   );
   assert.equal(
     stoppedStatusPresentation({

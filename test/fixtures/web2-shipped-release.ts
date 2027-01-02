@@ -1,3 +1,4 @@
+import { serviceFixture } from "./web2-service-interface.ts";
 import { constants } from "node:fs";
 import { chmod, copyFile, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
@@ -8,7 +9,7 @@ import { hash } from "../../deploy/linux/backend-state.ts";
 import { canonicalDigest } from "../../deploy/linux/installed-records.ts";
 import { PINNED_WEB2_IMAGE_BASE, renderWeb2ImageRecipe } from "../../deploy/linux/web2-release-build.ts";
 import { packWeb2ReleaseShipment } from "../../deploy/linux/web2-release-shipment.ts";
-import { importedInputs, installationEntryPoints, isShippedSource, packageClosure }
+import { installationInputs, packageClosure }
   from "../../harness/linux-full-target/build-local-installation.ts";
 
 const repo = join(import.meta.dirname, "../..");
@@ -54,10 +55,9 @@ async function walk(directory: string): Promise<string[]> {
  * run after the Wizard starts are inert stand-ins. */
 async function shippedFiles(outdir: string) {
   const files: Files = new Map(), signal = new AbortController().signal;
-  const source = (await Promise.all(["packages", "services", "harness/linux-full-target", "deploy/linux",
+  const source = (await Promise.all(["packages", "services", "harness", "deploy/linux", "deploy/bee-writer", "apps/community-wizard/src",
     "apps/community-wizard/server"].map(walk))).flat().concat(["package.json", "package-lock.json", "tsconfig.json"]);
-  for (const path of source) if (isShippedSource(path)) files.set("source/" + path, { from: join(repo, path) });
-  const { seeds, files: imported } = await importedInputs(repo, installationEntryPoints("web2-first-song/1"), "export {};\n", outdir);
+  const { seeds, files: imported } = await installationInputs(repo, "web2-first-song/1", await readFile(join(repo, "backend-production-web2.ts"), "utf8"), outdir, source);
   for (const path of imported) files.set("source/" + path, { from: join(repo, path) });
   // A linked node_modules directory belongs to another root.
   const modules = dirname(await realpath(join(repo, "node_modules")));
@@ -67,7 +67,11 @@ async function shippedFiles(outdir: string) {
     ...await packageClosure([{ name: "tsx", from: wizard }], wizard, "toolchain", signal),
   ]) if (!/\.(map|d\.[cm]?ts)$/.test(row.output)) files.set(row.output, { from: row.source });
   files.set("toolchain/node", { from: process.execPath });
-  const inert = ["source/backend.ts", "toolchain/ca-certificates.crt", "wizard/index.html", "workerd", "workerd.capnp",
+  files.set("source/backend.ts", { from: join(repo, "backend-production-web2.ts") });
+  files.set("service-interface.json", { text: serviceFixture });
+  for (const path of ["services/community-application.ts", "services/linux-community.ts"])
+    files.set("source/" + path, { from: join(repo, path) });
+  const inert = ["toolchain/ca-certificates.crt", "wizard/index.html", "workerd", "workerd.capnp",
     "application.mjs", "queue.mjs", "maintenance.mjs", "full-launch.mjs", "database.worker.js", "bucket.worker.js", "object-entry.worker.js",
     "shared.worker.js", "zod.worker.js", "assets.worker.mjs", "asset-index.json", "egress-policy.worker.mjs", "deny.worker.mjs",
     "full-gateway.worker.mjs", "full-startup.worker.mjs", "selected-handler-observer.worker.mjs", "maintenance.bootstrap.mjs",

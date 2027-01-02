@@ -21,6 +21,7 @@ export interface Web2NativeOriginal {
   release: SignedRecord<
     Pick<FullRelease, "schema" | "artifactDigest" | "sourceDigest"> & {
       publishingAttachmentDigest?: `0x${string}`;
+      serviceCredentialSha256?: `0x${string}`;
       graph: Pick<
         FullRelease["graph"],
         "installationId" | "durableScope" | "directoryRuntimeBinding"
@@ -41,8 +42,11 @@ export function web2ApplicationReleaseBody(
 ): Web2NativeOriginal["release"]["body"] {
   const attachment = release.graph.applicationBindings.filter(x => x.name === "WEB2_PUBLISHING_ATTACHMENT_SHA256");
   insist(attachment.length <= 1 && (!attachment.length || (typeof attachment[0]!.text === "string" && /^0x[0-9a-f]{64}$/.test(attachment[0]!.text))),"web2_publishing_attachment_changed",503);
+  const credential = release.graph.applicationBindings.filter(x => x.name === "SERVICE_CREDENTIAL_SHA256");
+  insist(credential.length <= 1 && (!credential.length || (typeof credential[0]!.text === "string" && /^0x[0-9a-f]{64}$/.test(credential[0]!.text))),"web2_service_credential_changed",503);
   return {
     ...(attachment.length ? {publishingAttachmentDigest:attachment[0]!.text as `0x${string}`} : {}),
+    ...(credential.length ? {serviceCredentialSha256:credential[0]!.text as `0x${string}`} : {}),
     schema: release.schema,
     artifactDigest: release.artifactDigest,
     sourceDigest: release.sourceDigest,
@@ -79,7 +83,14 @@ export async function web2NativeOriginal(
   await verifyNativeRecord(input.release, input.trust);
   const body = input.record.body,
     release = input.release.body;
-  exact(object(release), ["schema", "artifactDigest", "sourceDigest", "graph", ...(Object.hasOwn(release,"publishingAttachmentDigest") ? ["publishingAttachmentDigest"] : [])]);
+  exact(object(release), [
+    "schema",
+    "artifactDigest",
+    "sourceDigest",
+    "graph",
+    ...(Object.hasOwn(release,"publishingAttachmentDigest") ? ["publishingAttachmentDigest"] : []),
+    ...(Object.hasOwn(release,"serviceCredentialSha256") ? ["serviceCredentialSha256"] : []),
+  ]);
   exact(object(release.graph), [
     "installationId",
     "durableScope",
@@ -115,6 +126,7 @@ export async function web2NativeOriginal(
       body.releaseSourceDigest === release.sourceDigest &&
       body.publishingAttachmentDigest === release.publishingAttachmentDigest &&
       (!Object.hasOwn(body,"publishingAttachmentDigest") || (typeof body.publishingAttachmentDigest === "string" && /^0x[0-9a-f]{64}$/.test(body.publishingAttachmentDigest))) &&
+      (!Object.hasOwn(release,"serviceCredentialSha256") || (typeof release.serviceCredentialSha256 === "string" && /^0x[0-9a-f]{64}$/.test(release.serviceCredentialSha256))) &&
       nativeCanonical(JSON.parse(release.graph.directoryRuntimeBinding)) ===
         nativeCanonical(draft.deployment) &&
       ((body.enrollment.schema === "pirate.linux-web2-enrollment-evidence/1" &&
@@ -208,6 +220,9 @@ export async function web2NativeUpgrade(
     ...(Object.hasOwn(release, "publishingAttachmentDigest")
       ? ["publishingAttachmentDigest"]
       : []),
+    ...(Object.hasOwn(release, "serviceCredentialSha256")
+      ? ["serviceCredentialSha256"]
+      : []),
   ]);
   exact(object(release.graph), [
     "installationId",
@@ -264,6 +279,10 @@ export async function web2NativeUpgrade(
       body.releaseSourceDigest === release.sourceDigest &&
       body.publishingAttachmentDigest === release.publishingAttachmentDigest &&
       body.publishingAttachmentDigest === origBody.publishingAttachmentDigest &&
+      release.serviceCredentialSha256 === original.release.body.serviceCredentialSha256 &&
+      (!Object.hasOwn(release, "serviceCredentialSha256") ||
+        (typeof release.serviceCredentialSha256 === "string" &&
+          /^0x[0-9a-f]{64}$/.test(release.serviceCredentialSha256))) &&
       draft.origin === origDraft.origin &&
       draft.name === origDraft.name &&
       draft.enrollment.enrollmentId === origDraft.enrollment.enrollmentId &&

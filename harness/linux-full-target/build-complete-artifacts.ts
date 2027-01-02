@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import {mkdir,writeFile,readFile,realpath,chmod,lstat} from "node:fs/promises";
 import {join,dirname,extname,resolve} from "node:path";
 import {createHash,X509Certificate} from "node:crypto";
+import {assertVpsInput,checkApplication,checkBundle} from "./vps-inputs.ts";
+import {serviceInterfaceBytes,serviceInterfaceFile} from "../../deploy/linux/web2-service-interface.ts";
 import {buildCommunityArtifacts} from "../community-artifacts.ts";
 import {communityMigrations} from "../package-migrations.ts";
 import {runOwnedCommand} from "../../deploy/linux/backend-command.ts";
@@ -100,13 +102,19 @@ export async function buildCompleteLinuxArtifacts(input:{
  }
  assert(!input.rawOutputDirectory.startsWith(input.output+"/") && input.rawOutputDirectory!==input.output);
  await mkdir(input.output,{mode:0o700});
- const files:Record<string,string>={},sourceHashes=Object.fromEntries(Object.entries(owning.sourceHashes).map(([k,v])=>{assert(typeof v==="string","owning_source_hash_type_required");return [k,v.replace(/^0x/,"")];})),write=async(name:string,bytes:Uint8Array)=>{
+ // The installed verifier requires package.json and the two application sources.
+ // Build-only inputs, including the whole client tree, stay in the producer's inventory.
+ if(web2)await checkApplication(input.sourceRoot,owning.bytes);
+ const sources=web2?["package.json","services/linux-community.ts","services/community-application.ts"].map(
+  name=>[name,owning.sourceHashes[name]] as const):Object.entries(owning.sourceHashes);
+ const files:Record<string,string>={},sourceHashes=Object.fromEntries(sources.map(([k,v])=>{assert(typeof v==="string","owning_source_hash_type_required");return [k,v.replace(/^0x/,"")];})),write=async(name:string,bytes:Uint8Array)=>{
    assert(!name.startsWith("/") && name.split("/").every(x=>x && x!=="." && x!==".."));
    assert(!Object.hasOwn(files,name),"duplicate_installed_output");
    await mkdir(dirname(join(input.output,name)),{recursive:true,mode:0o700});
    await writeFile(join(input.output,name),bytes,{flag:"wx",mode:0o444});files[name]=sha(bytes);
  };
  await write("application.mjs",owning.bytes);
+ if(web2)await write(serviceInterfaceFile,Buffer.from(serviceInterfaceBytes));
  const modules=[
   ["queue.mjs","deploy/linux/durable-queue-worker.ts"],["maintenance.mjs","deploy/linux/durable-maintenance-worker.ts"],
   ["cold-reconcile.worker.mjs","deploy/linux/cold-reconcile.worker.ts"],
@@ -118,12 +126,16 @@ export async function buildCompleteLinuxArtifacts(input:{
   ...mergedActors.map(x=>[x.output,x.source])
  ];
  for(const [output,source] of modules){
-  assert(source && output);sourceHashes[source]=sha(await readFile(join(input.sourceRoot,source)));
+  assert(source && output);
+  if(web2)assertVpsInput(source);
+  const graph=join(input.rawOutputDirectory,output+".inputs.json");
+  sourceHashes[source]=sha(await readFile(join(input.sourceRoot,source)));
   await runOwnedCommand({lease:input.lease,executable:input.esbuildNative,executableSha256:input.esbuildNativeSha256,
    argv:[join(input.sourceRoot,source!),"--bundle",output==="full-launch.mjs"?"--platform=node":web2?"--platform=browser":"--platform=neutral","--format=esm","--target=es2024","--external:cloudflare:workers","--external:node:*",
-    "--outfile="+join(input.output,output!)],
+    ...(web2?["--metafile="+graph]:[]),"--outfile="+join(input.output,output!)],
    environment:input.environment,cwd:input.sourceRoot,outputDirectory:input.rawOutputDirectory,
    name:"bundle-"+output!.replace(/[^A-Za-z0-9_-]/g,"-"),seconds:90,signal:input.signal,completedArtifactChild:true});
+  if(web2)checkBundle(JSON.parse(await readFile(graph,"utf8")));
   files[output!]=sha(await readFile(join(input.output,output!)));
   await chmod(join(input.output,output!),0o444);
  }
@@ -193,6 +205,7 @@ export async function buildCompleteLinuxArtifacts(input:{
  assert(sha(native)===input.native.sha256 && sha(schema)===input.schema.sha256);
  await write("workerd",native);await chmod(join(input.output,"workerd"),0o555);await write("workerd.capnp",schema);
  for(const [relative,digest] of Object.entries(sourceHashes)){
+  if(web2)assertVpsInput(relative);
   const body=await readFile(sourceInputs.get(relative)??join(input.sourceRoot,relative));
   assert.equal(sha(body),digest.replace(/^0x/,""));
   const output="source/"+relative;

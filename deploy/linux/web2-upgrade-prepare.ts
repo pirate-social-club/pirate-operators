@@ -96,6 +96,7 @@ import {
 } from "./web2-state-preserving-upgrade.ts";
 import { checkAddedTelegramStorage, validateWeb2TelegramPolicy, type Web2TelegramOptIn } from "./web2-telegram-release.ts";
 import { checkTelegramSelection, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
+import { requireServiceContinuity } from "./web2-service-interface.ts";
 import { checkShippedArchive, readShippedRelease, type Web2ShippedRelease } from "./web2-upgrade-release.ts";
 import type { Web2UpgradeOperationConfiguration } from "./web2-upgrade-cli.ts";
 
@@ -2419,6 +2420,7 @@ export async function prepareWeb2UpgradeCandidate(
   // The derived release must be the shipped one, also in its image and folder.
   insist(!shipped || canonicalDigest(derived.successorBootstrapBody) === canonicalDigest(shipped.body),
     "web2_prepare_shipment_release_mismatch", 409);
+  requireServiceContinuity(priorBootstrap, derived.successorBootstrapBody);
   const pinned = approved !== null && cfg.approval?.expectedTrustPublicKeySha256 === approved.approvalTrustPublicKeySha256;
   const { maintenanceTransition, livePolicyDigest, dockerBinaryTransition } = derived.successorPolicyBody.target;
   if (cfg.candidate.live !== undefined) {

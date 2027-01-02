@@ -6,7 +6,6 @@ import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
 import {
   Button,
   IconCheck,
-  IconCheckCircle,
   IconClock,
   IconWarningCircle,
   Spinner,
@@ -15,10 +14,11 @@ import {
   cn,
 } from "../design-system.ts";
 import { stoppedStatusPresentation } from "./setup-failure.ts";
+import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { formatWaitElapsed, type WaitKind, type WaitProgress } from "./setup-progress.ts";
 import { SetupShell } from "./setup-shell.tsx";
 
-const WAITS: Record<WaitKind, { title: string; line: string }> = {
+const WAITS: Record<WaitKind, { title: string; line: string; delayed?: string }> = {
   preparing: { title: "Getting your install ready", line: "This can take a few minutes." },
   installing: { title: "Installing your community", line: "This can take a few minutes." },
   "approval-renewal": {
@@ -27,11 +27,17 @@ const WAITS: Record<WaitKind, { title: string; line: string }> = {
   },
   "registration-closed": {
     title: "Waiting for registration to open",
-    line: "Leave this page open. Setup continues by itself.",
+    line: "Registration is unavailable. This page checks automatically. You can reopen setup later.",
+    delayed: "Registration is still unavailable. Reopen setup later on this server. Your approval is saved.",
   },
   "registration-outdated": {
     title: "The registration service needs an update",
-    line: "Tell the person who runs it. Setup continues by itself after the update.",
+    line: "Setup can’t register this community until the service is updated. Reopen setup later.",
+  },
+  "publishing-gap": {
+    title: "Waiting for publishing",
+    line: "Your community is registered. This page checks automatically for publishing access.",
+    delayed: "Publishing access is still missing. Reopen setup later on this server. You won’t need to register again.",
   },
   registering: { title: "Registering your community", line: "This can take several minutes." },
   activating: { title: "Turning on publishing", line: "This can take a few minutes." },
@@ -55,6 +61,18 @@ export interface WaitPageProps {
 export function WaitPage(props: WaitPageProps) {
   const wait = () => WAITS[props.kind];
   const steps = () => props.progress?.steps ?? [];
+  // Only the guidance changes after a minute. A slow service is neither
+  // proof of failure nor permission to send another request.
+  const [delayed, setDelayed] = createSignal(false);
+  createEffect(
+    () => wait().delayed,
+    (message) => {
+      setDelayed(false);
+      if (!message) return;
+      const timer = window.setTimeout(() => setDelayed(true), 60_000);
+      return () => window.clearTimeout(timer);
+    },
+  );
   const [seconds, setSeconds] = createSignal(0);
   createEffect(
     () => (props.elapsed === undefined && steps().length ? `${props.kind}:${props.progress?.current ?? ""}` : null),
@@ -76,7 +94,10 @@ export function WaitPage(props: WaitPageProps) {
     <SetupShell>
       <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
         <Spinner class="size-14 text-primary" />
-        <StateText line={props.line ?? wait().line} title={wait().title} />
+        <StateText
+          line={props.line ?? (delayed() ? wait().delayed : undefined) ?? wait().line}
+          title={wait().title}
+        />
         <Show when={steps().length}>
           <ol class="mt-2 flex w-[400px] max-w-full flex-col gap-3.5 rounded-xl border border-border px-6 py-5">
             <For each={steps()}>
@@ -123,26 +144,19 @@ export function WaitPage(props: WaitPageProps) {
   );
 }
 
-/** Before approval 3, until the operator has delivered publishing. */
-export function PublishingWaitPage(props: { reconnecting?: boolean }) {
-  return (
-    <SetupShell>
-      <section aria-busy="true" aria-live="polite" class="flex flex-col items-center gap-5">
-        <Spinner class="size-14 text-primary" />
-        <StateText
-          line={
-            props.reconnecting
-              ? "Reconnecting. Your setup is saved."
-              : "Your server operator turns it on. You can leave this page."
-          }
-          title="Waiting for publishing"
-        />
-      </section>
-    </SetupShell>
-  );
+/** A future offer is different from missing publishing access. */
+export function PublishingWaitPage(props: { reconnecting?: boolean; startsAt?: number }) {
+  const line = () => {
+    if (props.reconnecting) return "Reconnecting. Your setup is saved.";
+    if (props.startsAt) {
+      const time = new Date(props.startsAt * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      return `Publishing access starts ${time}. Reopen setup then or leave this page open.`;
+    }
+  };
+  return <WaitPage kind="publishing-gap" line={line()} />;
 }
 
-type StatusKind = "live" | "stopped" | "publishing-expired" | "publishing-unavailable" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
+type StatusKind = "check-site" | "stopped" | "publishing-expired" | "publishing-unavailable" | "cant-continue" | "transaction-failed" | "connection-lost" | "session-ended";
 
 interface Status {
   title: string;
@@ -154,17 +168,17 @@ interface Status {
   action?: "Try again" | "Reload" | "Check again";
 }
 
-const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
+const STATUSES: Record<Exclude<StatusKind, "check-site">, Status> = {
   stopped: { title: "Setup stopped", line: "Your progress is saved.", action: "Try again" },
   "cant-continue": {
     title: "This server isn’t ready",
-    line: "Ask your server operator to finish setting it up.",
+    line: "Check the setup instructions on this server. Reload once the missing services are ready.",
     mark: "text-warning",
     action: "Reload",
   },
   "publishing-expired": {
     title: "Publishing has expired",
-    line: "Ask your server operator to renew it.",
+    line: "Publishing access needs renewal on this server. Check again after it’s renewed.",
     mark: "text-muted-foreground",
     icon: "clock",
     action: "Check again",
@@ -177,7 +191,7 @@ const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
     action: "Check again",
   },
   // Final: a reverted network transaction does not change by retrying.
-  "transaction-failed": { title: "Setup can’t continue", line: "A transaction failed. Contact your server operator." },
+  "transaction-failed": { title: "Setup can’t continue", line: "A transaction failed. Setup can’t retry it. Check the setup log on this server before continuing." },
   "connection-lost": {
     title: "Lost connection to your server",
     line: "Reconnect, then reload this page.",
@@ -185,27 +199,37 @@ const STATUSES: Record<Exclude<StatusKind, "live">, Status> = {
   },
   "session-ended": {
     title: "Setup session ended",
-    line: "Ask your server operator to restart setup.",
+    line: "Reload to reconnect. If your session has expired, use a fresh setup link from this server.",
     mark: "text-muted-foreground",
     action: "Reload",
   },
 };
 
+export interface FundingHelp {
+  address: string;
+  network: string;
+  faucetUrl?: string;
+  needed?: string;
+  balance?: string;
+}
+
 export interface StatusPageProps {
   kind: StatusKind;
-  /** Live only: the community's address. */
+  /** Site check only: the community's address. */
   domain?: string;
-  /** Live only: where "Open community" goes. */
+  /** Site check only: where "Open community" goes. */
   href?: string;
   /** Stopped only: validated runner code. Kept as an attribute and named in the server-stopped message. */
   code?: string;
-  /** Stopped only: runner correction or pending-step message, in place of the line. */
+  /** Runner correction, pending step or missing service, in place of the line. */
   detail?: string;
+  /** Stopped only: verified publisher wallet and public testnet faucet when funding fails or is short. */
+  fundingHelp?: FundingHelp;
   /** Omit it for Reload, which then loads this page again. */
   onAction?: () => void;
   /** Optional secondary action shown beside the primary action. */
   secondaryAction?: { label: string; onClick: () => void };
-  /** Live only: opens the community's settings. */
+  /** Site check only: opens the community's settings. */
   onSettings?: () => void;
 }
 
@@ -242,14 +266,18 @@ export function StatusPage(props: StatusPageProps) {
       <section
         class="flex flex-col items-center gap-5"
         data-error-code={stopped()?.code}
-        role={props.kind === "live" ? "status" : "alert"}
+        role={props.kind === "check-site" ? "status" : "alert"}
       >
         <Show
-          when={props.kind !== "live" && STATUSES[props.kind as Exclude<StatusKind, "live">]}
+          when={props.kind !== "check-site" && STATUSES[props.kind as Exclude<StatusKind, "check-site">]}
           fallback={
             <>
-              <IconCheckCircle class="size-14 text-success" />
-              <StateText line={props.domain} title="Your community is live" />
+              {/* Approval and a running setup host do not prove permanent service or public access. */}
+              <IconClock class="size-14 text-muted-foreground" />
+              <StateText line={props.domain} title="Check your community" />
+              <p class="max-w-md text-center text-base leading-6 text-muted-foreground">
+                Setup can’t confirm the permanent site is running. Open this address in a private window to check visitor access, then sign in with the wallet you used for setup.
+              </p>
               <div class="flex flex-wrap justify-center gap-3 pt-2">
                 <Button class="px-7" onClick={() => props.onSettings?.()} size="lg" type="button" variant="outline">
                   Settings
@@ -271,7 +299,41 @@ export function StatusPage(props: StatusPageProps) {
                   <QuestionCircle class={cn("size-14", status().mark)} />
                 </Match>
               </Switch>
-              <StateText line={stopped()?.detail ?? status().line} title={status().title} />
+              <StateText
+                line={stopped()?.detail ?? (props.kind === "cant-continue" ? props.detail : undefined) ?? status().line}
+                title={status().title}
+              />
+              <Show when={props.fundingHelp}>
+                {(help) => (
+                  <div class="w-[400px] max-w-full" data-funding-help>
+                    <SettingsFacts label="Posting wallet funding">
+                      <SettingsFact label="Network" value={help().network} />
+                      <AddressFact address={help().address} />
+                      <Show when={help().needed}>
+                        {(needed) => <SettingsFact label="Needed" value={needed()} />}
+                      </Show>
+                      <Show when={help().balance}>
+                        {(balance) => <SettingsFact label="Balance" value={balance()} />}
+                      </Show>
+                      <Show when={help().faucetUrl}>
+                        {(url) => (
+                          <div class="grid min-h-[42px] grid-cols-[4rem_minmax(0,1fr)_auto] items-center gap-x-3 py-1">
+                            <span class="text-sm leading-5 text-muted-foreground">Faucet</span>
+                            <a
+                              class="text-primary-text underline wrap-anywhere"
+                              href={url()}
+                              rel="noopener noreferrer"
+                              target="_blank"
+                            >
+                              {url()}
+                            </a>
+                          </div>
+                        )}
+                      </Show>
+                    </SettingsFacts>
+                  </div>
+                )}
+              </Show>
               <Show when={status().action}>
                 {(action) => (
                   <div class="flex flex-wrap justify-center gap-3 pt-2">

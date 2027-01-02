@@ -57,7 +57,7 @@ import { telegramSignupFreeMount } from "./telegram-signup-free-mount.ts";
 import { TELEGRAM_GUEST_LIMITS } from "./telegram-trial.ts";
 import type { CommunityImages } from "../packages/community-setup/community-images.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
-import { verifyNativeRecord } from "../packages/community/native-business-binding.ts";
+import { nativeDigest, verifyNativeRecord } from "../packages/community/native-business-binding.ts";
 import { web2PublishingActivationBody } from "../packages/community/web2-publishing-activation.ts";
 import { exact, object } from "../packages/community/common.ts";
 import { nativeBusinessResponse } from "./application-native-readback.ts";
@@ -412,6 +412,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   NATIVE_APPLICATION_ORIGINAL_JSON?: string;
   NATIVE_APPLICATION_UPGRADE_JSON?: string;
   WEB2_PUBLISHING_ACTIVATION_JSON?: string;
+  /** Signed host service-auth SHA-256 digest (0x + 64 lowercase hex) for readback/2; never the bearer secret. */
+  SERVICE_CREDENTIAL_SHA256?: string;
   NATIVE_READBACK_KEY?: string;
   COMMUNITY_MIRRORS_JSON?: string;
   TELEGRAM_SIGNUP_FREE?: DurableObjectNamespace;
@@ -3218,35 +3220,87 @@ async function communityFetchBusiness(
         "installation_readback_unavailable",
         404,
       );
-      const message = installationReadbackMessage({
-        enrollmentId: url.searchParams.get("enrollmentId") as Hex,
-        config: web2Config,
-        nonce: nonce as Hex,
-        installation: {
-          generation: plan.generation,
-          planId: plan.planId,
-          durableScope: plan.durableScope,
-          releaseArtifactDigest: plan.releaseArtifactDigest as Hex,
-          releaseSourceDigest: plan.releaseSourceDigest as Hex,
-          targetDigest: plan.targetDigest,
-          hostFingerprint: plan.hostFingerprint,
-        },
-      });
-      let signature: Hex;
-      try {
-        signature = await privateKeyToAccount(
-          env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
-        ).signTypedData(installationReadbackTypedData(web2Config, message, !!pending));
-      } catch {
-        throw new CommunityError("installation_readback_unavailable", 503);
+      const installation = {
+        generation: plan.generation,
+        planId: plan.planId,
+        durableScope: plan.durableScope,
+        releaseArtifactDigest: plan.releaseArtifactDigest as Hex,
+        releaseSourceDigest: plan.releaseSourceDigest as Hex,
+        targetDigest: plan.targetDigest,
+        hostFingerprint: plan.hostFingerprint,
+      };
+      const releaseCredentialSha256 = original.release.body.serviceCredentialSha256;
+      const envCredentialSha256 = env.SERVICE_CREDENTIAL_SHA256;
+      let credentialBinding:
+        | { credentialSha256: Hex; hostInstallationId: string; planDigest: string }
+        | undefined;
+      if (
+        releaseCredentialSha256 !== undefined ||
+        envCredentialSha256 !== undefined
+      ) {
+        const expectedSlug = new URL(web2Config.app.origin).hostname.split(".").join("-");
+        insist(
+          typeof releaseCredentialSha256 === "string" &&
+            typeof envCredentialSha256 === "string" &&
+            envCredentialSha256 === releaseCredentialSha256 &&
+            /^0x[0-9a-f]{64}$/.test(envCredentialSha256) &&
+            plan.installationId === expectedSlug,
+          "installation_readback_unavailable",
+          503,
+        );
+        credentialBinding = {
+          credentialSha256: envCredentialSha256 as Hex,
+          hostInstallationId: plan.installationId,
+          planDigest: nativeDigest(plan),
+        };
       }
+      const publisherAccount = (() => {
+        try {
+          return privateKeyToAccount(env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex);
+        } catch {
+          throw new CommunityError("installation_readback_unavailable", 503);
+        }
+      })();
       insist(
-        privateKeyToAccount(env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex).address.toLowerCase() ===
-          web2Config.publisher,
+        publisherAccount.address.toLowerCase() === web2Config.publisher,
         "installation_readback_unavailable",
         503,
       );
-      const proof = { schema: "pirate.web2-installation-readback/1", ...message, signature };
+      let proof;
+      if (credentialBinding) {
+        const message = installationReadbackMessage({
+          enrollmentId: url.searchParams.get("enrollmentId") as Hex,
+          config: web2Config,
+          nonce: nonce as Hex,
+          installation,
+          credentialBinding,
+        });
+        let signature: Hex;
+        try {
+          signature = await publisherAccount.signTypedData(
+            installationReadbackTypedData(web2Config, message, !!pending),
+          );
+        } catch {
+          throw new CommunityError("installation_readback_unavailable", 503);
+        }
+        proof = { schema: "pirate.web2-installation-readback/2" as const, ...message, signature };
+      } else {
+        const message = installationReadbackMessage({
+          enrollmentId: url.searchParams.get("enrollmentId") as Hex,
+          config: web2Config,
+          nonce: nonce as Hex,
+          installation,
+        });
+        let signature: Hex;
+        try {
+          signature = await publisherAccount.signTypedData(
+            installationReadbackTypedData(web2Config, message, !!pending),
+          );
+        } catch {
+          throw new CommunityError("installation_readback_unavailable", 503);
+        }
+        proof = { schema: "pirate.web2-installation-readback/1" as const, ...message, signature };
+      }
       if (pending) {
         security.set("cache-control", "no-store");
         return reply({ error: "community_registration_confirming", proof }, 503);

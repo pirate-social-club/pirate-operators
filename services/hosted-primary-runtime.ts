@@ -37,13 +37,21 @@ function intendedInstallations(input: unknown) {
 
 export function primaryConfiguration(input: unknown) {
   const row = object(input);
-  exact(row, ["keyId", "spki", "routes", ...("installations" in row ? ["installations"] : [])]);
+  exact(row, ["keyId", "spki", "routes",
+    ...("installations" in row ? ["installations"] : []),
+    ...("shared" in row ? ["shared"] : []),
+  ]);
+  const shared = "shared" in row ? row.shared : undefined;
   const installations = "installations" in row ? intendedInstallations(row.installations) : undefined;
   const keyId = text(row.keyId, 128), spki = text(row.spki, 128);
   const der = Buffer.from(spki, "base64");
   insist(/^[a-zA-Z0-9_.-]+$/.test(keyId) && der.toString("base64") === spki && der.length === 44 &&
     der.subarray(0, 12).toString("hex") === "302a300506032b6570032100", invalid);
-  insist(Array.isArray(row.routes) && (row.routes.length > 0 || installations?.length) && row.routes.length <= 8, invalid);
+  if (shared !== undefined) {
+    insist(shared === true && Array.isArray(row.routes) && row.routes.length === 0 && !installations, invalid);
+  } else {
+    insist(Array.isArray(row.routes) && (row.routes.length > 0 || installations?.length) && row.routes.length <= 8, invalid);
+  }
   const routes = row.routes.map(value => {
     const route = object(value);
     exact(route, ["origin", "endpoint", "binding", "serviceId", ...("practice" in route ? ["practice"] : [])]);
@@ -63,7 +71,10 @@ export function primaryConfiguration(input: unknown) {
   });
   for (const field of ["origin", "binding", "serviceId"] as const)
     insist(new Set(routes.map(route => route[field])).size === routes.length, invalid);
-  return Object.freeze({ keyId, spki, routes: Object.freeze(routes), ...(installations ? { installations } : {}) });
+  return Object.freeze({ keyId, spki, routes: Object.freeze(routes),
+    ...(installations ? { installations } : {}),
+    ...(shared === true ? { shared: true as const } : {}),
+  });
 }
 
 export type PrimaryConfiguration = ReturnType<typeof primaryConfiguration>;

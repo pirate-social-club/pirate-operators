@@ -1,0 +1,168 @@
+{
+  "now": 1800000000,
+  "policy": {
+    "schema": "pirate.hosted-enrollment-policy/1",
+    "pilotId": "example",
+    "serviceOrigin": "https://registration.example",
+    "deployment": {
+      "schema": "pirate.web2-directory/3",
+      "chainId": 6343,
+      "directory": "0x1111111111111111111111111111111111111111",
+      "directoryCodeHash": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973",
+      "directoryAbiSha256": "0x4fba8e677f4acd83f77151dde8f5cc39900b2b427f809892dfea8369f6972935",
+      "sourceCommit": "57c4efc751b83ba8a208c2065675b1c2ce3ffc12",
+      "deploymentBlock": "1"
+    },
+    "registrar": "0x2222222222222222222222222222222222222222",
+    "funder": "0x3333333333333333333333333333333333333333",
+    "registrarRevision": "1",
+    "noticeSha256": "0xa0775645a08b7361231ffe5024b45a01435f76c157ff416a6919fe66dc371695",
+    "inviteMaxSeconds": 3600,
+    "challengeSeconds": 1800,
+    "maxSafeBlockAgeSeconds": 300,
+    "broadcastRetrySeconds": 10,
+    "maxBroadcastAttempts": 3,
+    "registrationGas": "1500000",
+    "topupGas": "50000",
+    "maxFeePerGas": "2000000000",
+    "maxPriorityFeePerGas": "1000000000",
+    "extraFeeCeiling": "0",
+    "extraFeeField": "none",
+    "globalCeiling": "1000000000000000000",
+    "communityCeiling": "500000000000000000",
+    "recipientCeiling": "500000000000000000",
+    "controllerInitialWei": "10000000000000000",
+    "publisherInitialWei": "20000000000000000"
+  },
+  "request": {
+    "profile": {
+      "schema": "pirate.web2-directory/3",
+      "chainId": 6343,
+      "directory": "0x1111111111111111111111111111111111111111",
+      "directoryCodeHash": "0x79e29292b6b6108646c977e795ef2c1670f543e24c3dad0b47d846fe6a4e1973",
+      "directoryAbiSha256": "0x4fba8e677f4acd83f77151dde8f5cc39900b2b427f809892dfea8369f6972935",
+      "sourceCommit": "57c4efc751b83ba8a208c2065675b1c2ce3ffc12",
+      "deploymentBlock": "1",
+      "communityKey": "0x1b88999f0e989f31b54ceb4c32ba4d7b6322246b1eafe7b73660915cfe07df03",
+      "communityId": "0x9cbd5d2beef1892f5b8e507289ee9b686753f2c1d0100867b2315c93aba4b6c1",
+      "installationId": "0xd70067b932cb4d237c09a8db45c19e7a774b1c415cb27d9d70959e31130f4010"
+    },
+    "config": {
+      "schema": "pirate.community-config/4",
+      "chainId": 6343,
+      "directory": "0x1111111111111111111111111111111111111111",
+      "communityKey": "0x1b88999f0e989f31b54ceb4c32ba4d7b6322246b1eafe7b73660915cfe07df03",
+      "communityId": "0x9cbd5d2beef1892f5b8e507289ee9b686753f2c1d0100867b2315c93aba4b6c1",
+      "installationId": "0xd70067b932cb4d237c09a8db45c19e7a774b1c415cb27d9d70959e31130f4010",
+      "configurationRevision": 1,
+      "postsContract": "0x4444444444444444444444444444444444444444",
+      "controller": "0x5555555555555555555555555555555555555555",
+      "publisher": "0x6666666666666666666666666666666666666666",
+      "operatorPayments": "0x0000000000000000000000000000000000000000",
+      "learningRecords": "0x0000000000000000000000000000000000000000",
+      "app": {
+        "label": "Example",
+        "origin": "https://community.example"
+      },
+      "feed": {
+        "endpoint": "https://community.example/api/feed",
+        "signingKeyId": "fixture"
+      },
+      "policies": {
+        "admission": {
+          "version": "pirate-release/2026-08-29",
+          "sha256": "0xf4355daa134e09599937e0547188046289fc598c089bc2ac1d381fb327e64e84"
+        },
+        "moderationSigner": "0x7777777777777777777777777777777777777777"
+      },
+      "publisherRevocations": []
+    },
+    "uri": "ipfs://bafkreicodnonma3c3ouokoja45txfw7uvrcqdee3tqgp2sqvwdcsafhdpu",
+    "noticeSha256": "0xa0775645a08b7361231ffe5024b45a01435f76c157ff416a6919fe66dc371695"
+  },
+  "reply": {
+    "schema": "pirate.hosted-enrollment/1",
+    "enrollmentId": "0x7adff721eb8526c9f1ec5d40496fcc282d9613544c2015ea85c60a49d713210b",
+    "expiresAt": 1800001800,
+    "typedData": {
+      "domain": {
+        "name": "Pirate Hosted Enrollment",
+        "version": "1",
+        "chainId": 6343,
+        "verifyingContract": "0x1111111111111111111111111111111111111111"
+      },
+      "primaryType": "HostedEnrollment",
+      "types": {
+        "HostedEnrollment": [
+          {
+            "name": "enrollmentId",
+            "type": "bytes32"
+          },
+          {
+            "name": "inviteId",
+            "type": "bytes32"
+          },
+          {
+            "name": "allowanceId",
+            "type": "bytes32"
+          },
+          {
+            "name": "communityKey",
+            "type": "bytes32"
+          },
+          {
+            "name": "installationId",
+            "type": "bytes32"
+          },
+          {
+            "name": "controller",
+            "type": "address"
+          },
+          {
+            "name": "publisher",
+            "type": "address"
+          },
+          {
+            "name": "origin",
+            "type": "string"
+          },
+          {
+            "name": "configurationUri",
+            "type": "string"
+          },
+          {
+            "name": "registrationCommitment",
+            "type": "bytes32"
+          },
+          {
+            "name": "policyHash",
+            "type": "bytes32"
+          },
+          {
+            "name": "noticeSha256",
+            "type": "bytes32"
+          },
+          {
+            "name": "expiresAt",
+            "type": "uint64"
+          }
+        ]
+      },
+      "message": {
+        "enrollmentId": "0x7adff721eb8526c9f1ec5d40496fcc282d9613544c2015ea85c60a49d713210b",
+        "inviteId": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "allowanceId": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "communityKey": "0x1b88999f0e989f31b54ceb4c32ba4d7b6322246b1eafe7b73660915cfe07df03",
+        "installationId": "0xd70067b932cb4d237c09a8db45c19e7a774b1c415cb27d9d70959e31130f4010",
+        "controller": "0x5555555555555555555555555555555555555555",
+        "publisher": "0x6666666666666666666666666666666666666666",
+        "origin": "https://community.example",
+        "configurationUri": "ipfs://bafkreicodnonma3c3ouokoja45txfw7uvrcqdee3tqgp2sqvwdcsafhdpu",
+        "registrationCommitment": "0xc059cbe0b5b9c03a6916dd8c4bcb6ac843cd8dc49efd83eaca2049f1121ed34f",
+        "policyHash": "0x901aae2391f15f127a4c83f29a6198649d58f12d0d22d549e7713bb8cce61816",
+        "noticeSha256": "0xa0775645a08b7361231ffe5024b45a01435f76c157ff416a6919fe66dc371695",
+        "expiresAt": "1800001800"
+      }
+    }
+  }
+}

@@ -121,7 +121,7 @@ test("the refusals of a return say what to do about the old server", async (t) =
   };
   assert.equal(
     await said("community_return_other_release"),
-    `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and ask the administrator.`,
+    `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and check the setup log on this server.`,
   );
   refusal = async () => {
     throw new CommunityError("community_return_other_release", 409, {
@@ -131,7 +131,7 @@ test("the refusals of a return say what to do about the old server", async (t) =
   };
   assert.equal(
     await said("community_return_other_release"),
-    `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`,
+    `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and check the setup log on this server.`,
   );
   refusal = async () => {
     throw new CommunityError("community_return_other_release", 409, {
@@ -141,6 +141,6 @@ test("the refusals of a return say what to do about the old server", async (t) =
   };
   assert.equal(
     await said("community_return_other_release"),
-    `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`,
+    `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and check the setup log on this server.`,
   );
 });

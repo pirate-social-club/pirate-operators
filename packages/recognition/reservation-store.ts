@@ -48,6 +48,22 @@ const priorCreator = `SELECT r.creator_key,p.association_id,p.publication_json,w
     AND p.state='withdrawn' AND json_extract(p.publication_json,'$.creatorKey')=r.creator_key
   ORDER BY w.event_id,d.event_id LIMIT 1`;
 const priorBinds = (p: AcceptedIntent) => [recordingId(p),p.namespace,p.audioSha256,p.audioBytes,p.creatorKey];
+// A live ready recording owned by another creator blocks a false no-match
+// on identical bytes without mutating the existing recording or its sources.
+const livePublication = `SELECT r.creator_key,p.association_id,p.publication_json
+  FROM shared_recognition_recordings r
+  JOIN shared_recognition_publications p ON p.recording_id=r.recording_id AND p.namespace=r.namespace
+  WHERE r.recording_id=? AND r.namespace=? AND r.audio_sha256=? AND r.audio_bytes=? AND r.creator_key<>?
+    AND r.state='ready' AND p.state='active' AND json_extract(p.publication_json,'$.creatorKey')=r.creator_key`;
+const liveProvisional = `SELECT r.creator_key,s.reservation_id,s.intent_sha256
+  FROM shared_recognition_recordings r
+  JOIN shared_recognition_reservations s ON s.recording_id=r.recording_id AND s.namespace=r.namespace
+  WHERE r.recording_id=? AND r.namespace=? AND r.audio_sha256=? AND r.audio_bytes=? AND r.creator_key<>?
+    AND r.state='ready' AND s.reservation_id<>? AND s.state IN ('enrollment_pending','ready','committing')
+    AND json_extract(s.intent_json,'$.creatorKey')=r.creator_key`;
+const liveConflictDigest = (source: Record<string, unknown>, call: OriginalCall) =>
+  hashJson({reason:"recognition_live_creator_conflict",source,request:call.request_sha256,
+    answer:hashText(call.receipt_json!),revision:call.catalog_revision,startedAt:call.started_at});
 
 /** New songs of one community that may be looked up in 24 hours, unless the
  * service's configuration says another number. */
@@ -312,18 +328,58 @@ export class ReservationStore {
       },
     };
   }
-  // A catalog no-match does not release a published recording's creator.
+  // A catalog no-match does not release a published or live recording's creator.
   // Bind the local refusal to the original answer, never to a provider hit.
-  private async creatorConflict(p: AcceptedIntent, call: OriginalCall) {
-    const prior=await this.database.withSession("first-primary").prepare(priorCreator).bind(...priorBinds(p)).first<Record<string,unknown>>();
-    if(!prior) return null;
+  private validateConflictCall(p: AcceptedIntent, call: OriginalCall) {
     const receipt=call.receipt_json && JSON.parse(call.receipt_json);
     if(receipt && earlierCommercialMatch(receipt)) return null;
     insist(call.state==="received" && receipt && identificationAnswer(receipt)==="conclusive"
       && call.operation_id===originalOperationId(reservationId(p)) && call.request_sha256===hashJson({intent:hashJson(p),operation:call.operation_id}),
       "recognition_original_receipt_conflict",409);
+    return receipt as ProviderResponse;
+  }
+  private async creatorConflict(p: AcceptedIntent, call: OriginalCall) {
+    const prior=await this.database.withSession("first-primary").prepare(priorCreator).bind(...priorBinds(p)).first<Record<string,unknown>>();
+    if(!prior) return null;
+    if(!this.validateConflictCall(p,call)) return null;
     return {prior,digest:hashJson({reason:"recognition_published_creator_conflict",prior,request:call.request_sha256,
       answer:hashText(call.receipt_json!),revision:call.catalog_revision,startedAt:call.started_at})};
+  }
+  private async liveCreatorConflict(p: AcceptedIntent, call: OriginalCall) {
+    const id=reservationId(p), primary=this.database.withSession("first-primary");
+    const pub=await primary.prepare(`${livePublication} ORDER BY p.association_id LIMIT 1`).bind(...priorBinds(p)).first<Record<string,unknown>>();
+    const prov=pub?null:await primary.prepare(`${liveProvisional} ORDER BY s.reservation_id LIMIT 1`).bind(...priorBinds(p),id).first<Record<string,unknown>>();
+    if(!pub && !prov) return null;
+    const receipt=this.validateConflictCall(p,call);
+    if(!receipt) return null;
+    try { if(originalMatches(receipt)!==null) return null; } catch { return null; }
+    const kind=pub?"publication" as const:"provisional" as const;
+    const row=pub??prov!;
+    const source=kind==="publication"
+      ? {kind,creator_key:row.creator_key,association_id:row.association_id,publication_json:row.publication_json}
+      : {kind,creator_key:row.creator_key,reservation_id:row.reservation_id,intent_sha256:row.intent_sha256};
+    return {kind,row,digest:liveConflictDigest(source,call)};
+  }
+  private async provenLiveCreatorConflict(p: AcceptedIntent, call: OriginalCall, digest: string) {
+    const id=reservationId(p), primary=this.database.withSession("first-primary");
+    const pubs=await primary.prepare(`SELECT json_extract(p.publication_json,'$.creatorKey') AS creator_key,p.association_id,p.publication_json
+      FROM shared_recognition_recordings r
+      JOIN shared_recognition_publications p ON p.recording_id=r.recording_id AND p.namespace=r.namespace
+      WHERE r.recording_id=? AND r.namespace=? AND r.audio_sha256=? AND r.audio_bytes=? AND r.creator_key<>?
+        AND json_extract(p.publication_json,'$.creatorKey')=r.creator_key ORDER BY p.association_id`)
+      .bind(...priorBinds(p)).all<Record<string,unknown>>();
+    const provs=await primary.prepare(`SELECT json_extract(s.intent_json,'$.creatorKey') AS creator_key,s.reservation_id,s.intent_sha256
+      FROM shared_recognition_recordings r
+      JOIN shared_recognition_reservations s ON s.recording_id=r.recording_id AND s.namespace=r.namespace
+      WHERE r.recording_id=? AND r.namespace=? AND r.audio_sha256=? AND r.audio_bytes=?
+        AND s.reservation_id<>? AND json_extract(s.intent_json,'$.creatorKey')<>? ORDER BY s.reservation_id`)
+      .bind(recordingId(p),p.namespace,p.audioSha256,p.audioBytes,id,p.creatorKey).all<Record<string,unknown>>();
+    if(!pubs.results.length && !provs.results.length) return false;
+    const receipt=this.validateConflictCall(p,call);
+    if(!receipt) return false;
+    try { if(originalMatches(receipt)!==null) return false; } catch { return false; }
+    return pubs.results.some(r=>liveConflictDigest({kind:"publication",creator_key:r.creator_key,association_id:r.association_id,publication_json:r.publication_json},call)===digest)
+      || provs.results.some(r=>liveConflictDigest({kind:"provisional",creator_key:r.creator_key,reservation_id:r.reservation_id,intent_sha256:r.intent_sha256},call)===digest);
   }
   /** The public state of a reservation. A refusal is named only when the
    * journal still proves which refusal it was. */
@@ -333,7 +389,8 @@ export class ReservationStore {
       row.recording_state!==null || row.posting_json!==null || row.publication_json!==null) return row.state;
     const id=reservationId(p), call=await this.call(id);
     if(call && originalCall(row,call) && row.intent_json===canonical(p) &&
-      (await this.creatorConflict(p,call))?.digest===row.disposition_sha256) return ORIGINAL_UNRESOLVED;
+      ((await this.creatorConflict(p,call))?.digest===row.disposition_sha256
+        || await this.provenLiveCreatorConflict(p,call,row.disposition_sha256))) return ORIGINAL_UNRESOLVED;
     // A song refused before earlier matches counted rests on its latest answer.
     const proven=(c: OriginalCall)=>(c.receipt_json!==null && earlierCommercialMatch(JSON.parse(c.receipt_json)) &&
       musicEvidence(p,c,true).digest===row.disposition_sha256) || musicEvidence(p,c,false).digest===row.disposition_sha256;
@@ -379,10 +436,36 @@ export class ReservationStore {
     insist(row?.state==="held" && row.disposition_sha256===evidence,"recognition_catalog_changed_or_creator_conflict",409);
   }
   async disposition(p: AcceptedIntent, call: OriginalCall, matched: {id:string; evidence:string}|null) {
+    insist(p.namespace===this.namespace,"recognition_namespace_mismatch",403);
     const id=reservationId(p), rid=matched?.id??recordingId(p), evidence=matched?.evidence??hashJson(JSON.parse(call.receipt_json!));
     insist(call.state==='received' && call.receipt_json,"recognition_original_unknown",409);
     const guard=`EXISTS(SELECT 1 FROM shared_recognition_original_gate g JOIN shared_recognition_catalog_revision c ON c.namespace=g.namespace
       WHERE g.namespace=? AND g.reservation_id=? AND c.revision=?)`;
+    const live=!matched && await this.liveCreatorConflict(p,call);
+    if(live) {
+      const {kind,row:src,digest}=live;
+      const proof=kind==="publication"
+        ? `AND EXISTS(SELECT 1 FROM (${livePublication}) WHERE creator_key=? AND association_id=? AND publication_json=?)`
+        : `AND EXISTS(SELECT 1 FROM (${liveProvisional}) WHERE creator_key=? AND reservation_id=? AND intent_sha256=?)`;
+      const proofBinds=kind==="publication"
+        ? [...priorBinds(p),src.creator_key,src.association_id,src.publication_json]
+        : [...priorBinds(p),id,src.creator_key,src.reservation_id,src.intent_sha256];
+      await this.database.batch([
+        this.database.prepare(`UPDATE shared_recognition_reservations SET state='held',disposition_sha256=?
+          WHERE reservation_id=? AND namespace=? AND community_id=? AND job_id=? AND intent_sha256=? AND intent_json=?
+          AND state='identification_unknown' AND disposition_sha256 IS NULL AND recording_id IS NULL
+          AND posting_json IS NULL AND publication_json IS NULL AND ${guard}
+          AND EXISTS(SELECT 1 FROM shared_recognition_original_calls WHERE reservation_id=? AND state='received'
+            AND operation_id=? AND request_sha256=? AND receipt_json=? AND started_at=? AND catalog_revision=?)
+          ${proof}`)
+          .bind(digest,id,this.namespace,p.communityId,p.jobId,hashJson(p),canonical(p),this.namespace,id,call.catalog_revision,
+            id,call.operation_id,call.request_sha256,call.receipt_json,call.started_at,call.catalog_revision,...proofBinds),
+        this.give(id,"EXISTS(SELECT 1 FROM shared_recognition_reservations WHERE reservation_id=? AND state='held' AND disposition_sha256=?)",[id,digest]),
+      ]);
+      const row=await this.snapshot(id,p.communityId);
+      insist(row?.state==="held" && row.disposition_sha256===digest,"recognition_catalog_changed_or_creator_conflict",409);
+      return row;
+    }
     const conflict=!matched && await this.creatorConflict(p,call);
     if(conflict) {
       const {prior,digest}=conflict;

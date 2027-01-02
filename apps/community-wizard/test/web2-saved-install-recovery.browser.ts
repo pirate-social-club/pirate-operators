@@ -259,11 +259,11 @@ test("saved-install deadline shows error code, finishes the same approved plan o
     // Recoverable case: container is now healthy and ready for ingress, so
     // clicking Try again directly (without reloading or re-signing) observes
     // once, re-sends the exact same approved plan without installationSignature,
-    // and reaches the Telegram step, then Your community is live with Add
+    // and reaches the Telegram step, then Check your community with Add
     // Telegram visible.
     await page.getByRole("button", { name: "Try again", exact: true }).click();
     await skipTelegramStep(page);
-    await expect(ctx.heading("Your community is live")).toBeVisible({
+    await expect(ctx.heading("Check your community")).toBeVisible({
       timeout: 15_000,
     });
     await openSettings(page);
@@ -312,7 +312,7 @@ test("saved-install stopped screen reconciles external completion to live automa
       approved: true,
     });
     await skipTelegramStep(page);
-    await expect(withTelegram.heading("Your community is live")).toBeVisible({
+    await expect(withTelegram.heading("Check your community")).toBeVisible({
       timeout: 15_000,
     });
     await openSettings(page);
@@ -349,7 +349,7 @@ test("saved-install stopped screen reconciles external completion to live and om
       approved: true,
     });
     await expect(
-      withoutTelegram.heading("Your community is live"),
+      withoutTelegram.heading("Check your community"),
     ).toBeVisible({ timeout: 15_000 });
     await openSettings(page);
     await expect(settingsRow(page, "Telegram")).toHaveCount(0);
@@ -416,7 +416,7 @@ test("a publishing action's coded 403 shows its error while the pairing stays ac
     await page.goto(f.origin + "/?setup=linux-web2");
     // The delivered dates have ended, so nothing can be approved or prepared.
     await expect(page.getByRole("heading", { name: "Publishing has expired" })).toBeVisible();
-    await expect(page.getByText("Ask your server operator to renew it.", { exact: true })).toBeVisible();
+    await expect(page.getByText("Publishing access needs renewal on this server. Check again after it’s renewed.", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
     const stateRead = page.waitForResponse((response) => response.url().endsWith("/api/web2/state") && response.ok());
     await page.getByRole("button", { name: "Check again", exact: true }).click();
@@ -460,7 +460,7 @@ test("a lost install approval reply recovers a slow start with one signature and
     await page.getByRole("button", { name: "Try again", exact: true }).click();
     await expect(heading("Installing your community")).toBeVisible();
     await expect(page.getByText("Starting it", { exact: true })).toBeVisible();
-    await expect(heading("Your community is live")).toBeVisible({ timeout: 25_000 });
+    await expect(heading("Check your community")).toBeVisible({ timeout: 25_000 });
     expect((await f.state()).installPlan?.planDigest).toBe(gen2Plan.planDigest);
     expect(f.applies()).toBe(applies + 1);
     expect(f.broadcasts()).toBe(broadcastsAfterGen1);
@@ -525,7 +525,7 @@ test("a lost storage save still reconciles its original request when install fin
     expect(requestIds[0]).toMatch(/^[0-9a-f]{32}$/);
     expect(requestIds[1]).toBe(requestIds[0]);
     await page.getByRole("button", { name: "Try again", exact: true }).click();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     expect(requestIds).toEqual(Array(3).fill(requestIds[0]));
     expect((await f.state()).mediaStorage?.pinCount).toBe(4);
     expect(checks()).toBe(checksBefore + 1);
@@ -600,7 +600,7 @@ test("an unconfirmed install completing elsewhere leaves failed storage reconcil
     expect(stateReads).toBe(readsAtStop);
 
     await page.getByRole("button", { name: "Try again", exact: true }).click();
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     expect(storageRequests).toEqual([
       { action: "storage-save", requestId },
       { action: "storage-reconcile", requestId },

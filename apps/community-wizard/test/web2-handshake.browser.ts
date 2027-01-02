@@ -36,7 +36,7 @@ test("Setup shows the community app's typeface from its own server", async ({ pa
     const fonts: string[] = [];
     page.on("request", (request) => { if (request.resourceType() === "font") fonts.push(request.url()); });
     await page.goto(`${origin}/?setup=linux-web2`);
-    const title = heading(page, "Your community is live");
+    const title = heading(page, "Check your community");
     await expect(title).toBeVisible();
     expect(await title.evaluate((node) => getComputedStyle(node).fontFamily)).toMatch(/^"?Inter"?,/);
     // The page names the font first; only a loaded face proves that it is shown.

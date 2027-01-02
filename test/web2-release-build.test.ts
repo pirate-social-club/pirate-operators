@@ -1,3 +1,4 @@
+import { serviceFixture } from "./fixtures/web2-service-interface.ts";
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -237,6 +238,11 @@ async function createSyntheticReleaseBuildFixture() {
         {
           rel: "toolchain/node_modules/tsx/package.json",
           content: Buffer.from('{"name":"tsx","version":"4.20.6"}\n'),
+          mode: 0o444,
+        },
+        {
+          rel: "service-interface.json",
+          content: Buffer.from(serviceFixture),
           mode: 0o444,
         },
         {

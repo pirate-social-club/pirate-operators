@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """Prepare one fresh Linux host for a Web2 community, up to the attended Wizard.
 
-    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]
+    sudo /usr/bin/python3 -I -B web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --confirm-site DIGEST | --confirm-setup DIGEST | --names | --stop-attended]
 
 Pin this file before running it. It pins its own parts in `web2-host-setup/`, and
 runs none of them if one has changed. It needs only the Python standard library.
 It runs the release's own commands and records each finished step, so the same
-command continues after any stop. All work that does not need the operator's
-services file happens first, while contracts are deployed and verified
-elsewhere. This program sends no transaction and moves no funds. Commands are
-argument lists without a shell. Secrets are created by the service account in
-private files and never reach arguments, output or the record.
+command continues after any stop. Shared setup authenticates the service
+settings and recognition check before asking for consent. This program sends
+no transaction and moves no funds. Commands are argument lists without a shell.
+The service account creates secrets in private files. They never reach
+arguments, output or the record.
 """
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -30,25 +31,35 @@ FOLDER = "web2-host-setup"
 # The standalone launcher has no Node runtime or release files yet. A release
 # with reviewed registrar pins must bind their module here as part of setup.
 PRIMARY_REGISTRAR_SHA256 = "093f32f4110221df89b29c7e3bd04e0f9b31820dceeb701046e4d003e996c2a4"
+# A reviewed release must pin both the testnet HTTPS origin and the
+# independent settings verification key here. Never read them from choices.
+SHARED_SERVICE = None
 # In load order. The digest of this file, which the operator compares, covers
 # every part. test/web2-host-setup-attended.test.ts prints the current values.
 PARTS = {
     "base": "596b472d44bac61869b29210496d9505bcdfa574b0c2bc05d8c7d35af5d5c60a",
     "download": "5fed2527823107c4bd9bfb44161cd188375f78ae392f70ecf68dc39e3288392b",
     "updates": "85ee3be9c5c8a7609c5b1c75874b515b9d51082ed22165135f9ff62ace2e5040",
-    "choices": "4ebc5f46a3945814a2d3ba0d5ed07a1c65539d978cc00d488d662e3ffc9325bb",
-    "host": "d74a93fd43c5c9e43a14d9de517a2c93ff56c873a896b331058b03711ed2ec25",
+    "choices": "ff21874aaff5282d72c432deb55a7f107d40e7ab3e50ed8b9dfab00cc9f26d7b",
     "record": "0dff23b91956dbc2276d317ae2cbefa991120d6618d4167dc161662f33559575",
     "room": "892f0ab71c04e0486f6f625853acbe768156811450d06617413f7edcaa7147f1",
     "space": "487ac0208864503e3280159dfeeb36e246478cb8ae8ecb42a01115d3845f427e",
-    "release": "003a645138731fb69f62756c0772d9d45e0d232bce84cba76648293a0d8aae8d",
+    "release": "d3675df532b915b7fd83a3a1d4e521f22ab0eb3350eb4cac6c4a7ddbc9419c17",
     "names": "3c0b9cac0f85622f2928a4893267febc802196d0d1be49167c2e915cad5d6fff",
     "writer": "f06c1ac01a43b0f12dfa1d2d3992cd67c11dfe4c6611fe5e530b03197c84ea7d",
-    "compose": "8bef6652d8eb037d003644ebc9e32ad51837d6fd741be1b856a97b0ec7d1c8e6",
-    "approval": "8f77edc34df1f777474a7f9307c03aec84cfa7629b1ca87c40f2c34c998048de",
-    "units": "f0642f10ef22ae0f4253244084c5111d1b8b8defec6eca3dc3069e39dc765e2a",
+    "compose": "5c8df498f90c0ff5a5a36b11898c3d2fd6d576c55328b91742168d370f4ae90a",
+    "approval": "850f982286fc0abe8c0f6512cc0c4ba1087f86611342f5273ccb0f0881306d67",
+    "units": "ba55b0cc228fab9d226715afb9150b7e41224daae4fea9ee0495b2a2accab21e",
     "private": "7ce8b207a52bcf59e550c63347e6f245b00bf5a8aa9939161cf9a743ea4a9c7c",
-    "attended": "f87b13d115adfcf9cee494820e998a9b91d278c3517d0ba3a31e1510699f7934",
+    "attended": "de4462d1ffeca8502d665a5d2502c58877b44ef550ec6acbf97445087b9ef7df",
+    "local": "eb0472ba9377cf1d79e64c6e677120f603f3f6e0914be45ac1bd7acc41dd2fce",
+    "machine": "5649328e5b72de1bf4782f29efecb2de9def9aebf2132ca38f00c9a7f4e2e130",
+    "start": "253fbb450755395b183f1ae2f0aa1e759affbdbaf49679699a63599c02740b21",
+    "supervisor": "14cf7ebfad630bda89522bb3abf3b972e2c0473eb9fc3169517bf9fea30628a6",
+    "readiness": "4377319dda4b2a7e84e44c24e2df6dc692da10489512d8e2bb8fc53bbc106330",
+    "host": "e25d4a1126f85ca0d9ed9d190217f604ae5a91688fdb8557d990bbc758edd781",
+    "first_run": "3042e8052be74ae5c56ce9e8fd4f67bc878c8fec72fb16573cf764c053a22a1f",
+    "site": "799d0eb319f81b2b271dba9b6c7cd3a8f98bc2a2fdc4ad8c7a51593ffa4fa1db",
 }
 STOPS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -82,10 +93,26 @@ from web2_host_setup_host import Host  # noqa: E402
 from web2_host_setup_names import NamesSteps  # noqa: E402
 from web2_host_setup_private import PrivateLiveSteps  # noqa: E402
 from web2_host_setup_release import ReleaseSteps  # noqa: E402
+from web2_host_setup_supervisor import Supervisor, Watcher  # noqa: E402
+
+
+def private_site(*args, **options):
+    """Host driver only. No argument of the unprivileged CLI selects this path."""
+    from web2_host_setup_site import bind
+    return bind(Setup, SHARED_SERVICE, *args, **options)
+
+
+def setup_watcher(host):
+    """Trusted watcher entry only. No argument of the unprivileged CLI selects this path."""
+    import web2_host_setup_local as local
+    import web2_host_setup_machine as machine
+    import web2_host_setup_start as start
+    return Watcher(host, Setup, start.advance, start.reopen, machine.snapshot, local)
 
 
 class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSteps, AttendedSteps):
     """The order of the steps. Each part holds the steps themselves."""
+    confirmation = None
     asking = False  # Whether this run opens the names page.
     agreed = None  # The app ID for comments that the first run names,
     without = False  # or its word that the site has none.
@@ -105,24 +132,37 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
             self.c["serviceUser"] = service_user(self.h.resident() or "pirate")
         if not stop_attended and not os.path.lexists(self.root / "steps.json"):
             self.space()  # A new setup has changed nothing yet.
+        with self.site_lock():
+            try:
+                self.continue_setup(stop_attended)
+            finally:
+                self.end_session()
+                self.h.updates.release()
+
+    @contextmanager
+    def site_lock(self):
         self.directory(self.root, private=False)
-        lock = os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Stop("setup_already_running")
-        try:
-            self.recorded(adopt=not stop_attended)
-            if stop_attended:
-                self.stop_attended()
-            else:
-                self.h.updates.write_rules(self.id)
-                self.h.hold_updates()
-                self.steps()
-        finally:
-            self.end_session()
-            self.h.updates.release()
-            os.close(lock)
+        with open(os.open(self.root / "lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "rb") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Stop("setup_already_running")
+            yield
+
+    def continue_setup(self, stop_attended):
+        self.recorded(adopt=not stop_attended)
+        require("permanentStart" not in self.done, "pending_operation_conflict")
+        if "shared" in self.c and not stop_attended:
+            arm = getattr(self.h, "arm_setup_start", None)
+            require(callable(arm), "host_join_unavailable")
+            if getattr(arm, "__func__", None) is Supervisor.arm_setup_start:
+                setup_watcher(self.h)
+        if stop_attended:
+            self.stop_attended()
+        else:
+            self.h.updates.write_rules(self.id)
+            self.h.hold_updates()
+            self.steps()
 
     def recorded(self, adopt=True):
         saved = self.root / "steps.json"
@@ -131,6 +171,14 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
         # These decide every path and key, so a second value needs a new host.
         fixed = {k: self.c[k] for k in ("hostname", "serverIpv4", "features", "drawingSender", "serviceUser", "ports")}
         fixed.update(shipment=self.c["shipment"]["sha256"], communityKey=self.c.get("communityKey"))
+        if "shared" in self.c:
+            require(self.site_approved or "choices" in self.done, "site_consent_required")
+            fixed["shared"] = self.c["shared"]
+            if self.installer is not None:
+                fixed["installer"] = self.installer
+            for key in ("ensName", "reportUrl"):
+                if key in self.c:
+                    fixed[key] = self.c[key]
         if "hostnameMode" in self.c:
             fixed["hostnameMode"] = self.c["hostnameMode"]
         if "hnsHostname" in self.c and "returning" not in self.c:
@@ -223,7 +271,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
             self.ask_names()
         self.check_names()
         self.ens()  # Before the pause, so a name with a key stops here early.
-        if "services" not in self.c:
+        if "shared" in self.c:
+            self.shared_settings(SHARED_SERVICE)
+            self.step("credential", self.credential)
+        elif "services" not in self.c:
             shown = {**public["identities"], "issuer": self.done["issuer"]}
             if "drawing" in public:
                 shown["drawingWallet"] = public["drawing"]["drawingWallet"]
@@ -244,6 +295,7 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
         if "prepare" not in self.done:
             self.check()
             self.preflight()
+        self.require_current_settings()
         prepared = self.step("prepare", self.prepare)
         if "playback" in self.done:
             # An interrupted private setup never starts a second attempt.
@@ -253,7 +305,15 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
         if "playback" in self.done:
             require(reviewed == prepared["commitment"] and self.approve in (None, reviewed),
                     "approved_commitment_mismatch")
+        if "shared" in self.c and "signed" not in self.done:
+            require(reviewed == prepared["commitment"], "setup_consent_mismatch")
+            self.sync_steps()  # Persist the approval before the issuer starts.
+            self.require_current_settings()
         self.step("signed", self.sign)
+        if "shared" in self.c:
+            import web2_host_setup_site as site_mod
+            # Clear pending site-challenge state only once signing has durably committed.
+            site_mod.clear_pending_request(self.h, self.c["hostname"])
         if "returning" in self.c:
             self.step("return_permit", self.permit_return)
         self.step("temporary_agent", self.temporary_agent)
@@ -267,7 +327,44 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, PrivateLiveSt
         self.end_session()  # Nothing after setup may rely on its check.
         if "playback" in self.done:
             self.private_ready()  # On every run. A program or unit can have changed since.
+        if "shared" in self.c:
+            import web2_host_setup_local as local
+            import web2_host_setup_machine as machine
+            import web2_host_setup_start as start
+            # Record the independently verified review binding once under the site
+            # lock so stock Host.verified() reads it without trusting any draft.
+            if (getattr(getattr(self.h, "arm_setup_start", None), "__func__", None) is Supervisor.arm_setup_start
+                    and "installer" in self.fixed):
+                self.record_review(start)
+            # Register once under the site lock. The watcher takes the lock
+            # separately after the attended session starts, including on retry.
+            self.h.arm_setup_start(self, self.saved, start.advance, start.reopen, machine.snapshot, local)
         self.attend()
+
+    def record_review(self, start_mod):
+        drop = self.h.system / (self.units["web"] + ".d/site.conf")
+        review = {
+            "installer": self.fixed["installer"],
+            "installationId": self.id,
+            "origin": "https://" + self.c["hostname"],
+            "controller": self.fixed["shared"]["controller"],
+            "commitment": self.done["review"],
+            "consent": self.done["consent"],
+            "communityId": self.done["identities"]["identities"]["communityId"],
+            "publisher": self.done["identities"]["identities"]["addresses"]["publisher"],
+            "releaseSourceHead": self.saved["review"]["sourceHead"],
+            "releaseArtifactDigest": self.saved["review"]["artifactDigest"],
+            "dropSha256": sha256(drop),
+            "funding": self.saved["review"]["funding"],
+            "signedReviewSha256": start_mod.digest(self.saved),
+        }
+        path = self.root / "review.json"
+        if os.path.lexists(path):
+            saved = json.loads(path.read_bytes())
+            require(saved == review, "setup_confirmation_mismatch")
+        else:
+            self.write(path, json.dumps(review, sort_keys=True), 0o600)
+            self.sync_steps()
 
 
 def check_return_choice(choices):
@@ -312,6 +409,68 @@ def require_comments_choice(choices, host, file):
 def main(args, host):
     key = setup = None
     try:
+        if args[:1] in (["--private-setup"], ["--private-setup-status"]):
+            from web2_host_setup_first_run import private_setup
+            return private_setup(args, host)
+        if args[:1] == ["--private-site"]:
+            require(len(args) in (7, 8, 9), "private_site_args_invalid")
+            home_arg, uid_arg, identity, directory_arg, pin_arg, service_url = args[1:7]
+            require(re.fullmatch("[1-9][0-9]*", uid_arg), "private_site_args_invalid")
+            tail = args[7:]
+            confirm_site = confirm_setup = None
+            resume = False
+            if tail == ["--resume"]:
+                resume = True
+            elif len(tail) == 2 and tail[0] == "--confirm-site":
+                confirm_site = pinned(tail[1])
+            elif len(tail) == 2 and tail[0] == "--confirm-setup":
+                resume = True
+                confirm_setup = pinned(tail[1])
+            elif tail:
+                raise Stop("private_site_args_invalid")
+            from web2_host_setup_site import stage_protected_shipment
+            host.check()
+            expected_program = Setup(host, {"hostname": "a.example"}).program()
+            protected_dir = stage_protected_shipment(
+                host, Path(directory_arg), int(uid_arg), pinned(pin_arg), service_url, expected_program,
+            )
+            setup = private_site(
+                host, Path(home_arg), int(uid_arg), identity, protected_dir,
+                pinned(pin_arg), service_url, confirmation=confirm_site, resume=resume,
+            )
+            setup.confirmation = confirm_setup
+            setup.main()
+            return 0
+        if args[:1] == ["--setup-watcher"]:
+            require(len(args) == 2, "setup_watcher_args_invalid")
+            pin = pinned(args[1])
+            host.check()
+            watcher = setup_watcher(host)
+            require(host.setup_manager.registered() == pin, "watcher_binding_changed")
+            watcher.read()
+            r_fd, w_fd = os.pipe()
+            closed_w = [False]
+            def _stop(_sig, _frame):
+                if not closed_w[0]:
+                    closed_w[0] = True
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+            prev = {sig: signal.signal(sig, _stop) for sig in STOPS}
+            try:
+                watcher.serve(r_fd, lambda state: print(json.dumps({"watcher": state}), flush=True))
+            finally:
+                for sig, handler in prev.items():
+                    signal.signal(sig, handler)
+                if not closed_w[0]:
+                    closed_w[0] = True
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                os.close(r_fd)
+            return 0
         # Hold signals until the key file is gone. Every later exit, including
         # one that nothing can catch, then finds no key on the disk.
         held = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
@@ -330,18 +489,28 @@ def main(args, host):
                 require(PRIMARY_REGISTRAR_SHA256
                         and ("recognition" not in choices or "services" in choices),
                         "hns_primary_trust_unavailable")
-            if choices and (len(args) == 1 or naming or args[1] == "--approve"):
+            shared = choices and "shared" in choices
+            confirming = len(args) == 3 and args[1] in ("--confirm-site", "--confirm-setup")
+            require(not confirming or shared, "shared_choices_invalid")
+            if shared:
+                require(not (without or agreed or len(args) == 3 and not confirming), "shared_choices_invalid")
+                require(stopping or SHARED_SERVICE, "shared_service_unavailable")
+            elif choices and (len(args) == 1 or naming or args[1] == "--approve"):
                 require_comments_choice(choices, host, args[0])
             key = take_key(choices["recognition"]["credentials"]) if choices and "recognition" in choices else None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, held)
         approve = None
-        if len(args) == 3 and args[1] == "--approve":
+        if len(args) == 3 and (confirming or args[1] == "--approve"):
             approve = pinned(args[2])
         else:
             require(len(args) == 1 or stopping or naming or agreed or without,
-                    "usage: web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --names | --stop-attended]")
-        setup = Setup(host, choices, approve, key)
+                    "usage: web2-host-setup-cli.py CHOICES [--require-discussion APP_ID | --without-comments | --approve DIGEST | --confirm-site DIGEST | --confirm-setup DIGEST | --names | --stop-attended]")
+        setup = Setup(host, choices, None if confirming else approve, key)
+        if shared and not stopping:
+            site = confirming and args[1] == "--confirm-site"
+            setup.confirm_site(approve if site else None)
+            setup.confirmation = approve if confirming and not site else None
         setup.asking, setup.agreed, setup.without = naming, agreed, without
         setup.main(stopping)
         return 0

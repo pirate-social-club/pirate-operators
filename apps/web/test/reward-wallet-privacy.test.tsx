@@ -1,4 +1,4 @@
-// UNRUN. Actual controller, page compositions and HTTP client; deferred native Response.json.
+// Actual controller, page compositions and HTTP client; deferred native Response.json.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
@@ -708,3 +708,185 @@ for (const [label, url] of [
     expect(c.controller().verifyingCreditId()).toBeNull();
   });
 }
+
+// A lost answer must not trigger a second claim. A long history can hide a
+// confirmed claim, and a partial or late read can overwrite newer private data.
+async function longHistory(
+  count: number,
+  target: number,
+  mode: "accepted" | "open" | "late" | "foreign" | "ack" | "inserted" | "owner" | "timeout" | "unknown" = "accepted",
+) {
+  vi.useFakeTimers();
+  const id = (i: number) => "credit_" + String(i).padStart(5, "0");
+  const rows = Array.from({ length: count }, (_, i) => credit(a, id(i)));
+  const posts: string[] = [];
+  const pages: AbortSignal[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), location.origin);
+    const headers = new Headers(init?.headers);
+    expect(headers.get("x-csrf-token")).toBe("session-a");
+    if (init?.method === "POST") {
+      posts.push(url.pathname);
+      if (mode === "timeout") return new Promise<Response>(() => {});
+      if (mode !== "open") rows[target]!.claim.status = "accepted";
+      if (mode === "unknown") rows[target]!.claim.status = "unknown";
+      if (mode === "inserted") {
+        rows.splice(target, 0, ...Array.from({ length: 300 }, (_, i) =>
+          credit(a, id(target - 1) + "_" + id(i))));
+      }
+      if (mode === "ack") return Response.json({ outcome: "accepted", credit: rows[target] });
+      throw new TypeError("Lost reply");
+    }
+    if (url.pathname === "/api/rewards/wallet")
+      return Response.json(wallet(posts.length && mode === "owner" ? b : a));
+    expect(url.pathname).toBe("/api/rewards/credits");
+    expect(headers.get("x-pirate-reward-owner")).toBe(a);
+    expect(url.searchParams.get("limit")).toBe("100");
+    const cursor = url.searchParams.get("cursor");
+    const start = cursor ? rows.findIndex((row) => row.credit_id === cursor) + 1 : 0;
+    if (cursor) expect(start).toBeGreaterThan(0);
+    const items = rows.slice(start, start + 100);
+    if (posts.length) {
+      pages.push(init!.signal!);
+      // Even an aborted transport may deliver its response body later.
+      await new Promise((resolve) => setTimeout(resolve, mode === "late" ? 25_000 : 6_000));
+      if (mode === "foreign") items[0] = credit(b, items[0]!.credit_id);
+    }
+    return Response.json({
+      object: "reward_credit_list",
+      accountId: a,
+      items,
+      next_cursor: start + items.length < rows.length ? items.at(-1)!.credit_id : null,
+    });
+  });
+  const x = mount();
+  await waitReady(x);
+  const ctl = x.controller();
+  const before = ctl.creditsReadAt();
+  const result = ctl.claimFromRow(id(target)).then(
+    (answer) => answer.outcome,
+    (error: Error) => error,
+  );
+  const status = () => ctl.credits().find((row) => row.credit_id === id(target))?.claim.status;
+  return { x, ctl, before, posts, pages, result, status, path: `/api/rewards/credits/${id(target)}/claim` };
+}
+
+test.each([[300, 0], [301, 0], [301, 300]])(
+  "a lost reply with %i credits recovers credit %i without repeating the claim",
+  async (count, target) => {
+    const run = await longHistory(count, target);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(run.posts).toEqual([run.path]);
+    expect(run.ctl.claiming()).toBe(false);
+    expect(await run.result).toBe("accepted");
+    expect(run.status()).toBe("accepted");
+    expect(run.ctl.credits()).toHaveLength(count);
+    expect(run.pages).toHaveLength(1);
+    expect(run.ctl.creditsReadAt()).toBe(run.before);
+    expect(run.ctl.failedRefreshes()).toBe(1);
+  },
+);
+
+test("new rows before the target can take four slow reads without refreshing the whole history", async () => {
+  const run = await longHistory(301, 300, "inserted");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(run.ctl.claiming()).toBe(true);
+  expect(run.status()).toBe("unclaimed");
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(await run.result).toBe("accepted");
+  expect(run.status()).toBe("accepted");
+  expect(run.pages).toHaveLength(4);
+  expect(run.ctl.credits()).toHaveLength(301);
+  expect(run.ctl.creditsReadAt()).toBe(run.before);
+  expect(run.ctl.failedRefreshes()).toBe(1);
+  expect(run.posts).toEqual([run.path]);
+});
+
+test("a changed wallet owner stops recovery before the credit read", async () => {
+  const run = await longHistory(301, 300, "owner");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.ctl.authorityLost()).toBe(true);
+  expect(run.ctl.credits()).toEqual([]);
+  expect(run.pages).toHaveLength(0);
+  expect(run.posts).toEqual([run.path]);
+});
+
+test("an unanswered claim with no evidence of acceptance stays unresolved", async () => {
+  const run = await longHistory(301, 300, "timeout");
+  await vi.advanceTimersByTimeAsync(26_000);
+  expect(await run.result).toMatchObject({ name: "TimeoutError" });
+  expect(run.status()).toBe("unclaimed");
+  expect(run.posts).toEqual([run.path]);
+});
+
+test.each(["open", "unknown"] as const)("a prize with %s status after a lost reply stays unresolved", async (mode) => {
+  const run = await longHistory(301, 300, mode);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(run.ctl.claiming()).toBe(false);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.status()).toBe("unclaimed");
+  expect(run.posts).toEqual([run.path]);
+});
+
+test("a late page cannot settle a claim after its read timed out", async () => {
+  const run = await longHistory(301, 0, "late");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(run.ctl.claiming()).toBe(false);
+  expect(run.pages[0]!.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.status()).toBe("unclaimed");
+  expect(run.ctl.failedRefreshes()).toBe(1);
+  expect(run.pages).toHaveLength(1);
+  expect(run.posts).toEqual([run.path]);
+});
+
+test("a foreign row stops recovery and masks the old wallet", async () => {
+  const run = await longHistory(301, 300, "foreign");
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.ctl.authorityLost()).toBe(true);
+  expect(run.ctl.credits()).toEqual([]);
+  expect(run.pages).toHaveLength(1);
+  expect(run.posts).toEqual([run.path]);
+});
+
+test("a changed session drops a pending claim read and its continuation", async () => {
+  const run = await longHistory(301, 300);
+  await vi.advanceTimersByTimeAsync(1_000);
+  run.x.replace();
+  flush();
+  expect(run.pages[0]!.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.ctl.view()).toBeNull();
+  expect(run.ctl.credits()).toEqual([]);
+  expect(run.pages).toHaveLength(1);
+});
+
+test("a newer read supersedes recovery even if the older answer still arrives", async () => {
+  const run = await longHistory(301, 300, "inserted");
+  await vi.advanceTimersByTimeAsync(1_000);
+  http();
+  await run.ctl.refresh();
+  expect(run.pages[0]!.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(await run.result).toBeInstanceOf(Error);
+  expect(run.pages).toHaveLength(1);
+  expect(run.ctl.credits().map((row) => row.credit_id)).toEqual(["credit_0001"]);
+  expect(run.ctl.failedRefreshes()).toBe(0);
+});
+
+test("an acknowledged claim survives a slow full refresh and its late last page", async () => {
+  const run = await longHistory(301, 300, "ack");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(run.ctl.claiming()).toBe(false);
+  expect(await run.result).toBe("accepted");
+  expect(run.pages.at(-1)!.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(run.status()).toBe("accepted");
+  expect(run.ctl.creditsReadAt()).toBe(run.before);
+  expect(run.ctl.failedRefreshes()).toBe(1);
+  expect(run.posts).toEqual([run.path]);
+});

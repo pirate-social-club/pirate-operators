@@ -1961,3 +1961,78 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, son
     assert.deepEqual(await read(member.cookie), []);
   });
 });
+
+// The newest 50 can hide the next deadline. A late settlement can also invert
+// deadline order, and an undated or ineligible credit must never take that slot.
+test("winner notices retain the next claim deadline alongside recent wins", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db } = runtime;
+  const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
+  const now = Date.now();
+  const member = await signIn(db, context, memberAccount, now);
+  const owner = await signIn(db, context, controllerAccount, now);
+  const rewards: RewardsProfile = {
+    schema: "pirate.manual-rewards/1",
+    programId: "wins",
+    mode: "quicknet-6343",
+    chainId: 6343,
+    token: "0x0000000000000000000000000000000000000020",
+    decimals: 6,
+    operatorWallet: owner.wallet,
+    payoutWallet: owner.wallet,
+    ticketWallet: owner.wallet,
+    veryAppId: "fixture-very",
+    rpcUrl: ORIGIN,
+    resultSourceHash: h("result-source"),
+  };
+  const ids = async (mode: RewardsProfile["mode"], at = now) => {
+    const reply = await communityNotificationsApi(
+      new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
+      { db, context, rewards: { ...rewards, mode }, dance: false, now: () => at },
+    );
+    assert.equal(reply.status, 200);
+    return ((await reply.json()) as CommunityNotifications).items.map((item) => {
+      assert.equal(item.kind, "claim_ready");
+      return item.id;
+    });
+  };
+  await db.prepare("INSERT INTO reward_programs(program_id,profile_hash) VALUES('wins','fixture')").run();
+  const add = async (id: string, cutoff: number, settled: number | null,
+    account = member.accountId, wallet = member.wallet, amount = "1") => {
+    await db.prepare(`INSERT INTO reward_offers(
+      program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+      ticket_ids_json,input_hash,purchase_evidence,state,settled_at)
+      VALUES('wins',?,?,'song',?,?,'purchase','[]','input','{}','settled',?)`)
+      .bind(id, id, cutoff, cutoff - MINUTE, settled).run();
+    await db.prepare(`INSERT INTO reward_credits(
+      credit_id,program_id,offer_id,account_id,wallet,amount_atomic)
+      VALUES(?,'wins',?,?,?,?)`).bind(id, id, account, wallet, amount).run();
+  };
+  const start = now - 30 * 24 * 60 * MINUTE;
+  const due = start + MINUTE;
+  await add("zero", start + 1, start + 1, member.accountId, member.wallet, "0");
+  await add("other-account", start + 1, start + 1, owner.accountId);
+  await add("other-wallet", start + 1, start + 1, member.accountId, owner.wallet);
+  await add("a", due, due + 3 * MINUTE);
+  await add("b", due, due + 3 * MINUTE);
+  await add("c", due + MINUTE, due + MINUTE);
+  const recent = Array.from({ length: 50 }, (_, i) => `win-${100 + i}`);
+  for (const id of recent.slice(0, 47)) await add(id, now, now);
+  const quick = "quicknet-6343";
+  assert.deepEqual(await ids(quick), [...recent.slice(0, 47), "a", "b", "c"]);
+  await add(recent[47], now, now);
+  assert.deepEqual(await ids("live-testnet"), [...recent.slice(0, 48), "a", "c"]);
+  for (const id of recent.slice(48)) await add(id, now, now);
+  const withNext = (id: string) => [...recent.slice(0, 49), id];
+  assert.deepEqual(await ids(quick), withNext("a"));
+  assert.deepEqual(await ids("live-testnet"), withNext("c"));
+  await db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind("blocked:" + member.accountId).run();
+  await db.prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='a'").run();
+  assert.deepEqual(await ids(quick, now + MINUTE - 1), withNext("b"));
+  assert.deepEqual(await ids(quick, now + MINUTE), withNext("c"));
+  assert.deepEqual(await ids(quick, now + 2 * MINUTE), recent);
+  await add("undated", start, null);
+  assert.deepEqual(await ids("live-testnet"), withNext("c"));
+  assert.deepEqual(await ids("live-testnet", now + 2 * MINUTE), withNext("b"));
+});

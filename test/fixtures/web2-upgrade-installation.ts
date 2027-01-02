@@ -1,6 +1,7 @@
 // Disposable populated Linux Web2 installation for offline upgrade tests: a real
 // out-of-process TLS container with persisted D1/R2, a real managed key agent and
 // the supported operator CLI, over a local chain and a Docker stand-in.
+import { serviceFixture } from "./web2-service-interface.ts";
 import { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
@@ -366,6 +367,7 @@ export async function createImmutableReleaseTree(
     "toolchain/node_modules/tsx/package.json",
     JSON.stringify({ name: "tsx", version: "4.20.6" }),
   );
+  put("service-interface.json", serviceFixture);
   put("source/package.json", JSON.stringify({ type: "module" }));
   for (const path of [
     "source/backend.ts",

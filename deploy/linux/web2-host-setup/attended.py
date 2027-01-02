@@ -86,11 +86,27 @@ class AttendedSteps(UnitSteps):
         self.h.own(name)
         return name
 
+    def write(self, path, data, mode=0o600, owned=False):
+        super().write(path, data, mode, owned)
+        # Supervisor publishes this once under both locks. Bind the read-only
+        # view before starting the manager, whose reply can be lost.
+        if "shared" in self.c and self.installer and path == self.h.setup / "watcher.json":
+            from web2_host_setup_site import publish_status
+            publish_status(self, ready=False, registering=True)
+
+    def private_status(self, ready=False):
+        if "shared" in self.c and self.installer and os.path.lexists(self.h.setup / "watcher.json"):
+            from web2_host_setup_site import publish_status
+            publish_status(self, ready)
+
     def attend(self):
+        self.private_status()
         require(not self.active(self.units["web"]), "controller_already_running")
         state = self.attended()
         if state != "live":
-            funding = self.funded()
+            # The registrar pays for enrollment. Only the bound private setup
+            # may enter the Wizard short. Permanent startup rechecks balances.
+            funding = self.registration_balances() if "shared" in self.c and self.installer else self.funded()
             self.released()
             if state == "failed":
                 self.h.root(["/usr/bin/systemctl", "reset-failed", ATTENDED])
@@ -133,6 +149,7 @@ class AttendedSteps(UnitSteps):
             time.sleep(0.5)
         # The file outlives the service, so check that the code can still work.
         require(self.attended() == "live", "attended_service_stopped", unit=ATTENDED)
+        self.private_status(ready=True)
         print(json.dumps({"status": "attended_wizard_ready", **shown}), flush=True)
 
     def stop_attended(self):
@@ -151,4 +168,5 @@ class AttendedSteps(UnitSteps):
         self.released()
         if "attended" in self.done:
             Path(self.done["attended"]["output"]).unlink(missing_ok=True)
+        self.private_status()
         print(json.dumps({"status": "attended_released", "permanentUnit": self.units["web"]}), flush=True)

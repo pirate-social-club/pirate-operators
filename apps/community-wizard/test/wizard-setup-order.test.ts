@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { afterStorage, openingScreen, SETUP_STEPS } from "../src/setup/setup-order.ts";
+import { afterStorage, openingScreen, SETUP_STEPS, setupSteps } from "../src/setup/setup-order.ts";
 
 // Ways the step order can fail the operator:
 // 1. A later step opens without an accepted Filebase key.
@@ -13,6 +13,9 @@ const domains = ["none", "unverified", "verified"] as const;
 
 test("storage follows the name and comes before every address", () => {
   assert.deepEqual([...SETUP_STEPS], ["name", "storage", "addresses", "speech", "approve"]);
+  assert.deepEqual([...setupSteps()], ["name", "storage", "addresses", "speech", "approve"]);
+  assert.deepEqual([...setupSteps(true)], ["name", "storage", "addresses", "speech", "approve"]);
+  assert.deepEqual([...setupSteps(false)], ["name", "storage", "addresses", "approve"]);
 });
 
 test("without an accepted key a named setup always opens on storage", () => {
@@ -38,4 +41,18 @@ test("saving a key leads to the address only while the address is not settled", 
   assert.equal(afterStorage({ address: false, speech: true }), "addresses");
   assert.equal(afterStorage({ address: true, speech: false }), "speech");
   assert.equal(afterStorage({ address: true, speech: true }), "wallet");
+  // Unknown speechRequired fails closed (requires speech).
+  assert.equal(afterStorage({ address: true, speech: false, speechRequired: undefined }), "speech");
+  // Confirmed songs-only skips speech once the address is settled.
+  assert.equal(afterStorage({ address: false, speech: false, speechRequired: false }), "addresses");
+  assert.equal(afterStorage({ address: true, speech: false, speechRequired: false }), "wallet");
+});
+
+test("songs-only skips speech on open while unknown speech choice still requires it", () => {
+  assert.equal(openingScreen({ name: true, storage: false, domain: "verified", speech: false, speechRequired: false }), "storage");
+  assert.equal(openingScreen({ name: true, storage: true, domain: "none", speech: false, speechRequired: false }), "addresses");
+  assert.equal(openingScreen({ name: true, storage: true, domain: "unverified", speech: false, speechRequired: false }), "records");
+  assert.equal(openingScreen({ name: true, storage: true, domain: "verified", speech: false, speechRequired: false }), "wallet");
+  assert.equal(openingScreen({ name: true, storage: true, domain: "verified", speech: false, speechRequired: undefined }), "speech");
+  assert.equal(openingScreen({ name: true, storage: true, domain: "verified", speech: false, speechRequired: true }), "speech");
 });

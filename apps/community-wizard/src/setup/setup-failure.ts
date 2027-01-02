@@ -45,7 +45,9 @@ export function safeErrorCode(value: unknown): string | undefined {
 
 function safeStoppedDetail(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
+  const trimmed = value.trim()
+    .replace("Give the administrator this code: ", "Check the server log for ")
+    .replace("give the administrator this code: ", "check the server log for ");
   return trimmed && trimmed.length <= 320 && !/[\r\n]/.test(trimmed) ? trimmed : undefined;
 }
 
@@ -117,6 +119,57 @@ export function classifyObserveFailure(input: {
   };
 }
 
+export interface RevertedOperationsInput {
+  operations?: ReadonlyArray<{ kind: "registration" | "topup"; state: string; receipt?: unknown }>;
+  controllerInitialWei?: string;
+  recipients?: ReadonlyArray<{ address: string }>;
+  publisherAddress?: string | null;
+}
+
+export type RevertedOperationState =
+  | "none"
+  | "failed-registration"
+  | "failed-topup"
+  | "recoverable-publisher-topup";
+
+/** Classifies reverted enrollment operations. A failed registration is always
+ * terminal. A safely reverted publisher-only top-up after settled registration
+ * allows recovery via external funding and a fresh verified balance check,
+ * while planned, signed, or dispatched effects stay behind reconciliation. */
+export function classifyRevertedOperations(input: RevertedOperationsInput): RevertedOperationState {
+  const ops = input.operations ?? [];
+  const revertedNonTopup = ops.find((op) => op.kind !== "topup" && op.state === "reverted");
+  if (revertedNonTopup) return "failed-registration";
+  const topups = ops.filter((op) => op.kind === "topup");
+  if (!topups.some((op) => op.state === "reverted")) return "none";
+  const registration = ops.find((op) => op.kind === "registration");
+  const settlementPending = Boolean(
+    registration?.receipt &&
+      typeof registration.receipt === "object" &&
+      "settlementPending" in registration.receipt &&
+      (registration.receipt as { settlementPending?: unknown }).settlementPending === true,
+  );
+  const publisherOnly =
+    input.controllerInitialWei === "0" &&
+    typeof input.publisherAddress === "string" &&
+    input.publisherAddress.length > 0 &&
+    (input.recipients === undefined ||
+      input.recipients.length === 0 ||
+      input.recipients.every(
+        (r) => r.address.toLowerCase() === input.publisherAddress!.toLowerCase(),
+      ));
+  if (!publisherOnly) return "failed-topup";
+  if (
+    !registration ||
+    registration.state !== "consumed" ||
+    settlementPending ||
+    topups.some((op) => op.state === "planned" || op.state === "signed" || op.state === "dispatched")
+  ) {
+    return "none";
+  }
+  return "recoverable-publisher-topup";
+}
+
 export interface StoppedFailureBase {
   kind: "stopped";
   message: string;
@@ -124,7 +177,7 @@ export interface StoppedFailureBase {
   detail?: string;
 }
 
-const PINNED_DOMAIN_DETAIL = "Members can’t sign in at this domain. Ask the administrator to change the domain configured for this server.";
+const PINNED_DOMAIN_DETAIL = "Members can’t sign in at this domain. Change the domain in this server’s setup before trying again.";
 
 /** Converts a thrown step error into a stopped-screen failure while keeping
  * only validated runner error codes and bounded correction text. */
@@ -156,10 +209,17 @@ export interface StoppedStatusPresentation {
 /** Shown when the runner's own text is missing or too long for the page. */
 const STOPPED_MESSAGES: Record<string, string> = {
   web2_installation_start_timeout: "Your community didn’t answer in time. Wait a moment, then try again.",
+  insufficient_publisher_balance: "The server’s posting wallet needs test ETH before this paid step can run. Add funds to the address below, then try again.",
+  insufficient_controller_balance: "Your connected wallet needs test ETH before this paid step can run. Add funds, then try again.",
+  web2_balance_registration_unreconciled: "Registration isn’t confirmed on the network yet. Wait a moment, then try again.",
+  web2_balance_safe_block_stale: "Waiting for network confirmation before checking the wallet balance. Try again in a moment.",
+  web2_balance_reorg_detected: "The network changed while checking the wallet balance. Try again.",
+  web2_balance_unreadable: "Couldn’t check the wallet balance on the network. Try again in a minute.",
 };
 
 const GENERIC_RUNNER_DETAILS = new Set([
   "This step didn't finish. Try again. If this message returns, ask the administrator.",
+  "This step didn't finish. Try again. If this message returns, check the setup log on this server.",
   "This step didn't finish. Try again.",
   "This step didn't finish.",
   "This step did not complete.",
@@ -168,7 +228,7 @@ const GENERIC_RUNNER_DETAILS = new Set([
 const AR_BUCKET_FULL = "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.";
 const AR_STORAGE_CHECK = "تعذّر التحقّق من تخزين Filebase. حاول مرة أخرى أو غيّر مفتاح التخزين.";
 const AR_APPROVAL_EXPIRED = "انتهت صلاحية هذه الموافقة.";
-const AR_PUBLISHING_EXPIRED = "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.";
+const AR_PUBLISHING_EXPIRED = "انتهت صلاحية النشر. جدّدها قبل المحاولة مرة أخرى.";
 const AR_WAITING_NETWORK = "بانتظار تأكيد الشبكة.";
 const AR_CONFIRMING_APPROVAL = "لا تزال الشبكة تؤكّد الموافقة. انتظر ثم حاول مرة أخرى.";
 
@@ -190,14 +250,14 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   web2_controller_address_invalid: "عنوان المحفظة غير صالح. اربط المحفظة مرة أخرى.",
   web2_wallet_change_unavailable: "لم يعد بالإمكان تغيير المحفظة. تابع بالمحفظة التي ربطتها.",
   hosted_authorization_refused: "رفضت خدمة التسجيل الموافقة. وافق مرة أخرى.",
-  web2_activation_approval_mismatch: "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.",
+  web2_activation_approval_mismatch: "لم تطابق الموافقة السجلّ المحفوظ. توقّف وراجع سجلّ الإعداد على الخادم.",
   web2_activation_readback_pending: "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.",
-  web2_activation_readback_refused: "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.",
+  web2_activation_readback_refused: "تعذّر التحقّق من المجتمع. توقّف وراجع سجلّ الإعداد على الخادم.",
   web2_private_practice_capabilities_inactive: "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.",
   web2_original_authorization_changed: "حُفظت موافقتك بالفعل. أعد تحميل الصفحة.",
   web2_revision_changed: "تواصل الإعداد في نافذة أخرى. أعد تحميل الصفحة.",
   web2_verified_domain_selected: "تم التحقّق من نطاق في نافذة أخرى. راجعه في النطاقات.",
-  web2_sign_in_origin_unsupported: "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اختر نطاقاً آخر أو اسأل المسؤول.",
+  web2_sign_in_origin_unsupported: "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اختر نطاقاً آخر.",
   web2_community_address_invalid: "تحقّق من كتابة الاسم في النطاقات.",
   web2_name_verification_invalid: "تعذّر تأكيد تحكّم هذه المحفظة في الاسم. تحقّق من المحفظة ثم حاول مرة أخرى.",
   web2_origin_already_reserved: "هذا الاسم محجوز بالفعل. اختر اسماً آخر في النطاقات.",
@@ -207,14 +267,17 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   owner_authorization_outside_window: AR_PUBLISHING_EXPIRED,
   web2_safe_block_stale: AR_WAITING_NETWORK,
   web2_waiting_network_confirmation: AR_WAITING_NETWORK,
+  web2_balance_safe_block_stale: AR_WAITING_NETWORK,
+  web2_balance_registration_unreconciled: AR_WAITING_NETWORK,
+  insufficient_publisher_balance: "تحتاج محفظة النشر على الخادم إلى رصيد تجريبي قبل هذه الخطوة. أضف رصيداً إلى العنوان أدناه ثم حاول مرة أخرى.",
   web2_activation_transaction_pending: AR_CONFIRMING_APPROVAL,
   web2_activation_safe_block_pending: AR_CONFIRMING_APPROVAL,
   web2_installation_start_timeout: "لم يردّ مجتمعك في الوقت المحدّد. انتظر لحظة ثم حاول مرة أخرى.",
   community_return_too_early: "قرأ هذا الخادم حسابات المجتمع قبل أقل من خمس دقائق. انتظر خمس دقائق ثم حاول مرة أخرى.",
-  community_return_old_site_answers: "لا يزال الخادم القديم يردّ على عنوان المجتمع. لم يتغيّر شيء. اسأل المسؤول لإتلافه ثم حاول مرة أخرى.",
-  community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+  community_return_old_site_answers: "لا يزال الخادم القديم يردّ على عنوان المجتمع. لم يتغيّر شيء. لا تحاول مجدداً حتى يتم تدمير الخادم القديم.",
+  community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل تدمير الخادم القديم، ثم انتظر خمس دقائق.",
   community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
-  community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.",
   web2_telegram_not_connected: "لا يوجد بوت تيليجرام متّصل.",
   pilot_notice_required: "اقبل الإشعار أولاً.",
   invalid_invite: "أدخل رمز الدعوة كاملاً.",
@@ -229,12 +292,12 @@ function arabicOtherRelease(raw?: string): string {
   if (raw) {
     const commits = OTHER_RELEASE_COMMITS.exec(raw);
     if (commits) {
-      return `يعمل هذا الخادم بالإصدار ${commits[1]} وليس إصدار الخادم المفقود ${commits[2]}. لم يتغيّر شيء. توقّف واسأل المسؤول.`;
+      return `يعمل هذا الخادم بالإصدار ${commits[1]} وليس إصدار الخادم المفقود ${commits[2]}. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.`;
     }
     const note = OTHER_RELEASE_NOTE.exec(raw);
     if (note) {
       const state = note[2] === "missing" ? "مفقودة" : "تالفة";
-      return `يعمل هذا الخادم بالإصدار ${note[1]}، وملاحظة إصدار النسخة ${state}. لم يتغيّر شيء. توقّف واسأل المسؤول.`;
+      return `يعمل هذا الخادم بالإصدار ${note[1]}، وملاحظة إصدار النسخة ${state}. لم يتغيّر شيء. توقّف وراجع سجلّ الإعداد على الخادم.`;
     }
   }
   return AR_OWNER_STOPPED.community_return_other_release!;
@@ -242,8 +305,8 @@ function arabicOtherRelease(raw?: string): string {
 
 export function serverStoppedMessage(code: string, arabic = false): string {
   return arabic
-    ? `توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: ${code}`
-    : `Setup stopped on the server. Send this code to whoever runs it: ${code}`;
+    ? `توقّف الإعداد. ابحث في سجلّ الخادم عن ${code}`
+    : `Setup stopped. Check the server log for ${code}`;
 }
 
 /** Projects stopped-screen props into terse display strings for StatusPage.
@@ -265,7 +328,7 @@ export function stoppedStatusPresentation(input: {
           : code === "community_return_other_release"
             ? arabicOtherRelease(raw)
             : code === "web2_sign_in_origin_unsupported" && raw === PINNED_DOMAIN_DETAIL
-              ? "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اطلب من المسؤول تغيير النطاق المُعدّ لهذا الخادم."
+              ? "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. غيّر النطاق المُعدّ لهذا الخادم."
               : raw === "Waiting for network confirmation."
                 ? AR_WAITING_NETWORK
                 : AR_OWNER_STOPPED[code]) ??

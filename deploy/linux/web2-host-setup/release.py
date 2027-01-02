@@ -238,7 +238,7 @@ class ReleaseSteps(SpaceSteps):
         path = self.request("inspect", view)
         return {"id": view["Id"], "inspect": path, "sha256": sha256(path), "containerd": containerd}
 
-    def caddy(self):
+    def caddy(self, work_parent=None):
         target = self.directory(self.library, private=False) / "caddy"
         if os.path.lexists(target):
             info = target.lstat()
@@ -249,7 +249,12 @@ class ReleaseSteps(SpaceSteps):
                 if stat.S_IMODE(info.st_mode) != 0o755:
                     target.chmod(0o755)
                 return str(target)
-        with tempfile.TemporaryDirectory(dir=self.root) as work:
+        # Before site consent, self.root does not exist yet; stage in a trusted
+        # root-owned parent without creating self.root prematurely.
+        parent = (Path(work_parent) if work_parent is not None
+                  else self.root if self.root.is_dir()
+                  else self.directory(self.library, private=False))
+        with tempfile.TemporaryDirectory(dir=parent) as work:
             binary = Path(work) / "caddy"
             if "caddy" in self.c:
                 self.copy_caddy(self.c["caddy"], binary)

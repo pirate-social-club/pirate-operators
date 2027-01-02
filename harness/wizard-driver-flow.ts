@@ -67,8 +67,9 @@ type ViewObj = Record<string, any>;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** Setup opens Settings instead when something there waits for the owner. */
-const LIVE_HEADINGS = ["Your community is live", "Settings"];
+/** Navigation checkpoints only. Older builds show the second heading.
+ * The health handoff checks publishing, not permanent public access. */
+const CHECKPOINT_HEADINGS = ["Check your community", "Your community is live", "Settings"];
 
 const HAZARD_HEADINGS = new Set([
   "Setup stopped",
@@ -593,11 +594,11 @@ export async function runWizardDriverFlow(
         await browser.fillField("Bot token", input.telegram.botToken);
         const reply = await browser.clickButtonAndWaitAction("Save", "telegram-connect", stepTimeoutMs);
         if (!reply.ok) return block("telegram", "setup_stopped");
-        if (!(await waitForHeadingChange("Connect Telegram", LIVE_HEADINGS)))
+        if (!(await waitForHeadingChange("Connect Telegram", CHECKPOINT_HEADINGS)))
           return block(lastStep ?? "classify", "step_timeout");
       } else if (input.telegram?.skip !== false) {
         await browser.clickButton("Skip");
-        if (!(await waitForHeadingChange("Connect Telegram", LIVE_HEADINGS)))
+        if (!(await waitForHeadingChange("Connect Telegram", CHECKPOINT_HEADINGS)))
           return block(lastStep ?? "classify", "step_timeout");
       } else {
         return block("telegram", "missing_input");
@@ -606,7 +607,7 @@ export async function runWizardDriverFlow(
     }
 
     if (
-      handoffs.healthy && heading !== null && LIVE_HEADINGS.includes(heading) &&
+      handoffs.healthy && heading !== null && CHECKPOINT_HEADINGS.includes(heading) &&
       view.observation?.state === "running" &&
       view.publishing?.live === true &&
       view.publishing.authorized === true &&
@@ -614,7 +615,7 @@ export async function runWizardDriverFlow(
       (view.activation === null || (opened.has("activate_activities") && view.activation.live === true &&
         view.activation.confirmedOnChain === true && view.activation.transactionHash && !view.activation.pending))
     ) {
-      emit(buildDriverEvent({ event: "complete", step: "live", classification: input.mode }));
+      emit(buildDriverEvent({ event: "complete", step: "health", classification: input.mode }));
       return { exitCode: 0 };
     }
 
@@ -637,5 +638,5 @@ export async function runWizardDriverFlow(
     await sleep(pollIntervalMs);
   }
 
-  return block(lastStep ?? "live", "step_timeout");
+  return block(lastStep ?? "health", "step_timeout");
 }

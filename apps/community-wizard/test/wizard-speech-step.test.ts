@@ -3,9 +3,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { CommunityError } from "../../../packages/community/common.ts";
+import { CommunityError, hashText } from "../../../packages/community/common.ts";
+import { enrollmentTypedData, policyHash } from "../../../packages/community/hosted-enrollment.ts";
+import { parseWeb2ProfileDocument } from "../../../packages/community/web2-directory.ts";
+import { prepareWeb2Registration } from "../../../packages/community/web2-registration-chain.ts";
 import { createWizardServer } from "../server/http.ts";
-import type { Web2Setup } from "../server/web2-setup.ts";
+import { createWeb2DnsSetup } from "../server/web2-dns-setup.ts";
+import { createWeb2Setup, type Web2Setup, type Web2SetupInputs } from "../server/web2-setup.ts";
+import { wizardInputs } from "../../../test/fixtures/web2-wizard-inputs.ts";
 import { isWeb2SessionEnded } from "../src/setup/setup-failure.ts";
 import { ownerNeeds } from "../src/setup/owner-needs.ts";
 import { saveRefusal } from "../src/setup/save-refusal.ts";
@@ -272,4 +277,214 @@ test("live speech refusal surfaces in Settings and on the speech page in English
   const body = (await reply.json()) as { view: { speechCredential?: { refusedAt?: number } } };
   assert.equal(refreshed, 1);
   assert.equal(body.view.speechCredential?.refusedAt, 1_700_000_000_000);
+});
+
+test("songs-only setup reaches approval without speech while unknown or speech-consuming choices fail closed", async (t) => {
+  const base = await wizardInputs();
+  const controllerAddress = "0x1111111111111111111111111111111111111111" as const;
+  const publisherAddress = "0x2222222222222222222222222222222222222222" as const;
+  const serverPublisher = {
+    address: publisherAddress,
+    custodyBindingDigest: ("0x" + "b".repeat(64)) as `0x${string}`,
+  };
+  const publisherProof = {
+    selected: async () => serverPublisher,
+  } as unknown as Web2SetupInputs["publisherProof"];
+  const okStorage = {
+    status: async () => ({
+      generation: 1,
+      savedAt: 1,
+      check: { pinCount: 1, responseSha256: "a".repeat(64), checkedAt: 1 },
+      observation: { outcome: "ok", checkedAt: 1, pinCount: 1 },
+    }),
+  } as unknown as Web2SetupInputs["mediaStorage"];
+  const emptySpeech = { status: async () => null } as unknown as Web2SetupInputs["speechCredential"];
+  const savedSpeech = {
+    status: async () => ({
+      generation: 1,
+      savedAt: 1,
+      check: { checkedAt: 1 },
+      observation: { outcome: "ok", checkedAt: 1 },
+      definitiveObservation: { outcome: "ok", checkedAt: 1 },
+    }),
+  } as unknown as Web2SetupInputs["speechCredential"];
+
+  async function openSetup(overrides: Partial<Web2SetupInputs>) {
+    const dir = await mkdtemp(join(tmpdir(), "wizard-speech-policy-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const hostname = "songs.example";
+    let txtRecords: string[][] = [];
+    const resolver = {
+      resolveTxt: async () => txtRecords,
+      resolve4: async () => ["203.0.113.10"],
+      resolve6: async () => [],
+    };
+    const dns = await createWeb2DnsSetup({ directory: dir, serverIpv4: "203.0.113.10", resolver });
+    const setup = await createWeb2Setup(dir, {
+      ...base,
+      serviceHomeMatched: true,
+      signingOrigin: "https://signing.fixture.example",
+      publisherProof,
+      mediaStorage: okStorage,
+      dns,
+      async pinConfiguration() {},
+      async transport(url, init) {
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+        if (String(url).endsWith("/prepare")) {
+          const plan = prepareWeb2Registration(
+            parseWeb2ProfileDocument(body.profile),
+            body.config,
+            body.uri,
+            base.policy.registrar,
+            BigInt(base.policy.registrarRevision),
+          );
+          const id = hashText(`hosted-enrollment:${plan.commitment}`);
+          const expiresAt = Math.floor(Date.now() / 1000) + base.policy.challengeSeconds;
+          const enrollment = {
+            schema: "pirate.hosted-enrollment/1" as const,
+            id,
+            inviteId: null,
+            allowanceId: null,
+            expiresAt,
+            policyHash: policyHash(base.policy),
+            noticeSha256: base.policy.noticeSha256,
+            plan,
+          };
+          const typedData = JSON.parse(
+            JSON.stringify(enrollmentTypedData(enrollment), (_k, v) => (typeof v === "bigint" ? String(v) : v)),
+          );
+          return new Response(
+            JSON.stringify({
+              schema: "pirate.hosted-enrollment/1",
+              enrollmentId: id,
+              expiresAt,
+              typedData,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ operations: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+      ...overrides,
+    });
+    // Verify DNS control for songs.example so prepare reaches the speech gate.
+    const selected = await setup.send("dns-select", { name: "Harbor Songs", hostname });
+    const challenge = selected.dns!.challenge!;
+    txtRecords = [[challenge.value]];
+    await setup.send("dns-check", { hostname, challenge: challenge.value });
+    return { setup, publisherAddress, controllerAddress };
+  }
+
+  // 1. Confirmed songs-only (speechRequired: false) with no speech vault reaches Approval 1.
+  const songsOnly = await openSetup({ speechRequired: false, speechCredential: undefined });
+  assert.equal(songsOnly.setup.snapshot().speechRequired, false);
+  assert.equal(songsOnly.setup.snapshot().speechCredential, null);
+  const prepared = await songsOnly.setup.send("prepare", {
+    revision: songsOnly.setup.snapshot().revision,
+    controller: songsOnly.controllerAddress,
+    publisher: songsOnly.publisherAddress,
+    noticeAccepted: true,
+  });
+  assert.equal(prepared.speechRequired, false);
+  assert.equal(prepared.speechCredential, null);
+  assert.equal(prepared.enrollmentStep, "approve");
+  assert.equal(prepared.approvalBlock, undefined);
+  assert.ok(prepared.challenge !== null);
+
+  // 2. Confirmed songs-only still enforces storage and signed home gates.
+  const badStorage = await openSetup({
+    speechRequired: false,
+    speechCredential: undefined,
+    mediaStorage: { status: async () => null, isReturning: () => false } as unknown as Web2SetupInputs["mediaStorage"],
+  });
+  await assert.rejects(
+    () =>
+      badStorage.setup.send("prepare", {
+        revision: badStorage.setup.snapshot().revision,
+        controller: badStorage.controllerAddress,
+        publisher: badStorage.publisherAddress,
+        noticeAccepted: true,
+      }),
+    (error: unknown) => error instanceof CommunityError && error.code === "web2_storage_check_required",
+  );
+  const badHome = await openSetup({
+    speechRequired: false,
+    speechCredential: undefined,
+    serviceHomeMatched: false,
+  });
+  await assert.rejects(
+    () =>
+      badHome.setup.send("prepare", {
+        revision: badHome.setup.snapshot().revision,
+        controller: badHome.controllerAddress,
+        publisher: badHome.publisherAddress,
+        noticeAccepted: true,
+      }),
+    (error: unknown) => error instanceof CommunityError && error.code === "web2_signed_home_required",
+  );
+
+  // 3. Confirmed songs-only preserves an already-saved speech credential in the view, while omitting an empty vault.
+  const songsOnlyEmptyVault = await openSetup({ speechRequired: false, speechCredential: emptySpeech });
+  assert.equal(songsOnlyEmptyVault.setup.snapshot().speechRequired, false);
+  assert.equal(songsOnlyEmptyVault.setup.snapshot().speechCredential, null);
+  const songsOnlySavedVault = await openSetup({ speechRequired: false, speechCredential: savedSpeech });
+  assert.equal(songsOnlySavedVault.setup.snapshot().speechRequired, false);
+  assert.equal(songsOnlySavedVault.setup.snapshot().speechCredential?.state, "saved");
+
+  // 4. Unknown / omitted choice (speechRequired: undefined) fails closed even when no vault is configured.
+  const unknownNoVault = await openSetup({ speechRequired: undefined, speechCredential: undefined });
+  assert.equal(unknownNoVault.setup.snapshot().speechRequired, true);
+  assert.equal(unknownNoVault.setup.snapshot().speechCredential, null);
+  await assert.rejects(
+    () =>
+      unknownNoVault.setup.send("prepare", {
+        revision: unknownNoVault.setup.snapshot().revision,
+        controller: unknownNoVault.controllerAddress,
+        publisher: unknownNoVault.publisherAddress,
+        noticeAccepted: true,
+      }),
+    (error: unknown) => error instanceof CommunityError && error.code === "speech_credential_unavailable",
+  );
+
+  const unknownEmptyVault = await openSetup({ speechRequired: undefined, speechCredential: emptySpeech });
+  assert.equal(unknownEmptyVault.setup.snapshot().speechRequired, true);
+  assert.deepEqual(unknownEmptyVault.setup.snapshot().speechCredential, { state: "empty" });
+  await assert.rejects(
+    () =>
+      unknownEmptyVault.setup.send("prepare", {
+        revision: unknownEmptyVault.setup.snapshot().revision,
+        controller: unknownEmptyVault.controllerAddress,
+        publisher: unknownEmptyVault.publisherAddress,
+        noticeAccepted: true,
+      }),
+    (error: unknown) => error instanceof CommunityError && error.code === "web2_speech_credential_required",
+  );
+
+  // 5. Speech-consuming activation always requires speech even if speechRequired: false is passed.
+  const withActivation = await openSetup({
+    speechRequired: false,
+    speechCredential: emptySpeech,
+    activation: {
+      template: { schema: "pirate.web2-private-practice-template/1" },
+      chain: {
+        deployment: base.policy.deployment,
+        registrar: base.policy.registrar,
+        registrarRevision: BigInt(base.policy.registrarRevision),
+        maxSafeBlockAgeSeconds: BigInt(base.policy.maxSafeBlockAgeSeconds),
+        now: () => Math.floor(Date.now() / 1000),
+        send: async () => { throw new Error("unexpected chain call"); },
+      },
+    } as unknown as Web2SetupInputs["activation"],
+  });
+  assert.equal(withActivation.setup.snapshot().speechRequired, true);
+  await assert.rejects(
+    () =>
+      withActivation.setup.send("prepare", {
+        revision: withActivation.setup.snapshot().revision,
+        controller: withActivation.controllerAddress,
+        publisher: withActivation.publisherAddress,
+        noticeAccepted: true,
+      }),
+    (error: unknown) => error instanceof CommunityError && error.code === "web2_speech_credential_required",
+  );
 });

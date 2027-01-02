@@ -269,15 +269,24 @@ export class RewardStore {
     ).all<CreditRow>();
     return rows.results;
   }
-  /** Prizes this member can still claim, newest first. */
+  /** Reserve a place for the next expiry, then display the selection newest first. */
   async claimable(account: string, wallet: string, now: number, limit: number) {
     const rows = await this.statement(
-      `SELECT c.credit_id,c.amount_atomic,COALESCE(o.settled_at,o.cutoff_at) AS ready_at
-      FROM reward_credits c
-      JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
-      WHERE c.program_id=? AND c.account_id=? AND c.wallet=? AND c.claim_state='unclaimed' AND c.amount_atomic<>'0'
-        AND (o.${this.claimStartColumn} IS NULL OR o.${this.claimStartColumn}+?>?)
-      ORDER BY ready_at DESC,c.credit_id LIMIT ?`,
+      `WITH eligible AS (
+        SELECT c.credit_id,c.amount_atomic,COALESCE(o.settled_at,o.cutoff_at) AS ready_at,
+          o.${this.claimStartColumn} AS claim_start_at
+        FROM reward_credits c
+        JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+        WHERE c.program_id=? AND c.account_id=? AND c.wallet=? AND c.claim_state='unclaimed' AND c.amount_atomic<>'0'
+          AND (o.${this.claimStartColumn} IS NULL OR o.${this.claimStartColumn}+?>?)
+      ), selected AS (
+        SELECT credit_id,amount_atomic,ready_at FROM eligible
+        ORDER BY credit_id=(
+          SELECT credit_id FROM eligible WHERE claim_start_at IS NOT NULL
+          ORDER BY claim_start_at,credit_id LIMIT 1
+        ) DESC,ready_at DESC,credit_id LIMIT ?
+      )
+      SELECT * FROM selected ORDER BY ready_at DESC,credit_id`,
       this.program,
       account,
       wallet,

@@ -16,6 +16,8 @@ export function postingWalletProblem({ balance, feesTooHigh }: Web2PostingWallet
   return balance.posts === 0 ? "Add funds to post." : `Add funds. About ${aboutPosts(balance.posts)} left.`;
 }
 
+const MEGAETH_TESTNET_FAUCET = "https://testnet.megaeth.com";
+
 export function PostingWalletPage(props: { wallet: Web2PostingWalletView; onBack?: () => void }) {
   return (
     <SetupShell>
@@ -33,6 +35,19 @@ export function PostingWalletPage(props: { wallet: Web2PostingWalletView; onBack
         </Show>
         <SettingsFact label="Network" value={props.wallet.network} />
         <AddressFact address={props.wallet.address} />
+        <Show when={props.wallet.network === "MegaETH testnet" && props.wallet.balance?.low}>
+          <div class="grid min-h-[42px] grid-cols-[4rem_minmax(0,1fr)_auto] items-center gap-x-3 py-1">
+            <span class="text-sm leading-5 text-muted-foreground">Faucet</span>
+            <a
+              class="text-primary-text underline wrap-anywhere"
+              href={MEGAETH_TESTNET_FAUCET}
+              rel="noopener noreferrer"
+              target="_blank"
+            >
+              {MEGAETH_TESTNET_FAUCET}
+            </a>
+          </div>
+        </Show>
       </SettingsFacts>
     </SetupShell>
   );

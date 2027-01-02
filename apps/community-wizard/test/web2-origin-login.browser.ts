@@ -88,7 +88,7 @@ for (const [phase, pinned] of [["empty", false], ["empty", true], ["prepared", t
       await expect(refusal).toBeVisible();
       if (!pinned) return await correctAfterReload(page, f);
       await page.reload();
-      await expect(refusal).toContainText("Ask the administrator to change the domain configured for this server.");
+      await expect(refusal).toContainText("Change the domain in this server’s setup before trying again.");
       await expect(page.getByRole("button", { name: /^(Back|Connect wallet|Approve)$/ })).toHaveCount(0);
       expect(f.setup.snapshot().dns).toEqual(proof);
       expect(await f.read()).toEqual(original);

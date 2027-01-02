@@ -528,6 +528,7 @@ export function operationBudgetKeys(
   e: Enrollment,
   kind: HostedOperation["kind"],
   recipient: string,
+  allowOpenCommunityScope = false,
 ): BudgetKey[] {
   const period = "lifetime",
     asset = `native:${e.plan.profile.chainId}`,
@@ -539,10 +540,11 @@ export function operationBudgetKeys(
         ? []
         : [`hosted:${p.pilotId}:community:${e.allowanceId}`]),
     ].map((scope) => ({ scope, period, asset }));
-  insist(e.allowanceId !== null, "hosted_topup_allowance_required", 409);
+  const communityScope = e.allowanceId ?? (allowOpenCommunityScope ? e.plan.profile.communityId : null);
+  insist(communityScope !== null, "hosted_topup_allowance_required", 409);
   return [
     global,
-    `hosted:${p.pilotId}:community:${e.allowanceId}`,
+    `hosted:${p.pilotId}:community:${communityScope}`,
     `hosted:${p.pilotId}:recipient:${recipient}`,
   ].map((scope) => ({ scope, period, asset }));
 }
@@ -553,8 +555,9 @@ export async function reserveOperation(
   op: HostedOperation,
   recipient: string,
   now: number,
+  allowOpenCommunityScope = false,
 ) {
-  const keys = operationBudgetKeys(p, e, op.kind, recipient),
+  const keys = operationBudgetKeys(p, e, op.kind, recipient, allowOpenCommunityScope),
     caps =
       op.kind === "registration"
         ? [p.globalCeiling, ...(keys.length === 1 ? [] : [p.communityCeiling])]
@@ -642,6 +645,7 @@ export async function settleOperation(
   cost: bigint,
   state: "consumed" | "reverted",
   receipt: unknown,
+  allowOpenCommunityScope = false,
 ) {
   insist(cost <= wei(op.reservation), "receipt_exceeds_reserved_budget", 503);
   const body = canonical(receipt);
@@ -663,7 +667,7 @@ export async function settleOperation(
   await settleBudget(
     db,
     op.id,
-    operationBudgetKeys(p, e, op.kind, recipient),
+    operationBudgetKeys(p, e, op.kind, recipient, allowOpenCommunityScope),
     op.reservation,
   );
 }

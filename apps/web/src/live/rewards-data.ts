@@ -100,10 +100,60 @@ async function whileBusy<T>(send: () => Promise<T>): Promise<T> {
 }
 
 export function rewardsData(csrf: string) {
+  const limit = 100;
+  async function creditPage(
+    accountId: string,
+    cursor: string,
+    lifetime?: RewardReadLifetime,
+    fresh = false,
+  ) {
+    assertRewardReadCurrent(lifetime);
+    const path: string = `/api/rewards/credits?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+    const early = fresh ? undefined : earlyMemberAnswer<RewardCreditList & { accountId?: unknown }>(
+      path, csrf, (answer) => answer.accountId === accountId, lifetime?.signal,
+    );
+    const value: RewardCreditList & { accountId?: unknown } = (early && (await early)) ?? await get<
+      RewardCreditList & { accountId?: unknown }
+    >(
+      path,
+      {
+        signal: lifetime?.signal,
+        headers: {
+          "x-csrf-token": csrf,
+          "x-pirate-reward-owner": accountId,
+        },
+      },
+    );
+    assertRewardReadCurrent(lifetime);
+    if (
+      !value ||
+      typeof value !== "object" ||
+      value.object !== "reward_credit_list" ||
+      rewardAccountId(value.accountId) !== accountId ||
+      !Array.isArray(value.items)
+    )
+      throw new RewardScopeError();
+    // A continuation means the service already saw another row.
+    if (value.items.length > limit || (cursor && !value.items.length))
+      throw Error("Couldn’t load the rewards.");
+    assertRewardCreditOwner(value.items, accountId);
+    // The store orders ASCII credit IDs strictly after the last row.
+    for (const item of value.items) {
+      const id = item.credit_id;
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(id))
+        throw Error("Couldn’t load the rewards.");
+      if (id <= cursor)
+        throw Error("This changed. Refresh to check again.");
+      cursor = id;
+    }
+    if (value.next_cursor !== null && (!value.items.length || value.next_cursor !== cursor))
+      throw Error("Couldn’t load the rewards.");
+    return value;
+  }
   return {
-    async wallet(lifetime?: RewardReadLifetime) {
+    async wallet(lifetime?: RewardReadLifetime, fresh = false) {
       assertRewardReadCurrent(lifetime);
-      const early = earlyMemberAnswer<RewardWalletView>(
+      const early = fresh ? undefined : earlyMemberAnswer<RewardWalletView>(
         "/api/rewards/wallet", csrf,
         (answer, member) => typeof answer.address === "string" && typeof member.mossAddress === "string" &&
           answer.address.toLowerCase() === member.mossAddress.toLowerCase(),
@@ -119,52 +169,34 @@ export function rewardsData(csrf: string) {
     async credits(expectedAccountId?: string, lifetime?: RewardReadLifetime) {
       const accountId = rewardAccountId(expectedAccountId);
       const items: RewardCredit[] = [];
-      const limit = 100;
       let cursor = "";
       for (;;) {
-        assertRewardReadCurrent(lifetime);
-        const path: string = `/api/rewards/credits?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-        const early = earlyMemberAnswer<RewardCreditList & { accountId?: unknown }>(
-          path, csrf, (answer) => answer.accountId === accountId, lifetime?.signal,
-        );
-        const value: RewardCreditList & { accountId?: unknown } = (early && (await early)) ?? await get<
-          RewardCreditList & { accountId?: unknown }
-        >(
-          path,
-          {
-            signal: lifetime?.signal,
-            headers: {
-              "x-csrf-token": csrf,
-              "x-pirate-reward-owner": accountId,
-            },
-          },
-        );
-        assertRewardReadCurrent(lifetime);
-        if (
-          !value ||
-          typeof value !== "object" ||
-          value.object !== "reward_credit_list" ||
-          rewardAccountId(value.accountId) !== accountId ||
-          !Array.isArray(value.items)
-        )
-          throw new RewardScopeError();
-        // A continuation means the service already saw another row.
-        if (value.items.length > limit || (cursor && !value.items.length))
-          throw Error("Couldn’t load the rewards.");
-        assertRewardCreditOwner(value.items, accountId);
-        // The store orders ASCII credit IDs strictly after the last row.
-        for (const item of value.items) {
-          const id = item.credit_id;
-          if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{8,128}$/.test(id))
-            throw Error("Couldn’t load the rewards.");
-          if (id <= cursor)
-            throw Error("This changed. Refresh to check again.");
-          cursor = id;
-          items.push(item);
-        }
-        if (value.next_cursor === null) return items;
-        if (!value.items.length || value.next_cursor !== cursor)
-          throw Error("Couldn’t load the rewards.");
+        const page = await creditPage(accountId, cursor, lifetime);
+        items.push(...page.items);
+        if (page.next_cursor === null) return items;
+        cursor = page.next_cursor;
+      }
+    },
+    async claimRead(
+      owner: string,
+      lifetime: RewardReadLifetime,
+      id: string,
+      previous: RewardCredit[],
+      answered: <T>(request: Promise<T>) => Promise<T>,
+    ) {
+      // IDs are ordered. Seek just before the prize in a long history, but
+      // follow validated continuations if newer rows have filled the gap.
+      const accountId = rewardAccountId(owner);
+      const index = previous.findIndex((row) => row.credit_id === id);
+      const after = index >= limit ? previous[index - 1]!.credit_id : "";
+      let cursor = after;
+      const items: RewardCredit[] = [];
+      for (;;) {
+        const page = await answered(creditPage(accountId, cursor, lifetime, true));
+        items.push(...page.items);
+        if (page.next_cursor === null || page.next_cursor >= id)
+          return { items, complete: !after && page.next_cursor === null };
+        cursor = page.next_cursor;
       }
     },
     claim: (id: string) =>
@@ -198,7 +230,9 @@ export function rewardsData(csrf: string) {
       post<T>(`/api/operator/rewards${path}`, body, csrf, undefined, undefined, signal),
   };
 }
-export type RewardsData = ReturnType<typeof rewardsData>;
+// An adapter without pagination can still supply its full credit list.
+type Adapter = ReturnType<typeof rewardsData>;
+export type RewardsData = Omit<Adapter, "claimRead"> & { claimRead?: Adapter["claimRead"] };
 
 const drawingPhases = ["idle", "opening", "open", "sealing", "sealed",
   "settled", "missed", "blocked"] as const;

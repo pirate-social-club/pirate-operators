@@ -141,10 +141,10 @@ test("post-reselection Wizard UI runs fresh Approval 3 then gen-2 installation-p
     );
     expect(preparedGen2.installPlan?.planDigest).not.toBe(gen1Plan.planDigest);
 
-    // Owner signs gen-2 Approval 2 -> install completes -> Your community is live.
+    // Owner signs gen-2 Approval 2 -> install completes -> Check your community.
     await initiateWindow("Approve");
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible({
+    await expect(heading("Check your community")).toBeVisible({
       timeout: 15_000,
     });
 

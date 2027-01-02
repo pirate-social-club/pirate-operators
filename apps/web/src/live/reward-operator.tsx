@@ -62,13 +62,13 @@ export function LiveRewardOperator(props: {
   const timer = setInterval(() => {
     const current = view();
     if (
-      busy() || refreshing || !current ||
+      busy() || refreshing || restoring() || !current ||
       // The last claim can already count as accepted before it appears in ready.
       (current.liabilities.total === "0" && !current.offers.some((offer) => offer.state === "open"))
     )
       return;
     refreshing = true;
-    void refresh()
+    void refresh(true)
       .catch(() => {
         if (!stopped)
           setView((current) =>
@@ -108,29 +108,13 @@ export function LiveRewardOperator(props: {
       readingSongs = false;
     }
   }
-  // How many pages of ready claims are shown. A refresh reads them all again,
-  // because a paid claim leaves its page.
-  let readyPages = 1;
-  async function readOverview() {
-    const next = await data.operator();
-    let { ready, readyNext = null } = next;
-    try {
-      for (let page = 1; page < readyPages && readyNext; page++) {
-        const more = await moreReadyRewards(readyNext);
-        ready = [...ready, ...more.ready];
-        readyNext = more.next;
-      }
-    } catch {
-      // The page stays usable, and "Show more" goes on from here.
-    }
-    return { ...next, ready, readyNext };
-  }
-  async function refresh() {
-    const serial = ++refreshSerial;
+  // Each read has its own deadline. Only an overview can restore actions or
+  // change a review. Opening another page never repeats that work.
+  async function bounded<T>(read: Promise<T>): Promise<T> {
     let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
-      const next = await Promise.race([
-        readOverview(),
+      return await Promise.race([
+        read,
         new Promise<never>((_resolve, reject) => {
           deadline = setTimeout(
             () => reject(Error("Reward confirmation refresh timed out.")),
@@ -138,21 +122,104 @@ export function LiveRewardOperator(props: {
           );
         }),
       ]);
-      if (!stopped && serial === refreshSerial) {
-        songs = joined(next.songs, songs);
-        if (behind === undefined) behind = next.songsEnd;
-        const review = selected()?.payment;
-        if (review && !next.payments.some((payment) =>
-          payment.paymentId === review.paymentId && payment.guardNonce === review.guardNonce &&
-          payment.state === review.state && payment.latestAttemptId === review.latestAttemptId
-        )) setSelected(null);
-        setView({ ...next, songs });
-        setOutdated(false);
-        setRound((before) => before + 1);
-        void readOlderSongs();
-      }
     } finally {
       clearTimeout(deadline);
+    }
+  }
+  let readyPages = 1, loadingMore = false;
+  let firstCursor: string | null | undefined;
+  const [restoring, setRestoring] = createSignal(false);
+  async function nextPage(ready: RewardOperatorView["ready"], after: string) {
+    let last = ready.at(-1);
+    if (!last || after !== `${last.account_id}.${last.credit_id}`)
+      throw Error("Invalid ready claims cursor.");
+    const more = await bounded(moreReadyRewards(after));
+    // The service can end a page early to keep an account together. Only
+    // the cursor tells us whether there is another page.
+    for (const row of more.ready) {
+      if (row.account_id < last.account_id ||
+          (row.account_id === last.account_id && row.credit_id <= last.credit_id))
+        throw Error("Ready claims changed.");
+      last = row;
+    }
+    if (more.next !== null && (!more.ready.length || more.next !== `${last.account_id}.${last.credit_id}`))
+      throw Error("Invalid ready claims cursor.");
+    return { ready: ready.concat(more.ready), readyNext: more.next };
+  }
+  async function showMore() {
+    const current = view();
+    if (!current?.readyNext || loadingMore || busy() || outdated() || restoring()) return;
+    loadingMore = true;
+    setBusy(true);
+    setNotice("");
+    const serial = ++refreshSerial;
+    try {
+      const page = await nextPage(current.ready, current.readyNext);
+      if (stopped || serial !== refreshSerial) return;
+      readyPages++;
+      setView((latest) => latest && { ...latest, ...page });
+    } catch {
+      if (!stopped && serial === refreshSerial)
+        setNotice(ar ? "تعذّر تحميل المزيد من المطالبات. حاول مرة أخرى." : "Couldn’t load more claims. Try again.");
+    } finally {
+      loadingMore = false;
+      setBusy(false);
+    }
+  }
+  // A payment can shift every boundary. Rebuild from the new first page,
+  // without making confirmation wait for the rest of the list.
+  async function restorePages(next: RewardOperatorView, serial: number) {
+    let pages = 1;
+    let { ready, readyNext } = next;
+    try {
+      while (pages < readyPages && readyNext) {
+        const page = await nextPage(ready, readyNext);
+        if (stopped || serial !== refreshSerial) return;
+        ({ ready, readyNext } = page);
+        pages++;
+      }
+    } catch {
+      // Keep the verified prefix. Show more retries its exact cursor.
+    }
+    if (stopped || serial !== refreshSerial) return;
+    readyPages = pages;
+    setView((latest) => latest && { ...latest, ready, readyNext });
+    setRestoring(false);
+  }
+  async function refresh(automatic = false) {
+    const serial = ++refreshSerial;
+    setRestoring(false);
+    const next = await bounded(data.operator()).catch((error) => {
+      if (stopped || serial !== refreshSerial) return;
+      throw error;
+    });
+    if (!next || stopped || serial !== refreshSerial) return;
+    songs = joined(next.songs, songs);
+    if (behind === undefined) behind = next.songsEnd;
+    const review = selected()?.payment;
+    if (review && !next.payments.some((payment) =>
+      payment.paymentId === review.paymentId && payment.guardNonce === review.guardNonce &&
+      payment.state === review.state && payment.latestAttemptId === review.latestAttemptId
+    )) setSelected(null);
+    // Keep an unchanged queue navigable during a routine reread. A changed
+    // first page or payment record invalidates the old boundaries immediately.
+    const prior = view();
+    const rebuild = readyPages > 1 && !!next.readyNext;
+    const keep = automatic && rebuild && !outdated() && prior && next.readyNext === firstCursor &&
+      next.ready.every((c, i) => c.credit_id === prior.ready[i]?.credit_id) &&
+      next.payments.length === prior.payments.length &&
+      next.payments.every((p, i) =>
+        p.paymentId === prior.payments[i]?.paymentId && p.state === prior.payments[i]?.state);
+    firstCursor = next.readyNext;
+    setView(keep ? { ...next, songs, ready: prior.ready, readyNext: prior.readyNext } : { ...next, songs });
+    setOutdated(false);
+    setRound((before) => before + 1);
+    void readOlderSongs();
+    if (!rebuild) readyPages = 1;
+    else if (keep) await restorePages(next, serial);
+    else {
+      setRestoring(true);
+      void restorePages(next, serial);
     }
   }
   // After a dispatch, only an overview started afterwards can restore actions.
@@ -172,7 +239,7 @@ export function LiveRewardOperator(props: {
     return () => reading.stop();
   });
   async function run(action: () => Promise<void>) {
-    if (busy()) return;
+    if (busy() || loadingMore) return;
     const initialLoad = !view();
     setBusy(true);
     setAudit("");
@@ -238,10 +305,20 @@ export function LiveRewardOperator(props: {
       setUnconfirmed(false);
     };
   });
+  // The service prepares up to 50 credits in the order returned by ready.
+  const batchAmount = (amount: bigint, count: number, decimals: number) => {
+    const value = dollars(amount.toString(), decimals);
+    return ar ? `\u2066${value}\u2069 · عدد الأرصدة ${count}`
+      : `${value} across ${count} ${count === 1 ? "credit" : "credits"}`;
+  };
   const ready = createMemo(() => {
     const rows = new Map<
       string,
-      { accountId: string; wallet: string; amount: bigint; credits: number }
+      {
+        accountId: string; wallet: string;
+        amount: bigint; credits: number;
+        extraAmount: bigint; extraCredits: number;
+      }
     >();
     for (const c of view()?.ready ?? []) {
       const row = rows.get(c.account_id) ?? {
@@ -249,9 +326,16 @@ export function LiveRewardOperator(props: {
         wallet: c.wallet,
         amount: 0n,
         credits: 0,
+        extraAmount: 0n,
+        extraCredits: 0,
       };
-      row.amount += BigInt(c.amount_atomic);
-      row.credits++;
+      if (row.credits < 50) {
+        row.amount += BigInt(c.amount_atomic);
+        row.credits++;
+      } else {
+        row.extraAmount += BigInt(c.amount_atomic);
+        row.extraCredits++;
+      }
       rows.set(c.account_id, row);
     }
     return [...rows.values()];
@@ -391,10 +475,21 @@ export function LiveRewardOperator(props: {
                           <Type as="p" class="break-all">
                             {row.wallet}
                           </Type>
-                          <Type as="p">
-                            {dollars(row.amount.toString(), current().decimals)}{" "}
-                            across {row.credits} credits
+                          <Type as="p" {...liveStatusLocaleAttrs(locale)}>
+                            {ar ? "الدفعة التالية" : "Next batch"}{" · "}
+                            <span>{batchAmount(row.amount, row.credits, current().decimals)}</span>
                           </Type>
+                          <Show when={row.extraCredits}>
+                            <Type as="p" variant="caption" {...liveStatusLocaleAttrs(locale)}>
+                              {ar ? "أرصدة إضافية محمّلة" : "Additional loaded credits"}{" · "}
+                              {batchAmount(row.extraAmount, row.extraCredits, current().decimals)}
+                            </Type>
+                          </Show>
+                          <Show when={current().readyNext && current().ready.at(-1)?.account_id === row.accountId}>
+                            <Type as="p" variant="caption" {...liveStatusLocaleAttrs(locale)}>
+                              {ar ? "قد تتوفر أرصدة أخرى لهذا الفائز." : "More credits may be available for this winner."}
+                            </Type>
+                          </Show>
                         </div>
                         <Button
                           disabled={busy() || outdated() || current().unmatched.length > 0}
@@ -422,12 +517,8 @@ export function LiveRewardOperator(props: {
                 <Show when={current().readyNext}>
                   <Button
                     variant="outline"
-                    disabled={busy()}
-                    onClick={() =>
-                      void run(async () => {
-                        readyPages++;
-                      })
-                    }
+                    disabled={busy() || outdated() || restoring()}
+                    onClick={() => void showMore()}
                   >
                     Show more
                   </Button>

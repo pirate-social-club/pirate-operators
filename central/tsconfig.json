@@ -1,0 +1,15 @@
+{
+  "extends": "../tsconfig.json",
+  "include": [
+    "./*.ts",
+    "./stack/*.ts",
+    "./availability/*.ts",
+    "./availability-route/*.ts",
+    "./installation-verifier/*.ts",
+    "./site-evidence/*.ts",
+    "./host-settings/*.ts",
+    "./publishing/*.ts",
+    "./grants/*.ts",
+    "./recognition/*.ts"
+  ]
+}

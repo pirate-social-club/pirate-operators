@@ -49,11 +49,11 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       const reloadButton = page.getByRole("button", { name: "Reload", exact: true });
 
       await page.goto(f.origin + "/?setup=linux-web2");
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       expect(linuxStateGets).toBe(0);
 
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       expect(linuxStateGets).toBe(0);
 
       // Expired pairing session on reload of /?setup=linux-web2 shows recovery page, never raw error text.
@@ -68,7 +68,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.reload();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       expect(await page.locator("body").innerText()).not.toContain("operator_authorization_required");
@@ -79,7 +79,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await page.unroute("**/api/linux/state", expireHandler);
       await page.unroute("**/api/web2/state", expireHandler);
       await reloadButton.click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       expect(linuxStateGets).toBe(0);
       expect(web2Posts).toHaveLength(0);
       expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -126,7 +126,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.goto(f.origin + "/");
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(page.locator("body")).not.toContainText("private foreground terminal");
       await expect(reloadButton).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
@@ -141,14 +141,14 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
       await context.clearCookies();
       await page.reload();
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(page.getByRole("navigation", { name: "Hosting setup" })).toHaveCount(0);
       expect(legacyStateGets).toBe(0);
 
       // Re-pair and reload resumes directly to live without duplicate POSTs or approvals.
       await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
       await reloadButton.click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       expect(legacyStateGets).toBe(0);
       expect(web2Posts).toHaveLength(0);
       expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -197,7 +197,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.unroute("**/api/web2/state", abortHandler);
       await reloadButton.click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
 
       // Transport loss on bare / boot.
       await page.route("**/api/linux/state", abortHandler);
@@ -213,7 +213,7 @@ test.describe("Wizard entry fast path and session/transport recovery", () => {
 
       await page.unroute("**/api/linux/state", abortHandler);
       await reloadButton.click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       expect(legacyStateGets).toBe(0);
       expect(web2Posts).toHaveLength(0);
       expect(f.broadcasts()).toBe(broadcastsBefore);

@@ -103,6 +103,7 @@ import type {
   PirateClaimView,
   PirateNameMineView,
 } from "../services/pirate-name-claim-service.ts";
+import { leaseDistinctLoopbackPorts } from "./fixtures/distinct-loopback-ports.ts";
 import { hostedFixture } from "./fixtures/hosted-community-enrollment.ts";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 
@@ -1507,7 +1508,11 @@ if (cmd[0] === "info") {
       registrarRevision: BigInt(hosted.policy.registrarRevision),
     };
 
-    const listenPort = await reservePort("127.0.0.1");
+    // The signed HTTPS port must survive gaps between boots while Anvil
+    // and the claim server acquire ephemeral ports in the same namespace.
+    const applicationPort = await leaseDistinctLoopbackPorts(1);
+    cleanups.push(applicationPort.release);
+    const listenPort = applicationPort.ports[0]!;
     const dummyDigest = "e".repeat(64);
     const makeBindingPolicy = async (
       bindingDir: string,

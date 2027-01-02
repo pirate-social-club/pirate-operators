@@ -1,5 +1,6 @@
 """Every effect on the machine."""
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,17 +9,259 @@ import pwd
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_choices import choice_object, pinned
+from web2_host_setup_supervisor import Supervisor
 from web2_host_setup_updates import Updates
 
 UPDATE_SECONDS = 1800  # The first update of a new server can bring hundreds of packages.
+WATCHER_UNIT = "pirate-web2-setup-watcher.service"
+WATCHER_FIELDS = (
+    "Id", "LoadState", "UnitFileState", "ActiveState", "NeedDaemonReload",
+    "FragmentPath", "DropInPaths", "User", "Type", "ExecStart", "MainPID", "ControlGroup", "Job",
+)
 
 
-class Host:
+def _read_private_json(path, *, max_bytes=256 * 1024, allow_non_root=False):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (allow_non_root or info.st_uid == os.geteuid())
+                and not info.st_mode & 0o022 and info.st_size <= max_bytes, "host_evidence_invalid")
+        return json.loads(stream.read(max_bytes + 1), object_pairs_hook=choice_object)
+
+
+class SystemdWatcherManager:
+    """Installs and verifies the pinned systemd setup-watcher unit."""
+    unit_name = WATCHER_UNIT
+    proc = Path("/proc")
+    groups = Path("/sys/fs/cgroup/system.slice")
+
+    def __init__(self, host):
+        self.host = host
+
+    def cli_path(self):
+        return Path(__file__).resolve().parent.parent / "web2-host-setup-cli.py"
+
+    def unit_path(self):
+        return self.host.system / self.unit_name
+
+    def expected_argv(self, pin):
+        pinned(pin)
+        return ["/usr/bin/python3", "-I", "-B", str(self.cli_path()), "--setup-watcher", pin]
+
+    def render_unit(self, pin):
+        argv = self.expected_argv(pin)
+        return (
+            f"# pirate-watcher-pin: {pin}\n"
+            "[Unit]\n"
+            "Description=Pirate Web2 Setup Watcher\n"
+            "After=network-online.target local-fs.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=exec\n"
+            "User=root\n"
+            f"ExecStart={' '.join(argv)}\n"
+            "Restart=always\n"
+            "RestartSec=5\n"
+            "UMask=0077\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
+
+    def registered(self):
+        path = self.unit_path()
+        if not os.path.lexists(path):
+            return None
+        require(not os.path.lexists(path.parent / (self.unit_name + ".d")), "watcher_binding_changed")
+        try:
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                        and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+                        and info.st_size <= 16384, "watcher_binding_changed")
+                text = stream.read(16385).decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise Stop("watcher_binding_changed") from None
+        header = re.search(r"^# pirate-watcher-pin: ([0-9a-f]{64})$", text, re.M)
+        require(header is not None and text == self.render_unit(header[1]), "watcher_binding_changed")
+        return header[1]
+
+    def _unit_state(self):
+        _, out = self.host.root([
+            "/usr/bin/systemctl", "show", "--all",
+            "--property=" + ",".join(WATCHER_FIELDS),
+            self.unit_name,
+        ])
+        rows = [line.split("=", 1) for line in out.splitlines() if "=" in line]
+        state = dict(rows)
+        require(len(rows) == len(WATCHER_FIELDS) and state.keys() == set(WATCHER_FIELDS)
+                and state["Id"] == self.unit_name, "watcher_binding_changed")
+        drop_ins = state["DropInPaths"].strip()
+        fragment = state["FragmentPath"].strip()
+        require(not drop_ins and (not fragment or fragment == str(self.unit_path())), "watcher_binding_changed")
+        return state
+
+    def _exec_argv(self, state):
+        match = re.fullmatch(r"\{ path=(/\S+) ; argv\[\]=([^;{}]+) ; [^{}]*\}", state["ExecStart"])
+        require(match and match[2].split()[0] == match[1], "watcher_binding_changed")
+        return match[2].split()
+
+    def _cgroup_pids(self):
+        procs = self.groups / self.unit_name / "cgroup.procs"
+        if not os.path.lexists(procs):
+            return []
+        try:
+            return sorted(map(int, procs.read_text().split()))
+        except (OSError, ValueError):
+            raise Stop("watcher_binding_changed") from None
+
+    def _verify_inactive(self, state):
+        require(state["MainPID"] in ("", "0") and not state["ControlGroup"] and not state["Job"]
+                and not self._cgroup_pids(), "watcher_binding_changed")
+
+    def _verify_live_process(self, state, pin, *, missing_error="watcher_binding_changed"):
+        argv = self.expected_argv(pin)
+        require(state["User"] in ("", "root")
+                and state["ControlGroup"] == "/system.slice/" + self.unit_name,
+                "watcher_binding_changed")
+        try:
+            pid = int(state["MainPID"])
+        except ValueError:
+            raise Stop("watcher_binding_changed") from None
+        if pid <= 1:
+            raise Stop(missing_error)
+        pids = self._cgroup_pids()
+        if pid not in pids:
+            raise Stop(missing_error)
+        main = self.proc / str(pid)
+        try:
+            status = (main / "status").read_text()
+            exe = os.readlink(main / "exe")
+            cmdline = (main / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            raise Stop(missing_error) from None
+        except OSError:
+            raise Stop("watcher_binding_changed") from None
+        for key, expected in (("Uid", str(os.geteuid())), ("Gid", str(os.getegid()))):
+            match = re.search(rf"^{key}:[ \t]+([0-9 \t]+)$", status, re.M)
+            require(match and match[1].split() == [expected] * 4, "watcher_binding_changed")
+        require(exe in (argv[0], os.path.realpath(argv[0]))
+                and cmdline == ("\0".join(argv) + "\0").encode(),
+                "watcher_binding_changed")
+
+    def _unit_ready(self, state, pin, *, missing_error="watcher_binding_changed"):
+        if not (
+            state["LoadState"] == "loaded"
+            and state["NeedDaemonReload"] == "no"
+            and state["FragmentPath"] == str(self.unit_path())
+            and state["UnitFileState"] == "enabled"
+            and state["ActiveState"] == "active"
+            and not state["Job"]
+            and state["User"] in ("", "root")
+            and state["Type"] == "exec"
+        ):
+            return False
+        require(self._exec_argv(state) == self.expected_argv(pin), "watcher_binding_changed")
+        self._verify_live_process(state, pin, missing_error=missing_error)
+        return True
+
+    def _ensure_active(self, pin):
+        require(self.registered() == pin, "watcher_binding_changed")
+        state = self._unit_state()
+        if state["ActiveState"] in ("inactive", "failed"):
+            self._verify_inactive(state)
+        elif state["ActiveState"] == "active":
+            require(not state["Job"], "watcher_binding_changed")
+            self._verify_live_process(state, pin, missing_error="watcher_binding_changed")
+        else:
+            raise Stop("watcher_binding_changed")
+        if self._unit_ready(state, pin):
+            return
+        if (state["LoadState"] != "loaded"
+                or state["NeedDaemonReload"] != "no"
+                or state["FragmentPath"] != str(self.unit_path())):
+            self.host.root(["/usr/bin/systemctl", "daemon-reload"])
+            state = self._unit_state()
+            require(
+                state["LoadState"] == "loaded"
+                and state["NeedDaemonReload"] == "no"
+                and state["FragmentPath"] == str(self.unit_path())
+                and state["User"] in ("", "root")
+                and state["Type"] == "exec"
+                and self._exec_argv(state) == self.expected_argv(pin),
+                "watcher_binding_changed",
+            )
+            if state["ActiveState"] in ("inactive", "failed"):
+                self._verify_inactive(state)
+            elif state["ActiveState"] == "active":
+                require(not state["Job"], "watcher_binding_changed")
+                self._verify_live_process(state, pin, missing_error="watcher_binding_changed")
+            else:
+                raise Stop("watcher_binding_changed")
+            if self._unit_ready(state, pin):
+                return
+        else:
+            require(state["User"] in ("", "root") and state["Type"] == "exec"
+                    and self._exec_argv(state) == self.expected_argv(pin),
+                    "watcher_binding_changed")
+        if state["UnitFileState"] != "enabled" and state["ActiveState"] != "active":
+            self.host.root(["/usr/bin/systemctl", "enable", "--now", self.unit_name])
+        elif state["UnitFileState"] != "enabled":
+            self.host.root(["/usr/bin/systemctl", "enable", self.unit_name])
+        elif state["ActiveState"] != "active":
+            self.host.root(["/usr/bin/systemctl", "start", self.unit_name])
+        final = self._unit_state()
+        require(final["ActiveState"] == "active", "watcher_not_running")
+        require(self._unit_ready(final, pin, missing_error="watcher_not_running"), "watcher_not_running")
+
+    def reconcile(self, pin):
+        pinned(pin)
+        self._ensure_active(pin)
+
+    def register(self, pin):
+        pinned(pin)
+        path = self.unit_path()
+        require(not os.path.lexists(path) and not os.path.lexists(path.parent / (self.unit_name + ".d")),
+                "watcher_binding_changed")
+        state = self._unit_state()
+        require(
+            state["LoadState"] == "not-found"
+            and not state["FragmentPath"].strip()
+            and not state["DropInPaths"].strip()
+            and state["ActiveState"] in ("", "inactive"),
+            "watcher_binding_changed",
+        )
+        self._verify_inactive(state)
+        text = self.render_unit(pin)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".watcher-unit-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(text)
+                out.flush()
+                os.fchmod(fd, 0o644)
+                os.fsync(fd)
+            os.replace(temp, path)
+            dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+        self._ensure_active(pin)
+
+
+class Host(Supervisor):
     """Every effect on the machine is here, so a test can stand in for one."""
     mountinfo = Path("/proc/self/mountinfo")
     system = Path("/etc/systemd/system")
@@ -43,6 +286,8 @@ class Host:
 
     def __init__(self):
         self.home = "/"
+        self.setup_manager = SystemdWatcherManager(self)
+        self.public_ca = None
 
     def check(self):
         require(os.geteuid() == 0 and os.getuid() == 0, "root_required")
@@ -226,3 +471,150 @@ class Host:
     def ask(self, prompt):
         with self.updates.on(self.hold_updates):  # A person can take days.
             return input(prompt).strip()
+
+    def site_evidence_post(self, origin, path, payload):
+        """Compact-JSON HTTPS POST for /v1/site-evidence{,/login,/logout}."""
+        import web2_host_setup_site as site
+        return site.post_json(origin, path, payload)
+
+    def clock(self):
+        return int(time.time())
+
+    def verified(self, s):
+        """Read the independently pinned review record written under site_lock."""
+        path = s.root / "review.json"
+        require(os.path.lexists(path), "setup_confirmation_mismatch")
+        return _read_private_json(path, max_bytes=256 * 1024)
+
+    def _activation_args(self, s):
+        """Build root-pinned identity arguments from review.json and steps.json."""
+        review = self.verified(s)
+        revision = 2 if "dance" in s.fixed["features"] else 1
+        now = self.clock()
+        require(type(now) is int and now > 0, "host_evidence_invalid")
+        installation = s.done["provisioned"]["installation"]
+        require(isinstance(installation, str) and installation.startswith("/")
+                and os.path.normpath(installation) == installation, "host_evidence_invalid")
+        args = [
+            "--installation", installation,
+            "--installation-id", review["installationId"],
+            "--origin", review["origin"],
+            "--community-id", review["communityId"],
+            "--controller", review["controller"],
+            "--publisher", review["publisher"],
+            "--release-source-head", review["releaseSourceHead"],
+            "--release-artifact-digest", review["releaseArtifactDigest"],
+            "--commitment", pinned(review["commitment"]),
+            "--revision", str(revision),
+            "--now", str(now),
+        ]
+        issuer_digest = s.done.get("issuer", {}).get("issuerDigest")
+        if issuer_digest is not None:
+            args += ["--issuer-digest", pinned(issuer_digest)]
+        emitted = s.done.get("provisioned", {}).get("emittedUnitPath")
+        if isinstance(emitted, str) and emitted.startswith("/") and os.path.normpath(emitted) == emitted:
+            args += ["--provision-dir", str(Path(emitted).parent)]
+            unit_sha = s.done["provisioned"].get("unitSha256")
+            if unit_sha is not None:
+                args += ["--unit-sha256", pinned(unit_sha)]
+        return review, revision, now, args
+
+    def _validate_authority(self, row, review):
+        expected_keys = {
+            "pending", "communityId", "installationId", "controller",
+            "publisher", "planDigest", "custodyBindingDigest", "registrationDigest",
+        }
+        require(isinstance(row, dict) and set(row) == expected_keys
+                and type(row["pending"]) is bool
+                and row["communityId"] == review["communityId"]
+                and row["installationId"] == review["installationId"]
+                and row["controller"] == review["controller"]
+                and row["publisher"] == review["publisher"]
+                and pinned(row["custodyBindingDigest"]),
+                "activation_authority_changed")
+        if row["pending"] is False:
+            require(pinned(row["planDigest"]) and pinned(row["registrationDigest"]),
+                    "activation_authority_changed")
+        else:
+            require((row["planDigest"] is None or pinned(row["planDigest"]))
+                    and (row["registrationDigest"] is None or pinned(row["registrationDigest"])),
+                    "activation_authority_changed")
+        return dict(row)
+
+    def _validate_activation_proof(self, proof, review, revision, now):
+        expected_keys = {
+            "installationId", "origin", "communityId", "releaseSourceHead",
+            "releaseArtifactDigest", "publisher", "controller", "commitment",
+            "chainId", "revision", "planDigest", "activationDigest", "practiceDigest",
+            "grant", "delivery", "attached", "healthy", "authority",
+        }
+        require(isinstance(proof, dict) and set(proof) == expected_keys, "host_evidence_invalid")
+        for key in ("installationId", "origin", "communityId", "releaseSourceHead",
+                    "releaseArtifactDigest", "publisher", "controller", "commitment"):
+            require(proof[key] == review[key], "activation_mismatch")
+        require(proof["chainId"] == 6343 and type(proof["revision"]) is int and proof["revision"] == revision
+                and pinned(proof["planDigest"]) and pinned(proof["activationDigest"])
+                and (pinned(proof["practiceDigest"]) if revision == 2 else proof["practiceDigest"] is None),
+                "activation_mismatch")
+        grant = proof["grant"]
+        require(isinstance(grant, dict) and set(grant) == {"validFrom", "expiresAt"}
+                and type(grant["validFrom"]) is int and type(grant["expiresAt"]) is int
+                and grant["validFrom"] <= now < grant["expiresAt"],
+                "grant_inactive")
+        delivery = proof["delivery"]
+        require(isinstance(delivery, dict)
+                and set(delivery) == {"commitment", "handbackDigest", "sealDigest", "recordDigest", "credentialDigest"}
+                and all(isinstance(v, str) and re.fullmatch("0x[a-f0-9]{64}", v) for v in delivery.values()),
+                "delivery_invalid")
+        attached = {
+            "activationDigest": proof["activationDigest"],
+            "handbackDigest": delivery["handbackDigest"],
+            "sealDigest": delivery["sealDigest"],
+        }
+        require(proof["attached"] == attached and proof["healthy"] == attached, "managed_health_unconfirmed")
+        authority = self._validate_authority(proof["authority"], review)
+        require(authority["pending"] is False and authority["planDigest"] == proof["planDigest"],
+                "activation_authority_changed")
+
+    def authority(self, s):
+        """Derive current local registration/custody authority from independently verified host records."""
+        review, _revision, _now, args = self._activation_args(s)
+        row = s.node("web2-setup-activation-cli.ts", "--action", "authority", *args, installed=True)
+        return self._validate_authority(row, review)
+
+    def activation(self, s):
+        """Derive local activation status, proof, and attended delivery paths from verified host records."""
+        review, revision, now, args = self._activation_args(s)
+        row = s.node("web2-setup-activation-cli.ts", "--action", "activation", *args, installed=True)
+        require(isinstance(row, dict)
+                and set(row) == {"schema", "status", "proof", "paths"}
+                and row["schema"] == "pirate.web2-setup-activation/1",
+                "host_evidence_invalid")
+        status = row["status"]
+        if status in ("confirmation_required", "activation_pending"):
+            require(row["proof"] is None and row["paths"] is None, "host_evidence_invalid")
+            return status, None, None
+        require(status == "confirmed", "activation_unconfirmed")
+        proof, paths = row["proof"], row["paths"]
+        require(isinstance(proof, dict) and isinstance(paths, list) and len(paths) == 2,
+                "host_evidence_invalid")
+        receiver, packet = paths
+        require(isinstance(receiver, str) and isinstance(packet, str)
+                and receiver.startswith("/") and packet.startswith("/")
+                and os.path.normpath(receiver) == receiver and os.path.normpath(packet) == packet
+                and os.path.basename(receiver) == "delivery-receiver.json"
+                and os.path.basename(packet) == "delivery-packet.json"
+                and os.path.dirname(receiver) == os.path.dirname(packet),
+                "host_evidence_invalid")
+        if getattr(s, "state", None) is not None:
+            state_root = os.path.normpath(str(s.state))
+            require(os.path.commonpath([state_root, receiver]) == state_root
+                    and os.path.commonpath([state_root, packet]) == state_root,
+                    "host_evidence_invalid")
+        self._validate_activation_proof(proof, review, revision, now)
+        return "confirmed", proof, (receiver, packet)
+
+    def public(self, s, operation):
+        """Read-only local HTTPS and owner-access readiness verification."""
+        import web2_host_setup_readiness as readiness
+        return readiness.public(self, s, operation)

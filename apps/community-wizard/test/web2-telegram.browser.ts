@@ -163,7 +163,7 @@ test("installed setup requires verified speech key, then paired operator connect
 
     // 3. Skipping the Telegram step, the live page shows its row (disconnected).
     await skipTelegramStep(page);
-    await expect(heading("Your community is live")).toBeVisible();
+    await expect(heading("Check your community")).toBeVisible();
     await openSettings(page);
     await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
     await checkLayout("live-telegram-add");

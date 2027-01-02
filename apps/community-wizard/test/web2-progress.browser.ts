@@ -142,7 +142,19 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
 
     await expect(heading(page, "Register your community")).toBeVisible();
     await page.setViewportSize(desktop);
-    await initiateWindow("Approve");
+    // Both signatures reach the server but the browser loses their replies.
+    // Only the saved approval can advance setup.
+    const approveWithLostReply = async (action: "authorize" | "publishing-authorize") => {
+      const path = "/api/web2/" + action;
+      await page.route("**" + path, async (route) => {
+        expect((await route.fetch()).ok()).toBe(true);
+        await route.abort("failed");
+      }, { times: 1 });
+      const lost = page.waitForEvent("requestfailed", req => new URL(req.url()).pathname === path);
+      await initiateWindow("Approve");
+      await lost;
+    };
+    await approveWithLostReply("authorize");
     await expect(heading(page, "Install on this server")).toBeVisible();
     const before = f.broadcasts();
     const recipients = (await f.state()).recipients.length;
@@ -285,7 +297,7 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     // new attach), shown as a plain wait: no runner fact separates its steps.
     const plan = (await f.state()).installPlan!;
     restartPlan = { planId: plan.planId, planDigest: plan.planDigest, installationId: plan.installationId };
-    await initiateWindow("Approve");
+    await approveWithLostReply("publishing-authorize");
     await expect(heading(page, "Setup stopped")).toBeVisible();
     const publishing = (await f.state()).publishing!;
     expect([publishing.grantAttached, publishing.activationPending]).toEqual([true, true]);
@@ -293,13 +305,28 @@ test("setup waits show recorded progress; reopen and a second tab only observe",
     await page.reload();
     await expect(heading(page, "Turning on publishing")).toBeVisible();
     expect(await page.locator('section[aria-busy="true"] ol').count()).toBe(0);
+    await expect(page.getByRole("link", { name: "Open community" })).toHaveCount(0);
+    await expect(page.getByText("Publishing access is saved. Waiting for your community to restart.")).toBeVisible();
     await shot(page, "activating");
     releaseRestart();
     await skipTelegramStep(page);
-    await expect(heading(page, "Your community is live")).toBeVisible({ timeout: 15000 });
+    await expect(heading(page, "Check your community")).toBeVisible({ timeout: 15000 });
     await expect.poll(() => count("publishing-attach")).toBe(1);
     await expect.poll(() => count("publishing-reconcile")).toBe(1);
     expect(restarts).toBe(2);
+    expect(signedTypes).toEqual(["HostedEnrollment", "InstallationPlan", "OwnerPublishingAuthorization"]);
+    await expect(heading(page, "Your community is live")).toHaveCount(0);
+    await expect(page.getByText("Setup can’t confirm the permanent site is running. Open this address in a private window to check visitor access, then sign in with the wallet you used for setup.")).toBeVisible();
+    await page.reload();
+    await expect(heading(page, "Check your community")).toBeVisible();
+    await expect(heading(page, "Your community is live")).toHaveCount(0);
+    const site = (await f.state()).selection!.origin;
+    const open = page.getByRole("link", { name: "Open community" });
+    await expect(open).toHaveAttribute("href", site);
+    await page.route(site + "/**", (route) => route.fulfill({ contentType: "text/html", body: "<h1>Fixture community</h1>" }));
+    await open.click();
+    await expect(page).toHaveURL(site + "/");
+    await expect(heading(page, "Fixture community")).toBeVisible();
 
     // Totals across both tabs.
     const summary = {

@@ -231,7 +231,9 @@ export interface Web2WizardView {
   publishing: Web2PublishingView;
   /** Whether the operator has delivered publishing to this host. For display
    * only: preparing publishing still makes every check. */
-  publishingDelivery?: "waiting" | "ready";
+  publishingDelivery?: "waiting" | "ready" | "refused";
+  /** Terminal refusal code when first-grant / publishing delivery was refused. */
+  publishingDeliveryRefusal?: string;
   /** The delivered limits and dates, until publishing has been prepared. Nothing
    * is accepted by reading them. The page compares them with the prepared ones. */
   publishingTerms?: OwnerBudgetGrant;
@@ -293,14 +295,25 @@ export interface Web2WizardView {
    * is configured at all; otherwise the exact committed generation state,
    * with the durable provider observation kept visibly separate. */
   mediaStorage: Web2MediaStorageView | null;
+  /** Whether the host's authenticated feature selection needs community speech
+   * (ElevenLabs). Missing or unresolved fails closed (required). */
+  speechRequired?: boolean;
   /** Secret-free community ElevenLabs speech credential state. Null when no
-   * speech vault is configured on this host. */
+   * speech vault is configured on this host, or when speech is not required
+   * and no speech key is saved. */
   speechCredential: Web2SpeechCredentialView | null;
   /** Secret-free community Telegram bot state. Null when no Telegram setup
    * adapter is configured on this host. */
   telegram: Web2TelegramBotView | null;
   /** Who pays the network fees of posts. Present once publishing is live. */
   postingWallet?: Web2PostingWalletView;
+  /** Direct verified publisher balance shortfall observed before a paid step. */
+  publisherFundingShortfall?: {
+    address: Hex;
+    chainId: number;
+    minimumWei: string;
+    balanceWei: string;
+  };
   /** Room on this server for new posts. Present once publishing is live. */
   postRoom?: PostRoom;
   /** When the last complete backup copy left this server. Present once publishing is live. */
@@ -407,12 +420,25 @@ export interface Web2SetupInputs {
   /** Community-owned media credential custody, constructed by the bootstrap
    * with the real key channel. Absent only where no vault exists. */
   mediaStorage?: CommunityMediaStorage;
+  /** Whether the host's authenticated feature selection needs community speech
+   * (ElevenLabs). Omitted or unresolved fails closed (required); only an
+   * explicit `false` without speech-consuming activation skips speech. */
+  speechRequired?: boolean;
   /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
   speechCredential?: CommunitySpeechCredential;
   /** Host speech proxy transport for reading live refusal state (/status). */
   speechService?: (request: Request) => Promise<Response>;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
+  /** Optional direct verified balance check run before a paid publishing step. */
+  checkPaidStepBalance?: (input: {
+    role: "publisher";
+    payer: Hex;
+    communityId: Hex;
+    installationId: Hex;
+    controller: Hex;
+    publisher: Hex;
+  }) => Promise<{ payer: Hex; chainId: number; minimumWei: string; balanceWei: string }>;
   /** Songs of this community that wait for funds, from the site's own tables. */
   waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
   /** Room for new posts on this server's disk. */
@@ -809,8 +835,21 @@ export async function createWeb2Setup(
       busy = false;
     }
   });
+  const fundingEnabled = (
+    enrollment: ReturnType<typeof parseEnrollment> | null,
+  ) =>
+    Boolean(
+      enrollment &&
+        (enrollment.allowanceId !== null ||
+          (enrollment.inviteId === null &&
+            BigInt(policy.controllerInitialWei) === 0n &&
+            BigInt(policy.publisherInitialWei) > 0n &&
+            enrollment.plan.config.publisher !==
+              enrollment.plan.config.controller)),
+    );
   const unfunded = () =>
-    journal.prepared !== null && parseEnrollment(journal.prepared.enrollment).allowanceId === null;
+    journal.prepared !== null &&
+    !fundingEnabled(parseEnrollment(journal.prepared.enrollment));
   // A funded status keeps the flag: its page waits on it before funding.
   const observed = (status: HostedEnrollmentStatus) => unfunded() ? settlement.observe(status) : status;
   const client: typeof registrar = {
@@ -1141,6 +1180,10 @@ export async function createWeb2Setup(
     input.ensMirror && !input.hostedOrigin && !journal.hostedOrigin
       ? await input.ensMirror.read(ensMirrorSelection())
       : null;
+  // Missing or unresolved host feature choice fails closed (speech required).
+  // Any speech-consuming feature (Study/Karaoke/Dance activation) also requires speech.
+  const speechRequired =
+    input.speechRequired !== false || Boolean(input.activation);
   async function hasVerifiedSpeech(): Promise<boolean> {
     if (!input.speechCredential) return false;
     speechCache = await speech.read();
@@ -1150,6 +1193,7 @@ export async function createWeb2Setup(
     return speechCache?.state === "saved" && definitive === "ok";
   }
   async function requireVerifiedSpeech() {
+    if (!speechRequired) return;
     insist(input.speechCredential, "speech_credential_unavailable", 503);
     insist(
       await hasVerifiedSpeech(),
@@ -1163,13 +1207,16 @@ export async function createWeb2Setup(
     if (storageCache?.state !== "saved" || storageCache.observation?.outcome !== "ok")
       return "web2_storage_check_required";
     // An older definitive success cannot replace the most recent observation.
-    if (speechCache?.state !== "saved" || speechCache.observation?.outcome !== "ok")
+    if (
+      speechRequired &&
+      (speechCache?.state !== "saved" || speechCache.observation?.outcome !== "ok")
+    )
       return "web2_speech_check_required";
   }
   async function requireApprovalInputs() {
     if (input.serviceHomeMatched === undefined) return;
     storageCache = await readStorage();
-    speechCache = await speech.read();
+    if (speechRequired) speechCache = await speech.read();
     const block = approvalBlock();
     if (block) throw new CommunityError(block, 409);
   }
@@ -1374,15 +1421,18 @@ export async function createWeb2Setup(
   }
   let delivery: "waiting" | OwnerBudgetGrant = "waiting";
   let deliveryRefusal: string | undefined;
+  let deliveryTerminal = false;
   /** Runs before each state read and each action, until publishing has been prepared. */
   async function refreshPublishingDelivery() {
     if (!input.publishingDelivery || publishing.snapshot() !== null) return;
     try {
       delivery = await input.publishingDelivery();
       deliveryRefusal = undefined;
+      deliveryTerminal = false;
     } catch (error) {
       delivery = "waiting";
       const code = error instanceof CommunityError ? error.code : "publishing_delivery_unreadable";
+      deliveryTerminal = error instanceof CommunityError && error.status !== 503;
       // The page reads often. Log each reason once.
       if (code !== deliveryRefusal) console.error(JSON.stringify({ event: "publishing_delivery_refused", code }));
       deliveryRefusal = code;
@@ -1433,6 +1483,9 @@ export async function createWeb2Setup(
       await postingWallet.refresh(config.publisher, config.communityId);
   }
   let room: PostRoom | undefined;
+  let publisherFundingShortfall:
+    | { address: Hex; chainId: number; minimumWei: string; balanceWei: string }
+    | undefined;
   async function refreshPostRoom() {
     if (publishing.snapshot()?.live) room = await input.postRoom?.();
   }
@@ -1469,15 +1522,20 @@ export async function createWeb2Setup(
       ...(input.publishingDelivery
         ? publishingView !== null
           ? { publishingDelivery: "ready" as const }
-          : delivery === "waiting"
-            ? { publishingDelivery: delivery }
-            : { publishingDelivery: "ready" as const, publishingTerms: delivery }
+          : deliveryTerminal && deliveryRefusal
+            ? { publishingDelivery: "refused" as const, publishingDeliveryRefusal: deliveryRefusal }
+            : delivery === "waiting"
+              ? { publishingDelivery: delivery }
+              : { publishingDelivery: "ready" as const, publishingTerms: delivery }
         : {}),
       activation: activation.snapshot(),
       mediaStorage: storageCache,
-      speechCredential: speechCache,
+      speechRequired,
+      speechCredential:
+        speechRequired || speechCache?.state === "saved" ? speechCache : null,
       telegram: telegramCache,
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
+      ...(publisherFundingShortfall ? { publisherFundingShortfall } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
       dns: input.dns?.snapshot() ?? null,
@@ -1532,9 +1590,9 @@ export async function createWeb2Setup(
       ...(renewal ? { approvalRenewal: renewal } : {}),
       registrationRetryRequired: !busy && registrationAmbiguous(),
       installationUnconfirmed: !busy && journal.pending === "install",
-      fundingAvailable: Boolean(e?.allowanceId),
+      fundingAvailable: fundingEnabled(e),
       fundingAuthorized: Boolean(journal.recipientProofs),
-      recipients: e?.allowanceId
+      recipients: fundingEnabled(e) && e
         ? initialRecipients(e, policy)
             .filter((r) => r.value > 0n)
             .map((r) => ({ address: r.address, value: String(r.value) }))
@@ -2234,20 +2292,157 @@ export async function createWeb2Setup(
                   )
                 ? "registered"
                 : "pending";
-      } else if (action.startsWith("publishing-")) {
+      } else if (action === "publisher-balance-check") {
+        exact(body, []);
+        const reg = journal.enrollment?.operations.find(
+          (op) => op.kind === "registration" && op.state === "consumed",
+        );
+        const settlementPending = Boolean(
+          reg?.receipt &&
+            typeof reg.receipt === "object" &&
+            "settlementPending" in reg.receipt &&
+            (reg.receipt as { settlementPending?: unknown }).settlementPending === true,
+        );
         insist(
           journal.request &&
             journal.enrollment &&
             journal.deployment &&
             journal.plan &&
-            journal.enrollment.operations.some(
-              (op) => op.kind === "registration" && op.state === "consumed",
+            reg &&
+            !settlementPending,
+          "safe_registration_required",
+          409,
+        );
+        insist(
+          journal.pending === null &&
+            !registrationAmbiguous() &&
+            !journal.enrollment.operations.some(
+              (op) =>
+                (op.kind === "registration" && op.state !== "consumed") ||
+                (op.kind === "topup" && op.state !== "consumed" && op.state !== "reverted"),
             ),
+          "web2_balance_registration_unreconciled",
+          409,
+        );
+        if (input.checkPaidStepBalance) {
+          const config = journal.plan.config;
+          const payer = (serverPublisher?.address ?? config.publisher) as Hex;
+          insist(
+            payer.toLowerCase() === config.publisher.toLowerCase(),
+            "web2_balance_payer_mismatch",
+            409,
+          );
+          try {
+            await input.checkPaidStepBalance({
+              role: "publisher",
+              payer,
+              communityId: config.communityId,
+              installationId: config.installationId,
+              controller: config.controller,
+              publisher: config.publisher,
+            });
+            publisherFundingShortfall = undefined;
+          } catch (error) {
+            const shortfall =
+              error && typeof error === "object" && "shortfall" in error
+                ? (error as {
+                    shortfall?: {
+                      payer: Hex;
+                      chainId: number;
+                      minimumWei: string;
+                      balanceWei: string;
+                    };
+                  }).shortfall
+                : undefined;
+            if (shortfall) {
+              publisherFundingShortfall = {
+                address: shortfall.payer,
+                chainId: shortfall.chainId,
+                minimumWei: shortfall.minimumWei,
+                balanceWei: shortfall.balanceWei,
+              };
+            }
+            throw error;
+          }
+        }
+        observeOnly = true;
+      } else if (action.startsWith("publishing-")) {
+        const reg = journal.enrollment?.operations.find(
+          (op) => op.kind === "registration" && op.state === "consumed",
+        );
+        const settlementPending = Boolean(
+          reg?.receipt &&
+            typeof reg.receipt === "object" &&
+            "settlementPending" in reg.receipt &&
+            (reg.receipt as { settlementPending?: unknown }).settlementPending === true,
+        );
+        insist(
+          journal.request &&
+            journal.enrollment &&
+            journal.deployment &&
+            journal.plan &&
+            reg &&
+            !settlementPending,
           "safe_registration_required",
           409,
         );
         if (action !== "publishing-reconcile" && action !== "publishing-renewal-reconcile")
           await requireVerifiedSpeech();
+        if (
+          input.checkPaidStepBalance &&
+          (action === "publishing-prepare" || action === "publishing-attach")
+        ) {
+          insist(
+            journal.pending === null &&
+              !registrationAmbiguous() &&
+              !journal.enrollment.operations.some(
+                (op) =>
+                  (op.kind === "registration" && op.state !== "consumed") ||
+                  (op.kind === "topup" && op.state !== "consumed" && op.state !== "reverted"),
+              ),
+            "web2_balance_registration_unreconciled",
+            409,
+          );
+          const config = journal.plan.config;
+          const payer = (serverPublisher?.address ?? config.publisher) as Hex;
+          insist(
+            payer.toLowerCase() === config.publisher.toLowerCase(),
+            "web2_balance_payer_mismatch",
+            409,
+          );
+          try {
+            await input.checkPaidStepBalance({
+              role: "publisher",
+              payer,
+              communityId: config.communityId,
+              installationId: config.installationId,
+              controller: config.controller,
+              publisher: config.publisher,
+            });
+            publisherFundingShortfall = undefined;
+          } catch (error) {
+            const shortfall =
+              error && typeof error === "object" && "shortfall" in error
+                ? (error as {
+                    shortfall?: {
+                      payer: Hex;
+                      chainId: number;
+                      minimumWei: string;
+                      balanceWei: string;
+                    };
+                  }).shortfall
+                : undefined;
+            if (shortfall) {
+              publisherFundingShortfall = {
+                address: shortfall.payer,
+                chainId: shortfall.chainId,
+                minimumWei: shortfall.minimumWei,
+                balanceWei: shortfall.balanceWei,
+              };
+            }
+            throw error;
+          }
+        }
         const draft = enrollmentDraft();
         renewalReply = await publishing.act(action, body, draft);
       } else if (action.startsWith("activation-")) {
@@ -2388,7 +2583,7 @@ export async function createWeb2Setup(
             if (transition.nextPhase !== null) journal.phase = transition.nextPhase;
             if (
               transition.eligibleForInlineRedeem &&
-              (action === "install" || (await hasVerifiedSpeech())) &&
+              (action === "install" || !speechRequired || (await hasVerifiedSpeech())) &&
               // Otherwise the saved approval stays, the page waits, and this
               // same installation registers once the registrar opens.
               (await registrarOpen())

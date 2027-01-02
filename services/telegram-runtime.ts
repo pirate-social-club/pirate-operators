@@ -3,6 +3,7 @@ import type { TelegramBot, UpdateReceipt } from "./telegram-bot.ts";
 import {
   isTerminalOutboxRow,
   LOST_REPLY,
+  LOST_REPLY_SCAN_LIMIT,
   type TelegramOutbound,
 } from "./telegram-outbox.ts";
 import { TelegramManagedPublication } from "./telegram-managed-publication.ts";
@@ -121,7 +122,11 @@ export function telegramRuntime(
       consider(currentNow + OVERFLOW_ALARM_CAP_MS);
     }
 
-    for (const { value } of store.entries<ChatActor>(LOST_REPLY, DUE_SCAN_LIMIT)) {
+    // Only the worker advances the durable cursor. If more rows exist,
+    // keep a slow wake even when every visible chat belongs to another bot.
+    const lost = store.entries<ChatActor>(LOST_REPLY, LOST_REPLY_SCAN_LIMIT + 1);
+    if (lost.length > LOST_REPLY_SCAN_LIMIT) consider(currentNow + NEW_TOKEN_CHECK_MS);
+    for (const { value } of lost) {
       if (laterToken(bot.scope, value)) return currentNow;
       // Look now and then whether the bot has a new token.
       if (sameScope(value, bot.scope)) consider(currentNow + NEW_TOKEN_CHECK_MS);

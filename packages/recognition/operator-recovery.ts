@@ -4,11 +4,11 @@
 // only when the journal proves the provider catalog was not changed. It sends
 // nothing, and it keeps every answer and charge.
 import { canonical, hashJson, hashText, insist, object } from "../community/common.ts";
-import type { ProviderResponse } from "../moderation/provider-http.ts";
+import { providerJson, type ProviderResponse } from "../moderation/provider-http.ts";
 import { releaseEnrollment } from "./failed-enrollment.ts";
 import { gateEvent, hasGateHistory, recordedEvent, requireGateHistory } from "./gate-watch.ts";
 import { acceptedIntent, originalOperationId, reservationId } from "./intent.ts";
-import type { Recording } from "./model.ts";
+import { recordingId, type Recording } from "./model.ts";
 import { firstLookupAt, identificationAnswer, lookupRepeat, outdatedAnswer, withoutFingerprint } from "./original-identification.ts";
 import { ORIGINAL_UNRESOLVED } from "./reservation-receipt.ts";
 import type { OriginalCall, Reservation } from "./reservation-store.ts";
@@ -40,6 +40,7 @@ export type RecoveryInspection =
 export interface JournalEvent { event_id: number; kind: string; evidence_json: string; created_at: number }
 export interface Observation {
   gate: string | null; reservation: Reservation | null; call: OriginalCall | null; recording: Recording | null;
+  readyAudio?: Pick<Recording, "recording_id" | "audio_bytes">;
   events: JournalEvent[]; others: number; unsettled: number; revision: number | null;
 }
 export interface EndedEnrollment { reservationId: string; recordingId: string; failedEventId: number; failureSha256: string;
@@ -83,9 +84,17 @@ export async function observe(db: D1Database, namespace: string): Promise<Observ
     all(`SELECT ${OTHER_SOURCES} AS n`, 1),
     all("SELECT count(*) AS n FROM shared_recognition_recordings WHERE namespace=? AND state NOT IN ('ready','deleted')", 1),
     all("SELECT revision FROM shared_recognition_catalog_revision WHERE namespace=?", 1),
+    // Before disposition the holder has no recording_id. Look for a ready
+    // recording by the namespace and audio hash of its saved intent instead.
+    all(`SELECT r.recording_id,r.audio_bytes FROM shared_recognition_reservations s
+      JOIN shared_recognition_recordings r ON r.namespace=s.namespace
+        AND r.audio_sha256=CASE WHEN json_valid(s.intent_json) THEN json_extract(s.intent_json,'$.audioSha256') END
+      WHERE s.reservation_id=${held} AND s.namespace=? AND s.state='identification_unknown' AND r.state='ready'`, 2),
   ]);
   const row = <T>(i: number) => (results[i]!.results[0] ?? null) as T | null;
+  const readyAudio = row<Observation["readyAudio"]>(8);
   return {
+    ...(readyAudio ? { readyAudio } : {}),
     gate: row<{ reservation_id: string | null }>(0)?.reservation_id ?? null, reservation: row<Reservation>(1), call: row<OriginalCall>(2),
     recording: row<Recording>(3), events: results[4]!.results as unknown as JournalEvent[], others: row<{ n: number }>(5)!.n,
     unsettled: row<{ n: number }>(6)!.n, revision: row<{ revision: number }>(7)?.revision ?? null,
@@ -146,13 +155,14 @@ export function decide(o: Observation, now: number): Decision {
   if (r.state === "identification_unknown") {
     if (r.recording_id !== null || r.disposition_sha256 !== null) return blocked("evidence_invalid");
     if (call.state === "unknown") return now - call.started_at >= UNANSWERED_AFTER_MS ? resolvable("identification_unanswered") : automatic("identification_in_flight");
-    let answer: ReturnType<typeof identificationAnswer>, repeat: ReturnType<typeof lookupRepeat>, code: unknown, outdated: boolean;
+    let answer: ReturnType<typeof identificationAnswer>, repeat: ReturnType<typeof lookupRepeat>, outdated: boolean;
+    let noMatch = false;
     try {
       const receipt = JSON.parse(call.receipt_json!) as ProviderResponse;
       answer = identificationAnswer(receipt);
       repeat = lookupRepeat(call, now, o.revision ?? call.catalog_revision);
       outdated = outdatedAnswer(receipt, call, o.revision ?? call.catalog_revision);
-      if (answer === "conclusive") code = object(object(JSON.parse(receipt.body)).status).code;
+      if (answer === "conclusive") noMatch = object(providerJson(receipt).status).code === 1001;
     } catch { return blocked("evidence_invalid"); }
     if (answer === "invalid") return blocked("evidence_invalid");
     if (answer === "inconclusive") return resolvable("identification_inconclusive");
@@ -165,7 +175,13 @@ export function decide(o: Observation, now: number): Decision {
     // A match or a no-match about this catalog is evidence about the song. Only
     // the service may act on it.
     if (call.catalog_revision !== o.revision) return blocked("evidence_invalid");
-    return code === 0 && now - call.started_at >= UNANSWERED_AFTER_MS ? blocked("match_unresolved") : automatic("identification_answered");
+    // Age alone cannot turn a no-match into a conflict. Identical ready
+    // audio can still hold the gate even after its publication is withdrawn.
+    if (noMatch) {
+      if (!o.readyAudio) return automatic("identification_answered");
+      if (o.readyAudio.recording_id !== recordingId(intent) || o.readyAudio.audio_bytes !== intent.audioBytes) return blocked("evidence_invalid");
+    }
+    return now - call.started_at >= UNANSWERED_AFTER_MS ? blocked("match_unresolved") : automatic("identification_answered");
   }
   if (r.state !== "enrollment_pending" || !o.recording || o.recording.recording_id !== r.recording_id) return blocked("evidence_invalid");
   if (o.recording.state === "failed") {

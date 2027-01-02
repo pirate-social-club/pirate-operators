@@ -64,7 +64,7 @@ const PAGE_STYLE = "<style>" +
 const pageHtml = (title: string, rest: string, alert = true) =>
   `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title}</title>${PAGE_STYLE}<header>Community setup</header><main${alert ? ' role="alert"' : ""}><h1>${title}</h1>${rest}</main>`;
 const RETURNING_HTML =
-  "<p>If you used this page before, your setup is saved. The setup service restarted or your session ended, so you need a new code. Ask the administrator of this server for it.</p>";
+  "<p>If you used this page before, your setup is saved. If your session ended, you need a new code. Open a fresh private link from the server.</p>";
 const PAIRING_REQUIRED_HTML =
   pageHtml("Pairing code required", '<p>Already connected in another browser? Continue there. Only one browser can be connected at a time, and a private window counts as another one.</p><p>Your community keeps running.</p>' + RETURNING_HTML +
   '<p>If your first code expired before you connected, reopen the private setup file and use the last code. If you started setup in a terminal, type <code>pair</code> there to get a new code. Once the site runs, the administrator runs <code>sudo community-open</code> on the server to get a new link.</p><p><a href="/">Open pairing page</a></p>');

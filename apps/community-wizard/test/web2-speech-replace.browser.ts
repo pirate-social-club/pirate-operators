@@ -58,7 +58,7 @@ async function wizard(page: Page, context: BrowserContext, { telegram = false } 
     async expectStillReplacing(message: string) {
       await expect(page.getByText(message, { exact: true })).toBeVisible();
       await expect(heading(replaceHeading)).toBeVisible();
-      await expect(heading("Your community is live")).toHaveCount(0);
+      await expect(heading("Check your community")).toHaveCount(0);
       await expect(heading("Setup session ended")).toHaveCount(0);
     },
     async expectNoKeyShown() {
@@ -92,7 +92,7 @@ test.describe("ElevenLabs key replacement", () => {
       const applies = f.applies();
       await w.open();
       await button("Skip").click();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       // Beside Telegram, and only here.
       await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
@@ -138,7 +138,7 @@ test.describe("ElevenLabs key replacement", () => {
       expect(used.every((key) => key === newKey)).toBe(true);
 
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect(w.row()).toContainText("Connected");
       expect(w.sent.map(({ action }) => action)).toEqual(["telegram-skip", "speech-save", "speech-check"]);
@@ -329,7 +329,7 @@ test.describe("ElevenLabs key replacement", () => {
       await button("Back").click();
       await expect(heading("Settings")).toBeVisible();
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await w.row().click();
       await expectUnconfirmed();
@@ -386,7 +386,7 @@ test.describe("ElevenLabs key replacement", () => {
 
       // Answered, so a reload finishes.
       await page.reload();
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await w.expectNoKeyShown();
 

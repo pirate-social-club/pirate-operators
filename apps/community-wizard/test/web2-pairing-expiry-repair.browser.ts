@@ -275,7 +275,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await settingsRow(page, "Storage").click();
       await expect(storageSection).toContainText("Connected");
@@ -302,7 +302,7 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await page.clock.fastForward(half);
 
       await expect(heading("Setup session ended")).toBeVisible();
-      await expect(page.getByText("Ask your server operator to restart setup.", { exact: true })).toBeVisible();
+      await expect(page.getByText("Reload to reconnect. If your session has expired, use a fresh setup link from this server.", { exact: true })).toBeVisible();
       await expect(button("Reload")).toBeVisible();
       await expect(session).toHaveCount(0);
       expect(observedRequests.length).toBe(requestsBeforeExpiry);
@@ -333,15 +333,18 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       const freshCode2 = await requestFreshCodeFromTty(ttyInput, ttyOutput);
       issuedCodes.push(freshCode2);
       await openPairingLink().click();
-      // This is also the page after a restart of the service. It must say what happened.
-      await expect(page.getByText("your setup is saved")).toBeVisible();
-      await expect(page.getByText("Ask the administrator of this server for it.")).toBeVisible();
+      await expect(
+        page.getByText(
+          "If you used this page before, your setup is saved. If your session ended, you need a new code. Open a fresh private link from the server.",
+          { exact: true },
+        ),
+      ).toBeVisible();
       await expect(page.getByLabel("Code")).toBeVisible();
       await page.getByLabel("Code").fill(freshCode2);
       await button("Connect").click();
 
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
-      await expect(heading("Your community is live")).toBeVisible();
+      await expect(heading("Check your community")).toBeVisible();
       await openSettings(page);
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       await settingsRow(page, "Storage").click();

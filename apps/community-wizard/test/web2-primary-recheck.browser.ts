@@ -83,7 +83,7 @@ test("a moved site shows its destination, signs once and keeps waiting after rel
     await page.reload();
     await expect(page.locator("main")).toContainText("Opening your community");
     await expect(approve).toHaveCount(0);
-    await expect(page.getByText("Your community is live")).toHaveCount(0);
+    await expect(page.getByText("Check your community")).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Connect storage" })).toHaveCount(0);
     expect(signed).toHaveLength(1);
     expect(posts).toHaveLength(1);
@@ -111,7 +111,7 @@ test("a completed installation keeps Settings but waits for verified member acce
     if (!address || typeof address === "string") throw Error("missing fixture port");
     await page.goto("http://127.0.0.1:" + address.port + "/?setup=linux-web2");
     const settings = page.getByRole("button", { name: "Settings", exact: true });
-    const live = page.getByRole("heading", { name: "Your community is live" });
+    const live = page.getByRole("heading", { name: "Check your community" });
     const link = page.getByRole("link", { name: "Open community" });
     for (const failure of [false, true]) {
       failed = failure;
@@ -129,6 +129,8 @@ test("a completed installation keeps Settings but waits for verified member acce
     failed = false;
     ready = true;
     await expect(live).toBeVisible({ timeout: 10000 });
+    await expect(page.getByRole("heading", { name: "Your community is live" })).toHaveCount(0);
+    await expect(page.getByText(/Setup can’t confirm the permanent site/)).toBeVisible();
     await expect(link).toHaveAttribute("href", "https://upstream.test");
   } finally { server.close(); }
 });
