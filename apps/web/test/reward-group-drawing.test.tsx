@@ -43,13 +43,13 @@ type Reply = { status?: number; body: unknown };
 function server(state: Record<string, unknown>, extra: Record<string, unknown> = { managedDrawings: true }) {
   const s = {
     state, extra,
-    reads: 0,
+    reads: 0, delay: 0,
     paths: [] as string[],
     writes: [] as any[],
     audit: { complete: false, range: { through: "124" } } as { complete: boolean; range: { through: string } | null },
     read: null as null | (() => Reply | Promise<Reply>),
     older: (_after: string): Reply => { throw Error("Unexpected older songs"); },
-    ready: (_after: string): Reply => { throw Error("Unexpected ready claims"); },
+    ready: (_after: string): Reply | Promise<Reply> => { throw Error("Unexpected ready claims"); },
     winners: (_after?: string): Reply => ({ body: { token: overview.token, decimals: 6, drawings: [], next: null } }),
     write: (_body: any): Reply | Promise<Reply> => ({ body: s.state }),
   };
@@ -63,7 +63,15 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
       reply = { body: {} };
     }
     else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
-    else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = s.ready(path.split("=")[1]!);
+    else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = await s.ready(path.split("=")[1]!);
+    else if (path === "/api/operator/rewards/payments" && init.method === "POST") {
+      const payment = {
+        paymentId: "prepared_1", accountId: "account_1", recipient: "wallet_1", sender: overview.payoutWallet,
+        amountAtomic: "48250000", decimals: 6, state: "prepared", guardNonce: "7", attempts: [],
+      };
+      s.extra = { payments: [payment], ready: [credit(1, 51, "9750000")] };
+      reply = { body: payment };
+    }
     else if (path.startsWith("/api/operator/rewards/winners")) reply = s.winners(path.split("=")[1]);
     else if (path !== "/api/operator/rewards/drawings") throw Error(`Unexpected ${path}`);
     else if (init.method === "POST") {
@@ -75,6 +83,8 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
       s.reads++;
       reply = s.read ? await s.read() : { body: s.state };
     }
+    if (s.delay && (path === "/api/operator/rewards" || path.includes("/ready?")))
+      await new Promise(resolve => setTimeout(resolve, s.delay));
     return new Response(JSON.stringify(reply.body), { status: reply.status ?? 200 });
   });
   return s;
@@ -788,6 +798,170 @@ test("the operator sees 500 ready claims at once, opens the ones behind them, an
   expect(wallets()).toEqual(["wallet_1", "wallet_2"]);
   expect(more()).toBeTruthy();
   expect(new Set(asked)).toEqual(new Set(["singer_2.credit_2"]));
+});
+
+// Ready claims can stall under a shared deadline, lose the cursor on a short
+// page or a failed read, or bring paid rows back after a newer overview.
+// A winner may cross both the payment limit and a page boundary.
+const credit = (account: number, number = 1, amount = "1000000") => ({
+  account_id: `account_${account}`, wallet: `wallet_${account}`,
+  credit_id: `credit_${account}_${String(number).padStart(3, "0")}`, amount_atomic: amount,
+});
+const cursor = (account: number, number = 1) => `account_${account}.credit_${account}_${String(number).padStart(3, "0")}`;
+const button = (host: HTMLElement, name: string) =>
+  [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+const wallets = (host: HTMLElement) => host.textContent!.match(/wallet_\d/g);
+const pendingClaims = { liabilities: { ...overview.liabilities, total: "3000000", accepted: "3000000" } };
+
+test("Show more reaches a third page when each read takes six seconds", async () => {
+  const s = server({}, { ...pendingClaims, ready: [credit(1)], readyNext: cursor(1) });
+  s.delay = 6000;
+  s.ready = (after) => after === cursor(1)
+    ? { body: { ready: [credit(2)], next: cursor(2) } }
+    : { body: { ready: [credit(3)], next: null } };
+  const { host } = await page();
+  await settle(6000);
+  button(host, "Show more")!.click();
+  await settle(6050);
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2"]);
+  button(host, "Show more")!.click();
+  await settle(6050);
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2", "wallet_3"]);
+  expect(button(host, "Show more")).toBeUndefined();
+  expect(s.paths.filter(p => p === "/api/operator/rewards" || p.includes("/ready?"))).toEqual([
+    "/api/operator/rewards", `/api/operator/rewards/ready?after=${cursor(1)}`,
+    `/api/operator/rewards/ready?after=${cursor(2)}`,
+  ]);
+  // The timer starts another read at 30 seconds. That full chain takes 18 seconds.
+  await settle(30000);
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2", "wallet_3"]);
+  expect(s.paths.filter(p => p.includes("/ready?"))).toHaveLength(4);
+});
+
+test("a timed out page retries the same cursor once and its late reply is ignored", async () => {
+  const s = server({}, { ready: [credit(1)], readyNext: cursor(1) });
+  let finish = (_: Reply) => {};
+  const asked: string[] = [];
+  s.ready = (after) => {
+    asked.push(after);
+    if (asked.length === 1) return new Promise<Reply>(resolve => { finish = resolve; });
+    return { body: { ready: [credit(3)], next: null } };
+  };
+  const { host } = await page();
+  const more = () => button(host, "Show more")!;
+  more().click();
+  more().click();
+  await settle(14900);
+  expect(more().disabled).toBe(true);
+  expect(button(host, "Prepare payment")!.disabled).toBe(true);
+  await settle(200);
+  expect(more().disabled).toBe(false);
+  expect(wallets(host)).toEqual(["wallet_1"]);
+  more().click();
+  await settle();
+  finish({ body: { ready: [credit(2)], next: cursor(2) } });
+  await settle();
+  expect(asked).toEqual([cursor(1), cursor(1)]);
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_3"]);
+  expect(button(host, "Show more")).toBeUndefined();
+});
+
+test("a failed or overlapping continuation leaves the verified prefix and cursor available", async () => {
+  const s = server({}, { ready: [credit(1)], readyNext: cursor(1) });
+  const asked: string[] = [];
+  s.ready = (after) => {
+    asked.push(after);
+    if (asked.length === 1) return { body: { ready: [credit(2)], next: cursor(2) } };
+    if (asked.length === 2) return { status: 503, body: { error: "unavailable" } };
+    if (asked.length === 3) return { body: { ready: [credit(2), credit(3)], next: null } };
+    return { body: { ready: [credit(3)], next: null } };
+  };
+  const { host } = await page();
+  for (let i = 0; i < 3; i++) {
+    button(host, "Show more")!.click();
+    await settle();
+    expect(wallets(host)).toEqual(["wallet_1", "wallet_2"]);
+  }
+  button(host, "Show more")!.click();
+  await settle();
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2", "wallet_3"]);
+  expect(asked).toEqual([cursor(1), cursor(2), cursor(2), cursor(2)]);
+});
+
+test("an older automatic read cannot replace a shifted page or restore a paid claim", async () => {
+  const s = server({}, { ...pendingClaims, ready: [credit(1)], readyNext: cursor(1) });
+  let finish = (_: Reply) => {};
+  const asked: string[] = [];
+  s.ready = (after) => {
+    asked.push(after);
+    if (asked.length === 2) return new Promise<Reply>(resolve => { finish = resolve; });
+    return { body: { ready: [credit(after === cursor(1) ? 2 : 3)], next: null } };
+  };
+  const { host } = await page();
+  button(host, "Show more")!.click();
+  await settle(15100);
+  expect(asked).toEqual([cursor(1), cursor(1)]);
+  // The same first page should not collapse the queue while the next is pending.
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2"]);
+  s.extra = { ...pendingClaims, ready: [credit(2)], readyNext: cursor(2) };
+  button(host, "Refresh records")!.click();
+  await settle();
+  expect(wallets(host)).toEqual(["wallet_2", "wallet_3"]);
+  finish({ body: { ready: [credit(2)], next: null } });
+  await settle();
+  expect(wallets(host)).toEqual(["wallet_2", "wallet_3"]);
+  s.extra = { ready: [credit(3)], readyNext: null };
+  await settle(15100);
+  expect(wallets(host)).toEqual(["wallet_3"]);
+  expect(button(host, "Show more")).toBeUndefined();
+});
+
+test("the next batch previews only the first 50 credits and review uses the prepared amount", async () => {
+  const ready = Array.from({ length: 49 }, (_, i) => credit(1, i + 1));
+  ready.push(credit(1, 50, "250000"), credit(1, 51, "9750000"));
+  const s = server({}, { ready });
+  const { host } = await page();
+  expect(host.textContent).toContain("$49.25 across 50 credits");
+  expect(host.textContent).toContain("Next batch");
+  expect(host.textContent).toContain("Additional loaded credits");
+  expect(host.textContent).toContain("$9.75 across 1 credit");
+  expect(host.textContent).not.toContain("$59.00");
+  button(host, "Prepare payment")!.click();
+  await settle();
+  expect(host.textContent).toMatch(/Review payment\s*\$48\.25/);
+  expect(button(host, "Approve in wallet")).toBeDefined();
+  expect(host.textContent).toContain("$9.75 across 1 credit");
+  expect(host.textContent).not.toContain("Additional loaded credits");
+  await settle(15100);
+  expect(s.paths.filter(p => p.includes("/payments"))).toEqual(["/api/operator/rewards/payments"]);
+});
+
+test("a winner can have more credits beyond the cursor and the next batch stays the same", async () => {
+  const ready = Array.from({ length: 500 }, (_, i) => credit(1, i + 1));
+  const s = server({}, { ready, readyNext: cursor(1, 500) });
+  s.ready = () => ({ body: { ready: [credit(1, 501, "500000"), credit(2)], next: null } });
+  const { host } = await page();
+  expect(host.textContent).toContain("$50.00 across 50 credits");
+  expect(host.textContent).toContain("$450.00 across 450 credits");
+  expect(host.textContent).toContain("More credits may be available for this winner.");
+  button(host, "Show more")!.click();
+  await settle();
+  expect(wallets(host)).toEqual(["wallet_1", "wallet_2"]);
+  expect(host.textContent).toContain("$50.00 across 50 credits");
+  expect(host.textContent).toContain("$450.50 across 451 credits");
+  expect(host.textContent).not.toContain("More credits may be available");
+});
+
+test("exactly 50 credits show one batch in the selected locale", async () => {
+  const before = location.href;
+  history.replaceState(null, "", "?lang=ar");
+  cleanups.push(() => history.replaceState(null, "", before));
+  server({}, { ready: Array.from({ length: 50 }, (_, i) => credit(1, i + 1)) });
+  const { host } = await page();
+  const translated = [...host.querySelectorAll('[lang="ar"][dir="rtl"]')].map(el => el.textContent).join(" ");
+  expect(translated).toContain("الدفعة التالية");
+  expect(translated).toContain("$50.00");
+  expect(translated).not.toContain("أرصدة إضافية");
 });
 
 // Ways the list of winners could fail on this page:
