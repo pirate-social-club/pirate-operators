@@ -54,10 +54,6 @@ export {
 } from "@/components/forms/checkbox/checkbox";
 export { Combobox } from "@/components/forms/combobox/combobox";
 export { Input } from "@/components/forms/input/input";
-export {
-  RadioGroup,
-  RadioGroupItem,
-} from "@/components/forms/radio-group/radio-group";
 export { Switch } from "@/components/forms/switch/switch";
 export {
   TextField,
@@ -73,7 +69,6 @@ export {
   IconArrowUp,
   IconArrowsClockwise,
   IconCalendarBlank,
-  IconCaretLeft,
   IconCaretRight,
   IconChatCircle,
   IconCheckCircle,
@@ -141,11 +136,6 @@ export {
 } from "@/components/overlays/sheet/sheet";
 export { ActionFooterShell } from "@/patterns/layout/action-footer-shell/action-footer-shell";
 export { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
-export {
-  VerticalFeed,
-  type VerticalFeedPlaceholderContext,
-} from "@/patterns/engagement/vertical-feed/vertical-feed";
-export { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
 export {
   FlatTabBar,
   FlatTabButton,
