@@ -17,6 +17,7 @@ import {
   type TelegramOutbound,
 } from "../packages/telegram/messages.ts";
 import { TelegramGrants } from "./telegram-grants.ts";
+import { telegramScanDue } from "./telegram-store.ts";
 import { laterToken } from "./telegram-token-change.ts";
 import type { TelegramStudySession } from "../packages/telegram/work.ts";
 import { telegramNoticeLocal } from "./telegram-notifications.ts";
@@ -51,6 +52,8 @@ const unconfirmedPause = (row: TelegramOutbound) =>
 
 /** Members whose reply was due while the bot's token no longer worked. */
 export const LOST_REPLY = "lost-reply:";
+const REMINDER_BATCH = 1000;
+export const LOST_REPLY_SCAN_LIMIT = 2 * REMINDER_BATCH;
 
 function deterministicJitterMs(
   actor: ChatActor,
@@ -321,14 +324,17 @@ export class TelegramOutbox {
   /** Once the bot has a new token, tells each of these members how to go on. */
   tellLostReplies(scope: BotScope) {
     return this.grants.store.transaction(() =>
-      this.grants.store
-        .entries<ChatActor>(LOST_REPLY)
-        .filter(({ value }) => laterToken(scope, value))
-        .map(({ value }) => {
-          const actor = { ...value, generation: scope.generation };
-          this.tellLostReply(actor);
-          return actor;
-        }),
+      telegramScanDue<ChatActor>(
+        this.grants.store,
+        LOST_REPLY,
+        REMINDER_BATCH,
+        ({ value }) => laterToken(scope, value),
+        LOST_REPLY_SCAN_LIMIT,
+      ).map(({ value }) => {
+        const actor = { ...value, generation: scope.generation };
+        this.tellLostReply(actor);
+        return actor;
+      }),
     );
   }
   private cancelDependentPin(
