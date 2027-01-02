@@ -242,8 +242,14 @@ test("installed author lifetime, session discovery and interrupted start", { tim
       worker.dispatchFetch(origin + "/api/named/session", { method: "POST", headers: { ...member, ...mode },
         body: JSON.stringify({ communityId, generation: 2 }) }),
     ]);
-    for (const response of replies) {
+    const sessions = await Promise.all(replies.map(async (response, index) => {
       const body = await response.json() as { authenticated: boolean; liveHost?: boolean; livePaid?: boolean; error?: string };
+      const { authenticated, liveHost, livePaid } = body;
+      if (available) t.diagnostic(JSON.stringify({ session: index ? "named" : "ordinary", probes,
+        status: response.status, authenticated, liveHost, livePaid }));
+      return { response, body };
+    }));
+    for (const { response, body } of sessions) {
       assert.equal(response.status, 200, body.error);
       assert.equal(body.authenticated, true);
       assert.equal(!!body.liveHost, available);
@@ -251,7 +257,15 @@ test("installed author lifetime, session discovery and interrupted start", { tim
     }
   }
   await t.test("both sessions require independent author approval", async () => {
+    // Exercise the cold Miniflare author bridge on the rejected action first.
+    // Neither session should spend its discovery deadline starting that bridge.
+    const denied = await worker.dispatchFetch(origin + "/api/named/actions/live/setup", {
+      method: "POST", headers: { ...member, origin: "https://unapproved.invalid" }, body: input });
+    assert.equal(denied.status, 403, await denied.text());
+    assert(probes > 0, "the rejected action reached the author");
+    const ready = probes;
     await discover(true);
+    assert.equal(probes - ready, 4, "each session checks its author before and after discovery");
     const before = probes;
     for (const fault of ["reader-only", "author-only", "shared", "injected", "url", "generation", "owner"]) {
       await discover(false, fault);
@@ -272,9 +286,6 @@ test("installed author lifetime, session discovery and interrupted start", { tim
     loss = "";
     proof = lifetime;
     assert.equal(operations, 0);
-    const denied = await worker.dispatchFetch(origin + "/api/named/actions/live/setup", {
-      method: "POST", headers: { ...member, origin: "https://unapproved.invalid" }, body: input });
-    assert.equal(denied.status, 403);
     const created = await worker.dispatchFetch(origin + "/api/named/actions/live/setup", {
       method: "POST", headers: member, body: input });
     assert.equal(created.status, 201, await created.text());
