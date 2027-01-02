@@ -26,7 +26,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { RewardCredit, RewardWalletView } from "../../../packages/rewards/contracts.ts";
 import { toast } from "../src/design-system.ts";
 import { CommunityRequestError } from "../src/live/api.ts";
-import type { RewardsData } from "../src/live/rewards-data.ts";
+import { rewardsData, type RewardsData } from "../src/live/rewards-data.ts";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
 
 const accountId = "11111111-1111-4111-8111-111111111111";
@@ -152,6 +152,40 @@ test.each<[string, Answer[], number[], ReturnType<typeof page>]>([
   await vi.waitFor(() => expect(page(host)).toEqual(shown));
   await vi.waitFor(() => expect(button(host, "Claim")?.getAttribute("aria-busy") ?? null).toBeNull());
   expect(server.asked).toEqual(asked);
+});
+
+test.each([true, false])("the batch skips a second prize only if partial recovery saw it accepted (accepted: %s)", async (accepted) => {
+  const server = community(["lost-but-arrived", "accepted"]);
+  const first = (await server.data.credits())[0]!;
+  const past = Array.from({ length: 99 }, (_, i) => ({
+    ...first,
+    credit_id: `credit_past_${String(i).padStart(2, "0")}`,
+    offer_id: `offer_past_${i}`,
+    song_title: "Past prize",
+    claim: { ...first.claim, status: "expired" },
+  }));
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input), location.origin);
+    if (init?.method === "POST") {
+      // Another tab may have claimed the second prize while the first reply was lost.
+      if (accepted && !server.asked.length) server.settle("accepted");
+      return Response.json(await server.data.claim(url.pathname.split("/").at(-2)!));
+    }
+    if (url.pathname === "/api/rewards/wallet") return Response.json(await server.data.wallet());
+    expect(url.pathname).toBe("/api/rewards/credits");
+    const rows = [...await server.data.credits(), ...past];
+    const start = url.searchParams.has("cursor") ? 100 : 0;
+    return Response.json({
+      object: "reward_credit_list", accountId, items: rows.slice(start, start + 100),
+      next_cursor: start ? null : rows[99]!.credit_id,
+    });
+  });
+  const host = await open(rewardsData("csrf-several"));
+  expect(page(host).card).toBe("$3.00");
+  await claimAll(host);
+  await vi.waitFor(() => expect(page(host).card).toBeNull());
+  expect(server.asked).toEqual(accepted ? [0] : [0, 1]);
+  expect(page(host).rows.slice(0, 2)).toEqual([paid(0), paid(1)]);
 });
 
 test("after one scan every prize is claimed, and a reload claims nothing again", async () => {

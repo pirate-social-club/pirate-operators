@@ -474,9 +474,17 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       if (found && !["unclaimed", "accepted", "expired", "subject_conflict"].includes(found.claim.status))
         throw Error("Couldn’t load the rewards.");
       if (!complete) {
-        // Only the prize was checked. Keep the last full snapshot and its age.
-        if (found && previous) {
-          const next = credits().map((row) => row.credit_id === claimId ? found : row);
+        // A batch must skip other prizes this read saw accepted. Keep the
+        // rest of the last full snapshot and its age.
+        if (previous) {
+          const observed = new Map(rows.map((row) => [row.credit_id, row]));
+          const next = credits().map((row) => {
+            const fresh = observed.get(row.credit_id);
+            if (!fresh) return row;
+            if (row.credit_id === claimId) return fresh;
+            return row.claim.status === "unclaimed" && fresh.claim.status === "accepted"
+              ? fresh : row;
+          });
           rewardSummary(previous, next);
           setCredits(next);
         }
