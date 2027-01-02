@@ -242,37 +242,38 @@ export function configuredPublishingAdmission(env: ManagedPublishingAdmissionEnv
   return { config, journal, registration, identity, configuration, current, gate, attached,
     async forCommunity(communityId: string, mode: "read" | "effect" = "effect", jobId?: string) {
       if (mode === "effect") return (await attached(communityId)).registration;
-      const rows = await env.DB.withSession("first-primary").prepare(`SELECT r.record_json,r.state FROM managed_publishing_registrations r
-        JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
-        WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND a.state='attached' LIMIT 101`)
-        .bind(communityId).all<{ record_json: string; state: string }>();
-      insist(rows.results.length >= 1, "managed_attachment_unavailable", 403);
-      const candidates = rows.results.map(row => ({
-        state: row.state,
-        registration: authenticatedManagedRegistration(JSON.parse(row.record_json) as SignedRecord<ManagedPublishingRegistration>, trust),
-      }));
-      let selected: ManagedPublishingRegistration | undefined;
+      const db = env.DB.withSession("first-primary");
+      let reservation: { scope: string; period: string } | undefined;
       if (typeof jobId === "string" && jobId.length > 0 && jobId.length <= 128) {
-        const reserved = await env.DB.withSession("first-primary").prepare(
+        const reserved = await db.prepare(
           "SELECT scope,period FROM spending_reservations WHERE reservation_id=? AND asset='songs' LIMIT 2",
         ).bind(`owner-song:${jobId}`).all<{ scope: string; period: string }>();
-        if (reserved.results.length > 0) {
-          insist(reserved.results.length === 1, "managed_original_conflict", 409);
-          const { scope, period } = reserved.results[0]!;
-          const matched = candidates.filter(({ registration }) => {
-            const key = ownerBudgetKey(registration.grant, "songs");
-            return key.scope === scope && key.period === period;
-          });
-          insist(matched.length === 1, "managed_attachment_unavailable", 403);
-          selected = matched[0]!.registration;
-        }
+        insist(reserved.success && reserved.results.length <= 1, "managed_original_conflict", 409);
+        reservation = reserved.results[0];
       }
-      if (!selected) {
-        const active = candidates.filter(row => row.state === "active");
-        insist(active.length <= 1, "managed_attachment_unavailable", 403);
-        const picked = active.length === 1 ? active[0] : (candidates.length === 1 ? candidates[0] : undefined);
-        insist(picked, "managed_attachment_unavailable", 403);
-        selected = picked.registration;
+      // Filter before limiting. Two rows expose a duplicate budget key, two
+      // active originals, or multiple retained originals with no active one.
+      const query = `SELECT r.admission_reference,r.original_id,r.record_json,r.state FROM managed_publishing_registrations r
+        JOIN managed_publishing_admissions a ON a.admission_reference=r.admission_reference
+        WHERE json_extract(r.record_json,'$.body.scope.communityId')=? AND a.state='attached'`;
+      const candidates = reservation
+        ? db.prepare(`${query}
+            AND 'owner:' || json_extract(r.record_json,'$.body.grant.communityId') || ':' ||
+              json_extract(r.record_json,'$.body.grant.ownerWallet') || ':' || json_extract(r.record_json,'$.body.grant.policy.version')=?
+            AND json_extract(r.record_json,'$.body.grant.validFrom') || '-' || json_extract(r.record_json,'$.body.grant.expiresAt')=?
+            LIMIT 2`).bind(communityId, reservation.scope, reservation.period)
+        : db.prepare(`${query} ORDER BY (r.state='active') DESC LIMIT 2`).bind(communityId);
+      const rows = await candidates.all<{ admission_reference: string; original_id: string; record_json: string; state: string }>();
+      const [first, second] = rows.results;
+      insist(rows.success && first && (!second || (!reservation && first.state === "active" && second.state !== "active")),
+        "managed_attachment_unavailable", 403);
+      const selected = authenticatedManagedRegistration(JSON.parse(first.record_json), trust);
+      insist(selected.scope.communityId === communityId && selected.serviceOrigin === config.origin &&
+        selected.admissionReference === first.admission_reference && selected.scope.enrollmentId === first.original_id,
+        "managed_original_conflict", 409);
+      if (reservation) {
+        const key = ownerBudgetKey(selected.grant, "songs");
+        insist(key.scope === reservation.scope && key.period === reservation.period, "managed_attachment_unavailable", 403);
       }
       await identity(selected);
       insist((await journal.observation(selected, selectionFor(selected).selectionDigest)).state === "attached", "managed_attachment_unavailable", 503);
